@@ -1,0 +1,94 @@
+namespace controller
+
+/// Empty origin selects the existing non-browser transport. On the HTTPS
+/// origin only the browser's host cookies can complete a pending challenge
+/// or use an issued session. Never accept a bearer header on these routes.
+priv struct BrowserCheck { workspace:u32 = 0, origin: str = "", start: str = "", session: str = "", watch: Option<http.ConnId> = .None }
+priv const START_COOKIE: str = "__Host-danube-start"
+priv const CHECK_COOKIE: str = "__Host-danube-check"
+
+priv fn browser_cookies(origin: str, raw: str) -> Option<BrowserCheck> {
+    let browser = BrowserCheck { origin:origin.clone() }
+    if raw.is_empty() { return .Some(browser) }
+    if raw.len() > 4096 { return .None }
+    for item in std.text.split(raw,";") {
+        let pair = std.text.split_once(std.text.trim(item),"=") ?? return .None
+        if pair.before == START_COOKIE {
+            if !browser.start.is_empty() || !flow.digest(pair.after) { return .None }
+            browser.start = pair.after.clone()
+        } else if pair.before == CHECK_COOKIE {
+            if !browser.session.is_empty() || !flow.digest(pair.after) { return .None }
+            browser.session = pair.after.clone()
+        }
+    }
+    .Some(browser)
+}
+
+priv fn browser_headers(req: http.Request, host: str, origin: str) -> bool {
+    if origin.is_empty() || req.header("host") != .Some(host.clone()) || req.header("origin") != .Some(origin.clone()) ||
+        req.header("sec-fetch-site") != .Some("same-origin") || req.header("danube-browser") != .Some("check-v1") ||
+        req.header("authorization").is_some() || req.header("content-encoding").is_some() || req.trailers.len != 0 { return false }
+    unique_headers(req,["host","origin","sec-fetch-site","content-type","danube-browser","danube-scope","cookie"])
+}
+
+priv fn browser_request(state: std.sync.Mutex<CheckSessions>, meta: http.RequestMeta, req: http.Request, host: str, origin: str, port: i64)
+    -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
+    if workspace_route(meta.route_id) { return workspace_request(state,meta.route_id,req,host,origin,port) }
+    if !browser_headers(req,host,origin) { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(res) { return res }
+    let browser = browser_cookies(origin,req.header("cookie") ?? "") ?? return http.Response.status(400)
+    let action: u32 = match meta.route_id {
+        68 => 46, 69 => 47, 70 => 48, 71 => 65, 72 => 49, 73 => 73,
+        78 | 80 | 82 | 84 | 87 | 89 => meta.route_id,
+        74 | 76 | 79 | 81 | 83 | 85 | 88 | 90 => {
+            if req.header("last-event-id").is_some() { return http.Response.status(400) }
+            browser.watch = .Some(meta.conn_id)
+            match meta.route_id { 76 => 65, 79 => 78, 81 => 80, 83 => 82, 85 => 84, 88 => 87, 90 => 89, _ => 48 }
+        },
+        _ => return http.Response.status(404),
+    }
+    check_request(state,action,req,port,browser)
+}
+
+priv fn host_cookie(name: str, token: str, seconds: u64) -> str {
+    "$name=$token; Path=/; Max-Age=$seconds; Secure; HttpOnly; SameSite=Strict"
+}
+
+priv fn browser_receipt(reader: SignedCheck) -> http.Response {
+    http.Response.json(200,flow.BrowserSession { login:reader.login.clone(),expires:utc(reader.window.until),scope:reader.scope.clone() })
+        .with_header("Danube-Scope",reader.scope)
+}
+
+priv fn browser_start(token: str) -> str {
+    if token.is_empty() { return "" }
+    sha(std.bytes.of_str("danube-browser-start-v1:$token"))
+}
+
+priv fn active_browser(state: std.sync.Mutex<CheckSessions>, browser: BrowserCheck, revision: str, roster: flow.Roster)
+    -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let bearer = check_secret(browser.session)
+    let periods = reader_periods(roster)
+    let tick = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    std.sync.Mutex.with<CheckSessions,bool>(state,|mut store: CheckSessions| -> bool {
+        for reader in store.active {
+            if reader.issued && reader.login.browser == browser.origin && std.crypto.ct_eq(reader.bearer,bearer) &&
+                within_check(reader.window,revision,tick,wall) && matching_periods(periods,reader.login,reader.window) {
+                return true
+            }
+        }
+        false
+    })
+}
+
+test "browser cookies require separate unambiguous flow and session values" {
+    let first = std.text.repeat("c",64)
+    let second = std.text.repeat("b",64)
+    let raw = "other=1; $CHECK_COOKIE=$second; $START_COOKIE=$first"
+    let .Some(b) = browser_cookies("https://ci.example",raw) else { assert false; return }
+    assert b.start == first && b.session == second
+    assert browser_cookies("site","$raw; $CHECK_COOKIE=$first").is_none()
+    assert browser_cookies("site","$raw;$START_COOKIE=$second").is_none()
+    assert browser_cookies("site","$CHECK_COOKIE=wrong").is_none()
+    assert browser_start(first) != check_secret(first)
+}

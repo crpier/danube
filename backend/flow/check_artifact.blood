@@ -1,0 +1,43 @@
+namespace flow
+
+/// Never derive an output path from the server. The reader chooses a
+/// visible local filename and signs the exact producer and optional member.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckArtifact {
+    pub run: str, pub job: str, pub attempt: str, pub slot: str,
+    pub artifact: Artifact, pub members: Vec<FileMember>,
+}
+
+pub fn matches_check_artifact(run: str, job: str, value: CheckArtifact) -> bool {
+    if run != value.run || job != value.job || !token(run) || !token(job) || !token(value.attempt) ||
+        !token(value.slot) || !digest(value.artifact.digest) || value.artifact.bytes > ARTIFACT_LIMIT { return false }
+    if value.members.is_empty() { return true }
+    let names = value.members.map { m => m.name.clone() }
+    if !valid_members(names) { return false }
+    let tree = for name in names { if name.contains("/") { break true } } else { false }
+    let end = 0u64
+    for item in value.members {
+        if !digest(item.digest) || item.offset <= end || item.offset > value.artifact.bytes ||
+            item.bytes > value.artifact.bytes-item.offset || tree != item.kind.is_some() ||
+            item.name.ends_with("/") != (item.kind == .Some(.Directory)) ||
+            (item.kind == .Some(.Directory) && item.bytes != 0) { return false }
+        end = item.offset+item.bytes
+    }
+    end == value.artifact.bytes
+}
+
+test "artifact receipts bound every member and match the requested run and job" {
+    let id = std.text.repeat("b",64)
+    let entry = FileMember { name:"a",offset:80,bytes:5,digest:id.clone() }
+    let value = CheckArtifact { run:"run",job:"pack",attempt:"a",slot:"dist",
+        artifact:Artifact { bytes:85,digest:id },members:[entry.clone()] }
+    assert matches_check_artifact("run","pack",value)
+    assert !matches_check_artifact("run","other",value)
+    assert !matches_check_artifact("other","pack",value)
+    value.members[0].bytes = std.u64.MAX
+    assert !matches_check_artifact("run","pack",value)
+    value.members[0] = entry.clone()
+    value.members.push(entry)
+    assert !matches_check_artifact("run","pack",value)
+}

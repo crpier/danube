@@ -1,0 +1,24 @@
+[Unit]
+Description=Danube approved artifact delivery for %i
+After=danube-controller.service
+BindsTo=danube-controller.service
+PartOf=danube-controller.service
+StartLimitIntervalSec=1h
+StartLimitBurst=30
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/danube/git/%i
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_STATE=%h/.local/state/danube DANUBE_PORT=auto
+EnvironmentFile=%h/.config/danube/import-%i.env
+UnsetEnvironment=DANUBE_NATIVE_DIR DANUBE_WORKER_DIR DANUBE_LINK_DIR DANUBE_ENROLLMENT DANUBE_PIPELINE
+ExecStart=%h/.local/opt/danube/danube deliver-import %i ${DANUBE_IMPORT_ACTIVATION} ${DANUBE_IMPORT_COMMIT} --all --expect ${DANUBE_IMPORT_EXPECT}
+Restart=on-failure
+RestartSec=60s
+StandardOutput=null
+
+[Install]
+WantedBy=default.target

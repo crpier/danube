@@ -1,0 +1,244 @@
+{
+  "kind": "client-example",
+  "version": 1,
+  "case": "Authorized operator history. Store and Docs both have a #31. The incident on #181 remains open after #182 passes.",
+  "registrations": [
+    {
+      "orgId": "o1",
+      "projectId": "store",
+      "project": "Store",
+      "pipelineId": "p1",
+      "name": "validate-and-promote",
+      "defaultRef": "main",
+      "configuration": {
+        "definition": "D7",
+        "path": "danube/pipelines/validate-and-promote.blood",
+        "purpose": "Build and test the API and web app. Production requires separate review.",
+        "triggers": ["Push to main", "Pull request", "Manual"],
+        "inputs": ["Source branch", "Test suite · standard or extended"]
+      }
+    },
+    {
+      "orgId": "o1",
+      "projectId": "store",
+      "project": "Store",
+      "pipelineId": "p3",
+      "name": "soak",
+      "defaultRef": "main",
+      "configuration": {
+        "definition": "D4",
+        "path": "danube/pipelines/soak.blood",
+        "purpose": "Run the checkout acceptance suite in an isolated environment.",
+        "triggers": ["Manual only"],
+        "inputs": ["Source branch", "Duration · 15 or 60 minutes"],
+        "unmatched": "Push to main at 14:31 UTC did not match D4. This pipeline accepts manual starts only."
+      }
+    },
+    {
+      "orgId": "o2",
+      "projectId": "docs",
+      "project": "Docs",
+      "pipelineId": "p2",
+      "name": "check",
+      "defaultRef": "main",
+      "configuration": {
+        "definition": "D3",
+        "path": "danube/pipelines/check.blood",
+        "purpose": "Build the documentation and check internal links.",
+        "triggers": ["Push to main", "Pull request", "Manual"],
+        "inputs": ["Source branch"]
+      }
+    }
+  ],
+  "operator": [
+    {
+      "pipelineId": "p1",
+      "id": "r190",
+      "number": 190,
+      "state": "executing",
+      "ref": "feature/cart",
+      "commit": "dc74fb2",
+      "subject": "Keep cart totals in sync",
+      "startedAt": "2026-12-20T14:32:07Z",
+      "actor": "Ana"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "r184",
+      "number": 184,
+      "state": "awaiting_retry",
+      "ref": "main",
+      "commit": "91bd7f2",
+      "subject": "Update checkout response handling",
+      "startedAt": "2026-12-20T14:31:00Z",
+      "actor": "Operator",
+      "responsibility": "initiator",
+      "diagnostic": "build[web] · checkout.spec.ts:73 · Expected 200, got 503"
+    },
+    {
+      "pipelineId": "p2",
+      "id": "r31",
+      "number": 31,
+      "state": "cleanup_pending",
+      "ref": "guide/setup",
+      "commit": "3da50cb",
+      "subject": "Add a quickstart walkthrough",
+      "startedAt": "2026-12-20T14:30:00Z",
+      "actor": "Cam"
+    },
+    {
+      "pipelineId": "p2",
+      "id": "guide30",
+      "number": 30,
+      "state": "succeeded",
+      "ref": "main",
+      "commit": "c6ad390",
+      "subject": "Document worker enrollment",
+      "startedAt": "2026-12-20T14:16:00Z",
+      "actor": "Cam"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "ship",
+      "number": 183,
+      "state": "succeeded",
+      "ref": "main",
+      "commit": "ae61d2a",
+      "subject": "Adjust shipping thresholds",
+      "startedAt": "2026-12-20T14:09:00Z",
+      "actor": "Operator",
+      "responsibility": "initiator"
+    },
+    {
+      "pipelineId": "p2",
+      "id": "guide29",
+      "number": 29,
+      "state": "succeeded",
+      "ref": "guide/setup",
+      "commit": "bbc6fad",
+      "subject": "Clarify the first run",
+      "startedAt": "2026-12-20T13:52:00Z",
+      "actor": "Cam"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "round",
+      "number": 182,
+      "state": "succeeded",
+      "ref": "fix/tax",
+      "commit": "1ce700b",
+      "subject": "Round tax per line item",
+      "startedAt": "2026-12-20T13:45:00Z",
+      "actor": "Ana"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "tax",
+      "number": 181,
+      "state": "failed",
+      "ref": "fix/tax",
+      "commit": "f9cc36e",
+      "subject": "Handle fractional tax rates",
+      "startedAt": "2026-12-20T13:19:00Z",
+      "actor": "Ana",
+      "responsibility": "investigator",
+      "diagnostic": "tax.spec.ts:28 · Expected 4.20, got 4.19"
+    },
+    {
+      "pipelineId": "p2",
+      "id": "guide28",
+      "number": 28,
+      "state": "succeeded",
+      "ref": "main",
+      "commit": "234aa50",
+      "subject": "Refresh CLI reference",
+      "startedAt": "2026-12-20T13:06:00Z",
+      "actor": "Cam"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "receipt",
+      "number": 180,
+      "state": "succeeded",
+      "ref": "main",
+      "commit": "b67f021",
+      "subject": "Update the order receipt",
+      "startedAt": "2026-12-20T12:54:00Z",
+      "actor": "Ben"
+    },
+    {
+      "pipelineId": "p2",
+      "id": "guide27",
+      "number": 27,
+      "state": "succeeded",
+      "ref": "main",
+      "commit": "aa034c1",
+      "subject": "Add links to examples",
+      "startedAt": "2026-12-20T12:33:00Z",
+      "actor": "Cam"
+    },
+    {
+      "pipelineId": "p2",
+      "id": "guide26",
+      "number": 26,
+      "state": "failed",
+      "ref": "guide/setup",
+      "commit": "4c352ba",
+      "subject": "Update installation steps",
+      "startedAt": "2026-12-20T12:15:00Z",
+      "actor": "Cam",
+      "diagnostic": "setup.md:51 · Missing link target: /install/linux"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "cart",
+      "number": 179,
+      "state": "succeeded",
+      "ref": "feature/cart",
+      "commit": "433aa75",
+      "subject": "Persist cart between sessions",
+      "startedAt": "2026-12-20T12:12:00Z",
+      "actor": "Ana"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "feed",
+      "number": 178,
+      "state": "succeeded",
+      "ref": "main",
+      "commit": "ff0a828",
+      "subject": "Cache the product feed",
+      "startedAt": "2026-12-20T11:31:00Z",
+      "actor": "Ben"
+    },
+    {
+      "pipelineId": "p1",
+      "id": "early",
+      "number": 31,
+      "state": "succeeded",
+      "ref": "main",
+      "commit": "f108bdc",
+      "subject": "Add first checkout tests",
+      "startedAt": "2026-11-18T12:00:00Z",
+      "actor": "Ben"
+    }
+  ],
+  "attention": [
+    { "runId": "r184", "kind": "retry", "deadline": "2026-12-20T14:42:00Z" },
+    { "runId": "r184", "kind": "review" },
+    { "runId": "tax", "kind": "incident" }
+  ],
+  "status": {
+    "registration": {
+      "orgId": "o1",
+      "projectId": "store",
+      "project": "Store",
+      "pipelineId": "p1",
+      "name": "validate-and-promote"
+    },
+    "runs": [
+      { "pipelineId": "p1", "id": "r190", "number": 190, "state": "active" },
+      { "pipelineId": "p1", "id": "r184", "number": 184, "state": "active" }
+    ]
+  }
+}

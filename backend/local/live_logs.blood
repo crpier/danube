@@ -1,0 +1,181 @@
+namespace local
+
+/// Never interpret a service, report, product or typed stdout envelope
+/// as a live diagnostic. Only a direct worker can opt in at preparation.
+priv fn live_command(s: Sandbox) -> bool {
+    let a = s.assignment
+    s.budget == .Some(.LiveBuild) && s.worker.is_empty() && s.leased.is_none() &&
+        a.task is .Some(ci.Task { stdout:.Some(.Log),scratch:.None, .. }) &&
+        !a.exporting && a.service.is_none() && a.testing.is_none() && a.header.is_empty()
+}
+
+@derive(Copy)
+priv struct PreviewWriter { next: u64 = 0, bytes: u64 = 0, disabled: bool = false }
+
+/// Each poll sees the cumulative pipe buffer. Hold the final fragment
+/// until LF, including split CRLF and partial UTF-8 code points.
+priv fn live_prefix(bytes: [u8]) -> Option<str> {
+    let end = bytes.len()
+    while end > 0 && bytes[end-1] != 10 { end -= 1 }
+    let text = std.bytes.to_str(bytes[0..end]) ?? return .None
+    if text.contains("\0") || (text.len() > 2048 && flow.log_preview(text,flow.BUILD_LOG_LINES).is_none()) { return .None }
+    .Some(text)
+}
+
+/// Best effort only. One atomic replacement in the private preparation
+/// directory, erased at retirement. No reader participates in draining.
+priv fn publish_preview(mut writer: PreviewWriter, dir: str, launch: str, out: [u8], err: [u8], now: u64)
+    needs { std.sys.Fs } {
+    if writer.disabled || now < writer.next || out.len()+err.len() == writer.bytes { return }
+    writer.next = now+100_000_000
+    writer.bytes = out.len()+err.len()
+    let stdout = live_prefix(out) ?? { writer.disabled = true; return }
+    let stderr = live_prefix(err) ?? { writer.disabled = true; return }
+    if stdout.is_empty() && stderr.is_empty() { return }
+    let data = flow.preview_packet(launch,flow.Preview { stdout,stderr })
+    if (try std.sys.Fs.write_atomic("$dir/preview",data)).is_err() { writer.disabled = true }
+}
+
+priv fn read_preview(root: str, target: flow.FollowTarget) -> Option<flow.Preview> needs { std.sys.Fs } fails { Problem } {
+    let id = target.container
+    if !flow.digest(id) || !flow.digest(target.launch) || !flow.digest(target.source) { fail problem("Invalid log binding") }
+    let dir = "$root/attempts/$id"
+    if !present("$dir/preview")? { return .None }
+    let s = sandbox(root,id)?
+    if !live_command(s) || s.run != target.run || s.assignment.attempt != target.attempt ||
+        s.assignment.job != target.job || s.assignment.source != target.source ||
+        read_file("$dir/consumed",64)? != target.launch || hash(read_file("$dir/launch",1024)?) != target.launch {
+        fail problem("Attempt log binding changed")
+    }
+    let raw = read_file("$dir/preview",flow.PREVIEW_LIMIT)?
+    .Some(flow.parse_preview(raw,target.launch) ?? fail problem("Invalid provisional output"))
+}
+
+@derive(std.Json)
+priv struct FollowEvent {
+    run: str, job: str, attempt: str, state: str,
+    @std.Json(omit_empty) record: Option<flow.OutputLine> = .None,
+    @std.Json(omit_empty) cursor: str = "",
+}
+
+priv fn emit_follow(target: flow.FollowTarget, state: str, record: Option<flow.OutputLine>, cursor: str = "")
+    needs { std.sys.Stdio } fails { Problem } {
+    let event = FollowEvent { run:target.run.clone(),job:target.job.clone(),attempt:target.attempt.clone(),
+        state:state.clone(),record:record.clone(),cursor:cursor.clone() }
+    std.sys.Stdio.write_out("${std.json.encode(event)}\n") ?? fail problem("Cannot write attempt log")
+}
+
+priv fn extends_preview(prior: flow.Preview, next: flow.Preview) -> bool {
+    next.stdout.starts_with(prior.stdout) && next.stderr.starts_with(prior.stderr)
+}
+
+priv fn emit_stream(target: flow.FollowTarget, stream: flow.LogStream, mut progress: FollowProgress, text: str)
+    needs { std.sys.Stdio } fails { Problem } {
+    let name = if stream == .Stdout { "stdout" } else { "stderr" }
+    let lines = std.text.lines_views(text)
+    let start = if stream == .Stdout { progress.out.count } else { progress.err.count }
+    if start > lines.len() || lines.len() > flow.LOG_LINES { fail problem("Invalid attempt log length") }
+    for i in start..lines.len() {
+        if lines[i].len() > 2048 { fail problem("Invalid attempt log line") }
+        let line = flow.OutputLine { id:"$name-${i+1}",stream,text:lines[i].to_owned() }
+        let cursor = ""
+        if progress.enabled {
+            if stream == .Stdout { advance_follow(mut progress.out,lines[i]) }
+            else { advance_follow(mut progress.err,lines[i]) }
+            cursor = follow_cursor(target,progress)
+        } else if stream == .Stdout { progress.out.count += 1 }
+        else { progress.err.count += 1 }
+        emit_follow(target,if target.committed { "accepted" } else { "provisional" },.Some(line),cursor)?
+    }
+}
+
+priv fn log_target(attempt: str) -> flow.FollowTarget needs { Channel } fails { Problem } {
+    let reply = Channel.call(.Follow(attempt.clone()))?
+    let .Follow(target) = reply else { fail problem("Attempt unavailable for log following") }
+    if target.attempt != attempt || !flow.token(target.run) || !flow.token(target.job) {
+        fail problem("Invalid log target")
+    }
+    target.clone()
+}
+
+/// A lost worker never seals a preview. Only verified controller logs
+/// can finish the stream. A rejected prefix requires a full replacement.
+priv fn follow_logs(args: [str]) -> u8 needs { Channel, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let attempt = args[1]
+    if !flow.token(attempt) || !(args.len() == 3 || (args.len() == 4 && args[3] == "--cursors") ||
+        (args.len() == 5 && args[3] == "--after")) {
+        fail problem("Usage: danube logs ATTEMPT --follow [--cursors | --after CURSOR]")
+    }
+    let started = std.sys.Clock.now()
+    let previous = flow.Preview {}
+    let progress = FollowProgress { enabled:args.len() > 3 }
+    let resume: Option<FollowCursor> = .None
+    let pinned: Option<flow.FollowTarget> = .None
+    loop {
+        let target = log_target(attempt)?
+        if pinned is .Some(prior) {
+            if target.run != prior.run || target.job != prior.job ||
+                (!target.committed && !prior.container.is_empty() && prior != target) { fail problem("Attempt changed") }
+        } else if args.len() == 5 {
+            resume = .Some(parse_follow_cursor(target,args[4]) ?? fail problem("Invalid attempt log cursor"))
+        }
+        pinned = .Some(target.clone())
+        let update: Option<flow.Preview> = .None
+        if target.committed {
+            let .Logs(data) = Channel.call(.Logs(attempt.clone()))? else { fail problem("Committed logs unavailable") }
+            if data.run != target.run || data.job != target.job || data.attempt != attempt ||
+                !flow.log_sizes(data.stdout.len(),data.stderr.len()) { fail problem("Unexpected committed output") }
+            update = .Some(flow.Preview { stdout:data.stdout.clone(),stderr:data.stderr.clone() })
+        } else if !target.container.is_empty() {
+            let path = runtime_dir(std.sys.Env.var("DANUBE_NATIVE_DIR") ?? fail problem("Set DANUBE_NATIVE_DIR"))?
+            match try read_preview(path,target) {
+                .Ok(value) => update = value.clone(),
+                .Err(err) => {
+                    // Report and retirement may have raced a file read.
+                    if log_target(attempt)?.committed { continue }
+                    fail err.clone()
+                },
+            }
+        }
+        if update is .Some(next) {
+            if resume is .Some(cursor) {
+                if resume_follow(cursor,next) is .Some(saved) {
+                    progress = saved.clone()
+                } else {
+                    if cursor.sealed || !target.committed { fail problem("Attempt log prefix differs from cursor") }
+                    emit_follow(target,"reset",.None)?
+                }
+                resume = .None
+            } else if !extends_preview(previous,next) {
+                if !target.committed { fail problem("Provisional output changed") }
+                emit_follow(target,"reset",.None)?
+                progress = FollowProgress { enabled:args.len() > 3 }
+            }
+            emit_stream(target,.Stdout,mut progress,next.stdout)?
+            emit_stream(target,.Stderr,mut progress,next.stderr)?
+            previous = next.clone()
+        }
+        if target.committed {
+            emit_follow(target,"committed",.None)?
+            return 0
+        }
+        if std.sys.Clock.now()-started >= 150_000_000_000 { fail problem("No committed output; check the original attempt") }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+}
+
+test "provisional lines require complete UTF-8 and are scoped to one launch" {
+    let bytes = std.bytes.of_str("first\r\n\nλ\npartial")
+    assert live_prefix(bytes[0..9]) == .Some("first\r\n\n")
+    assert live_prefix(bytes) == .Some("first\r\n\nλ\n")
+    assert live_prefix([255,10]).is_none() && live_prefix([0,10]).is_none()
+    let first = flow.Preview { stdout:"first\r\n\n",stderr:"error\n" }
+    let raw = flow.preview_packet("one",first)
+    assert flow.parse_preview(raw,"one").is_some() && flow.parse_preview(raw,"two").is_none()
+    assert flow.parse_preview("$raw ","one").is_none()
+    assert flow.parse_preview(flow.preview_packet("one",flow.Preview { stdout:"partial" }),"one").is_none()
+    assert extends_preview(first,flow.Preview { stdout:"first\r\n\nλ",stderr:"error\nmore" })
+    assert !extends_preview(first,flow.Preview { stdout:"first\r\n\nλ" })
+    assert !valid_budget(.Some(.LiveBuild),"",true)
+    assert !valid_budget(.Some(.LiveBuild),std.text.repeat("d",64),false)
+}

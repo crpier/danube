@@ -1,0 +1,502 @@
+namespace controller
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BranchRequest { follow: Vec<flow.BranchValidator> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ActivityRequest {
+    organization: flow.OrganizationId, follow: Vec<flow.BranchValidator>,
+    @std.Json(omit_empty) work: Option<flow.WorkAccess> = .None,
+    @std.Json(omit_empty) capacity: Option<flow.CapacityAccess> = .None,
+}
+
+@derive(Eq,std.Json)
+priv struct BranchObservation {
+    validator: flow.BranchValidator, latest: Option<flow.ValidationVerdict>,
+    @std.Json(omit_empty) work: Option<BranchWork> = .None,
+    @std.Json(omit_empty) capacity: Option<BranchCapacity> = .None,
+}
+
+@derive(Copy,Eq)
+priv enum BranchDetail { Latest, Work, Capacity }
+
+priv fn branch_detail(login: flow.CheckLogin) -> BranchDetail {
+    if login.capacity.is_some() { return .Capacity }
+    if login.work.is_some() { return .Work }
+    .Latest
+}
+
+priv fn branch_cost(detail: BranchDetail) -> u64 {
+    // At most two additional holders may need replay after their checks
+    // finish, while the worker is still retiring the attempts.
+    match detail { .Latest => 1, .Work => BRANCH_WORK_LIMIT+1, .Capacity => BRANCH_WORK_LIMIT+3 }
+}
+
+@derive(Eq,std.Json)
+priv struct BranchSnapshot {
+    branches: Vec<BranchObservation>,
+    @std.Json(omit_empty) directory: Option<DirectorySnapshot> = .None,
+}
+
+/// Keep global admission order inside the controller. Even gaps between
+/// visible run numbers could reveal activity in another organization.
+@derive(Eq)
+priv struct BranchView { snapshot: BranchSnapshot, numbers: Vec<i64>, through: i64 }
+
+priv fn active_branch(v: flow.BranchValidator) -> bool needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let (head,reg) = current_registration(v.registration,v.activation) ?? return false
+    !head.paused && ordinary_branch(reg)
+}
+
+priv fn ordinary_branch(reg: snapshots.Registration) -> bool {
+    reg.tag.is_none() && snapshots.pull_request(reg).is_none() && snapshots.queue_base(reg).is_empty()
+}
+
+/// Search original admissions, never the last run to finish. The SQL
+/// filter is only a hint: the decoded command and exact receipt select
+/// the subject. A matching digest in an import cannot select its run.
+priv fn branch_admission(tx: sql.Tx, v: flow.BranchValidator, after: i64, last: i64) -> Option<flow.ValidationSubject>
+    needs { sql.Db } fails { sql.Error } {
+    let pattern = "%\"activation\":\"${v.activation}\"%"
+    let before = last+1
+    loop {
+        let .Some(row) = tx.query_opt<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE rowid>$after AND rowid<$before AND revision=1 AND command LIKE $pattern ORDER BY rowid DESC LIMIT 1")?
+            else { return .None }
+        if row.sequence <= 0 || row.sequence >= before { fail sql.Error.Decode }
+        before = row.sequence
+        let .Submit { graph,key,.. } = decode_record(row)? else { continue }
+        if flow.branch_validator(graph) != .Some(v.clone()) { continue }
+        let .Some(c) = graph.checkout else { fail sql.Error.Decode }
+        let subject = flow.ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:c.subject.clone() }
+        if c.tag.is_some() || c.pull_request.is_some() || !c.queue_base.is_empty() ||
+            key != flow.check_key(flow.validation_event(subject)) { fail sql.Error.Decode }
+        return .Some(subject)
+    }
+}
+
+/// A lost or edited first command must not reveal an older success.
+/// Search the stored projection independently, then match the original
+/// receipt before the normal verdict path replays the selected run.
+priv fn projected_branch(tx: sql.Tx, v: flow.BranchValidator, after: i64, through: i64) -> Option<str>
+    needs { sql.Db } fails { sql.Error } {
+    let pattern = "%\"activation\":\"${v.activation}\"%"
+    let before = through+1
+    loop {
+        let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number>$after AND number<$before AND graph LIKE $pattern ORDER BY number DESC LIMIT 32")?
+        for key in keys {
+            let .Some(run) = load(tx,key.id)? else { fail sql.Error.Decode }
+            if run.number >= before { fail sql.Error.Decode }
+            before = run.number
+            if flow.branch_validator(run.graph) == .Some(v.clone()) { return .Some(key.id.clone()) }
+        }
+        if keys.len() < 32 { return .None }
+    }
+}
+
+priv fn follows_branch(old: BranchObservation, prior: i64, current: BranchObservation, number: i64) -> bool {
+    if current.validator != old.validator || number < prior { return false }
+    let .Some(previous) = old.latest else { return prior == 0 }
+    let .Some(value) = current.latest else { return false }
+    if number == prior { return follows_verdict(previous,value) }
+    previous.run != value.run && previous.subject.commit != value.subject.commit
+}
+
+/// The controller owns the only writer. Runs and first commands are
+/// append-only, so keep both search boundaries in memory until restart.
+/// Store no verdict, policy decision or credentials. The optional replay
+/// digest covers deterministic steps only. The material comparison still
+/// requires every digest and live policy check on each observation.
+@derive(Eq)
+priv struct BranchIndex {
+    validator: flow.BranchValidator, through: i64 = 0, last: i64 = 0,
+    selected: Option<BranchReceipt> = .None, replay: str = "", materials: Option<BranchMaterials> = .None,
+}
+
+@derive(Eq)
+priv struct BranchReceipt { subject: flow.ValidationSubject, id: str, number: i64, sequence: i64 }
+
+priv fn scan_branch(tx: sql.Tx, prior: BranchIndex, through: i64, last: i64)
+    -> Option<BranchReceipt> needs { sql.Db } fails { sql.Error } {
+    let subject = branch_admission(tx,prior.validator,prior.last,last)?
+    let projected = projected_branch(tx,prior.validator,prior.through,through)?
+    let .Some(q) = subject else {
+        if projected.is_some() { fail sql.Error.Decode }
+        return .None
+    }
+    let .Some(id) = projected else { fail sql.Error.Decode }
+    let key = flow.check_key(flow.validation_event(q))
+    let sequence = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1 AND request_key=$key")?
+    let number = tx.scalar<i64>(sql"SELECT number FROM runs WHERE id=$id")?
+    if sequence <= prior.last || sequence > last || number <= prior.through || number > through { fail sql.Error.Decode }
+    .Some(BranchReceipt { subject:q.clone(),id:id.clone(),number,sequence })
+}
+
+@derive(Copy,Eq)
+priv struct BranchHorizon { through: i64, last: i64 }
+
+/// Selection is provisional until the exact receipt is verified against
+/// the projection and ordered journal. Never advance on a failed read.
+priv fn search_branch(prior: BranchIndex, horizon: BranchHorizon) -> BranchIndex needs { sql.Db } fails { sql.Error } {
+    let through = horizon.through
+    let last = horizon.last
+    if through < prior.through || last < prior.last || through > last ||
+        through-prior.through > last-prior.last { fail sql.Error.Decode }
+    let next = prior.clone()
+    next.through = through
+    next.last = last
+    if through > prior.through {
+        let selected = sql.tx { mut tx: sql.Tx => scan_branch(tx,prior,through,last)? }?
+        if selected.is_some() {
+            next.selected = selected
+            next.replay = ""
+            next.materials = .None
+        }
+    }
+    next
+}
+
+priv fn prior_branch(state: std.sync.Mutex<CheckSessions>, v: flow.BranchValidator) -> BranchIndex {
+    std.sync.Mutex.with<CheckSessions,BranchIndex>(state,|mut store: CheckSessions| -> BranchIndex {
+        for item in store.admissions { if item.validator == v { return item.clone() } }
+        BranchIndex { validator:v.clone() }
+    })
+}
+
+priv fn remember_branch(state: std.sync.Mutex<CheckSessions>, next: BranchIndex) {
+    std.sync.Mutex.with<CheckSessions,()>(state,|mut store: CheckSessions| {
+        for i in 0..store.admissions.len() {
+            if store.admissions[i].validator == next.validator { store.admissions[i] = next.clone(); return }
+        }
+        if store.admissions.len() < 64 { store.admissions.push(next.clone()); return }
+        store.admissions[store.replace_index] = next.clone()
+        store.replace_index = (store.replace_index+1)%64
+    })
+}
+
+/// Share evidence only for one refresh under both locks. Keep failures
+/// in the cache too, so another tab cannot retry a partial result.
+priv struct CheckedBranch {
+    validator: flow.BranchValidator, detail: BranchDetail, result: Option<BranchObservation>, number: i64,
+}
+
+/// All subscriptions in a refresh see one admission horizon. Reuse a
+/// negative lookup only for the exact activation and starting position.
+priv struct AdmissionHint { validator: flow.BranchValidator, after: i64, found: bool }
+priv struct BranchBatch {
+    horizon: Option<BranchHorizon> = .None, hints: Vec<AdmissionHint> = [], rows: Vec<CheckedBranch> = [],
+    listings: Vec<CheckedValidator> = [], modules: Vec<str> = [],
+}
+
+/// A selected check verified without the moving index has no position
+/// attached. Resolve both coordinates before sharing its verdict.
+priv fn same_receipt(row: BranchReceipt) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = row.id
+    let key = flow.check_key(flow.validation_event(row.subject))
+    sql.tx { mut tx: sql.Tx =>
+        tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1 AND request_key=$key")? == row.sequence &&
+            tx.scalar<i64>(sql"SELECT number FROM runs WHERE id=$id")? == row.number
+    }?
+}
+
+priv fn branch_subject(mut next: BranchIndex, mut subjects: Vec<CheckedSubject>, index: u64,
+    row: BranchReceipt, mut modules: Vec<str>) -> Option<flow.ValidationVerdict>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let v = next.validator
+    if row.subject.registration != v.registration || row.subject.activation != v.activation { return .None }
+    if subjects[index].checked {
+        // A selected check may already have verified this subject without
+        // requiring a branch (for example a tag or pull request).
+        if !active_branch(v) || !(same_receipt(row) ?? return .None) { return .None }
+        return subjects[index].result.clone()
+    }
+    subjects[index].checked = true
+    let memo = BranchReplay { enabled:true,digest:next.replay.clone(),receipt:.Some(row.clone()) }
+    let loaded = ValidationRead { branch_only:true,modules:std.mem.replace(mut modules,[]),materials:next.materials.clone() }
+    let .Verdict(value) = project_verdict(row.subject,mut memo,mut loaded) ?? return .None else { return .None }
+    if value.run != .Some(row.id.clone()) || !consistent_subject(subjects[index],value) { return .None }
+    modules = std.mem.replace(mut loaded.modules,[])
+    next.replay = memo.digest
+    next.materials = loaded.materials
+    subjects[index].result = .Some(value.clone())
+    .Some(value)
+}
+
+priv fn check_branch(state: std.sync.Mutex<CheckSessions>, mut subjects: Vec<CheckedSubject>,
+    v: flow.BranchValidator, horizon: BranchHorizon, detail: BranchDetail, mut modules: Vec<str>) -> CheckedBranch
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let item = CheckedBranch { validator:v.clone(),detail,result:.None,number:0 }
+    let entry = BranchObservation { validator:v.clone(),latest:.None }
+    let prior = prior_branch(state,v)
+    let next = search_branch(prior,horizon) ?? return item
+    let selected = next.selected.clone()
+    if selected is .Some(row) {
+        let index = subject_index(mut subjects,row.subject)
+        let checked = branch_subject(mut next,mut subjects,index,row,mut modules) ?? return item
+        if checked.run != .Some(row.id.clone()) || row.number <= 0 || row.number > horizon.through { return item }
+        item.number = row.number
+        entry.latest = .Some(checked.clone())
+    } else if !active_branch(v) { return item }
+    if detail != .Latest {
+        let summary = branch_work(mut subjects,entry,selected) ?? return item
+        if detail == .Capacity {
+            let capacity = branch_capacity(mut subjects,v,summary) ?? return item
+            entry.capacity = .Some(capacity)
+        }
+        entry.work = .Some(summary)
+    }
+    if next != prior { remember_branch(state,next) }
+    item.result = .Some(entry)
+    item
+}
+
+/// A recent admission is a reason to repeat selection if either copy
+/// mentions this activation. A match grants no authority. The LEFT JOIN
+/// also catches a projection whose admission is missing. Both sides use
+/// the same canonical activation encoding as the complete searches.
+priv fn admission_hint(v: flow.BranchValidator, after: i64, through: i64)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    if after == through { return false }
+    if after < 0 || through < after { fail sql.Error.Decode }
+    let pattern = "%\"activation\":\"${v.activation}\"%"
+    let candidate = sql.tx { mut tx: sql.Tx =>
+        tx.scalar_opt<i64>(sql"SELECT r.number FROM runs r LEFT JOIN transitions t ON t.run=r.id AND t.revision=1 WHERE r.number>$after AND r.number<=$through AND (r.graph LIKE $pattern OR t.command LIKE $pattern) LIMIT 1")?
+    }?
+    candidate.is_some()
+}
+
+priv fn current_horizon() -> BranchHorizon needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        BranchHorizon { through:last_run_number(tx)?,last:activity_revision(tx)?-1 }
+    }?
+}
+
+priv fn branch_horizon(mut cache: BranchBatch) -> Option<BranchHorizon> needs { sql.Db } {
+    if cache.horizon.is_none() {
+        let latest = current_horizon() ?? return .None
+        cache.horizon = .Some(latest)
+    }
+    cache.horizon
+}
+
+/// Only an unchanged stream can skip verification. These hints never
+/// authorize a new snapshot, a direct read or a confirmation.
+priv fn quiet_branches(mut cache: BranchBatch, mut subjects: Vec<CheckedSubject>, old: BranchView, through: i64)
+    -> Option<bool> needs { sql.Db } {
+    for entry in old.snapshot.branches {
+        if old.through < through {
+            let changed = for hint in cache.hints {
+                if hint.after == old.through && hint.validator == entry.validator { break hint.found }
+            } else {
+                let found = admission_hint(entry.validator,old.through,through) ?? return .None
+                cache.hints.push(AdmissionHint { validator:entry.validator.clone(),after:old.through,found })
+                found
+            }
+            if changed { return .Some(false) }
+        }
+        if !(unchanged_visible(mut subjects,entry) ?? return .None) { return .Some(false) }
+    }
+    .Some(true)
+}
+
+priv fn branch_view(state: std.sync.Mutex<CheckSessions>, mut cache: BranchBatch, mut subjects: Vec<CheckedSubject>,
+    login: flow.CheckLogin, horizon: BranchHorizon)
+    -> Option<BranchView> needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let result = BranchView { snapshot:BranchSnapshot { branches:[] },numbers:[],through:horizon.through }
+    let detail = branch_detail(login)
+    for i in 0..login.follow.len() {
+        let v = login.follow[i]
+        let index = for j in 0..cache.rows.len() {
+            if cache.rows[j].validator == v && cache.rows[j].detail == detail { break j }
+        } else {
+            let checked = check_branch(state,mut subjects,v,horizon,detail,mut cache.modules)
+            // Both the empty and populated branch paths verify the
+            // published activation. Directory membership still comes
+            // from each reader's own grants, even on a shared refresh.
+            if checked.result.is_some() {
+                let position = validator_position(mut cache.listings,v) ?? return .None
+                if cache.listings[position].period.is_none() ||
+                    cache.listings[position].verified == .Some(false) { return .None }
+                cache.listings[position].verified = .Some(true)
+            }
+            cache.rows.push(checked)
+            cache.rows.len()-1
+        }
+        let entry = cache.rows[index].result.clone() ?? return .None
+        let number = cache.rows[index].number
+        result.snapshot.branches.push(entry)
+        result.numbers.push(number)
+    }
+    .Some(result)
+}
+
+priv fn branch_successor(mut subjects: Vec<CheckedSubject>, old: BranchView, next: BranchView)
+    -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    for i in 0..next.snapshot.branches.len() {
+        let before = old.snapshot.branches[i]
+        let entry = next.snapshot.branches[i]
+        if !follows_branch(before,old.numbers[i],entry,next.numbers[i]) ||
+            !follows_work(mut subjects,before,entry) { return false }
+    }
+    true
+}
+
+priv fn branch_frame(snapshot: BranchSnapshot) -> http.SseFrame {
+    let event = if snapshot.directory.is_some() { "activity.snapshot" } else { "branches.snapshot" }
+    http.SseFrame { event,data:std.json.encode(snapshot) }
+}
+
+priv fn branch_confirmation(snapshot: BranchSnapshot, at: i64) -> http.SseFrame {
+    let kind = if snapshot.directory.is_some() { "activity" } else { "branches" }
+    let digest = sha(std.bytes.of_str("danube-browser-${kind}-snapshot-v1:${std.json.encode(snapshot)}"))
+    let view = CurrentView { cursor:"${kind}.$digest",confirmed_at:utc(at) }
+    http.SseFrame { event:"view.current",data:std.json.encode(view) }
+}
+
+priv fn read_branches(state: std.sync.Mutex<CheckSessions>, reader: SignedCheck, roster: flow.Roster, revision: str,
+    browser: BrowserCheck, req: http.Request, mut cache: BranchBatch) -> http.Response
+    needs { std.sys.Fs, sql.Db, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    if reader.login.directory.is_some() {
+        let query = req.json<ActivityRequest>() ?? return http.Response.status(400)
+        if reader.login.organization != .Some(query.organization.clone()) ||
+            query.follow != reader.login.follow || query.work != reader.login.work ||
+            query.capacity != reader.login.capacity { return http.Response.status(403) }
+    } else {
+        let query = req.json<BranchRequest>() ?? return http.Response.status(400)
+        if query.follow != reader.login.follow { return http.Response.status(403) }
+    }
+    branch_response(state,reader,roster,revision,browser,mut cache)
+}
+
+priv fn branch_response(state: std.sync.Mutex<CheckSessions>, reader: SignedCheck, roster: flow.Roster, revision: str,
+    browser: BrowserCheck, mut cache: BranchBatch) -> http.Response
+    needs { std.sys.Fs, sql.Db, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let subjects: Vec<CheckedSubject> = []
+    let horizon = branch_horizon(mut cache) ?? return http.Response.status(409)
+    let view = branch_view(state,mut cache,mut subjects,reader.login,horizon) ?? return http.Response.status(409)
+    if reader.login.directory.is_some() {
+        let directory = directory_snapshot(mut cache.listings,roster,reader.login,.None,true) ?? return http.Response.status(409)
+        view.snapshot.directory = .Some(directory)
+    }
+    if browser.watch is .Some(conn) {
+        return start_check_watch(state,conn,reader,revision,.Branches(view))
+    }
+    let at = std.sys.Clock.wall().ns
+    if !within_check(reader.window,revision,std.sys.Clock.now(),at) ||
+        !record_check_read(state,reader.scope,at) { return http.Response.status(401) }
+    http.Response.json(200,view.snapshot).with_header("Danube-Scope",reader.scope)
+}
+
+priv fn refresh_branches(state: std.sync.Mutex<CheckSessions>, mut cache: BranchBatch,
+    mut subjects: Vec<CheckedSubject>, roster: flow.Roster,
+    reader: SignedCheck, move watch: CheckWatch, revision: str, tick: u64, refresh: CheckRefresh) -> Option<CheckWatch>
+    needs { std.sys.Fs, sql.Db, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let .Branches(previous) = watch.view else { return .None }
+    if !current_periods(mut cache.listings,reader) { return .None }
+    let periodic = refresh == .Periodic || refresh == .Resume
+    let due = periodic && confirmation_due(watch.tick,tick)
+    let recheck = due || refresh == .Resume || (refresh == .Capacity && reader.login.capacity.is_some())
+    let horizon = branch_horizon(mut cache) ?? return .None
+    let through = horizon.through
+    if through < previous.through || previous.snapshot.branches.len() != reader.login.follow.len() ||
+        previous.numbers.len() != reader.login.follow.len() { return .None }
+    let quiet = !recheck && (quiet_branches(mut cache,mut subjects,previous,through) ?? return .None)
+    if quiet && !periodic && through == previous.through {
+        let at = std.sys.Clock.wall().ns
+        if tick < watch.tick || at < watch.confirmed ||
+            !within_check(reader.window,revision,std.sys.Clock.now(),at) { return .None }
+        return .Some(watch)
+    }
+    let view = if quiet { previous.clone() } else {
+        let next = branch_view(state,mut cache,mut subjects,reader.login,horizon) ?? return .None
+        if !branch_successor(mut subjects,previous,next) { return .None }
+        next
+    }
+    view.through = through
+    // Either half changing requires a fresh proof of the complete snapshot.
+    // A directory-only pause must not carry forward a lost branch result.
+    if previous.snapshot.directory is .Some(prior) {
+        let changed = view.snapshot.branches != previous.snapshot.branches
+        if periodic || changed {
+            let directory = directory_snapshot(mut cache.listings,roster,reader.login,.Some(prior.clone()),recheck || changed) ?? return .None
+            if directory != prior && quiet {
+                view = branch_view(state,mut cache,mut subjects,reader.login,horizon) ?? return .None
+                if !branch_successor(mut subjects,previous,view) { return .None }
+            }
+            view.snapshot.directory = .Some(directory)
+        } else if !quiet { view.snapshot.directory = .Some(prior.clone()) }
+    }
+    let at = std.sys.Clock.wall().ns
+    if tick < watch.tick || at < watch.confirmed || !within_check(reader.window,revision,std.sys.Clock.now(),at) {
+        return .None
+    }
+    if view.snapshot != previous.snapshot {
+        if !http.SseHub.push_to(watch.conn,branch_frame(view.snapshot)) ||
+            !record_check_read(state,watch.scope,at) { return .None }
+    }
+    if due {
+        if at <= watch.confirmed || !http.SseHub.push_to(watch.conn,branch_confirmation(view.snapshot,at)) { return .None }
+    }
+    let updated = BrowserView.Branches(view)
+    .Some(refreshed_watch(watch,move updated,due,at,tick))
+}
+
+test "four full latest activity snapshots and confirmations fit one stream queue" {
+    // Overestimate even the signed login bound: all names, run IDs and
+    // Git identities at their maximum lengths, plus 14 directory-only rows.
+    let directory = DirectorySnapshot { organization:flow.OrganizationId { name:std.text.repeat("n",96) },registrations:[] }
+    let snapshot = BranchSnapshot { branches:[] }
+    for i in 0..64 {
+        let suffix = "$i"
+        let v = flow.BranchValidator { registration:"${std.text.repeat("v",96-suffix.len())}$suffix",activation:sha(suffix) }
+        directory.registrations.push(v.clone())
+        if i >= flow.ACTIVITY_BRANCHES { continue }
+        let subject = flow.ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:sha("commit") }
+        let value = flow.ValidationVerdict { subject:subject.clone(),definition:sha("definition"),run:.Some(std.text.repeat("r",96)),
+            source:sha("capture"),revision:64,state:.Cancelled }
+        assert flow.valid_verdict(subject,value)
+        snapshot.branches.push(BranchObservation { validator:v,latest:.Some(value) })
+    }
+    snapshot.directory = .Some(directory)
+    let frame = branch_frame(snapshot)
+    let current = branch_confirmation(snapshot,1)
+    let update = frame.data.len()+current.data.len()+512
+    assert frame.data.len() > 32768 && update < ACTIVITY_FRAME_BYTES
+    let .Sse { config,.. } = check_stream(sha("scope"),true) else { assert false; return }
+    assert 4*update <= config.max_queue_bytes && config.max_queue_bytes <= 256*1024
+    let .Sse { config:small,.. } = check_stream(sha("scope"),false) else { assert false; return }
+    assert small.max_queue_bytes == 32768
+    let view = BrowserView.Branches(BranchView { snapshot,numbers:[],through:64 })
+    assert view_cost(view) == 51 && watch_charge(view,view_cost(view)) == WatchCharge { personal:15,subjects:1,sidebars:1 }
+    assert watch_charge(view,52) == WatchCharge { personal:52,subjects:52 }
+}
+
+test "a branch advances only to a newer admission or a valid revision of the same run" {
+    let v = flow.BranchValidator { registration:"verify",activation:std.text.repeat("c",64) }
+    let q = flow.ValidationSubject { registration:"verify",activation:v.activation.clone(),commit:std.text.repeat("a",40) }
+    let value = flow.ValidationVerdict { subject:q,definition:std.text.repeat("b",40),run:.Some("first"),
+        source:std.text.repeat("a",64),revision:8,state:.Succeeded }
+    let empty = BranchObservation { validator:v.clone(),latest:.None }
+    let prior = BranchObservation { validator:v.clone(),latest:.Some(value.clone()) }
+    assert follows_branch(empty,0,prior,2) && !follows_branch(prior,2,empty,0)
+    value.state = .Pending
+    value.revision = 1
+    value.run = .Some("second")
+    let next = BranchObservation { validator:v,latest:.Some(value.clone()) }
+    assert !follows_branch(prior,2,next,3)
+    value.subject.commit = std.text.repeat("d",40)
+    next.latest = .Some(value)
+    assert !follows_branch(prior,2,next,1) && !follows_branch(prior,2,next,2)
+    assert follows_branch(prior,2,next,3)
+    let snapshot = BranchSnapshot { branches:[prior,next] }
+    let frame = branch_frame(snapshot)
+    let digest = sha(std.bytes.of_str("danube-browser-branches-snapshot-v1:${frame.data}"))
+    assert frame.event == "branches.snapshot" && branch_confirmation(snapshot,0).data.contains("branches.$digest")
+    assert !frame.data.contains("directory")
+    snapshot.directory = .Some(DirectorySnapshot { organization:flow.OrganizationId { name:"north" },registrations:[] })
+    let activity = branch_frame(snapshot)
+    let combined = sha(std.bytes.of_str("danube-browser-activity-snapshot-v1:${activity.data}"))
+    assert activity.event == "activity.snapshot" && branch_confirmation(snapshot,0).data.contains("activity.$combined")
+    assert view_cost(.Branches(BranchView { snapshot,numbers:[2,3],through:3 })) == 3
+}

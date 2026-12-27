@@ -1,0 +1,140 @@
+namespace flow
+
+test "trial review requires the exact managed team, installation and live person" {
+    let record = guarded_setup()
+    let org = OrganizationId { name:"north" }
+    let team = TeamId { name:"maintainers" }
+    let person = PersonId { name:"qa" }
+    record.roster.members[0].teams = ["maintainers"]
+    record.roster.check_organizations = [CheckOrganization { id:org.clone(),registrations:["lib"],
+        members:[OrganizationMember { person:person.clone(),period:2,active:true,teams:[] }],
+        membership_team:.Some(TeamId { name:"admins" }),managed_teams:[ManagedTeam { team:team.clone() }] }]
+    let .Some(policy) = trial_team(record,"lib",org,team) else { assert false; return }
+    assert trial_reviewer(record,"lib",policy,person).is_none()
+    record.roster.check_organizations[0].members[0].teams = ["maintainers"]
+    let .Some(signed) = trial_reviewer(record,"lib",policy,person) else { assert false; return }
+    assert valid_trial_reviewer(policy,signed) && signed.signer.period == 2
+    assert trial_reviewer(record,"other",policy,person).is_none()
+    let end = std.time.parse_rfc3339(signed.expires)?.ns
+    assert live_trial_team(record,end-1) && !live_trial_team(record,end) && !live_trial_team(record,0)
+    record.roster.check_organizations[0].members[0].period = 3
+    assert trial_reviewer(record,"lib",policy,person) != .Some(signed.clone())
+    record.roster.members[0].kind = .Service
+    assert trial_reviewer(record,"lib",policy,person).is_none()
+    record.roster.members[0].kind = .Person
+    policy.installation.id = std.text.repeat("a",64)
+    assert trial_reviewer(record,"lib",policy,person).is_none()
+    record.roster.check_organizations[0].managed_teams = []
+    assert trial_team(record,"lib",org,team).is_none()
+}
+
+test "organization expansion uses the previous manager, active identity and membership period" {
+    let before = guarded_setup()
+    let manager = PersonId { name:"qa" }
+    let org = OrganizationId { name:"north" }
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAI${std.text.repeat("A",42)}B"
+    before.roster.members.push(Member { id:"zoe",kind:.Person,active:true,key })
+    let admins = OrganizationMember { person:manager.clone(),period:1,active:true,teams:["admins"] }
+    before.roster.check_organizations = [CheckOrganization { id:org.clone(),registrations:["one"],
+        members:[admins],membership_team:.Some(TeamId { name:"admins" }) }]
+    let .Some(setup) = before.unlock else { assert false; return }
+    let updated = setup.clone()
+    updated.request.proposed = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(before.roster))))
+    before.unlock = .Some(updated)
+    assert valid_roster(before)
+    let next = before.clone()
+    next.previous = std.text.repeat("c",64)
+    next.number = 2
+    next.unlock = .None
+    next.roster.observed = "2026-12-24T00:01:00Z"
+    next.installed = next.roster.observed.clone()
+    assert valid_roster(next) && roster_successor(before,next)
+    let who = OrganizationMember { person:PersonId { name:"zoe" },period:1,active:true,teams:["qa"] }
+    next.roster.check_organizations[0].members.push(who)
+    assert !membership_successor(before,next)
+    let .Some(q) = membership_request(before,next.previous,next.roster,org,manager) else { assert false; return }
+    assert q.grants.len() == 1 && q.grants[0].person.name == "zoe" && q.grants[0].teams == ["qa"]
+    let admin = before.roster.check_organizations[0].members[0].clone()
+    next.roster.check_organizations[0].membership_approval = .Some(TeamApproval {
+        person:manager.clone(),roster:next.previous.clone(),signature:"proof" })
+    assert valid_roster(next) && roster_successor(before,next)
+    next.roster.check_organizations[0].members[0].teams.push("review")
+    assert !membership_successor(before,next)
+    next.roster.check_organizations[0].members[0] = admin
+    before.roster.members[1].active = false
+    assert !membership_successor(before,next)
+    before.roster.members[1].active = true
+    before.roster.check_organizations[0].members[0].teams = []
+    assert !membership_successor(before,next)
+}
+
+test "a membership manager is installed by custodians and cannot be dropped during a suspension" {
+    let old = guarded_setup()
+    let next = old.clone()
+    next.unlock = .None
+    next.roster.check_organizations = [CheckOrganization { id:OrganizationId { name:"north" },registrations:["one"],
+        members:[OrganizationMember { person:PersonId { name:"qa" },period:1,active:true,teams:["admins"] }],
+        membership_team:.Some(TeamId { name:"admins" }) }]
+    assert !membership_successor(old,next)
+    let managed = next.clone()
+    next.roster.check_organizations[0].members[0].teams = []
+    next.roster.check_organizations[0].members[0].active = false
+    assert membership_successor(managed,next)
+    assert !membership_successor(next,managed)
+    next.roster.check_organizations[0].membership_team = .None
+    assert !membership_successor(managed,next)
+    managed.guard = .None
+    assert !valid_membership_policy(managed)
+}
+
+test "a managed team must countersign only its own gains under a distinct existing identity" {
+    let old = guarded_setup()
+    let admin = PersonId { name:"qa" }
+    let owner = PersonId { name:"dev" }
+    let org = OrganizationId { name:"north" }
+    let team = TeamId { name:"builders" }
+    for (name,tail) in [("dev","B"),("zoe","C")] {
+        old.roster.members.push(Member { id:name.clone(),kind:.Person,active:true,
+            key:"AAAAC3NzaC1lZDI1NTE5AAAAI${std.text.repeat("A",42)}$tail" })
+    }
+    old.roster.check_organizations = [CheckOrganization { id:org.clone(),registrations:["lib"],
+        members:[OrganizationMember { person:admin.clone(),period:1,active:true,teams:["admins","builders"] },
+            OrganizationMember { person:owner.clone(),period:1,active:true,teams:["builders"] }],
+        membership_team:.Some(TeamId { name:"admins" }),managed_teams:[ManagedTeam { team:team.clone() }] }]
+    assert valid_membership_policy(old)
+    let alone = old.clone()
+    alone.roster.check_organizations[0].members[1].teams = []
+    assert !valid_membership_policy(alone)
+    let duplicate = old.clone()
+    duplicate.roster.check_organizations[0].managed_teams.push(ManagedTeam { team:team.clone() })
+    assert !valid_membership_policy(duplicate)
+    let next = old.clone()
+    next.previous = std.text.repeat("d",64)
+    next.number = 2
+    next.unlock = .None
+    next.roster.observed = "2026-12-24T00:01:00Z"
+    next.installed = next.roster.observed.clone()
+    next.roster.check_organizations[0].members.push(OrganizationMember { person:PersonId { name:"zoe" },
+        period:1,active:true,teams:["builders","unrelated"] })
+    let .Some(q) = membership_request(old,next.previous,next.roster,org,owner,.Some(team.clone())) else { assert false; return }
+    assert q.team == .Some(team.clone()) && q.grants.len() == 1 && q.grants[0].teams == ["builders"]
+    assert !membership_packet(q).contains("unrelated")
+    let wrong = q.clone()
+    wrong.grants[0].teams.push("other")
+    assert !valid_membership_request(wrong)
+    wrong = q.clone()
+    wrong.team = .None
+    assert membership_packet(wrong) != membership_packet(q)
+    let proof = TeamApproval { person:admin.clone(),roster:next.previous.clone(),signature:"proof" }
+    next.roster.check_organizations[0].membership_approval = .Some(proof.clone())
+    assert !membership_successor(old,next)
+    next.roster.check_organizations[0].managed_teams[0].approval = .Some(proof.clone())
+    assert !valid_membership_policy(next)
+    proof.person = owner.clone()
+    next.roster.check_organizations[0].managed_teams[0].approval = .Some(proof.clone())
+    assert valid_membership_policy(next) && membership_successor(old,next)
+    next.roster.check_organizations[0].members[1].teams.push("other")
+    assert !membership_successor(old,next)
+    next.roster.check_organizations[0].managed_teams = []
+    assert !membership_successor(old,next)
+}

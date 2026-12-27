@@ -1,0 +1,204 @@
+namespace flow
+
+/// Each entry is an admission, reinstatement or increase in team access.
+/// The manager sees the resulting team list. A team representative sees
+/// only additions to that team. Both approve the recipient's signing key.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MembershipGrant {
+    pub person: PersonId, pub period: u64, pub teams: Vec<str>, pub key: str,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MembershipRequest {
+    pub installation: InstallationId, pub generation: str, pub roster: str, pub observed: str,
+    pub organization: OrganizationId, pub owner: TeamSigner, pub grants: Vec<MembershipGrant>,
+    @std.Json(omit_empty) pub team: Option<TeamId> = .None,
+}
+
+pub fn membership_packet(q: MembershipRequest) -> str {
+    if q.team.is_some() { return "danube-team-membership-v1\n${std.json.encode(q)}\n" }
+    "danube-organization-membership-v1\n${std.json.encode(q)}\n"
+}
+
+pub fn valid_membership_request(q: MembershipRequest) -> bool {
+    if !digest(q.installation.id) || !digest(q.roster) || (!q.generation.is_empty() && !digest(q.generation)) ||
+        !token(q.organization.name) || !valid_owner(q.owner) || q.grants.is_empty() || q.grants.len() > 64 ||
+        roster_deadline(Roster { observed:q.observed.clone(),members:[] }).is_none() { return false }
+    let last = ""
+    for grant in q.grants {
+        if !token(grant.person.name) || grant.person.name.cmp(last) != .Greater || grant.person == q.owner.person ||
+            grant.period < 1 || grant.period > 1024 || !reviewer_key(grant.key) || grant.key == q.owner.key ||
+            !team_names(grant.teams) { return false }
+        if q.team is .Some(team) && (q.owner.team != team || grant.teams.len() != 1 ||
+            grant.teams[0] != team.name) { return false }
+        last = grant.person.name.clone()
+    }
+    membership_packet(q).len() <= 16384
+}
+
+priv fn membership_team(roster: Roster, org: OrganizationId) -> Option<TeamId> {
+    for entry in roster.check_organizations {
+        if entry.id == org { return entry.membership_team.clone() }
+    }
+    .None
+}
+
+priv fn gains_membership(old: Roster, org: OrganizationId, entry: OrganizationMember) -> bool {
+    if !entry.active { return false }
+    let .Some(prior) = organization_member(old,org,entry.person.name) else { return true }
+    if !prior.active { return true }
+    for team in entry.teams { if !prior.teams.contains(team) { return true } }
+    false
+}
+
+priv fn managed(roster: Roster, id: OrganizationId, team: TeamId) -> bool {
+    for org in roster.check_organizations {
+        if org.id != id { continue }
+        for rule in org.managed_teams { if rule.team == team { return true } }
+    }
+    false
+}
+
+priv fn gains_team(old: Roster, org: OrganizationId, entry: OrganizationMember, team: TeamId) -> bool {
+    if !entry.active || !entry.teams.contains(team.name) { return false }
+    let .Some(prior) = organization_member(old,org,entry.person.name) else { return true }
+    !prior.active || !prior.teams.contains(team.name)
+}
+
+pub fn membership_request(old: RosterRecord, previous: str, roster: Roster, id: OrganizationId, signer: PersonId,
+    scope: Option<TeamId> = .None)
+    -> Option<MembershipRequest> {
+    let site = old.installation ?? return .None
+    let manager = membership_team(old.roster,id) ?? return .None
+    if scope is .Some(local) && (!managed(old.roster,id,local) || !managed(roster,id,local) ||
+        local == manager) { return .None }
+    let team = scope ?? manager.clone()
+    let owner = team_signer(old.roster,id,team,signer) ?? return .None
+    let before = roster_deadline(old.roster) ?? return .None
+    let after = roster_deadline(roster) ?? return .None
+    if old.guard.is_none() || membership_team(roster,id) != .Some(manager.clone()) ||
+        team_signer(roster,id,team,signer) != .Some(owner.clone()) || after <= before { return .None }
+    let grants: Vec<MembershipGrant> = []
+    for org in roster.check_organizations {
+        if org.id != id { continue }
+        for entry in org.members {
+            if !gains_membership(old.roster,id,entry) { continue }
+            // Even a scoped signer must gain no rights in this observation.
+            if entry.person == signer { return .None }
+            if scope is .Some(local) && !gains_team(old.roster,id,entry,local) { continue }
+            let period = match organization_member(old.roster,id,entry.person.name) {
+                .Some(prior) => prior.period + (if prior.active { 0u64 } else { 1u64 }),
+                .None => 1u64,
+            }
+            if entry.period != period { return .None }
+            let who = member(old.roster,entry.person.name) ?? return .None
+            let next = member(roster,entry.person.name) ?? return .None
+            if !who.active || !next.active || who.kind != .Person || next.kind != .Person || next.key != who.key {
+                return .None
+            }
+            let teams: Vec<str> = match scope { .Some(local) => [local.name.clone()], .None => entry.teams.clone() }
+            grants.push(MembershipGrant { person:entry.person.clone(),period:entry.period,teams,key:who.key.clone() })
+        }
+    }
+    grants.sort_by(|a: MembershipGrant,b: MembershipGrant| -> std.Ordering { a.person.name.cmp(b.person.name) })
+    let q = MembershipRequest { installation:site.clone(),generation:old.generation.clone(),roster:previous.clone(),
+        observed:roster.observed.clone(),organization:id.clone(),owner,grants,team:scope.clone() }
+    if !valid_membership_request(q) { return .None }
+    .Some(q)
+}
+
+priv fn independent_pair(org: CheckOrganization, manager: TeamId, team: TeamId) -> bool {
+    for admin in org.members {
+        if !admin.active || !admin.teams.contains(manager.name) { continue }
+        for representative in org.members {
+            if representative.active && representative.person != admin.person &&
+                representative.teams.contains(team.name) { return true }
+        }
+    }
+    false
+}
+
+priv fn valid_membership_policy(record: RosterRecord) -> bool {
+    let total = 0u64
+    for org in record.roster.check_organizations {
+        if org.membership_team is .Some(team) {
+            if !token(team.name) || record.guard.is_none() { return false }
+            if record.unlock.is_some() {
+                let staffed = for entry in org.members {
+                    if entry.active && entry.teams.contains(team.name) { break true }
+                } else { false }
+                if !staffed { return false }
+            }
+        }
+        if org.membership_approval is .Some(proof) {
+            if org.membership_team.is_none() || !current_approval(record,proof) ||
+                !token(proof.person.name) || !digest(proof.roster) { return false }
+        }
+        total += org.managed_teams.len()
+        if total > 8 { return false }
+        for i in 0..org.managed_teams.len() {
+            let rule = org.managed_teams[i]
+            let .Some(manager) = org.membership_team else { return false }
+            if !token(rule.team.name) || manager == rule.team { return false }
+            for j in 0..i { if org.managed_teams[j].team == rule.team { return false } }
+            if record.unlock.is_some() && (rule.approval.is_some() || !independent_pair(org,manager,rule.team)) { return false }
+            if rule.approval is .Some(proof) {
+                let .Some(approval) = org.membership_approval else { return false }
+                if proof.person == approval.person || proof.roster != approval.roster ||
+                    !token(proof.person.name) || !current_approval(record,proof) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Only two-custodian setup or resumption can introduce this policy.
+/// A guarded resumption approves the complete roster. Normal observations
+/// require separate signatures only for organizations gaining authority.
+priv fn membership_successor(old: RosterRecord, next: RosterRecord) -> bool {
+    for org in old.roster.check_organizations {
+        if org.membership_team.is_some() && membership_team(next.roster,org.id) != org.membership_team { return false }
+        for rule in org.managed_teams { if !managed(next.roster,org.id,rule.team) { return false } }
+    }
+    for org in next.roster.check_organizations {
+        if org.membership_team.is_none() || next.unlock.is_some() { continue }
+        if membership_team(old.roster,org.id) != org.membership_team { return false }
+        let changed = for entry in org.members {
+            if gains_membership(old.roster,org.id,entry) { break true }
+        } else { false }
+        if changed != org.membership_approval.is_some() { return false }
+        if org.membership_approval is .Some(proof) &&
+            membership_request(old,next.previous,next.roster,org.id,proof.person).is_none() { return false }
+        for rule in org.managed_teams {
+            if !managed(old.roster,org.id,rule.team) { return false }
+            let addition = for entry in org.members {
+                if gains_team(old.roster,org.id,entry,rule.team) { break true }
+            } else { false }
+            if addition != rule.approval.is_some() { return false }
+            if rule.approval is .Some(proof) &&
+                membership_request(old,next.previous,next.roster,org.id,proof.person,.Some(rule.team.clone())).is_none() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Login enrollment copies the organization unchanged. Verify the proof
+/// once at the observation that introduced it, against its own predecessor.
+pub fn verified_memberships(old: RosterRecord, next: RosterRecord) -> bool needs { RecoveryWitness } {
+    if next.enrollment.is_some() { return true }
+    for org in next.roster.check_organizations {
+        let .Some(proof) = org.membership_approval else { continue }
+        let q = membership_request(old,next.previous,next.roster,org.id,proof.person) ?? return false
+        if !RecoveryWitness.membership(q,proof.signature) { return false }
+        for rule in org.managed_teams {
+            let .Some(local) = rule.approval else { continue }
+            let scoped = membership_request(old,next.previous,next.roster,org.id,local.person,.Some(rule.team.clone())) ?? return false
+            if !RecoveryWitness.membership(scoped,local.signature) { return false }
+        }
+    }
+    true
+}

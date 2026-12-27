@@ -1,0 +1,345 @@
+namespace local
+
+/// A fixed input comes from the definition. A branch grant names a path;
+/// the definition's sample bytes are never the value of a future poll.
+@derive(Eq, Show, std.Json)
+priv struct FileGrant { path: str, fixed: bool, @std.Json(omit_empty) digest: str = "" }
+
+@derive(std.Json)
+priv struct Validator {
+    @std.Json(omit_empty) form: Option<ci.Form> = .None,
+    activation: str, previous: str, definition: str, pipeline: str, entry_digest: str,
+    @std.Json(omit_empty) connection: str = "",
+    @std.Json(omit_empty) connection_generation: str = "",
+    @std.Json(omit_empty) event_key: str = "",
+    @std.Json(omit_empty) renewal: Option<snapshots.Renewal> = .None,
+    @std.Json(omit_empty) restoration: Option<flow.EntrySuspension> = .None,
+    @std.Json(omit_empty) prior_period: str = "",
+    @std.Json(omit_empty) approval_generation: str = "",
+    @std.Json(omit_empty) from_trial: Option<snapshots.TrialLink> = .None,
+    @std.Json(omit_empty) from_product: Option<snapshots.ProductUpdate> = .None,
+    @std.Json(omit_empty) from_tag_creation: Option<snapshots.TagCreation> = .None,
+    @std.Json(omit_empty) trial_review_key: str = "",
+    @std.Json(omit_empty) trial_review: str = "",
+    @std.Json(omit_empty) trial_review_packet: str = "",
+    @std.Json(omit_empty) trial_review_team: Option<flow.TrialTeam> = .None,
+    @std.Json(omit_empty) trial_reviewer: Option<flow.TrialReviewer> = .None,
+    @std.Json(omit_empty) trial_delegation: str = "",
+    branch: str, cron: str, snapshot: str, module: str, image: str, worker: str,
+    provider: str,
+    @std.Json(omit_empty) remote: Option<snapshots.GitRemote> = .None,
+    @std.Json(omit_empty) tag: Option<flow.GitTag> = .None,
+    @std.Json(omit_empty) github: Option<snapshots.GitHubRepository> = .None,
+    @std.Json(omit_empty) queue_seconds: Option<u64> = .None,
+    @std.Json(omit_empty) branch_queue: Option<flow.BranchQueue> = .None,
+    @std.Json(omit_empty) evaluator: Option<snapshots.Evaluator> = .None,
+    libraries: Vec<snapshots.Library>, files: Vec<FileGrant>, stages: Vec<flow.Stage>, waiting: Option<str>,
+    @std.Json(omit_empty) trees: Vec<snapshots.Tree> = [],
+    @std.Json(omit_empty) imports: Vec<flow.Import> = [],
+    @std.Json(omit_empty) required_shares: Vec<flow.ArtifactShare> = [],
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Difference { Provider, Remote, GitHub, Definition, Entry, Branch, Tag, TagCreation, Schedule, QueueTimeout, BranchQueue, Module, Evaluator, Worker, Image, Libraries, Files, Imports, Graph, Renewal, ConnectionGeneration, Form, Triggers, EventKey, Restoration, TrialReviewKey, TrialReviewTeam }
+
+@derive(std.Json)
+priv struct Comparison {
+    name: str, preview: bool, before: Option<Validator>, after: Validator, changes: Vec<Difference>,
+    @std.Json(omit_empty) paused: Option<bool> = .None,
+    @std.Json(omit_empty) next_utc: Vec<str> = [],
+    @std.Json(omit_empty) previews: Option<flow.PreviewPage> = .None,
+    @std.Json(omit_empty) previews_unavailable: Option<bool> = .None,
+    @std.Json(omit_empty) fast_forward_from: str = "",
+}
+
+/// Keep every newly installed chain within the offline backup limit.
+priv fn check_lineage(name: str, previous: str, dir: str)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let id = previous.clone()
+    for _ in 0..(snapshots.MAX_ACTIVATIONS-1) {
+        let prior = registered(name, id)?
+        if prior.repository != dir { fail problem("Registration belongs to another repository") }
+        if id == previous && prior.from_trial.is_some() {
+            retained_trial_review(prior,activated_snapshot(prior)?)?
+        }
+        if prior.previous.is_empty() { return }
+        id = prior.previous.clone()
+    }
+    fail problem("Registration history exceeds backup limit")
+}
+
+priv fn activated_snapshot(reg: snapshots.Registration) -> snapshots.Snapshot needs { Channel, std.sys.Fs } fails { Problem } {
+    let snap = read_snapshot(reg.snapshot)?
+    if snapshots.activated_validator(reg,snap).is_none() { fail problem("Invalid activated template") }
+    snap
+}
+
+/// Follow published pointers only. An interrupted activation can leave
+/// an otherwise valid object that was never approved for this name.
+priv fn published_activation(name: str, head: flow.RegistrationHead, target: str) -> snapshots.Registration
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let id = head.activation.clone()
+    for _ in 0..snapshots.MAX_ACTIVATIONS {
+        let reg = registered(name,id)?
+        if id == target { return reg }
+        if reg.previous.is_empty() { break }
+        id = reg.previous.clone()
+    }
+    fail problem("Activation outside registration history")
+}
+
+/// The caller owns the registration and maintenance locks throughout.
+/// Leave the successor paused for separate worker and access decisions.
+priv fn renew_validator(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let preview = args.len() == 7 && args[6] == "--plan"
+    if (!preview && (args.len() != 8 || args[6] != "--expect" || !flow.digest(args[7]))) ||
+        args[4] != "--recovery" || !flow.digest(args[2]) || !flow.digest(args[5]) {
+        fail problem("Usage: danube replace NAME ACTIVATION --retained --recovery GENERATION (--plan | --expect DIGEST)")
+    }
+    let .Some(restored) = current_recovery()? else { fail problem("Expected a restored controller") }
+    if restored.generation != args[5] || restored.binding.is_none() { fail problem("Expected current bound recovery generation") }
+    let name = args[1]
+    let head = pointer(path)?
+    if head.activation != args[2] { fail problem("Stale activation") }
+    if !head.paused { fail problem("Expected a paused registration") }
+    if head.suspension.is_some() { fail problem("Suspended entry requires a reviewed replacement") }
+    check_lineage(name,head.activation,repository()?)?
+    let prior = registered(name,head.activation)?
+    let decision = snapshots.Renewal { generation:restored.generation.clone(),resumes:head.resumes ?? 0 }
+    let .Some(reg) = snapshots.renew(prior,decision) else { fail problem("Cannot renew this activation in this generation") }
+    let snap = activated_snapshot(prior)?
+    if snapshots.activated_validator(reg,snap).is_none() {
+        fail problem("Renewal requires a pinned evaluator and enrolled worker without upstream imports")
+    }
+    let .Some(pin) = snap.evaluator else { fail problem("Missing retained evaluator") }
+    let _ = try { planning.admission_evaluator(pin)? } catch { e => fail problem(e.message) }
+    if reg.tag is .Some(tag) && resolve_tag(tag.reference)? != tag { fail problem("Git tag changed during renewal") }
+    if preview { return activation_diff(reg,snap,.Some(true),std.sys.Clock.wall().ns)? }
+    let raw = std.json.encode(reg)
+    let activation = hash(raw)
+    if args[7] != activation { fail problem("Activation differs from preview") }
+    publish(objects(false)?,activation,raw)?
+    set_pointer(path,flow.RegistrationHead { activation,paused:true,since:head.since.clone() })?
+    0
+}
+
+priv fn capture_problem(issue: snapshots.CaptureIssue) -> Problem {
+    match issue {
+        .Directory => problem("Invalid validation directory inventory"),
+        .Outside => problem("Outside validation directory"),
+        .Conflict => problem("Conflicting validation input"),
+        .Count => problem("Changed validation inputs"),
+        .Input => problem("Invalid validation input"),
+        .Template => problem("Snapshot differs from activated validator"),
+    }
+}
+
+priv fn check_tree_capture(snap: snapshots.Snapshot) fails { Problem } {
+    if snap.trees.is_empty() { return }
+    for stage in snap.plan.stages {
+        for task in stage.tasks { let _ = workspace_paths(task, snap.trees)? }
+    }
+}
+
+/// Reconstruct the admitted snapshot with exactly the permitted branch
+/// substitutions. Always use the historical activation for this run.
+priv fn verify_capture(snap: snapshots.Snapshot, checkout: flow.Checkout) needs { Channel, std.sys.Fs } fails { Problem } {
+    let reg = registered(checkout.registration, checkout.activation)?
+    if !snapshots.matches_checkout(reg,checkout) {
+        fail problem("Unexpected validation origin")
+    }
+    let expected = activated_snapshot(reg)?
+    if snapshots.capture_issue(snap,expected,reg.fixed) is .Some(issue) { fail capture_problem(issue) }
+    if snap.checkout != .Some(checkout.clone()) || snap.base != checkout.subject ||
+        !snapshots.matches_inventory(snap,flow.Workspace {}) {
+        fail problem("Invalid validation input")
+    }
+}
+
+priv fn validator(reg: snapshots.Registration, snap: snapshots.Snapshot) -> Validator needs { Channel } fails { Problem } {
+    let .Some(graph) = ci.graph(snap.plan) else { fail problem("Invalid activated graph") }
+    let files: Vec<FileGrant> = []
+    for file in snap.files {
+        let fixed = for path in reg.fixed { if path == file.name { break true } } else { false }
+        let digest = if fixed { snapshots.input_digest(file) ?? fail problem("Invalid fixed input") } else { "" }
+        files.push(FileGrant { path: file.name.clone(), fixed, digest })
+    }
+    files.sort_by(|a: FileGrant, b: FileGrant| -> std.Ordering { a.path.cmp(b.path) })
+    let activation = hash(std.json.encode(reg))
+    let required_shares: Vec<flow.ArtifactShare> = []
+    for input in snap.imports {
+        // Historical comparisons describe the original request, even
+        // after logical expiry, roster replacement or registration pause.
+        let origin = read_work(input.run)?
+        let .Some(producer) = flow.branch_validator(origin.graph) else { fail problem("Invalid upstream registration") }
+        if flow.component_source(input,origin).is_none() { fail problem("Invalid upstream receipt") }
+        required_shares.push(flow.ArtifactShare {
+            producer, consumer: flow.BranchValidator { registration: reg.name.clone(), activation: activation.clone() },
+            input: input.clone(),
+        })
+    }
+    Validator {
+        form:snap.plan.form.clone(),
+        connection:if reg.connection is .Some(c) { snapshots.connection_id(c) } else { "" },
+        connection_generation:reg.connection_generation.clone(),
+        event_key:reg.event_key.clone(),from_product:reg.from_product.clone(),
+        from_tag_creation:reg.from_tag_creation.clone(),
+        restoration:reg.restoration.clone(), prior_period:reg.prior_period.clone(),
+        approval_generation:reg.approval_generation.clone(), from_trial:reg.from_trial.clone(),
+        trial_review_key:reg.trial_review_key.clone(),trial_review:reg.trial_review.clone(),
+        trial_review_packet:snapshots.trial_review_packet(reg,snap) ?? "",
+        trial_review_team:reg.trial_review_team.clone(),trial_reviewer:reg.trial_reviewer.clone(),
+        trial_delegation:reg.trial_delegation.clone(),
+        activation, previous: reg.previous.clone(), renewal:reg.renewal.clone(), definition: reg.definition.clone(), provider: reg.provider.clone(), github:reg.github.clone(), remote:reg.remote.clone(),
+        pipeline: reg.pipeline.clone(), entry_digest: snap.definition.clone(), branch: reg.branch.clone(), tag:reg.tag.clone(),
+        cron: reg.cron.clone(), queue_seconds:snap.queue_seconds, branch_queue:snap.branch_queue,
+        snapshot: reg.snapshot.clone(), module: snap.module.clone(), image: snap.image.clone(),
+        worker: snap.worker.clone(), evaluator: snap.evaluator.clone(), libraries: snap.libraries.clone(), files, stages: graph.stages,
+        waiting: snap.plan.waiting.clone(), trees: snap.trees.clone(), imports: snap.imports.clone(), required_shares,
+    }
+}
+
+priv fn differences(a: Validator, b: Validator) -> Vec<Difference> {
+    let changed: Vec<Difference> = []
+    if a.provider != b.provider { changed.push(.Provider) }
+    if a.remote != b.remote { changed.push(.Remote) }
+    if a.github != b.github { changed.push(.GitHub) }
+    if a.definition != b.definition { changed.push(.Definition) }
+    if a.pipeline != b.pipeline || a.entry_digest != b.entry_digest { changed.push(.Entry) }
+    if a.branch != b.branch { changed.push(.Branch) }
+    if a.tag != b.tag { changed.push(.Tag) }
+    if a.from_tag_creation != b.from_tag_creation { changed.push(.TagCreation) }
+    if a.cron != b.cron { changed.push(.Schedule) }
+    if a.event_key != b.event_key { changed.push(.EventKey) }
+    if a.trial_review_key != b.trial_review_key { changed.push(.TrialReviewKey) }
+    if a.trial_review_team != b.trial_review_team { changed.push(.TrialReviewTeam) }
+    if a.queue_seconds != b.queue_seconds { changed.push(.QueueTimeout) }
+    if a.branch_queue != b.branch_queue { changed.push(.BranchQueue) }
+    if a.module != b.module { changed.push(.Module) }
+    if a.form != b.form { changed.push(.Form) }
+    let old: Option<ci.Triggers> = match a.form { .Some(f) => f.triggers.clone(), .None => .None }
+    let next: Option<ci.Triggers> = match b.form { .Some(f) => f.triggers.clone(), .None => .None }
+    if old != next { changed.push(.Triggers) }
+    if a.evaluator != b.evaluator { changed.push(.Evaluator) }
+    if a.worker != b.worker { changed.push(.Worker) }
+    if a.image != b.image { changed.push(.Image) }
+    if std.json.encode(a.libraries) != std.json.encode(b.libraries) { changed.push(.Libraries) }
+    if a.files != b.files || a.trees != b.trees { changed.push(.Files) }
+    if a.imports != b.imports { changed.push(.Imports) }
+    if a.stages != b.stages || a.waiting != b.waiting { changed.push(.Graph) }
+    if a.renewal != b.renewal { changed.push(.Renewal) }
+    if a.restoration != b.restoration { changed.push(.Restoration) }
+    if a.connection_generation != b.connection_generation { changed.push(.ConnectionGeneration) }
+    changed
+}
+
+priv fn activation_diff(reg: snapshots.Registration, snap: snapshots.Snapshot, paused: Option<bool>, now: i64 = 0,
+    fast_forward_from: str = "") -> u8
+    needs { Channel, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { Problem } {
+    if paused.is_none() { retained_trial_review(reg,snap)? }
+    let report = Comparison {
+        name: reg.name.clone(), preview: paused.is_some(), paused, before: .None, after: validator(reg, snap)?, changes: [],
+        fast_forward_from:fast_forward_from.clone(),
+    }
+    if report.preview && reg.connection is .Some(c) {
+        let v = flow.BranchValidator { registration:reg.name.clone(),activation:report.after.activation.clone() }
+        let target = snapshots.PreviewTarget { validator:v,template:snap.clone() }
+        let generation = if reg.renewal is .Some(r) { r.generation.clone() } else { reg.connection_generation.clone() }
+        // A broken feedback journal must not suppress the validator diff
+        // or masquerade as an empty history. Explicit reads still fail.
+        match (try preview_feedback(c,reg.pipeline,target,0,now,generation)) {
+            .Ok(page) => if !page.items.is_empty() { report.previews = .Some(page) },
+            .Err(_) => report.previews_unavailable = .Some(true),
+        }
+    }
+    // Calendar matches describe the proposal at review time. Never include
+    // them in the activation digest or recompute them in historical diffs.
+    if report.preview && !reg.cron.is_empty() {
+        let rule = schedule.CronSchedule.parse(reg.cron) ?? fail problem("Invalid schedule")
+        let cursor = now
+        for _ in 0..5 {
+            let .Some(next) = rule.next_after_utc(cursor) else { break }
+            report.next_utc.push(std.time.format_rfc3339(std.time.Timestamp { ns:next }))
+            cursor = next
+        }
+    }
+    if !reg.previous.is_empty() {
+        let prior = registered(reg.name, reg.previous)?
+        if paused.is_none() && reg.from_tag_creation.is_some() { check_tag_creation(reg,prior)? }
+        if prior.repository != reg.repository { fail problem("Registration repository changed") }
+        let template = activated_snapshot(prior)?
+        if paused.is_none() { retained_trial_review(prior,template)? }
+        let before = validator(prior, template)?
+        report.changes = differences(before, report.after)
+        report.before = .Some(before)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot write activation comparison")
+    0
+}
+
+@derive(std.Json)
+priv struct Revision {
+    activation: str, definition: str, pipeline: str, branch: str, cron: str, previous: str, provider: str,
+    @std.Json(omit_empty) restoration: Option<flow.EntrySuspension> = .None,
+    @std.Json(omit_empty) prior_period: str = "",
+    @std.Json(omit_empty) approval_generation: str = "",
+    @std.Json(omit_empty) from_trial: Option<snapshots.TrialLink> = .None,
+    @std.Json(omit_empty) from_product: Option<snapshots.ProductUpdate> = .None,
+    @std.Json(omit_empty) from_tag_creation: Option<snapshots.TagCreation> = .None,
+    @std.Json(omit_empty) trial_review_key: str = "",
+    @std.Json(omit_empty) trial_review_team: Option<flow.TrialTeam> = .None,
+    @std.Json(omit_empty) trial_reviewer: Option<flow.TrialReviewer> = .None,
+    @std.Json(omit_empty) trial_delegation: str = "",
+    @std.Json(omit_empty) connection: str = "",
+    @std.Json(omit_empty) connection_generation: str = "",
+    @std.Json(omit_empty) renewal: Option<snapshots.Renewal> = .None,
+    @std.Json(omit_empty) remote: Option<snapshots.GitRemote> = .None,
+    @std.Json(omit_empty) tag: Option<flow.GitTag> = .None,
+    @std.Json(omit_empty) github: Option<snapshots.GitHubRepository> = .None,
+}
+
+@derive(std.Json)
+priv struct ActivationPage { current: flow.RegistrationHead, items: Vec<Revision>, before: Option<str> }
+
+/// Walk only links reachable from the current pointer. An object left by
+/// an interrupted activation cannot become part of the history by ID.
+priv fn activation_history(args: [str], current: flow.RegistrationHead) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { Problem } {
+    let diff = args[2] == "--diff"
+    if (!diff && args[2] != "--history") || args.len() > 4 || (diff && args.len() != 4) ||
+        (args.len() == 4 && !flow.digest(args[3])) {
+        fail problem("Usage: danube registration NAME --history [BEFORE] | --diff ACTIVATION")
+    }
+    let page = ActivationPage { current: current.clone(), items: [], before: .None }
+    let id = current.activation.clone()
+    let include = args.len() == 3
+    for _ in 0..snapshots.MAX_ACTIVATIONS {
+        let reg = registered(args[1], id)?
+        if !include && id == args[3] {
+            if diff { return activation_diff(reg, activated_snapshot(reg)?, .None)? }
+            include = true
+        } else if include {
+            if reg.from_tag_creation.is_some() { check_tag_creation(reg,registered(reg.name,reg.previous)?)? }
+            page.items.push(Revision { activation: id.clone(), definition: reg.definition.clone(), renewal:reg.renewal.clone(), provider: reg.provider.clone(), github:reg.github.clone(),
+                from_tag_creation:reg.from_tag_creation.clone(),
+                restoration:reg.restoration.clone(), prior_period:reg.prior_period.clone(),
+                approval_generation:reg.approval_generation.clone(), from_trial:reg.from_trial.clone(),
+                trial_review_key:reg.trial_review_key.clone(),from_product:reg.from_product.clone(),
+                trial_review_team:reg.trial_review_team.clone(),trial_reviewer:reg.trial_reviewer.clone(),
+                trial_delegation:reg.trial_delegation.clone(),
+                connection:if reg.connection is .Some(c) { snapshots.connection_id(c) } else { "" },
+                connection_generation:reg.connection_generation.clone(),
+                pipeline: reg.pipeline.clone(), branch: reg.branch.clone(), tag:reg.tag.clone(), remote:reg.remote.clone(), cron: reg.cron.clone(), previous: reg.previous.clone() })
+        }
+        if reg.previous.is_empty() || page.items.len() == 16 {
+            if !include { fail problem("Activation outside registration history") }
+            if !reg.previous.is_empty() { page.before = .Some(id.clone()) }
+            std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write activation history")
+            return 0
+        }
+        id = reg.previous.clone()
+    }
+    fail problem("Registration history exceeds backup limit")
+}

@@ -1,0 +1,201 @@
+namespace snapshots
+
+/// Local Git v1 provenance. Both online
+/// verification and offline audit derive the bytes from accepted records.
+@derive(std.Json)
+priv struct Sha256 { sha256: str }
+
+@derive(std.Json)
+priv struct Resource { name: str, digest: Sha256 }
+
+@derive(std.Json)
+priv struct Parameters {
+    registration: str, repository: str, activation: str,
+    @std.Json(rename: "ref") reference: str,
+    commit: str, definition: str, provider: str, pipeline: str, job: str, slot: str,
+}
+
+@derive(std.Json)
+priv struct BuildDefinition {
+    @std.Json(rename: "buildType") kind: str = "urn:danube:build:local-git:v1",
+    @std.Json(rename: "externalParameters") parameters: Parameters,
+    @std.Json(rename: "resolvedDependencies") dependencies: Vec<Resource>,
+}
+
+@derive(std.Json)
+priv struct Builder { id: str = flow.LOCAL_BUILDER }
+
+@derive(std.Json)
+priv struct Invocation {
+    @std.Json(rename: "invocationId") id: str,
+    @std.Json(rename: "startedOn") started: str,
+    @std.Json(rename: "finishedOn") finished: str,
+}
+
+@derive(std.Json)
+priv struct RunDetails { builder: Builder, metadata: Invocation, byproducts: Vec<Resource> }
+
+@derive(std.Json)
+priv struct Provenance {
+    @std.Json(rename: "buildDefinition") definition: BuildDefinition,
+    @std.Json(rename: "runDetails") details: RunDetails,
+}
+
+@derive(std.Json)
+priv struct Statement {
+    @std.Json(rename: "_type") kind: str = "https://in-toto.io/Statement/v1",
+    subject: Vec<Resource>,
+    @std.Json(rename: "predicateType") format: str = "https://slsa.dev/provenance/v1",
+    predicate: Provenance,
+}
+
+priv fn resource(name: str, digest: str) -> Resource fails { Denied } {
+    if !flow.digest(digest) { fail denied("Missing resource digest for $name") }
+    Resource { name: name.clone(), digest: Sha256 { sha256: digest.clone() } }
+}
+
+priv fn hash(raw: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw))) }
+
+/// Caller reads the registration by the exact activation digest in the
+/// producer checkout. The repository location never appears in the output.
+pub struct BuildOrigin {
+    pub repository: str, pub pipeline: str, pub validator: str, pub fixed: Vec<str>,
+}
+
+pub fn statement(entry: flow.Import, work: flow.Work, snap: Snapshot, reg: BuildOrigin) -> str fails { Denied } {
+    let .Some(c) = work.graph.checkout else { fail denied("Missing Git checkout") }
+    let .Some(job) = flow.producer(work.graph, entry.job, work.graph.stages.len()) else { fail denied("Missing producer") }
+    let start = std.time.parse_rfc3339(job.started) ?? fail denied("Invalid producer start")
+    let finish = std.time.parse_rfc3339(job.finished) ?? fail denied("Invalid producer finish")
+    if flow.component_source(entry,work).is_none() || !flow.token(reg.pipeline) || reg.repository.is_empty() ||
+        snap.worker != work.graph.worker || snap.checkout != work.graph.checkout || snap.image != work.graph.image ||
+        hash(std.json.encode(snap)) != work.source || !flow.digest(reg.validator) || start.ns > finish.ns {
+        fail denied("Invalid Git producer")
+    }
+    let repository = hash("danube-repository-v1:${reg.repository}")
+    let parameters = Parameters {
+        registration: c.registration.clone(), repository: repository.clone(), activation: c.activation.clone(),
+        reference: if c.merge_group.is_empty() { "refs/heads/${c.branch}" } else { "refs/danube/merge/${c.merge_group}" },
+        commit: c.subject.clone(), definition: c.definition.clone(),
+        provider: if c.provider.is_empty() { repository } else { c.provider.clone() },
+        pipeline: "danube/pipelines/${reg.pipeline}.blood", job: entry.job.clone(), slot: entry.slot.clone(),
+    }
+    let dependencies: Vec<Resource> = [
+        resource("entry", snap.definition)?, resource("module", snap.module)?,
+        resource("image-config", snap.image)?, resource("snapshot", work.source)?, resource("recipe", job.recipe)?,
+    ]
+    if snap.evaluator is .Some(e) {
+        dependencies.push(resource("evaluator", e.executable)?)
+        dependencies.push(resource("wasmtime", e.wasmtime)?)
+    }
+    for lib in snap.libraries { dependencies.push(resource("helper/${lib.name}", lib.digest)?) }
+    for file in snap.files {
+        let fixed = for path in reg.fixed { if path == file.name { break true } } else { false }
+        let prefix = if fixed { "fixed" } else { "input" }
+        dependencies.push(resource("$prefix/${file.name}", input_digest(file) ?? fail denied("Invalid source input"))?)
+    }
+    let metadata = Invocation {
+        id: "urn:danube:attempt:${work.id}:${entry.attempt}", started: job.started.clone(), finished: job.finished.clone(),
+    }
+    let details = RunDetails { builder: Builder {}, metadata, byproducts: [resource("graph", hash(std.json.encode(work.graph)))?] }
+    let value = Statement {
+        subject: [resource("${entry.alias}.bin", entry.artifact.digest)?],
+        predicate: Provenance { definition: BuildDefinition { parameters, dependencies }, details },
+    }
+    let raw = "${std.json.encode(value)}\n"
+    if raw.len() > flow.PROVENANCE_LIMIT { fail denied("Provenance exceeds signature limit") }
+    raw
+}
+
+/// Only freshly generated statements with a pinned evaluator are eligible
+/// for offline signing. Verification still reconstructs older inventories.
+priv fn checked_dependencies(items: [Resource], source: str) -> bool {
+    let required = ["entry","module","image-config","snapshot","recipe","evaluator","wasmtime"]
+    if items.len() < required.len() || items.len() > required.len()+8+PROJECT_FILES { return false }
+    let helpers: Vec<str> = []
+    let files: Vec<str> = []
+    for i in 0..items.len() {
+        let name = items[i].name
+        if !flow.digest(items[i].digest.sha256) { return false }
+        if i < required.len() {
+            if name != required[i] || (name == "snapshot" && items[i].digest.sha256 != source) { return false }
+            continue
+        }
+        if name.starts_with("helper/") {
+            let id = name[7..]
+            if !files.is_empty() || helpers.len() >= 8 || !flow.token(id) || helpers.contains(id) { return false }
+            helpers.push(id.clone())
+            continue
+        }
+        if !name.starts_with("input/") && !name.starts_with("fixed/") { return false }
+        let path = name[6..]
+        if files.len() >= PROJECT_FILES || !flow.repository_path(path) { return false }
+        files.push(path.clone())
+    }
+    files.sort()
+    for i in 0..files.len() {
+        if i > 0 && files[i] == files[i-1] { return false }
+    }
+    true
+}
+
+test "local provenance covers every project path once and binds the retained snapshot" {
+    let digest = std.text.repeat("d",64)
+    let items: Vec<Resource> = []
+    for name in ["entry","module","image-config","snapshot","recipe","evaluator","wasmtime","helper/lib"] {
+        items.push(resource(name,digest)?)
+    }
+    let root = "${std.text.repeat("a",96)}/${std.text.repeat("b",90)}"
+    for i in 0..PROJECT_FILES {
+        items.push(resource("input/$root/$i",digest)?)
+    }
+    assert std.json.encode(items).len()+16384 < flow.PROVENANCE_LIMIT
+    assert checked_dependencies(items,digest) && !checked_dependencies(items,std.text.repeat("c",64))
+    items[8].name = "fixed/$root/1"
+    assert !checked_dependencies(items,digest)
+    items[8].name = "input/../outside"
+    assert !checked_dependencies(items,digest)
+    items[8].name = "helper/lib"
+    assert !checked_dependencies(items,digest)
+    items[8].name = "fixed/src/data"
+    assert checked_dependencies(items,digest)
+    items.push(resource("input/src/other",digest)?)
+    assert !checked_dependencies(items,digest)
+}
+
+/// The signer has no controller access. Bind the canonical statement to
+/// an independently selected component, Git pins and the delivered bytes.
+/// The controller must still reconstruct the entire statement on return.
+pub fn checked_statement(packet: str, entry: flow.Import, activation: str, commit: str, artifact: [u8]) -> bool {
+    if packet.len() > flow.PROVENANCE_LIMIT || !flow.digest(activation) ||
+        (commit.len() != 40 && commit.len() != 64) || !std.enc.is_lower_hex(commit) ||
+        artifact.len() != entry.artifact.bytes || std.enc.hex_32(std.crypto.sha256(artifact)) != entry.artifact.digest {
+        return false
+    }
+    let value = std.json.decode<Statement>(packet) ?? return false
+    let build = value.predicate.definition
+    let p = build.parameters
+    let details = value.predicate.details
+    let meta = details.metadata
+    if "${std.json.encode(value)}\n" != packet || value.kind != "https://in-toto.io/Statement/v1" ||
+        value.format != "https://slsa.dev/provenance/v1" || build.kind != "urn:danube:build:local-git:v1" ||
+        details.builder.id != flow.LOCAL_BUILDER || value.subject.len() != 1 ||
+        value.subject[0].name != "${entry.alias}.bin" || value.subject[0].digest.sha256 != entry.artifact.digest ||
+        p.activation != activation || p.commit != commit || !flow.token(p.registration) ||
+        !flow.digest(p.repository) || !flow.digest(p.provider) || p.job != entry.job || p.slot != entry.slot ||
+        (p.definition.len() != 40 && p.definition.len() != 64) || !std.enc.is_lower_hex(p.definition) ||
+        meta.id != "urn:danube:attempt:${entry.run}:${entry.attempt}" || details.byproducts.len() != 1 ||
+        details.byproducts[0].name != "graph" || !flow.digest(details.byproducts[0].digest.sha256) { return false }
+    let path = std.text.strip_prefix(p.pipeline,"danube/pipelines/") ?? return false
+    if !flow.token(std.text.strip_suffix(path,".blood") ?? return false) { return false }
+    if p.reference.starts_with("refs/heads/") {
+        if !flow.branch(p.reference[11..]) { return false }
+    } else {
+        let group = std.text.strip_prefix(p.reference,"refs/danube/merge/") ?? return false
+        if !flow.token(group) { return false }
+    }
+    let start = std.time.parse_rfc3339(meta.started) ?? return false
+    let finish = std.time.parse_rfc3339(meta.finished) ?? return false
+    start.ns <= finish.ns && std.time.format_rfc3339(start) == meta.started &&
+        std.time.format_rfc3339(finish) == meta.finished && checked_dependencies(build.dependencies,entry.source)
+}

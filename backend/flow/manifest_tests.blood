@@ -1,0 +1,35 @@
+namespace flow
+
+test "reviewed data manifests keep equal outputs distinct and bind each statement and suite by digest" {
+    let id = std.text.repeat("d",64)
+    let a = Import { alias:"api",run:"one",job:"pack",source:id.clone(),attempt:"a",slot:"file",
+        artifact:Artifact { bytes:7,digest:id.clone() } }
+    let b = a.clone()
+    b.alias = "web"
+    b.run = "two"
+    b.attempt = "b"
+    let .Some(value) = candidate([a,b]) else { assert false; return }
+    let policy = ReviewPolicy {
+        target:"pair",requester:"dev",lifetime:60,test_source:id.clone(),test_job:"suite",reviewers:[],slots:[],
+        attestations:[
+            Attestation { alias:"api",signer:"build",key:"",digest:review_hash("first\n"),signature:"" },
+            Attestation { alias:"web",signer:"build",key:"",digest:review_hash("second\n"),signature:"" },
+        ],
+        acceptance:.Some(Acceptance { target:"qa",generation:"one",template:id.clone(),count:2,
+            revision:review_hash("suite"),max_age:60 }),
+    }
+    let review = Review { nonce:"one",previous:"new",opened:"",expires:"",policy,events:[],
+        evidence:CandidateEvidence { candidate:candidate_id(value),run:"test",source:id.clone(),job:"suite",
+            recipe:id.clone(),attempt:"third",evidence:id.clone(),passed:1,skipped:0,retried:false } }
+    let packets: Vec<str> = ["first\n","second\n"]
+    let .Some(raw) = data_manifest(review,value,packets,"suite") else { assert false; return }
+    let manifest = std.json.decode<DataManifest>(raw)?
+    assert manifest.layers.len() == 6
+    assert manifest.layers[1].digest == manifest.layers[2].digest
+    assert raw.contains("api.bin") && raw.contains("web.bin") && raw.contains("acceptance.json")
+    assert data_manifest(review,value,packets,"").is_none()
+    assert data_manifest(review,value,packets,"changed").is_none()
+    assert data_manifest(review,value,["second\n","first\n"],"suite").is_none()
+    assert data_manifest(review,value,["first\n"],"suite").is_none()
+    assert data_manifest(review,value,["first\n","second"],"suite").is_none()
+}

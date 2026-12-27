@@ -1,0 +1,172 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReplayFailure { InvalidOutput, InvalidProposal, Trapped, InputDenied, RuntimeDenied }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rejection { pub after: str, pub reason: ReplayFailure, pub input_revision: i64 }
+
+/// One marker per accepted pass. Only the last marker may be open for
+/// another observation. The actual answer lives in the immutable report.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Pass {
+    pub through: u64,
+    pub waiting: Option<str>,
+    pub evidence: Option<str>,
+    @std.Json(omit_empty) pub logged: Option<u64> = .None,
+    @std.Json(omit_empty) pub rejected: Option<Rejection> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Expansion {
+    pub proposal: Graph,
+    pub reads: Vec<str>,
+    pub waiting: Option<str>,
+    pub evidence: str,
+}
+
+pub fn digest(value: str) -> bool { value.len() == 64 && std.enc.is_lower_hex(value) }
+
+pub fn waiting(graph: Graph) -> Option<str> {
+    if graph.passes.is_empty() { return .None }
+    graph.passes[graph.passes.len() - 1].waiting.clone()
+}
+
+pub fn rejection(graph: Graph) -> Option<Rejection> {
+    let n = graph.passes.len()
+    if n < 2 { return .None }
+    graph.passes[n - 1].rejected.clone()
+}
+
+pub fn producer(graph: Graph, id: str, through: u64) -> Option<Job> {
+    if through > graph.stages.len() { return .None }
+    for i in 0..through {
+        for job in graph.stages[i].jobs { if job.id == id { return .Some(job.clone()) } }
+    }
+    .None
+}
+
+/// Bind the observation to its producer, accepted attempt, recipe and
+/// report. A later sibling finishing never changes this value.
+pub fn evidence(graph: Graph, id: str) -> Option<str> {
+    let .Some(job) = producer(graph, id, graph.stages.len()) else { return .None }
+    job_evidence(job)
+}
+
+priv fn job_evidence(job: Job) -> Option<str> {
+    if job.stdout.is_some() || !(job.phase is .Finished { outcome: .Succeeded, .. }) || job.report.is_none() { return .None }
+    .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(job)))))
+}
+
+pub fn valid_passes(graph: Graph, jobs: u64) -> bool {
+    let n = graph.passes.len()
+    if n == 0 || n > jobs + 1 { return false }
+    for stage in graph.stages {
+        for job in stage.jobs { if !digest(job.recipe) { return false } }
+    }
+    let through = 0u64
+    let messages = 0u64
+    for i in 0..n {
+        let pass = graph.passes[i]
+        let count = pass.logged ?? 0u64
+        if pass.rejected is .Some(fault) && (i == 0 || i + 1 != n || pass.waiting.is_some() ||
+            pass.through != through || count != messages || fault.input_revision < 3 ||
+            graph.passes[i - 1].waiting != .Some(fault.after.clone())) { return false }
+        if pass.logged == .Some(0) || count < messages || count > graph.messages.len() { return false }
+        messages = count
+        if pass.through < through || pass.through == 0 || pass.through > graph.stages.len() { return false }
+        through = pass.through
+        if i == 0 {
+            if pass.evidence.is_some() || pass.waiting.is_none() { return false }
+        } else {
+            let .Some(id) = graph.passes[i - 1].waiting else { return false }
+            let .Some(proof) = evidence(graph, id) else { return false }
+            if pass.evidence != .Some(proof) { return false }
+        }
+        if pass.waiting is .Some(id) {
+            let .Some(job) = producer(graph, id, through) else { return false }
+            if job.stdout.is_some() { return false }
+            for j in 0..i {
+                if graph.passes[j].waiting == pass.waiting { return false }
+            }
+        }
+    }
+    through == graph.stages.len() && messages == graph.messages.len()
+}
+
+/// Consume the exact outstanding answer without accepting any part of
+/// the rejected proposal. Already admitted jobs retain their own verdicts.
+pub fn reject_pass(graph: Graph, revision: i64, proof: str, reason: ReplayFailure) -> Option<Graph> {
+    if graph.cancelled { return .None }
+    let .Some(id) = waiting(graph) else { return .None }
+    if evidence(graph, id) != .Some(proof.clone()) { return .None }
+    let next = graph.clone()
+    next.passes.push(Pass {
+        through: graph.stages.len(), waiting: .None, evidence: .Some(proof.clone()),
+        logged: logged(graph), rejected: .Some(Rejection { after: id.clone(), reason, input_revision: revision }),
+    })
+    if !valid(next, revision + 1) { return .None }
+    .Some(next)
+}
+
+pub fn initial(graph: Graph, wait: Option<str>) -> Option<Graph> {
+    if !graph.passes.is_empty() { return .None }
+    let result = graph.clone()
+    if wait.is_some() {
+        result.passes.push(Pass { through: graph.stages.len(), waiting: wait.clone(), evidence: .None, logged: logged(graph) })
+    }
+    if !admissible(result) { return .None }
+    .Some(result)
+}
+
+/// Compare public descriptors and recipe hashes, excluding runtime state.
+pub fn prefix(previous: Graph, proposed: Graph) -> bool {
+    if !message_prefix(previous.messages, proposed.messages) { return false }
+    if previous.stages.len() > proposed.stages.len() { return false }
+    for i in 0..previous.stages.len() {
+        let a = previous.stages[i]
+        let b = proposed.stages[i]
+        if a.label != b.label || a.jobs.len() != b.jobs.len() || a.on_failure != b.on_failure { return false }
+        for j in 0..a.jobs.len() {
+            let old = a.jobs[j]
+            let new = b.jobs[j]
+            if old.id != new.id || old.label != new.label || old.recipe != new.recipe || old.stdout != new.stdout ||
+                old.dependencies != new.dependencies || old.artifact != new.artifact || old.artifact_files != new.artifact_files ||
+                old.retry != new.retry || old.reuse != new.reuse || old.testing != new.testing ||
+                old.service != new.service || old.imports != new.imports || old.scratch != new.scratch { return false }
+        }
+    }
+    true
+}
+
+/// Accept only the next ordered answer. Derive new phases against the
+/// controller's accepted prefix, never against a guest-supplied result.
+pub fn expand(graph: Graph, revision: i64, batch: Expansion) -> Option<Graph> {
+    if graph.cancelled { return .None }
+    let .Some(id) = waiting(graph) else { return .None }
+    let .Some(proof) = evidence(graph, id) else { return .None }
+    if proof != batch.evidence || batch.reads.len() != graph.passes.len() { return .None }
+    for i in 0..batch.reads.len() {
+        if graph.passes[i].waiting != .Some(batch.reads[i].clone()) { return .None }
+    }
+    let proposal = batch.proposal
+    if !proposal.image.is_empty() || proposal.supervised || proposal.retained || proposal.checkout.is_some() || !proposal.imports.is_empty() || !proposal.worker.is_empty() || !proposal.passes.is_empty() ||
+        !admissible(proposal) || !prefix(graph, proposal) { return .None }
+    let next = graph.clone()
+    for i in graph.stages.len()..proposal.stages.len() {
+        let stage = proposal.stages[i].clone()
+        for j in 0..stage.jobs.len() {
+            let .Some(phase) = readiness(next, i, stage.jobs[j].dependencies) else { return .None }
+            stage.jobs[j].phase = phase
+        }
+        next.stages.push(stage)
+    }
+    next.messages = proposal.messages.clone()
+    next.passes.push(Pass { through: next.stages.len(), waiting: batch.waiting.clone(), evidence: .Some(proof), logged: logged(proposal) })
+    if !valid(next, revision + 1) || !bound_imports(next) { return .None }
+    .Some(next)
+}

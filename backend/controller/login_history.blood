@@ -1,0 +1,191 @@
+namespace controller
+
+/// Store only committed authorizations. The signed packet can be rebuilt
+/// from the public handle, historical roster and challenge deadline.
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LoginRecord {
+    session: flow.SessionInfo, port: i64, challenge_expires: str, signature: str,
+}
+
+@derive(sql.Row)
+priv struct LoginRow { seq: i64, id: str, body: str, previous: str, checksum: str }
+
+priv fn login_tables(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE check_logins (seq INTEGER PRIMARY KEY CHECK(seq>0), id TEXT UNIQUE NOT NULL, body TEXT NOT NULL, previous TEXT NOT NULL, checksum TEXT NOT NULL)")?
+    let _ = tx.exec(sql"CREATE TABLE login_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), seq INTEGER NOT NULL, checksum TEXT NOT NULL)")?
+    let _ = tx.exec(sql"INSERT INTO login_head VALUES (1,0,'')")?
+}
+
+/// A fresh random scope hides the roster revision from unsigned callers.
+/// The challenge commits to both without disclosing the future scope.
+priv fn login_nonce(id: str, roster: str) -> str {
+    sha(std.bytes.of_str("danube-check-challenge-v1:$id:$roster"))
+}
+
+priv fn login_expiry(start: i64, deadline: i64) -> i64 {
+    if deadline-start < 300_000_000_000 { deadline } else { start+300_000_000_000 }
+}
+
+priv fn login_checksum(seq: i64, previous: str, body: str) -> str {
+    sha(std.bytes.of_str("danube-check-history-v1:$seq:$previous:$body"))
+}
+
+priv fn decode_login(row: LoginRow) -> LoginRecord fails { sql.Error } {
+    if row.seq < 1 || row.seq > 9007199254740991 || row.body.len() > flow.ACTIVITY_LOGIN_BYTES+4096 ||
+        (if row.seq == 1 { !row.previous.is_empty() } else { !flow.digest(row.previous) }) ||
+        row.checksum != login_checksum(row.seq,row.previous,row.body) { fail sql.Error.Decode }
+    let record = std.json.decode<LoginRecord>(row.body) ?? fail sql.Error.Decode
+    let info = record.session
+    if info.id != row.id || !flow.valid_session_info(info) || !info.last_read.is_empty() || info.ended.is_some() ||
+        record.port < 1 || record.port > 65535 || record.signature.is_empty() || record.signature.len() > 1024 ||
+        std.json.encode(record) != row.body { fail sql.Error.Decode }
+    let start = instant(info.signed_in)?
+    let end = instant(record.challenge_expires)?
+    if start >= end || end-start > 30_000_000_000 { fail sql.Error.Decode }
+    record
+}
+
+priv fn decision_login(tx: sql.Tx, id: str, at: i64) -> LoginRecord needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_one<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM check_logins WHERE id=$id")?
+    let record = decode_login(row)?
+    let info = record.session
+    if at < instant(info.signed_in)? || at >= instant(info.expires)? { fail sql.Error.Decode }
+    let ending = tx.query_opt<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM session_ends WHERE id=$id")?
+    if ending is .Some(last) {
+        let closed = decode_ending(last)?
+        match_ending(info,closed)?
+        if instant(closed.ended.at)? < at { fail sql.Error.Decode }
+    }
+    record
+}
+
+/// A separate head detects loss of the newest row. Check only the tail
+/// on startup and append; offline maintenance walks the entire chain.
+priv fn login_tail(tx: sql.Tx) -> JournalHead needs { sql.Db } fails { sql.Error } {
+    let head = tx.query_one<JournalHead>(sql"SELECT seq,checksum FROM login_head WHERE singleton=1")?
+    let last = tx.query_opt<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM check_logins ORDER BY seq DESC LIMIT 1")?
+    if last is .Some(row) {
+        if row.seq != head.seq || row.checksum != head.checksum { fail sql.Error.Decode }
+        let _ = decode_login(row)?
+    } else if head.seq != 0 || !head.checksum.is_empty() { fail sql.Error.Decode }
+    head
+}
+
+priv fn record_login(record: LoginRecord, pending: CheckWindow, session: CheckWindow)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if record.session.signed_in != utc(session.wall) || record.session.expires != utc(session.until) ||
+        record.challenge_expires != utc(pending.until) || pending.period != session.period ||
+        pending.watched != session.watched ||
+        record.session.login.watch.len()+record.session.login.follow.len() != session.watched.len() ||
+        !within_check(pending,session.roster,session.tick,session.wall) { fail sql.Error.Decode }
+    sql.tx_write { mut tx: sql.Tx =>
+        let head = login_tail(tx)?
+        let seq = head.seq+1
+        let id = record.session.id
+        let body = std.json.encode(record)
+        let previous = head.checksum
+        let checksum = login_checksum(seq,previous,body)
+        let _ = decode_login(LoginRow { seq,id:id.clone(),body:body.clone(),previous:previous.clone(),checksum:checksum.clone() })?
+        let tick = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns
+        if !within_check(pending,record.session.roster,tick,wall) || !within_check(session,record.session.roster,tick,wall) {
+            fail sql.Error.Usage
+        }
+        if tx.exec(sql"INSERT INTO check_logins(seq,id,body,previous,checksum) VALUES($seq,$id,$body,$previous,$checksum)")? != 1 ||
+            tx.exec(sql"UPDATE login_head SET seq=$seq,checksum=$checksum WHERE singleton=1 AND checksum=$previous")? != 1 {
+            fail sql.Error.Internal
+        }
+    }?
+}
+
+/// Read a contiguous page, including the link from the next newer row
+/// when continuing. New sign-ins cannot move an existing page boundary.
+priv fn login_records(before: i64) -> Vec<LoginRecord> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let head = login_tail(tx)?
+        let cursor = if before == 0 { head.seq+1 } else { before }
+        if cursor < 1 || cursor > head.seq+1 { fail sql.Error.Usage }
+        let expected = head.checksum.clone()
+        if cursor <= head.seq {
+            let newer = tx.query_one<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM check_logins WHERE seq=$cursor")?
+            let _ = decode_login(newer)?
+            expected = newer.previous.clone()
+        }
+        let rows = tx.query_as<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM check_logins WHERE seq<$cursor ORDER BY seq DESC LIMIT 16")?
+        let records: Vec<LoginRecord> = []
+        let next = cursor-1
+        for row in rows {
+            if row.seq != next || row.checksum != expected { fail sql.Error.Decode }
+            records.push(decode_login(row)?)
+            expected = row.previous.clone()
+            next -= 1
+        }
+        if next > 0 && rows.len() < 16 { fail sql.Error.Decode }
+        records
+    }?
+}
+
+priv fn verify_login(record: LoginRecord) needs { std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let info = record.session
+    let directory = login_roster(info.roster) ?? fail refuse("Invalid historical login roster")
+    if !flow.login_installation(info.login,directory.installation) { fail refuse("Wrong historical login installation") }
+    if !verified_login_rules(directory,info.login) { fail refuse("Invalid historical reader approval") }
+    let .Some(who) = flow.check_account(directory.roster,info.login) else { fail refuse("Unknown historical check login") }
+    if who.membership_period != info.membership_period { fail refuse("Wrong historical membership period") }
+    let .Some(end) = flow.roster_deadline(directory.roster) else { fail refuse("Invalid login roster deadline") }
+    let start = instant(info.signed_in)?
+    if instant(directory.installed)? > instant(record.challenge_expires)?-30_000_000_000 ||
+        start >= end || instant(info.expires)? != login_expiry(start,end) { fail refuse("Invalid check login interval") }
+    let packet = flow.CheckChallenge { login:info.login.clone(),port:record.port,
+        challenge:login_nonce(info.id,info.roster),expires:record.challenge_expires.clone() }
+    if !AttemptVerifier.accepts(HostProof { purpose:signatures.check_purpose(.SignIn,info.login),key:who.key.clone(),
+        packet:flow.check_packet(packet),signature:record.signature.clone() }) { fail refuse("Invalid check login signature") }
+}
+
+priv fn login_page(before: i64) -> flow.LoginPage needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let cursor = if before == 0 { sql.tx { mut tx: sql.Tx => login_tail(tx)?.seq+1 }? } else { before }
+    let records = login_records(cursor)?
+    let page = flow.LoginPage { sign_ins:[] }
+    for record in records {
+        verify_login(record)?
+        let info = record.session.clone()
+        info.ended = session_ending(record.session)?
+        page.sign_ins.push(info)
+    }
+    let next = cursor-records.len().to_i64()
+    if next > 1 { page.before = .Some(next) }
+    page
+}
+
+priv fn audit_logins(activations: Activations, roster: [str])
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let before = sql.tx { mut tx: sql.Tx => login_tail(tx)?.seq+1 }?
+    let index = 0u64
+    while before > 1 {
+        let records = login_records(before)?
+        for record in records {
+            let info = record.session
+            while index < roster.len() && roster[index] != info.roster { index += 1 }
+            if index == roster.len() { fail refuse("Check login outside retained roster") }
+            if info.login.check is .Some(subject) && !activation_known(activations,subject.registration,subject.activation) {
+                fail refuse("Check login outside retained roster or activation history")
+            }
+            for watched in info.login.watch {
+                if !activation_known(activations,watched.registration,watched.activation) {
+                    fail refuse("Watched check outside retained activation history")
+                }
+            }
+            for v in info.login.follow {
+                if !activation_known(activations,v.registration,v.activation) {
+                    fail refuse("Followed branch outside retained activation history")
+                }
+            }
+            if index > 0 && instant(share_roster(roster[index-1])?.installed)? < instant(info.signed_in)? {
+                fail refuse("Superseded check login roster")
+            }
+            verify_login(record)?
+            before -= 1
+        }
+    }
+}

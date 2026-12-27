@@ -1,0 +1,22 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t devtmpfs devtmpfs /dev || exit 1
+exec </dev/console >/dev/console 2>&1
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o size=2m,nosuid,nodev,noexec,mode=0700 tmpfs /work
+mkdir -m 0700 /seed
+chown 65534:65534 /work /seed
+ip link set lo up
+for port in /sys/class/virtio-ports/*; do
+    test "$(cat "$port/name")" = org.danube.probe || continue
+    device="/dev/${port##*/}"
+    test -c "$device"
+    code=0
+    su -s /bin/sh nobody -c 'exec /agent guest' <>"$device" >&0 || code=$?
+    echo "Probe exit: $code"
+    poweroff -f
+done
+echo "No probe channel"
+poweroff -f

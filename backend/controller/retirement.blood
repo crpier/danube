@@ -1,0 +1,87 @@
+namespace controller
+
+@derive(Eq)
+priv struct HostProof {
+    purpose: signatures.Purpose, key: str, packet: str, signature: str,
+    launch_key: str = "",
+    link_budget: Option<flow.EnrollmentBudget> = .None,
+    execution: Option<ExecutionProof> = .None,
+    sources: Option<SourceCheck> = .None,
+    retry: Option<RetryEvidence> = .None,
+    stop: Option<StopEvidence> = .None,
+}
+
+priv fn cleanup_record(row: Reserved) -> flow.Cleanup {
+    flow.Cleanup { generation: row.generation.clone(), pin: row.pin.clone(), run: row.run.clone(),
+        attempt: row.attempt.clone(), container: row.container.clone(), signature: row.proof.clone() }
+}
+
+/// Key selection is historical. The live approval may have been withdrawn
+/// while a bound container was finishing. Never let that weaken the proof.
+priv fn retirement_proof(tx: sql.Tx, fleet: flow.Fleet, run: Run, row: Reserved, q: flow.Cleanup)
+    -> Option<HostProof> needs { sql.Db } fails { sql.Error } {
+    let generation = fleet.generation
+    let boundary = tx.scalar<i64>(sql"SELECT unsigned_through FROM fleet WHERE generation=$generation")?
+    if boundary < 0 || row.reserved < 1 || row.generation != generation || row.run != run.id ||
+        row.pin != run.graph.worker { fail sql.Error.Decode }
+    if row.reserved <= boundary {
+        if row.released == 0 || !row.proof.is_empty() { fail sql.Error.Decode }
+        return .None
+    }
+    let .Some(target) = flow.placement_at(fleet,run.graph,row.reserved) else { fail sql.Error.Decode }
+    if target.signature.is_empty() { return .None }
+    let .Some(key) = flow.worker_key(fleet,target) else { fail sql.Error.Decode }
+    let .Some(record) = flow.retirement(q,run.source,run.graph) else { fail sql.Error.Decode }
+    .Some(HostProof { purpose: .Retirement, key, packet: flow.retirement_packet(record), signature: q.signature.clone() })
+}
+
+priv fn cleanup_request(q: flow.Cleanup) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
+    if !flow.valid_cleanup(q) { return .Conflict }
+    if q.signature.is_empty() { return apply_cleanup(q,.None)? }
+    let expected: Option<HostProof> = sql.tx { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        let attempt = q.attempt
+        let .Some(row) = tx.query_opt<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE attempt=$attempt")?
+            else { return .None }
+        if fleet.generation != q.generation || row.generation != q.generation ||
+            row.run != q.run || row.pin != q.pin { return .None }
+        let .Some(run) = load(tx,q.run)? else { fail sql.Error.Decode }
+        if flow.retired_container(run.graph,q.attempt) != .Some(q.container.clone()) { return .None }
+        retirement_proof(tx,fleet,run,row,q)?
+    }?
+    let .Some(proof) = expected else { return .Conflict }
+    // Keep subprocesses outside SQL locks. The writer compares every byte
+    // of the proof with a fresh reconstruction before changing capacity.
+    if !verify_host(.Retirement,proof.key,proof.packet,proof.signature) { return .Conflict }
+    apply_cleanup(q,expected)?
+}
+
+priv fn audit_retirements(fleet: flow.Fleet)
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
+    let generation = fleet.generation
+    let after = sql.tx { mut tx: sql.Tx =>
+        let boundary = tx.scalar<i64>(sql"SELECT unsigned_through FROM fleet WHERE generation=$generation")?
+        if boundary < 0 || (boundary > 0 &&
+            tx.scalar<i64>(sql"SELECT count(*) FROM reservations WHERE generation=$generation AND reserved=$boundary AND released>0")? != 1) {
+            fail sql.Error.Decode
+        }
+        boundary
+    }?
+    loop {
+        let rows = sql.tx { mut tx: sql.Tx =>
+            tx.query_as<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE generation=$generation AND reserved>$after AND proof<>'' ORDER BY reserved LIMIT 32")?
+        }?
+        for row in rows {
+            if row.released == 0 || row.reserved <= after { fail sql.Error.Decode }
+            let expected = sql.tx { mut tx: sql.Tx =>
+                let .Some(run) = load(tx,row.run)? else { fail sql.Error.Decode }
+                retirement_proof(tx,fleet,run,row,cleanup_record(row))?
+            }?
+            let .Some(proof) = expected else { fail sql.Error.Decode }
+            if !verify_host(.Retirement,proof.key,proof.packet,proof.signature) { fail sql.Error.Decode }
+            after = row.reserved
+        }
+        if rows.len() < 32 { break }
+    }
+}

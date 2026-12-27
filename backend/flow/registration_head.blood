@@ -1,0 +1,116 @@
+namespace flow
+
+/// The immutable activation identifies the reviewed validator. Its
+/// current reading period ends on pause, even if nobody requests a read.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RegistrationHead {
+    pub activation: str, pub paused: bool,
+    @std.Json(omit_empty) pub since: str = "",
+    @std.Json(omit_empty) pub resumes: Option<u64> = .None,
+    @std.Json(omit_empty) pub suspension: Option<EntrySuspension> = .None,
+}
+
+/// Scope the observation to one immutable activation and reading period.
+/// A replacement includes this exact receipt in its approval digest.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EntrySuspension {
+    pub tip: str, pub interrupted: str, pub resumes: u64, pub observed: str, pub checksum: str,
+}
+
+priv fn suspension_checksum(activation: str, s: EntrySuspension) -> str {
+    let packet = "danube-entry-suspension-v1:$activation:${s.resumes}:${s.tip}:${s.interrupted}:${s.observed}"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(packet)))
+}
+
+pub fn valid_suspension(activation: str, s: EntrySuspension) -> bool {
+    digest(activation) && git_object_id(s.tip) && git_object_id(s.interrupted) &&
+        s.tip.len() == s.interrupted.len() && s.tip != std.text.repeat("0",s.tip.len()) &&
+        s.interrupted != std.text.repeat("0",s.tip.len()) && s.resumes <= 9007199254740991 &&
+        hold_time(s.observed) > 0 && suspension_checksum(activation,s) == s.checksum
+}
+
+pub fn valid_head(head: RegistrationHead) -> bool {
+    if !digest(head.activation) || (head.resumes ?? 0) > 9007199254740991 { return false }
+    let .Some(s) = head.suspension else { return true }
+    head.paused && (head.resumes ?? 0) == s.resumes && valid_suspension(head.activation,s)
+}
+
+/// One step per pause or real resume. Carry the decimal string in JSON:
+/// the final pause can exceed the exact integer range of binary64.
+pub fn registration_period(head: RegistrationHead) -> Option<u64> {
+    if !valid_head(head) { return .None }
+    let paused = if head.paused { 1u64 } else { 0u64 }
+    .Some((head.resumes ?? 0)*2 + paused)
+}
+
+pub fn parse_period(raw: str) -> Option<u64> {
+    let period = std.num.parse_u64(raw) ?? return .None
+    if period > 18014398509481983 || "$period" != raw { return .None }
+    .Some(period)
+}
+
+pub fn suspend_entry(mut head: RegistrationHead, tip: str, interrupted: str, observed: str) -> bool {
+    if !valid_head(head) || head.paused { return false }
+    let s = EntrySuspension { tip:tip.clone(),interrupted:interrupted.clone(),observed:observed.clone(),
+        resumes:head.resumes ?? 0,checksum:"" }
+    s.checksum = suspension_checksum(head.activation,s)
+    if !valid_suspension(head.activation,s) { return false }
+    head.suspension = .Some(s)
+    head.paused = true
+    true
+}
+
+pub fn reading_period(head: RegistrationHead, expected: str) -> Option<u64> {
+    if head.paused || head.suspension.is_some() || head.activation != expected { return .None }
+    .Some(head.resumes ?? 0)
+}
+
+pub fn resume_registration(mut head: RegistrationHead, now: str) -> bool {
+    if head.suspension.is_some() { return false }
+    if !head.paused { return true }
+    let prior = head.resumes ?? 0
+    if prior >= 9007199254740991 { return false }
+    head.resumes = .Some(prior + 1)
+    if !head.since.is_empty() { head.since = now.clone() }
+    head.paused = false
+    true
+}
+
+test "a suspended entry cannot resume or move to another activation or period" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",40)
+    let c = std.text.repeat("c",40)
+    let head = RegistrationHead { activation:a.clone(),paused:false,resumes:.Some(2) }
+    let at = "2026-12-25T01:02:03Z"
+    assert !suspend_entry(mut head,b,a,at) && !suspend_entry(mut head,b,c,"")
+    assert suspend_entry(mut head,b,c,at) && valid_head(head) && head.paused
+    assert !resume_registration(mut head,at) && !suspend_entry(mut head,c,c,at)
+    head.paused = false
+    assert !valid_head(head) && reading_period(head,a).is_none()
+    head.paused = true
+    head.resumes = .Some(3)
+    assert !valid_head(head)
+    head.resumes = .Some(2)
+    head.activation = std.text.repeat("d",64)
+    assert !valid_head(head)
+}
+
+test "a pause ends reads without changing the validator or repeating a resume" {
+    let raw = "{\"activation\":\"a\",\"paused\":false}"
+    let head = std.json.decode<RegistrationHead>(raw)?
+    assert std.json.encode(head) == raw && reading_period(head,"a") == .Some(0)
+    head.paused = true
+    assert reading_period(head,"a").is_none()
+    assert resume_registration(mut head,"now") && resume_registration(mut head,"later")
+    assert reading_period(head,"a") == .Some(1) && reading_period(head,"b").is_none()
+    assert head.since.is_empty()
+    head.paused = true
+    head.since = "before"
+    assert resume_registration(mut head,"now") && head.since == "now"
+    assert reading_period(head,"a") == .Some(2)
+    head.paused = true
+    head.resumes = .Some(9007199254740991)
+    assert !resume_registration(mut head,"later") && head.paused
+}

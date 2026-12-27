@@ -1,0 +1,168 @@
+namespace local
+
+priv fn worker_policy(q: flow.Workers) -> flow.Fleet needs { Channel } fails { Problem } {
+    let response = Channel.call(.Workers(q.clone()))?
+    if response is .Conflict { fail problem("Worker policy conflict; check active runs, generation and revision") }
+    let .Fleet(fleet) = response else { fail problem("Missing worker policy") }
+    if !flow.valid_fleet(fleet) { fail problem("Invalid worker policy") }
+    if q is .Restrict {
+        if !flow.digest(fleet.generation) || fleet.revision != 0 { fail problem("Invalid restriction receipt") }
+    } else if !(q is .Show) {
+        if fleet.revision == 0 || fleet.history[fleet.revision-1].change != q { fail problem("Wrong worker decision") }
+    }
+    fleet.clone()
+}
+
+priv fn workers_command(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let usage = "Usage: danube workers show | restrict | invite|allow GENERATION REVISION PIN IMAGE [--validation NAME ACTIVATION]... [--per-validation 1] [--pool NAME LIMIT [--weight UNITS] [--per-registration UNITS] [--project NAME UNITS [--fleet-project UNITS] [--protect-after SECONDS]]] | withdraw GENERATION REVISION PIN | budget PIN | reservations PIN | pool NAME | reconcile RUN"
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    if args.len() == 3 && args[1] == "reconcile" { return reconcile_slots(args[2])? }
+    if args.len() == 3 && args[1] == "reservations" && flow.digest(args[2]) {
+        let .Reservations(view) = Channel.call(.Reservations(args[2].clone()))?
+            else { fail problem("Unknown worker in this generation") }
+        if !flow.valid_worker_reservations(args[2],view) { fail problem("Invalid reservation history") }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write worker reservations")
+        return 0
+    }
+    if args.len() == 3 && args[1] == "pool" && flow.pool_name(args[2]) {
+        let .Pool(status) = Channel.call(.Pool(args[2].clone()))? else { fail problem("Unknown worker pool in this generation") }
+        if status.name != args[2] || !flow.valid_pool_status(status) { fail problem("Invalid pool accounting") }
+        std.sys.Stdio.write_out("${std.json.encode(status)}\n") ?? fail problem("Cannot write worker pool")
+        return 0
+    }
+    if args.len() == 3 && args[1] == "budget" && flow.digest(args[2]) {
+        let .Budget(b) = Channel.call(.Budget(args[2].clone()))? else { fail problem("Missing worker budget") }
+        std.sys.Stdio.write_out("${std.json.encode(b)}\n") ?? fail problem("Cannot write worker budget")
+        return 0
+    }
+    let q: flow.Workers = if args.len() == 2 && args[1] == "show" { .Show }
+        else if args.len() == 2 && args[1] == "restrict" { .Restrict }
+        else {
+            if args.len() < 5 || !flow.digest(args[2]) || !flow.digest(args[4]) { fail problem(usage) }
+            let revision = std.num.parse_u64(args[3]) ?? fail problem(usage)
+            if args[3] != "$revision" || revision >= 128 { fail problem(usage) }
+            if args[1] == "withdraw" && args.len() == 5 {
+                .Withdraw { generation: args[2].clone(), revision, pin: args[4].clone() }
+            } else if (args[1] == "allow" || args[1] == "invite") && args.len() >= 6 {
+                let end = args.len()
+                let pool: Option<flow.Pool> = .None
+                let weight: Option<u64> = .None
+                let per_registration: Option<u64> = .None
+                let per_project: Option<u64> = .None
+                let fleet_project: Option<u64> = .None
+                let protect_after: Option<u64> = .None
+                let project = ""
+                if args[end-2] == "--protect-after" {
+                    if end < 17 { fail problem(usage) }
+                    let seconds = std.num.parse_u64(args[end-1]) ?? fail problem(usage)
+                    if args[end-1] != "$seconds" || !flow.valid_queue_seconds(seconds) { fail problem(usage) }
+                    protect_after = .Some(seconds)
+                    end -= 2
+                }
+                if args[end-2] == "--fleet-project" {
+                    if end < 17 || args[end-5] != "--project" { fail problem(usage) }
+                    let cap = std.num.parse_u64(args[end-1]) ?? fail problem(usage)
+                    if args[end-1] != "$cap" { fail problem(usage) }
+                    fleet_project = .Some(cap)
+                    end -= 2
+                }
+                if args[end-3] == "--project" {
+                    if end < 15 { fail problem(usage) }
+                    let cap = std.num.parse_u64(args[end-1]) ?? fail problem(usage)
+                    if args[end-1] != "$cap" { fail problem(usage) }
+                    project = args[end-2].clone()
+                    per_project = .Some(cap)
+                    end -= 3
+                }
+                if args[end-2] == "--per-registration" {
+                    if end < 14 { fail problem(usage) }
+                    let cap = std.num.parse_u64(args[end-1]) ?? fail problem(usage)
+                    if args[end-1] != "$cap" { fail problem(usage) }
+                    per_registration = .Some(cap)
+                    end -= 2
+                }
+                if args[end-2] == "--weight" {
+                    if end < 14 || args[end-5] != "--pool" { fail problem(usage) }
+                    let units = std.num.parse_u64(args[end-1]) ?? fail problem(usage)
+                    if args[end-1] != "$units" { fail problem(usage) }
+                    weight = .Some(units)
+                    end -= 2
+                }
+                if args[end-3] == "--pool" {
+                    if end < 12 { fail problem(usage) }
+                    let limit = std.num.parse_u64(args[end-1]) ?? fail problem(usage)
+                    let scope = flow.Pool { name: args[end-2].clone(), limit, weight, per_registration,project,per_project,
+                        fleet_project,protect_after }
+                    if "$limit" != args[end-1] || !flow.valid_pool(scope) { fail problem(usage) }
+                    pool = .Some(scope)
+                    end -= 3
+                } else if per_registration.is_some() || per_project.is_some() || protect_after.is_some() { fail problem(usage) }
+                let per_validation: Option<u64> = .None
+                if args[end-2] == "--per-validation" {
+                    if args[1] != "allow" || args[end-1] != "1" || end < 14 { fail problem(usage) }
+                    per_validation = .Some(1)
+                    end -= 2
+                }
+                if end > 6 + 3*flow.MAX_VALIDATORS || end % 3 != 0 { fail problem(usage) }
+                let validation: Option<flow.BranchValidator> = .None
+                let validators: Vec<flow.BranchValidator> = []
+                let i = 6u64
+                while i < end {
+                    if args[i] != "--validation" || !flow.token(args[i+1]) || !flow.digest(args[i+2]) { fail problem(usage) }
+                    let v = flow.BranchValidator { registration: args[i+1].clone(), activation: args[i+2].clone() }
+                    for prior in validators {
+                        if prior.registration == v.registration { fail problem("Duplicate validation registration") }
+                    }
+                    if end == 9 { validation = .Some(v) } else { validators.push(v) }
+                    i += 3
+                }
+                validators.sort_by(|a: flow.BranchValidator, b: flow.BranchValidator| -> std.Ordering {
+                    a.registration.cmp(b.registration)
+                })
+                let target = destination()?
+                if identity(target) != args[4] || target_image(target) != args[5] {
+                    fail problem("Expected the configured enrollment pin and image from doctor --worker")
+                }
+                let fleet = worker_policy(.Show)?
+                if args[2] != fleet.generation || revision != fleet.revision { fail problem("Stale worker policy") }
+                if args[1] == "invite" {
+                    let .Linked { dir, .. } = target else { fail problem("Invitations require DANUBE_LINK_DIR") }
+                    let route = link_route(dir)?
+                    let nonce = std.Uuid.v4() ?? fail problem("Cannot create worker challenge")
+                    let proposed = flow.Placement { pin: args[4].clone(), image: args[5].clone(),
+                        slots: 1, enrollment: route.worker, daemon: route.daemon, launch_key: route.launch_key,
+                        link_budget: route.budget, validation, validators, pool }
+                    .Invite { invitation: flow.WorkerInvite { generation: args[2].clone(), revision,
+                        target: proposed, key: route.key, challenge: hash(nonce.text()) } }
+                } else {
+                    let capacity = inspect_capacity(target)?
+                    if capacity.state != .Ready || capacity.free != capacity.slots {
+                        fail problem("Verify worker readiness and reconcile all occupied slots before approval")
+                    }
+                    if per_validation.is_some() && capacity.slots != 2 {
+                        fail problem("A per-validation limit requires a shared two-slot worker")
+                    }
+                    let proposed = flow.Placement { pin: args[4].clone(), image: args[5].clone(),
+                        slots: capacity.slots, enrollment: enrollment_id(target), daemon: capacity.daemon, validation, validators, per_validation, pool }
+                    if target is .Linked { dir, budget, .. } {
+                        proposed.launch_key = link_route(dir)?.launch_key
+                        proposed.link_budget = budget
+                        let .Some(packet) = flow.pending_worker(fleet) else { fail problem("Run danube workers invite first") }
+                        if !flow.matches_worker(packet,proposed,std.sys.Clock.wall().ns) {
+                            fail problem("Expected a fresh matching worker invitation")
+                        }
+                        let .Signed(signature) = exchange(target,.Enroll(packet.clone()))? else {
+                            fail problem("Missing worker proof")
+                        }
+                        proposed.signature = signature.clone()
+                    }
+                    .Allow { generation: args[2].clone(), revision, target: proposed }
+                }
+            } else { fail problem(usage) }
+        }
+    let result = worker_policy(q)?
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot write worker policy")
+    0
+}

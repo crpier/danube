@@ -1,0 +1,138 @@
+namespace flow
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShareSignature { pub person: PersonId, pub signature: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShareApproval { pub exporter: ShareSignature, pub importer: ShareSignature }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShareRequest {
+    pub installation: InstallationId, pub generation: str, pub observed: str,
+    pub grant: ArtifactShare, pub exporter: TeamSigner, pub importer: TeamSigner,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum ShareSide { Export, Import }
+
+priv fn share_team(roster: Roster, org: OrganizationId, name: str) -> Option<TeamId> {
+    for entry in roster.check_organizations {
+        if entry.id != org || !entry.registrations.contains(name) { continue }
+        for owner in entry.share_owners {
+            if owner.registration == name { return .Some(owner.team.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn approval_required(roster: Roster, grant: ArtifactShare) -> bool {
+    let .Some(org) = grant.organization else { return false }
+    share_team(roster,org,grant.producer.registration).is_some() ||
+        share_team(roster,org,grant.consumer.registration).is_some()
+}
+
+priv fn representative(roster: Roster, org: OrganizationId, name: str, person: PersonId) -> Option<TeamSigner> {
+    let .Some(team) = share_team(roster,org,name) else { return .None }
+    team_signer(roster,org,team,person)
+}
+
+/// Recipients see only the two signers and this grant. Each signature
+/// covers both roles. The observation bounds reuse to one roster refresh.
+pub fn share_request(site: InstallationId, generation: str, roster: Roster, grant: ArtifactShare,
+    exporter: PersonId, importer: PersonId) -> Option<ShareRequest> {
+    let .Some(org) = grant.organization else { return .None }
+    let .Some(a) = representative(roster,org,grant.producer.registration,exporter) else { return .None }
+    let .Some(b) = representative(roster,org,grant.consumer.registration,importer) else { return .None }
+    let plain = grant.clone()
+    plain.approval = .None
+    let request = ShareRequest { installation:site.clone(),generation:generation.clone(),observed:roster.observed.clone(),
+        grant:plain,exporter:a,importer:b }
+    if !valid_share_request(request) { return .None }
+    .Some(request)
+}
+
+pub fn valid_share_request(q: ShareRequest) -> bool {
+    let .Some(org) = q.grant.organization else { return false }
+    if !token(org.name) || !digest(q.installation.id) || (!q.generation.is_empty() && !digest(q.generation)) ||
+        q.grant.approval.is_some() || !valid_shares([q.grant.clone()]) ||
+        roster_deadline(Roster { observed:q.observed.clone(),members:[] }).is_none() ||
+        q.exporter.person == q.importer.person || q.exporter.key == q.importer.key { return false }
+    for signer in [q.exporter.clone(),q.importer.clone()] {
+        if !token(signer.person.name) || !token(signer.team.name) || signer.period < 1 || signer.period > 1024 ||
+            !reviewer_key(signer.key) { return false }
+    }
+    true
+}
+
+pub fn share_packet(q: ShareRequest, side: ShareSide) -> str {
+    "danube-artifact-share-v1\n${std.json.encode(side)}\n${std.json.encode(q)}\n"
+}
+
+/// Compare an independently reviewed required_shares entry with the
+/// roster proposal. The activation preview cannot supply team authority.
+pub fn matches_share_preview(q: ShareRequest, side: ShareSide, org: OrganizationId, team: TeamId,
+    grant: ArtifactShare) -> bool {
+    if grant.organization.is_some() || grant.approval.is_some() || !valid_share_request(q) { return false }
+    let signer = if side == .Export { q.exporter } else { q.importer }
+    if signer.team != team || q.grant.organization != .Some(org.clone()) { return false }
+    let expected = grant.clone()
+    expected.organization = .Some(org.clone())
+    expected == q.grant
+}
+
+pub fn approved_request(record: RosterRecord, grant: ArtifactShare) -> Option<ShareRequest> {
+    let .Some(site) = record.installation else { return .None }
+    let .Some(pair) = grant.approval else { return .None }
+    if record.share_policy != .Some(.Organization) { return .None }
+    share_request(site,record.generation,record.roster,grant,pair.exporter.person,pair.importer.person)
+}
+
+priv fn valid_share_approval(record: RosterRecord, grant: ArtifactShare) -> bool {
+    let .Some(pair) = grant.approval else { return !approval_required(record.roster,grant) }
+    if pair.exporter.signature.is_empty() || pair.exporter.signature.len() > 1024 ||
+        pair.importer.signature.is_empty() || pair.importer.signature.len() > 1024 { return false }
+    approved_request(record,grant).is_some()
+}
+
+/// A subscription is narrower than a normal share. It pins two specific
+/// representatives and their signing keys, membership periods and teams.
+/// The caller checks signatures and that both records are reachable.
+pub fn follow_grant(record: RosterRecord, consumer: BranchValidator, input: Import) -> Option<ArtifactShare> {
+    if record.guard.is_none() { return .None }
+    for grant in record.roster.shares {
+        if grant.consumer != consumer || grant.input != input { continue }
+        let q = approved_request(record,grant) ?? return .None
+        if q.exporter.team == q.importer.team { return .None }
+        return .Some(grant.clone())
+    }
+    .None
+}
+
+pub fn follow_successor(prior: RosterRecord, old: ArtifactShare, record: RosterRecord) -> Option<ArtifactShare> {
+    if follow_grant(prior,old.consumer,old.input) != .Some(old.clone()) ||
+        record.previous != std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(prior)))) ||
+        record.reset || record.enrollment.is_some() || record.unlock.is_some() || record.generation != prior.generation ||
+        !roster_successor(prior,record) { return .None }
+    let anchor = approved_request(prior,old) ?? return .None
+    let renewed = shared_grant(record.roster,old.producer,old.consumer,old.input) ?? return .None
+    let candidate: Option<ArtifactShare> = .None
+    for grant in record.roster.shares {
+        if grant.consumer.registration != old.consumer.registration || grant.input.alias != old.input.alias ||
+            grant.consumer == old.consumer { continue }
+        if candidate.is_some() || grant.producer != old.producer || grant.input.job != old.input.job ||
+            grant.input.run == old.input.run || grant.input.slot != old.input.slot ||
+            grant.input.members != old.input.members { return .None }
+        candidate = .Some(grant.clone())
+    }
+    let next = candidate ?? return .None
+    for grant in [renewed.clone(),next.clone()] {
+        let q = approved_request(record,grant) ?? return .None
+        if q.installation != anchor.installation || q.exporter != anchor.exporter ||
+            q.importer != anchor.importer || q.grant.organization != anchor.grant.organization { return .None }
+    }
+    .Some(next)
+}

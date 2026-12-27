@@ -1,0 +1,378 @@
+namespace flow
+
+/// One cold-boot qualification slot. An input alone is data. The separate
+/// scratch profile accepts one executable and image per signed bundle.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProbeId {
+    pub generation: str, pub domain: str, pub profile: str,
+    @std.Json(omit_empty) pub input: Option<Import> = .None,
+    @std.Json(omit_empty) pub scope: Option<ProbeScope> = .None,
+    @std.Json(omit_empty) pub scratch: Option<Scratch> = .None,
+    @std.Json(omit_empty) pub line: str = "",
+    @std.Json(omit_empty) pub work: Option<GuestJob> = .None,
+    @std.Json(omit_empty) pub batch: Option<BatchPermit> = .None,
+    @std.Json(omit_empty) pub service: Option<GuestService> = .None,
+    @std.Json(omit_empty) pub linked_source: Option<LinkedSource> = .None,
+}
+
+/// checks/scratch.mjs "ok" fixture (GNU binutils 2.47), packed by the
+/// pinned scratch writer. This is the sole default when the signed
+/// guest bundle has no explicit program.
+pub fn guest_fixture() -> Artifact {
+    Artifact { digest:"4af50ec8a8aa12021b3f7f5eca8d7a38e9130ecd98d8e551687bc8d1b2ad65af",bytes:688 }
+}
+
+pub fn guest_image() -> Scratch {
+    Scratch {
+        manifest:"sha256:bbbd5f1c93cc863475dda30c0c380f6609a2b5e78f04516b9e95e30bbfcbe1e9",
+        index:"sha256:eff1a459438f9a8b5ebad5b3b1fd6c314d56c031e5db68ce02b03d6fd763d3cc",
+    }
+}
+
+priv fn fixture_allowed(id: ProbeId) -> bool {
+    if guest_validation(id.linked_source) is .Some(v) && (!wheel_service(id.service) ||
+        !(id.input is .Some(i) && i.job == v.job)) { return false }
+    if id.linked_source is .Some(link) && (!valid_linked_source(link) ||
+        (id.service.is_none() && probe_program(id).is_none())) { return false }
+    if id.batch is .Some(b) && (id.work.is_none() || !valid_batch_permit(b)) { return false }
+    if id.service.is_some() && (id.scratch.is_some() || id.input.is_none() ||
+        !(id.scope is .Some(s) && s.revision.is_some())) { return false }
+    if id.work is .Some(w) && ((id.scratch.is_none() && id.service.is_none()) || !probe_uuid(w.run) || !digest(w.source) ||
+        (!w.queue_deadline.is_empty() && probe_time(w.queue_deadline) <= 0) ||
+        !token(w.job) || !digest(w.recipe) || !(id.scope is .Some(s) && s.revision.is_some())) { return false }
+    let .Some(image) = id.scratch else { return id.line.is_empty() }
+    let .Some(entry) = id.input else { return false }
+    if probe_program(id) is .Some(p) {
+        return valid_program(p) && entry.slot == "app" && id.scope is .Some(s) && s.revision.is_some()
+    }
+    id.scope.is_some() && image == guest_image() && entry.artifact == guest_fixture() && entry.slot == "app"
+}
+
+/// One private systemd scope per domain. The observer remains outside
+/// that budget and the scope name is derived solely from the domain UUID.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProbeScope {
+    pub host_boot: str, pub observer: str,
+    @std.Json(omit_empty) pub revision: Option<u64> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestUsage { pub cpu_us: u64, pub peak_bytes: u64, pub peak_tasks: u64 }
+
+pub fn valid_usage(u: GuestUsage) -> bool {
+    let limits = guest_limits()
+    u.cpu_us > 0 && u.cpu_us <= 60_000_000 &&
+        u.peak_bytes > 0 && u.peak_bytes <= limits.memory_bytes &&
+        u.peak_tasks > 0 && u.peak_tasks <= limits.tasks
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScopedBoot { pub offer: ProbeOffer, pub bundle: GuestBundle, pub deadline_ns: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestObservation {
+    pub domain: str, pub boot: str, pub mode: str, pub ready_ms: u64, pub retired_ms: u64, pub digest: str,
+    @std.Json(omit_empty) pub usage: Option<GuestUsage> = .None,
+    @std.Json(omit_empty) pub product: Option<Artifact> = .None,
+}
+
+pub fn probe_packet(id: ProbeId) -> str { "${std.json.encode(id)}\n" }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag:"kind", rename_all:"snake_case", deny_unknown_fields)
+pub enum Probe {
+    Inspect { domain: str },
+    Reserve { id: ProbeId },
+    Cancel { id: ProbeId },
+    Ready { id: ProbeId, boot: str, @std.Json(omit_empty) signature: str = "" },
+    Result { id: ProbeId, boot: str, attempt: str, digest: str, @std.Json(omit_empty) usage: Option<GuestUsage> = .None,
+        @std.Json(omit_empty) signature: str = "", @std.Json(omit_empty) product: Option<Artifact> = .None },
+    Retire { id: ProbeId, attempt: str, @std.Json(omit_empty) signature: str = "" },
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProbeOffer {
+    pub id: ProbeId, pub policy: i64, pub reserved: str, pub deadline: str,
+    pub cancelled: str = "", pub assigned: str = "", pub boot: str = "", pub attempt: str = "",
+    pub accepted: str = "", pub digest: str = "", pub retired: str = "",
+    @std.Json(omit_empty) pub observer: str = "",
+    @std.Json(omit_empty) pub usage: Option<GuestUsage> = .None,
+    @std.Json(omit_empty) pub boot_policy: Option<GuestBoot> = .None,
+    @std.Json(omit_empty) pub batch_through: Option<i64> = .None,
+    @std.Json(omit_empty) pub product: Option<Artifact> = .None,
+}
+
+/// The observer signs the entire committed state before release. Only
+/// the controller can assign the subsequent retirement timestamp.
+pub fn guest_retirement(o: ProbeOffer) -> str {
+    let before = o.clone()
+    before.retired = ""
+    "${std.json.encode(before)}\n"
+}
+
+/// Bind the observed boot to the controller's original reservation.
+/// Reconstruct this packet from later offers without trusting a second
+/// copy of the reservation or signing any controller-assigned fields.
+@derive(std.Json)
+priv struct GuestReady {
+    id: ProbeId, policy: i64, reserved: str, deadline: str, observer: str, boot: str,
+    @std.Json(omit_empty) boot_policy: Option<GuestBoot> = .None,
+    @std.Json(omit_empty) batch_through: Option<i64> = .None,
+}
+
+pub fn guest_readiness(o: ProbeOffer, boot: str) -> str {
+    let packet = GuestReady { id:o.id.clone(),policy:o.policy,reserved:o.reserved.clone(),
+        deadline:o.deadline.clone(),observer:o.observer.clone(),boot:boot.clone(),boot_policy:o.boot_policy.clone(),
+        batch_through:o.batch_through }
+    "${std.json.encode(packet)}\n"
+}
+
+/// The observer has the assignment and measured result. Only the
+/// controller can add the acceptance and retirement times.
+pub fn guest_result(o: ProbeOffer, output: str, usage: GuestUsage) -> str {
+    let packet = o.clone()
+    packet.accepted = ""
+    packet.retired = ""
+    packet.digest = output.clone()
+    packet.usage = .Some(usage)
+    "${std.json.encode(packet)}\n"
+}
+
+/// A lost reply can recover the observation but never another handoff.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProbeReceipt {
+    pub offer: ProbeOffer, pub fresh: bool,
+    @std.Json(omit_empty) pub payload: str = "",
+}
+
+pub fn guest_profile(bundle: GuestBundle) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(guest_packet(bundle))))
+}
+
+pub fn probe_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn probe_domain(q: Probe) -> str {
+    match q {
+        .Inspect { domain } => domain.clone(),
+        .Reserve { id } | .Ready { id, .. } | .Cancel { id } | .Result { id, .. } | .Retire { id, .. } => id.domain.clone(),
+    }
+}
+
+pub fn valid_probe_request(q: Probe) -> bool {
+    if q is .Ready { id, boot, signature } && (!probe_uuid(boot) || signature.len() > 1024 ||
+        (!signature.is_empty() && id.scope.is_none())) { return false }
+    if q is .Result { id, boot, attempt, digest: d, usage, signature, product } &&
+        (!probe_uuid(boot) || !probe_uuid(attempt) || !digest(d) || usage.is_some() != id.scope.is_some() ||
+            product.is_some() != wheel_service(id.service) ||
+            (product is .Some(file) && !valid_guest_product(file)) ||
+            signature.len() > 1024 || (!signature.is_empty() && id.scope.is_none()) ||
+            (usage is .Some(u) && !valid_usage(u))) { return false }
+    if q is .Retire { attempt, signature, .. } && (signature.len() > 1024 ||
+        (!attempt.is_empty() && !probe_uuid(attempt))) { return false }
+    match q {
+        .Inspect { domain } => domain.is_empty() || probe_uuid(domain),
+        .Reserve { id } | .Ready { id, .. } | .Cancel { id } | .Result { id, .. } | .Retire { id, .. } =>
+            digest(id.generation) && digest(id.profile) && probe_uuid(id.domain) && fixture_allowed(id) &&
+            (id.scope.is_none() || (id.scope is .Some(s) && probe_uuid(s.host_boot) &&
+                s.host_boot != id.domain && reviewer_key(s.observer) &&
+                (s.revision.is_none() || (s.revision is .Some(n) && n > 0 && n <= 9007199254740991)))) &&
+            (id.input.is_none() || (id.input is .Some(i) && guest_material(i,id.service) && i.alias == "probe")),
+    }
+}
+
+pub fn probe_digest(attempt: str) -> str {
+    let nonce = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(attempt)))
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(nonce)))
+}
+
+priv fn expected_probe(id: ProbeId, attempt: str) -> str {
+    if id.scratch.is_some() {
+        let nonce = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(attempt)))
+        return std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${nonce}${smoke_stdout(id)}")))
+    }
+    if id.input is .Some(entry) {
+        if id.service == .Some(.Sqlite) { return sqlite_digest(guest_hash(attempt),entry.artifact.digest) }
+        return entry.artifact.digest.clone()
+    }
+    probe_digest(attempt)
+}
+
+priv fn probe_time(text: str) -> i64 {
+    let t = std.time.parse_rfc3339(text) ?? return 0
+    if std.time.format_rfc3339(t) != text { return 0 }
+    t.ns
+}
+
+pub const GUEST_READY_NS: i64 = 8_000_000_000
+pub const GUEST_RESULT_NS: i64 = 20_000_000_000
+
+pub fn guest_result_expired(o: ProbeOffer, now: i64) -> bool {
+    let start = probe_time(o.reserved)
+    start > 0 && now >= start && now-start >= GUEST_RESULT_NS
+}
+
+pub fn valid_offer(o: ProbeOffer) -> bool {
+    if o.batch_through is .Some(n) && (n < 1 || o.id.batch.is_none() || o.boot_policy.is_none()) { return false }
+    if o.boot_policy is .Some(p) && (o.id.work.is_none() || !probe_uuid(p.qualification) ||
+        p.qualification == o.id.domain || p.prior_failures >= 3) { return false }
+    if o.boot_policy is .Some(p) {
+        let base: Option<PreparationLimit> = .None
+        let project: Option<PreparationLimit> = .None
+        if p.preparations is .Some(u) {
+            if u.used >= u.limit.count || !u.retry_at.is_empty() { return false }
+            base = .Some(u.limit.clone())
+        }
+        if p.project_preparations is .Some(u) {
+            if u.used >= u.limit.count || !u.retry_at.is_empty() { return false }
+            project = .Some(u.limit.clone())
+        }
+        if !valid_preparation_policy(base,project) { return false }
+    }
+    if !valid_probe_request(.Reserve { id:o.id.clone() }) || o.policy < 0 ||
+        (!o.observer.is_empty() && !reviewer_key(o.observer)) { return false }
+    if o.id.scope is .Some(s) && (s.observer != o.observer || s.host_boot == o.boot || s.host_boot == o.attempt) {
+        return false
+    }
+    if o.usage.is_some() != (o.id.scope.is_some() && !o.accepted.is_empty()) ||
+        (o.usage is .Some(u) && !valid_usage(u)) { return false }
+    let start = probe_time(o.reserved)
+    let deadline = probe_time(o.deadline)
+    if start <= 0 || deadline <= start || deadline-start != GUEST_READY_NS || !preparing_allowed(o.id,start) { return false }
+    let last = start
+    if !o.cancelled.is_empty() {
+        last = probe_time(o.cancelled)
+        if last < start || !o.assigned.is_empty() { return false }
+    }
+    if !o.assigned.is_empty() {
+        last = probe_time(o.assigned)
+        if last < start || last >= deadline || !preparing_allowed(o.id,last) || !probe_uuid(o.attempt) || !probe_uuid(o.boot) ||
+            o.boot == o.id.domain || o.attempt == o.boot || o.attempt == o.id.domain { return false }
+    } else if !o.attempt.is_empty() || !o.boot.is_empty() { return false }
+    if !o.accepted.is_empty() {
+        let accepted = probe_time(o.accepted)
+        if o.assigned.is_empty() || accepted < last || accepted-start >= GUEST_RESULT_NS ||
+            !guest_output(o.id,o.attempt,o.product,o.digest) { return false }
+        last = accepted
+    } else if !o.digest.is_empty() || o.product.is_some() { return false }
+    o.retired.is_empty() || probe_time(o.retired) >= last
+}
+
+/// Each fresh change fills fields once. An elapsed deadline fences new
+/// assignment; only a separate retirement can give the capacity back.
+pub fn change_offer(o: ProbeOffer, request: Probe, now: str, policy: i64, fresh: str) -> Option<ProbeOffer> {
+    if !valid_offer(o) || !valid_probe_request(request) { return .None }
+    let next = o.clone()
+    match request {
+        .Inspect { .. } => return .None,
+        .Reserve { id } => { if id != o.id { return .None } },
+        .Cancel { id } => {
+            if id != o.id || !o.attempt.is_empty() { return .None }
+            if o.cancelled.is_empty() { next.cancelled = now.clone() }
+        },
+        .Ready { id, boot, .. } => {
+            if id != o.id || !o.cancelled.is_empty() { return .None }
+            if o.attempt.is_empty() {
+                if policy != o.policy { return .None }
+                next.assigned = now.clone()
+                next.attempt = fresh.clone()
+                next.boot = boot.clone()
+            } else if boot != o.boot { return .None }
+        },
+        .Result { id, boot, attempt, digest, usage, product, .. } => {
+            if id != o.id || boot != o.boot || attempt != o.attempt { return .None }
+            if o.accepted.is_empty() {
+                next.accepted = now.clone(); next.digest = digest.clone(); next.usage = usage
+                next.product = product.clone()
+            } else if digest != o.digest || usage != o.usage || product != o.product { return .None }
+        },
+        .Retire { id, attempt, .. } => {
+            if id != o.id || attempt != o.attempt { return .None }
+            if o.retired.is_empty() {
+                // Verification may have crossed the queue deadline since
+                // the last sweep. Require the signed cancellation before
+                // disposal so this boot cannot count as a worker failure.
+                if attempt.is_empty() && o.cancelled.is_empty() && id.work is .Some(w) &&
+                    !w.queue_deadline.is_empty() && probe_time(now) >= probe_time(w.queue_deadline) {
+                    return .None
+                }
+                next.retired = now.clone()
+            }
+        },
+    }
+    if (!o.retired.is_empty() && next != o) || !valid_offer(next) { return .None }
+    .Some(next)
+}
+
+test "preparation fences expired and withdrawn offers, and only exact retirement closes them" {
+    let id = ProbeId { generation:std.text.repeat("c",64), profile:std.text.repeat("a",64),
+        domain:"11111111-1111-1111-1111-111111111111" }
+    let initial = ProbeOffer { id:id.clone(), policy:1, reserved:"2026-01-01T00:00:00Z", deadline:"2026-01-01T00:00:08Z" }
+    let boot = "22222222-2222-2222-2222-222222222222"
+    let attempt = "33333333-3333-3333-3333-333333333333"
+    let at = "2026-01-01T00:00:07Z"
+    let ready = Probe.Ready { id:id.clone(),boot:boot.clone() }
+    assert change_offer(initial,ready,initial.deadline,1,attempt).is_none()
+    assert change_offer(initial,ready,at,2,attempt).is_none()
+    let .Some(stopped) = change_offer(initial,.Cancel { id:id.clone() },at,1,"") else { assert false; return }
+    assert change_offer(stopped,ready,at,1,attempt).is_none() && stopped.retired.is_empty()
+    let .Some(held) = change_offer(initial,ready,at,1,attempt) else { assert false; return }
+    assert change_offer(held,ready,held.deadline,2,"") == .Some(held.clone())
+    assert change_offer(held,.Retire { id:id.clone(), attempt:"" },at,1,"").is_none()
+    let result = Probe.Result { id:id.clone(),boot,attempt:attempt.clone(),digest:probe_digest(attempt) }
+    let cutoff = probe_time("2026-01-01T00:00:20Z")
+    assert !guest_result_expired(held,cutoff-1) && guest_result_expired(held,cutoff)
+    assert !guest_result_expired(held,probe_time(held.reserved)-1)
+    assert change_offer(held,result,"2026-01-01T00:00:20Z",1,"").is_none()
+    let .Some(done) = change_offer(held,result,at,1,"") else { assert false; return }
+    assert done.retired.is_empty()
+    let .Some(closed) = change_offer(done,.Retire { id,attempt },at,2,"") else { assert false; return }
+    assert closed.digest == done.digest && closed.retired == at
+}
+
+test "a scoped result needs one immutable usage sample bound to the original observer" {
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let id = ProbeId { generation:std.text.repeat("c",64), profile:std.text.repeat("a",64),
+        domain:"11111111-1111-1111-1111-111111111111",
+        scope:.Some(ProbeScope { host_boot:"22222222-2222-2222-2222-222222222222",observer:key.clone() }) }
+    let o = ProbeOffer { id:id.clone(), policy:1, reserved:"2026-01-01T00:00:00Z", deadline:"2026-01-01T00:00:08Z",
+        assigned:"2026-01-01T00:00:01Z", boot:"33333333-3333-3333-3333-333333333333",
+        attempt:"44444444-4444-4444-4444-444444444444" }
+    assert !valid_offer(o)
+    o.observer = key
+    assert valid_offer(o)
+    let at = "2026-01-01T00:00:02Z"
+    let u = GuestUsage { cpu_us:100000,peak_bytes:20480,peak_tasks:15 }
+    let missing = Probe.Result { id:id.clone(),boot:o.boot.clone(),attempt:o.attempt.clone(),digest:probe_digest(o.attempt) }
+    assert change_offer(o,missing,at,1,"").is_none()
+    let result = Probe.Result { id:id.clone(),boot:o.boot.clone(),attempt:o.attempt.clone(),digest:probe_digest(o.attempt),usage:.Some(u) }
+    let .Some(done) = change_offer(o,result,at,1,"") else { assert false; return }
+    let .Some(closed) = change_offer(done,.Retire { id:id.clone(),attempt:o.attempt.clone() },at,1,"") else { assert false; return }
+    let signed = guest_result(o,done.digest,u)
+    assert signed == guest_result(closed,closed.digest,u)
+    assert signed != guest_retirement(closed)
+    assert guest_readiness(closed,closed.boot) == guest_readiness(o,o.boot)
+    assert change_offer(done,result,at,1,"") == .Some(done.clone())
+    u.cpu_us = 100001
+    assert signed != guest_result(o,done.digest,u)
+    let changed = Probe.Result { id,boot:o.boot.clone(),attempt:o.attempt.clone(),digest:probe_digest(o.attempt),usage:.Some(u) }
+    assert change_offer(done,changed,at,1,"").is_none()
+    assert guest_retirement(done) != guest_retirement(change_offer(o,changed,at,1,"") ?? o)
+    u.peak_bytes = 1073741825
+    assert !valid_usage(u)
+}

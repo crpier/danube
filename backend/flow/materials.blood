@@ -1,0 +1,55 @@
+namespace flow
+
+/// A path is relative to the admitted snapshot. Neither names nor source
+/// text belong in the transition log. Directory digests cover every member
+/// in bytewise path order, including empty files.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SourceMark { pub path: str, pub digest: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Workspace {
+    pub argument: Option<SourceMark> = .None,
+    pub files: Vec<SourceMark> = [],
+    pub trees: Vec<SourceMark> = [],
+}
+
+pub fn source_mark(path: str, data: [u8]) -> SourceMark {
+    SourceMark { path: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path))),
+        digest: std.enc.hex_32(std.crypto.sha256(data)) }
+}
+
+pub fn directory_mark(root: str, members: Vec<SourceMark>) -> SourceMark {
+    source_mark(root,std.json.encode(members))
+}
+
+pub const WORKSPACE_DESTINATIONS: u64 = 32
+
+pub fn valid_workspace(w: Workspace) -> bool {
+    if w.files.len() > 16 || w.files.len() + w.trees.len() > WORKSPACE_DESTINATIONS { return false }
+    if w.argument is .Some(m) && (!digest(m.path) || !digest(m.digest)) { return false }
+    let paths: Vec<str> = []
+    for group in [w.files.clone(),w.trees.clone()] {
+        for m in group {
+            if !digest(m.path) || !digest(m.digest) || paths.contains(m.path) { return false }
+            paths.push(m.path.clone())
+        }
+    }
+    true
+}
+
+@tag("core")
+test "directory observations bind membership, relative names, order and raw bytes" {
+    let a = source_mark("src/a","")
+    let b = source_mark("src/b","abc")
+    let tree = directory_mark("src",[a.clone(),b.clone()])
+    assert tree != directory_mark("src",[a.clone()])
+    assert tree != directory_mark("src",[b.clone(),a.clone()])
+    assert tree != directory_mark("src",[a.clone(),source_mark("src/c","abc")])
+    assert tree != directory_mark("src",[a.clone(),source_mark("src/b","abc\n")])
+    assert tree != directory_mark("other",[a.clone(),b.clone()])
+    assert valid_workspace(Workspace { argument: .Some(a.clone()), files: [a.clone()] })
+    assert !valid_workspace(Workspace { files: [a.clone(),a.clone()] })
+    assert !valid_workspace(Workspace { files: [tree.clone()], trees: [tree.clone()] })
+}

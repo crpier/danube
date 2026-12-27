@@ -1,0 +1,62 @@
+namespace flow
+
+/// Empty intended means preview. An actual tick names the UTC minute
+/// observed in the preview; a slow Git read cannot start a later occurrence.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tick {
+    pub name: str, pub activation: str, pub intended: str = "",
+    pub admission: Option<Command> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TriggerDecision { Enqueued, Missed, Overlap }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Occurrence {
+    pub name: str, pub activation: str, pub cron: str,
+    pub first_due: str, pub intended: str, pub decided: str,
+    pub decision: TriggerDecision, pub run: Option<str>, pub blocking: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Calendar {
+    pub name: str, pub activation: str, pub cron: str, pub since: str, pub paused: bool,
+    pub next: Vec<str>, pub latest: Option<Occurrence>, pub due: Option<str>,
+    pub needs_source: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HistoryRequest { pub name: str, pub before: str = "" }
+
+@derive(std.Json)
+pub struct Occurrences { pub items: Vec<Occurrence>, pub before: Option<str> }
+
+pub fn valid_history_request(q: HistoryRequest) -> bool {
+    token(q.name) && (q.before.is_empty() || utc_minute(q.before))
+}
+
+pub fn utc_minute(text: str) -> bool {
+    let t = std.time.parse_rfc3339(text) ?? return false
+    t.ns > 0 && t.ns % 60_000_000_000 == 0 && std.time.format_rfc3339(t) == text
+}
+
+pub fn tick_key(activation: str, intended: str) -> str {
+    let text = "schedule:$activation:$intended"
+    "tick-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}"
+}
+
+pub fn valid_tick(tick: Tick) -> bool {
+    if !token(tick.name) || !digest(tick.activation) { return false }
+    if tick.intended.is_empty() { return tick.admission.is_none() }
+    if !utc_minute(tick.intended) { return false }
+    let .Some(cmd) = tick.admission else { return true }
+    let .Submit { key, graph, .. } = cmd else { return false }
+    let .Some(c) = graph.checkout else { return false }
+    valid_command(cmd) && key == tick_key(tick.activation, tick.intended) &&
+        c.activation == tick.activation && c.registration == tick.name && c.intended == tick.intended &&
+        graph.supervised && graph.parent.is_empty() && graph.imports.is_empty() && graph.shard.is_none()
+}

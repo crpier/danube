@@ -1,0 +1,101 @@
+namespace ci
+
+/// A runtime requirement restricts placement. The operator grants the image.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Runtime { Alpine322, Python313Uv, Blood0023, Blood0023Locked, Blood0023Native, Blood0023Kvm, Blood0023Static, Blood0023Restricted, Workspace0023 }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ShardInput { Ordinal }
+
+/// A suite supplies the shard ordinal, shard count and generation as
+/// positional arguments. Only a single static required test can opt in.
+pub fn shard() -> Option<ShardInput> { .Some(.Ordinal) }
+
+/// Commands run in the same private workspace and loopback namespace as
+/// the task. The foreground service must survive until the command exits.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Service {
+    pub name: str, pub command: str, pub ready: str, pub setup: str = "", pub probes: u64 = 4,
+}
+
+/// A recipe is data. The controller receives only its public graph.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Task {
+    pub id: str, pub label: str, pub script: str,
+    pub input: str = "", pub dependencies: Vec<str> = [],
+    @std.Json(omit_empty) pub files: Vec<str> = [],
+    @std.Json(omit_empty) pub trees: Vec<str> = [],
+    @std.Json(omit_empty) pub artifact: str = "",
+    @std.Json(omit_empty) pub artifact_files: Vec<str> = [],
+    @std.Json(omit_empty) pub mounts: Vec<Mount> = [],
+    @std.Json(omit_empty) pub retry: Option<flow.Retry> = .None,
+    @std.Json(omit_empty) pub reuse: Option<flow.Reuse> = .None,
+    @std.Json(omit_empty) pub testing: Option<flow.Testing> = .None,
+    @std.Json(omit_empty) pub service: Option<Service> = .None,
+    @std.Json(omit_empty) pub runtime: Option<Runtime> = .None,
+    @std.Json(omit_empty) pub shard: Option<ShardInput> = .None,
+    @std.Json(omit_empty) pub scratch: Option<flow.Scratch> = .None,
+    @std.Json(omit_empty) pub guest_service: Option<flow.GuestService> = .None,
+    @std.Json(omit_empty) pub stdout: Option<flow.Stdout> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Stage {
+    pub label: str, pub tasks: Vec<Task>,
+    @std.Json(omit_empty) pub on_failure: Option<flow.OnFailure> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Plan {
+    pub stages: Vec<Stage>,
+    @std.Json(omit_empty) pub parameters: str = "",
+    @std.Json(omit_empty) pub form: Option<Form> = .None,
+    @std.Json(omit_empty) pub reads: Vec<str> = [],
+    @std.Json(omit_empty) pub waiting: Option<str> = .None,
+    @std.Json(omit_empty) pub messages: Vec<flow.Message> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Proposal { pub module: str, pub plan: Plan }
+
+@derive(Copy)
+pub struct Text {}
+
+pub struct Output<T> { priv id: str }
+
+pub fn stdout(task: Task) -> Output<Text> { Output<Text> { id: task.id.clone() } }
+
+/// Opt out of value production. Artifact mounts remain available.
+pub fn log_only() -> Option<flow.Stdout> { .Some(.Log) }
+
+pub fn manual_retry(seconds: u64) -> Option<flow.Retry> { .Some(flow.Retry { seconds }) }
+
+pub fn reusable() -> Option<flow.Reuse> { .Some(.Verified) }
+
+pub fn junit(role: flow.Role) -> Option<flow.Testing> { .Some(flow.Testing { format: .Junit, role }) }
+
+pub fn json_tests(role: flow.Role) -> Option<flow.Testing> { .Some(flow.Testing { format: .Json, role }) }
+
+/// Every listed case must appear once and pass. Sharded suites also
+/// require the ordinal marker supplied by the controller at admission.
+pub fn inventory(format: flow.Format, move names: Vec<str>) -> Option<flow.Testing> {
+    .Some(flow.Testing { format, role: .Required, inventory: .Some(names) })
+}
+
+pub fn inputs<T>(outputs: [Output<T>]) -> Vec<str> {
+    let deps: Vec<str> = []
+    for output in outputs { deps.push(output.id.clone()) }
+    deps
+}
+
+priv fn contains(items: [str], id: str) -> bool {
+    for item in items { if item == id { return true } }
+    false
+}

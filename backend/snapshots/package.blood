@@ -1,0 +1,9 @@
+Package {
+    name: "snapshots"
+    caps: []
+    deps: [
+        Dep { name: "flow", caps: [] }
+        Dep { name: "ci", caps: [] }
+        Dep { name: "tar", source: .Blood, caps: [] }
+    ]
+}

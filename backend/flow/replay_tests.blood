@@ -1,0 +1,116 @@
+namespace flow
+
+priv fn discovery() -> Graph {
+    Graph { stages: [
+        Stage { label: "Discover", jobs: [
+            Job { id: "list", label: "List", dependencies: [], phase: .Queued, recipe: std.text.repeat("c", 64) },
+        ] },
+    ] }
+}
+
+test "a pass can close without adding work and cannot consume an answer twice" {
+    let .Some(run) = initial(discovery(), .Some("list")) else { assert false; return }
+    assert initial(discovery(), .Some("missing")).is_none()
+    assert initial(run, .Some("list")).is_none()
+    let .Some(a) = advance(run, 1, .Assign { job: "list", revision: 1 }, "attempt") else { assert false; return }
+    let .Some(failed) = advance(a, 2, .Complete { job: "list", attempt: "attempt", outcome: .Failed }, "") else { assert false; return }
+    assert conclusion(failed) == .Some(.Failed)
+    let .Some(b) = advance(a, 2, .Complete { job: "list", attempt: "attempt", outcome: .Succeeded }, "") else { assert false; return }
+    assert conclusion(b).is_none() && evidence(b, "list").is_none()
+    b.stages[0].jobs[0].report = .Some(Report { image: std.text.repeat("b", 64), code: 0, stdout: "one", stderr: "" })
+    let .Some(proof) = evidence(b, "list") else { assert false; return }
+    let batch = Expansion { proposal: discovery(), reads: ["list"], evidence: proof, waiting: .None }
+    assert expand(failed, 3, batch).is_none()
+    let .Some(cancelled) = cancel(b, 3, "now") else { assert false; return }
+    assert conclusion(cancelled) == .Some(.Cancelled)
+    assert expand(cancelled, 4, batch).is_none()
+    assert reject_pass(cancelled, 4, batch.evidence, .InvalidProposal).is_none()
+    assert reject_pass(b, 3, std.text.repeat("0", 64), .InvalidOutput).is_none()
+    let .Some(rejected) = reject_pass(b, 3, batch.evidence, .InvalidOutput) else { assert false; return }
+    assert conclusion(rejected) == .Some(.Failed) && rejected.stages == b.stages
+    assert waiting(rejected).is_none() && expand(rejected, 4, batch).is_none()
+    assert reject_pass(rejected, 4, batch.evidence, .Trapped).is_none()
+    let .Some(repeated) = rerun("parent", rejected, "", true) else { assert false; return }
+    assert rejection(repeated).is_none() && waiting(repeated) == .Some("list")
+    rejected.messages.push(.Truncated)
+    rejected.passes[1].logged = .Some(1)
+    assert !valid(rejected, 4)
+    let .Some(done) = expand(b, 3, batch) else { assert false; return }
+    assert conclusion(done) == .Some(.Succeeded)
+    assert expand(done, 4, batch).is_none()
+    batch.waiting = .Some("list")
+    assert expand(b, 3, batch).is_none()
+    done.stages[0].jobs[0].phase = .Finished { attempt: "substitute", outcome: .Succeeded }
+    assert !valid(done, 4)
+}
+
+test "replay preserves committed log positions and a linked run starts from its initial pass" {
+    let graph = discovery()
+    let line = Message.Line { level: .Info, logger: "batch", text: "same", fields: [] }
+    graph.messages.push(line.clone())
+    let .Some(run) = initial(graph, .Some("list")) else { assert false; return }
+    let .Some(a) = advance(run, 1, .Assign { job: "list", revision: 1 }, "attempt") else { assert false; return }
+    let .Some(b) = advance(a, 2, .Complete { job: "list", attempt: "attempt", outcome: .Succeeded }, "") else { assert false; return }
+    b.stages[0].jobs[0].report = .Some(Report { image: std.text.repeat("b", 64), code: 0, stdout: "one", stderr: "" })
+    let .Some(proof) = evidence(b, "list") else { assert false; return }
+    let batch = Expansion { proposal: discovery(), reads: ["list"], evidence: proof, waiting: .None }
+    assert expand(b, 3, batch).is_none()
+    batch.proposal.messages = [.Line { level: .Warn, logger: "batch", text: "same", fields: [] }]
+    assert expand(b, 3, batch).is_none()
+    batch.proposal.messages = [line.clone(), .Truncated, line.clone()]
+    assert expand(b, 3, batch).is_none()
+    batch.proposal.messages = [line.clone(), line.clone()]
+    let .Some(done) = expand(b, 3, batch) else { assert false; return }
+    let log = pipeline_log("run", done)
+    assert valid_pipeline_log("run", log) && log.records.len() == 2
+    assert log.records[0].pass == 1 && log.records[1].pass == 2
+    let .Some(child) = rerun("run", done, "", false) else { assert false; return }
+    assert child.messages == [line.clone()]
+    done.passes[1].logged = .Some(1)
+    assert !valid(done, 4)
+}
+
+test "a pass cannot displace an accepted sibling, change recipes, invent reads or import runtime state" {
+    let recipe = std.text.repeat("a", 64)
+    let graph = discovery()
+    graph.stages[0].jobs.push(Job { id: "side", label: "Side", dependencies: [], phase: .Queued, recipe: recipe.clone() })
+    let .Some(run) = initial(graph, .Some("list")) else { assert false; return }
+    let .Some(a) = advance(run, 1, .Assign { job: "list", revision: 1 }, "a") else { assert false; return }
+    let .Some(b) = advance(a, 2, .Assign { job: "side", revision: 2 }, "b") else { assert false; return }
+    let .Some(c) = advance(b, 3, .Complete { job: "list", attempt: "a", outcome: .Succeeded }, "") else { assert false; return }
+    c.stages[0].jobs[0].report = .Some(Report { image: recipe.clone(), code: 0, stdout: "one", stderr: "" })
+    let .Some(proof) = evidence(c, "list") else { assert false; return }
+    graph.stages.push(Stage { label: "Build", jobs: [
+        Job { id: "one", label: "One", dependencies: ["list"], phase: .Waiting, recipe: recipe.clone() },
+        Job { id: "two", label: "Two", dependencies: ["side"], phase: .Waiting, recipe: recipe.clone() },
+    ] })
+    let batch = Expansion { proposal: graph.clone(), reads: ["list"], evidence: proof.clone(), waiting: .Some("one") }
+    let .Some(next) = expand(c, 4, batch) else { assert false; return }
+    assert next.stages[0] == c.stages[0]
+    assert next.stages[1].jobs[0].phase is .Queued
+    assert next.stages[1].jobs[1].phase is .Waiting
+    let .Some(later) = advance(next, 5, .Complete { job: "side", attempt: "b", outcome: .Failed }, "") else { assert false; return }
+    assert later.stages[1].jobs[1].phase is .Blocked
+    assert evidence(later, "list") == .Some(proof.clone())
+    batch.proposal.stages[0].on_failure = .Some(.CancelRemaining)
+    assert expand(c, 4, batch).is_none()
+    batch.proposal = graph.clone()
+    batch.reads = ["side"]
+    assert expand(c, 4, batch).is_none()
+    batch.reads = ["list"]
+    batch.evidence = recipe.clone()
+    assert expand(c, 4, batch).is_none()
+    batch.evidence = proof.clone()
+    batch.proposal.stages[0].jobs[0].recipe = recipe.clone()
+    assert expand(c, 4, batch).is_none()
+    batch.proposal = graph.clone()
+    batch.proposal.stages[1].jobs[1].started = "yesterday"
+    assert expand(c, 4, batch).is_none()
+    batch.proposal = graph.clone()
+    batch.proposal.stages[1].jobs[1].id = "one"
+    assert expand(c, 4, batch).is_none()
+    batch.proposal = graph.clone()
+    batch.proposal.stages[1].jobs[1].dependencies = ["missing"]
+    assert expand(c, 4, batch).is_none()
+    assert c.stages.len() == 1
+}

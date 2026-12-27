@@ -1,0 +1,132 @@
+namespace flow
+
+// The CLI merges the two streams in display order.
+pub const MAX_TAIL: u64 = 2*LOG_LINES
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LogTail { pub attempt: str, pub lines: Vec<str> }
+
+/// One committed attempt. Line addresses survive switching from filtered
+/// search results to unfiltered context; continuations do not.
+@derive(std.Json)
+@std.Json(tag:"kind", rename_all:"snake_case", deny_unknown_fields)
+pub enum LogPosition {
+    Tail, Head, Before { record: str }, Around { record: str }, After { cursor: str },
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LogWindow {
+    pub run: str, pub job: str, pub attempt: str, pub position: LogPosition,
+    pub service: str = "", pub text: str = "", pub stream: Option<LogStream> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OutputLine { pub id: str, pub stream: LogStream, pub text: str }
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase", deny_unknown_fields)
+pub struct OutputPage {
+    pub run: str, pub job: str, pub attempt_id: str, pub service: Option<str>,
+    pub after: Option<str>, pub next: str, pub records: Vec<OutputLine>,
+    pub earlier: bool, pub more: bool, pub state: str = "complete",
+}
+
+pub fn valid_log_window(q: LogWindow) -> bool {
+    token(q.run) && valid_window_options(q)
+}
+
+pub fn valid_window_options(q: LogWindow) -> bool {
+    if !token(q.job) || !token(q.attempt) { return false }
+    if !q.service.is_empty() {
+        if !token(q.service) || q.stream.is_some() { return false }
+    } else if q.stream == .Some(.Service) { return false }
+    if !q.text.is_empty() && !valid_search_options(LogQuery {
+        run:q.run.clone(),job:q.job.clone(),text:q.text.clone(),
+    }) { return false }
+    match q.position {
+        .Head | .Tail => true,
+        .After { cursor } => cursor.len() <= 70,
+        .Before { record } | .Around { record } => token(record),
+    }
+}
+
+priv fn output_offset(cursor: str) -> Option<u64> {
+    if cursor.len() > 70 { return .None }
+    let fields = std.text.split(cursor,".")
+    if fields.len() != 2 || !digest(fields[1]) { return .None }
+    let n = std.num.parse_u64(fields[0]) ?? return .None
+    if n > MAX_TAIL || fields[0] != "$n" { return .None }
+    .Some(n)
+}
+
+/// A client can check scope and line coordinates without fetching the
+/// rest of the output. Only the controller can verify a continuation.
+pub fn matches_output(q: LogWindow, page: OutputPage) -> bool {
+    if page.run != q.run || page.job != q.job || page.attempt_id != q.attempt ||
+        page.state != "complete" || page.records.len() > 50 { return false }
+    if q.service.is_empty() {
+        if page.service.is_some() { return false }
+    } else if page.service != .Some(q.service.clone()) { return false }
+    let end = output_offset(page.next) ?? return false
+    if end < page.records.len() || page.earlier != (end > page.records.len()) ||
+        (page.records.is_empty() && (page.more || page.earlier)) { return false }
+    if q.position is .After { cursor } {
+        let prior = output_offset(cursor) ?? return false
+        if prior == 0 || prior+page.records.len() != end || page.after != .Some(cursor.clone()) { return false }
+    } else if page.after.is_some() { return false }
+    if q.position is .Head && page.earlier { return false }
+    if q.position is .Tail && page.more { return false }
+    if q.position is .Before { .. } && !page.more { return false }
+    let found = false
+    let last = 0u64
+    for row in page.records {
+        if row.text.contains("\n") || row.text.len() > 2048 || (!q.text.is_empty() && !row.text.contains(q.text)) ||
+            (row.stream == .Service) != !q.service.is_empty() ||
+            (q.stream.is_some() && q.stream != .Some(row.stream)) { return false }
+        let name = match row.stream { .Stdout => "stdout", .Stderr => "stderr", .Service => "service" }
+        let suffix = std.text.strip_prefix(row.id,"$name-") ?? return false
+        let n = std.num.parse_u64(suffix) ?? return false
+        if n == 0 || n > LOG_LINES || suffix != "$n" { return false }
+        let index = if row.stream == .Stderr { LOG_LINES+n } else { n }
+        if index <= last { return false }
+        last = index
+        if q.position is .Around { record } && row.id == record { found = true }
+        if q.position is .Before { record } && row.id == record { return false }
+    }
+    !(q.position is .Around { .. }) || found
+}
+
+test "attempt pages preserve reader coordinates, stream, order and selection" {
+    let q = LogWindow { run:"run",job:"test",attempt:"a",position:.Head,text:"line" }
+    let hash = std.text.repeat("a",64)
+    let row = OutputLine { id:"stdout-1",stream:.Stdout,text:"line 1" }
+    let page = OutputPage { run:"run",job:"test",attempt_id:"a",service:.None,after:.None,
+        next:"2.$hash",earlier:false,more:false,records:[row.clone(),OutputLine { id:"stderr-2",stream:.Stderr,text:"line 2" }] }
+    assert valid_log_window(q) && matches_output(q,page)
+    q.position = .Around { record:"stdout-2" }
+    assert !matches_output(q,page)
+    q.position = .Tail
+    q.stream = .Some(.Stdout)
+    assert !matches_output(q,page)
+    q.stream = .None
+    page.attempt_id = "other"
+    assert !matches_output(q,page)
+    page.attempt_id = "a"
+    page.records[1] = row
+    assert !matches_output(q,page)
+    page.records[1].id = "stdout-3"
+    assert matches_output(q,page)
+    page.next = "0002.$hash"
+    assert !matches_output(q,page)
+    page.next = "52.$hash"
+    page.earlier = true
+    page.after = .Some("50.$hash")
+    assert !matches_output(q,page)
+    q.position = .After { cursor:"50.$hash" }
+    assert matches_output(q,page)
+    page.records[1].text = "hidden"
+    assert !matches_output(q,page)
+}

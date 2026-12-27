@@ -1,0 +1,71 @@
+namespace qaowner
+
+/// A disposable lookup service. Its only deployment and query interface
+/// is the serial owner process. The database and key die with the VM.
+priv fn initialize() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE catalog (sku TEXT PRIMARY KEY NOT NULL, price INTEGER NOT NULL); CREATE TABLE version (epoch INTEGER NOT NULL); INSERT INTO version VALUES (0);")?
+}
+
+priv fn epoch() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT epoch FROM version",[])?
+}
+
+priv fn inventory() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM catalog",[])?
+}
+
+priv fn query(ordinal: u64) -> str needs { sql.Db } fails { sql.Error } {
+    let sku = "sku-$ordinal"
+    let price = sql.tx { mut tx: sql.Tx =>
+        tx.scalar_opt<i64>(sql"SELECT price FROM catalog WHERE sku=$sku")?
+    }?
+    let value = price ?? fail sql.Error.Decode
+    "$sku\t$value\n"
+}
+
+/// Every mutation advances the generation in the same transaction, even
+/// when an emergency replacement restores exactly the original prices.
+priv fn deploy(data: str, count: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = std.text.split(data,"\n")
+    if count == 0 || count > 80 || rows.len() != count+1 || !rows[count].is_empty() { fail sql.Error.Decode }
+    sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM catalog")?
+        for i in 0..count {
+            let pair = std.text.split(rows[i],"\t")
+            if pair.len() != 2 || pair[0] != "sku-${i+1}" { fail sql.Error.Decode }
+            let sku = pair[0]
+            let price = std.num.parse_i64(pair[1]) ?? fail sql.Error.Decode
+            if price < 1 || price > 1000000 || "$price" != pair[1] ||
+                tx.exec(sql"INSERT INTO catalog VALUES ($sku,$price)")? != 1 { fail sql.Error.Decode }
+        }
+        if tx.exec(sql"UPDATE version SET epoch=epoch+1")? != 1 { fail sql.Error.Decode }
+    }?
+    let actual = ""
+    for i in 1..=count { actual.push(query(i)?) }
+    if actual != data || inventory()? != count.to_i64() { fail sql.Error.Decode }
+    epoch()?
+}
+
+priv fn cleanup() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM catalog")?
+        if tx.exec(sql"UPDATE version SET epoch=epoch+1")? != 1 { fail sql.Error.Decode }
+    }?
+    if inventory()? != 0 { fail sql.Error.Decode }
+}
+
+test "a rejected update rolls back and restoring the same prices never restores the old epoch" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        initialize()?
+        let data = "sku-1\t42\nsku-2\t63\n"
+        let start = deploy(data,2)?
+        assert query(2)? == "sku-2\t63\n"
+        assert (try deploy("sku-1\t10\nsku-2\t01\n",2)).is_err()
+        assert epoch()? == start && query(1)? == "sku-1\t42\n"
+        assert deploy("sku-1\t99\nsku-2\t14\n",2)? > start
+        assert deploy(data,2)? == start+2
+        assert query(1)? == "sku-1\t42\n"
+        cleanup()?
+        assert inventory()? == 0 && (try query(1)).is_err()
+    }
+}

@@ -1,0 +1,44 @@
+namespace evaluator
+
+/// Wasmtime 51.0.2 Linux x86-64 C API. The opaque store handles are copied
+/// by value. Both tagged C unions have a 24-byte, 8-aligned payload.
+@repr(C) @derive(Copy)
+pub struct Instance { pub store: u64 = 0, pub index: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Payload { pub word: u64 = 0, pub second: u64 = 0, pub third: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Item { pub kind: u8 = 0, pub data: Payload = Payload {} }
+
+/// All C pointers are process-local. No callbacks, imported functions,
+/// deserialization of native code, or WASI context.
+pub extern service Runtime {
+    fn config() -> std.ffi.Ptr<()> = "wasm_config_new";
+    fn fuel_enabled(config: std.ffi.Ptr<()>, enabled: bool) = "wasmtime_config_consume_fuel_set";
+    fn threads(config: std.ffi.Ptr<()>, enabled: bool) = "wasmtime_config_wasm_threads_set";
+    fn relaxed(config: std.ffi.Ptr<()>, enabled: bool) = "wasmtime_config_wasm_relaxed_simd_set";
+    fn canonical(config: std.ffi.Ptr<()>, enabled: bool) = "wasmtime_config_cranelift_nan_canonicalization_set";
+    fn optimization(config: std.ffi.Ptr<()>, level: u8) = "wasmtime_config_cranelift_opt_level_set";
+    fn parallel(config: std.ffi.Ptr<()>, enabled: bool) = "wasmtime_config_parallel_compilation_set";
+    fn reservation(config: std.ffi.Ptr<()>, bytes: u64) = "wasmtime_config_memory_reservation_set";
+    fn copy_on_write(config: std.ffi.Ptr<()>, enabled: bool) = "wasmtime_config_memory_init_cow_set";
+    fn engine(config: std.ffi.Ptr<()>) -> std.ffi.Ptr<()> = "wasm_engine_new_with_config";
+    fn drop_engine(engine: std.ffi.Ptr<()>) = "wasm_engine_delete";
+    fn store(engine: std.ffi.Ptr<()>, data: Option<std.ffi.Ptr<()>>, finalizer: Option<std.ffi.Ptr<()>>) -> std.ffi.Ptr<()> = "wasmtime_store_new";
+    fn limit(store: std.ffi.Ptr<()>, memory: i64, elements: i64, instances: i64, tables: i64, memories: i64) = "wasmtime_store_limiter";
+    fn context(store: std.ffi.Ptr<()>) -> std.ffi.Ptr<()> = "wasmtime_store_context";
+    fn fuel(ctx: std.ffi.Ptr<()>, amount: u64) -> Option<std.ffi.Ptr<()>> = "wasmtime_context_set_fuel";
+    fn drop_store(store: std.ffi.Ptr<()>) = "wasmtime_store_delete";
+    fn compile(engine: std.ffi.Ptr<()>, bytes: [u8], mut module: Option<std.ffi.Ptr<()>>) -> Option<std.ffi.Ptr<()>> = "wasmtime_module_new";
+    fn drop_module(module: std.ffi.Ptr<()>) = "wasmtime_module_delete";
+    fn instantiate(ctx: std.ffi.Ptr<()>, module: std.ffi.Ptr<()>, imports: [Item], mut instance: Instance, mut trap: Option<std.ffi.Ptr<()>>) -> Option<std.ffi.Ptr<()>> = "wasmtime_instance_new";
+    fn lookup(ctx: std.ffi.Ptr<()>, mut instance: Instance, name: [u8], mut item: Item) -> bool = "wasmtime_instance_export_get";
+    fn drop_item(mut item: Item) = "wasmtime_extern_delete";
+    fn invoke(ctx: std.ffi.Ptr<()>, mut func: Payload, args: [Item], mut results: [Item], mut trap: Option<std.ffi.Ptr<()>>) -> Option<std.ffi.Ptr<()>> = "wasmtime_func_call";
+    fn unroot(mut value: Item) = "wasmtime_val_unroot";
+    fn size(ctx: std.ffi.Ptr<()>, mut memory: Payload) -> u64 = "wasmtime_memory_data_size";
+    fn data(ctx: std.ffi.Ptr<()>, mut memory: Payload) -> std.ffi.Ptr<u8> = "wasmtime_memory_data";
+    fn drop_error(error: std.ffi.Ptr<()>) = "wasmtime_error_delete";
+    fn drop_trap(trap: std.ffi.Ptr<()>) = "wasm_trap_delete";
+}

@@ -1,0 +1,23 @@
+Package {
+    name: "local"
+    entry: "local.main"
+    // Atomic no-replace publication and the notification sender's key store.
+    ffi: Ffi {
+        symbols: ["renameat2", "sodium_init", "sodium_memzero",
+            "crypto_aead_xchacha20poly1305_ietf_encrypt", "crypto_aead_xchacha20poly1305_ietf_decrypt"]
+        linux: Link { libs: ["sodium"] }
+    }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "flow", caps: [] }
+        Dep { name: "statefiles", caps: [.Fs] }
+        Dep { name: "snapshots", caps: [] }
+        Dep { name: "planning", caps: [.Env, .Fs, .Process, .Random] }
+        Dep { name: "signatures", caps: [.Fs, .Process] }
+        Dep { name: "githubapp", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "gittransport", caps: [.Clock, .Fs, .Process], allow_ffi: true }
+        Dep { name: "ci", caps: [] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

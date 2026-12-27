@@ -1,0 +1,222 @@
+namespace flow
+
+/// One pre-existing, single-container service. The review target is also
+/// the service name, so another review target cannot address this service.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TestService {
+    pub port: u64, pub cluster: str, pub container: str, pub configuration: str,
+    pub previous: str, pub previous_manifest: str, pub desired: u64,
+    @std.Json(omit_empty) pub after: Option<ServiceOutcome> = .None,
+    @std.Json(omit_empty) pub observer: str = "",
+    @std.Json(omit_empty) pub dependency: Option<ServiceDependency> = .None,
+}
+
+pub fn valid_test_service(s: TestService) -> bool {
+    if !s.observer.is_empty() && !reviewer_key(s.observer) { return false }
+    if s.dependency is .Some(dep) && !valid_dependency(s,dep) { return false }
+    let id = std.text.strip_prefix(s.previous_manifest,"sha256:") ?? return false
+    if s.after is .Some(prior) {
+        if !digest(prior.operation) || !digest(prior.receipt) || prior.state == .Pending ||
+            transfer_time(prior.observed).is_none() || prior.revision != s.previous ||
+            prior.manifest != s.previous_manifest { return false }
+    }
+    s.port >= 1024 && s.port <= 65535 && token(s.cluster) && token(s.container) &&
+        digest(s.configuration) && digest(s.previous) && digest(id) && s.desired > 0 && s.desired <= 16
+}
+
+pub fn service_path(s: TestService, target: str) -> str {
+    "127.0.0.1:${s.port}/danube-lab/${s.cluster}/$target"
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServingTask {
+    pub id: str, pub revision: str, pub manifest: str, pub healthy: bool, pub serving: bool,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceView {
+    pub cluster: str, pub service: str, pub container: str, pub configuration: str,
+    pub revision: str, pub desired: u64, pub deployments: u64, pub traffic_revision: str,
+    pub tasks: Vec<ServingTask>,
+}
+
+/// An unhealthy or scaled-down sample can explain drift. Reject another
+/// service's data, malformed identities and ambiguous task inventories.
+pub fn service_sample(s: TestService, target: str, view: ServiceView) -> bool {
+    if s.cluster != view.cluster || target != view.service || s.container != view.container ||
+        !digest(view.configuration) || !digest(view.revision) || !digest(view.traffic_revision) ||
+        view.tasks.len() > 16 { return false }
+    for i in 0..view.tasks.len() {
+        let task = view.tasks[i]
+        if !token(task.id) || !digest(task.revision) ||
+            !digest(std.text.strip_prefix(task.manifest,"sha256:") ?? return false) { return false }
+        for j in 0..i { if view.tasks[j].id == task.id { return false } }
+    }
+    true
+}
+
+/// Require a complete serving set. In particular a stable zero-scale
+/// service and an update acknowledgement cannot establish an image.
+pub fn serving(s: TestService, target: str, view: ServiceView, revision: str, manifest: str) -> bool {
+    if !valid_test_service(s) || !token(target) || !digest(revision) ||
+        !digest(std.text.strip_prefix(manifest,"sha256:") ?? return false) ||
+        !service_sample(s,target,view) ||
+        s.configuration != view.configuration || view.deployments != 1 || view.desired != s.desired ||
+        view.tasks.len() != s.desired || view.revision != revision || view.traffic_revision != revision { return false }
+    for task in view.tasks {
+        if !task.healthy || !task.serving || task.revision != revision ||
+            task.manifest != manifest { return false }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceUpdate {
+    pub operation: str, pub cluster: str, pub service: str, pub container: str, pub configuration: str,
+    pub previous: str, pub previous_manifest: str, pub desired: u64, pub image: str,
+    @std.Json(omit_empty) pub dependency: Option<ServiceDependency> = .None,
+}
+
+pub fn service_update(s: TestService, p: Publication) -> ServiceUpdate {
+    ServiceUpdate { operation:p.revision.clone(),cluster:s.cluster.clone(),service:p.target.clone(),
+        container:s.container.clone(),configuration:s.configuration.clone(),previous:s.previous.clone(),
+        previous_manifest:s.previous_manifest.clone(),desired:s.desired,
+        image:"${registry_path(p.registry)}@sha256:${p.manifest}",dependency:s.dependency.clone() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum DeploymentState { Pending, Succeeded, RolledBack, Fenced }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Deployment {
+    pub request: ServiceUpdate, pub deployment: str, pub state: DeploymentState, pub current: ServiceView,
+    /// The owner's sample at the atomic compare-and-update, distinct
+    /// from the earlier preflight and the current downstream state.
+    @std.Json(omit_empty) pub dependency: Option<ServiceView> = .None,
+}
+
+pub fn resolved(s: TestService, p: Publication, d: Deployment) -> bool {
+    if !valid_publication(p) || !p.verified_once || d.request != service_update(s,p) ||
+        s.previous_manifest == "sha256:${p.manifest}" {
+        return false
+    }
+    if d.state != .Fenced && (!digest(d.deployment) || d.deployment == s.previous) { return false }
+    if d.state == .Fenced {
+        if d.dependency.is_some() { return false }
+    } else if !dependency_serving(s,d.dependency) { return false }
+    match d.state {
+        .Pending => false,
+        // The owner permanently retired this exact operation without
+        // creating a deployment. A missing operation is never sufficient.
+        .Fenced => !s.observer.is_empty() && d.deployment.is_empty() &&
+            serving(s,p.target,d.current,s.previous,s.previous_manifest),
+        .Succeeded => serving(s,p.target,d.current,d.deployment,"sha256:${p.manifest}"),
+        .RolledBack => serving(s,p.target,d.current,s.previous,s.previous_manifest),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RolloutDecision {
+    pub publication: Publication, pub service: TestService, pub baseline: ServiceView, pub issued: str,
+    @std.Json(omit_empty) pub preflight: Option<ServiceProof> = .None,
+    @std.Json(omit_empty) pub dependency: Option<ServiceView> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RolloutReceipt {
+    pub observed: str, pub deployment: Deployment,
+    @std.Json(omit_empty) pub operation: Option<ServiceProof> = .None,
+    @std.Json(omit_empty) pub current: Option<ServiceProof> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rollout { pub decision: RolloutDecision, pub receipt: Option<RolloutReceipt> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RolloutJournal { pub rollout: Rollout, pub checksum: str }
+
+/// A new ballot names the last verified outcome, including a provider
+/// rollback. Preserve the digest used by the independent history record.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceOutcome {
+    pub operation: str, pub state: DeploymentState, pub observed: str,
+    pub revision: str, pub manifest: str, pub receipt: str,
+}
+
+pub fn rollout_digest(d: RolloutDecision) -> str {
+    review_hash("danube-rollout-v1:${std.json.encode(d)}")
+}
+
+pub fn service_outcome(r: Rollout) -> Option<ServiceOutcome> {
+    let done = r.receipt ?? return .None
+    if !valid_rollout(r) { return .None }
+    let d = done.deployment
+    let pin = rollout_digest(r.decision)
+    .Some(ServiceOutcome { operation:d.request.operation.clone(),state:d.state,observed:done.observed.clone(),
+        revision:d.current.revision.clone(),manifest:d.current.tasks[0].manifest.clone(),
+        receipt:review_hash("danube-serving-v1:$pin:${std.json.encode(done)}") })
+}
+
+pub fn follows_rollout(s: TestService, target: str, owner: Option<OrganizationId>, opened: i64, prior: Rollout) -> bool {
+    let after = s.after ?? return false
+    let p = prior.decision.publication
+    let old = prior.decision.service
+    valid_test_service(s) && target == p.target && owner == p.organization &&
+        s.port == old.port && s.cluster == old.cluster && s.container == old.container &&
+        (old.observer.is_empty() || old.observer == s.observer) &&
+        s.configuration == old.configuration && s.desired == old.desired &&
+        opened >= (transfer_time(after.observed) ?? return false) && service_outcome(prior) == s.after
+}
+
+/// A durable decision is outstanding until an independent read confirms
+/// either the requested revision or complete recovery to the prior one.
+pub fn valid_rollout(r: Rollout) -> bool {
+    if !service_proofs_present(r) { return false }
+    let d = r.decision
+    let p = d.publication
+    let s = d.service
+    let issued = transfer_time(d.issued) ?? return false
+    if !valid_dependency_view(d,issued) { return false }
+    if s.after is .Some(prior) {
+        if prior.operation == p.revision || (transfer_time(prior.observed) ?? return false) > issued { return false }
+    }
+    if !valid_publication(p) || !p.verified_once || p.transfer.is_none() || issued < last_issue(p) ||
+        s.port == p.registry.port || s.previous_manifest == "sha256:${p.manifest}" ||
+        !serving(s,p.target,d.baseline,s.previous,s.previous_manifest) { return false }
+    let .Some(receipt) = r.receipt else { return true }
+    let at = transfer_time(receipt.observed) ?? return false
+    at >= issued && resolved(s,p,receipt.deployment)
+}
+
+pub fn rollout_text(r: Rollout) -> str {
+    std.json.encode(RolloutJournal { rollout:r.clone(),checksum:review_hash(std.json.encode(r)) })
+}
+
+pub fn rollout_record(raw: str) -> Option<Rollout> {
+    let journal = std.json.decode<RolloutJournal>(raw) ?? return .None
+    if !valid_rollout(journal.rollout) || rollout_text(journal.rollout) != raw { return .None }
+    .Some(journal.rollout)
+}
+
+/// The service decision must remain within the same roster period as
+/// publication. The caller verifies the period against installation history.
+pub fn check_rollout(r: Rollout, p: Publication, review: Review, state: Reviewed)
+    needs { ReviewWitness } fails { ReviewError } {
+    if !valid_rollout(r) || r.decision.publication != p || review.policy.test_service != .Some(r.decision.service.clone()) {
+        fail invalid_review("Rollout differs from reviewed publication")
+    }
+    if !attested_rollout(r) { fail invalid_review("Invalid service observation signature") }
+    let t = p.transfer ?? fail invalid_review("Missing publication handoff")
+    check_write_authority(review,state,t.roster,r.decision.issued,[])?
+}

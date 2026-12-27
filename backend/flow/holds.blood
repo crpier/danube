@@ -1,0 +1,197 @@
+namespace flow
+
+/// A hold request cannot express the irreversible expiry operation.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum HoldAction { Add, Remove }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HoldChange {
+    pub action: HoldAction, pub digest: str, pub revision: u64, pub reason: str,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub until: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HoldRequest {
+    pub run: str, pub job: str,
+    @std.Json(omit_empty) pub change: Option<HoldChange> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExpireArtifact {
+    pub run: str, pub job: str, pub digest: str, pub revision: u64, pub reason: str,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub elapsed: Option<u64> = .None,
+}
+
+/// One expiry decision may close exactly the declared number of timed
+/// holds. A request without an explicit count still requires zero holds.
+pub fn expiry_revision(revision: u64, elapsed: Option<u64>) -> bool {
+    let n = elapsed ?? 0
+    revision < 1024 && elapsed != .Some(0) && n <= 16 && n <= revision &&
+        (revision-n) % 2 == 0 && revision+n < 1024
+}
+
+pub fn valid_expiry(q: ExpireArtifact) -> bool {
+    token(q.run) && token(q.job) && digest(q.digest) && expiry_revision(q.revision,q.elapsed) &&
+        token(q.reason) && (q.generation.is_empty() || digest(q.generation))
+}
+
+pub fn expired_receipt(q: ExpireArtifact, view: ArtifactHolds) -> bool {
+    valid_expiry(q) && view.expired && view.artifact.digest == q.digest &&
+        view.generation == q.generation && view.revision == q.revision+1 && view.elapsed == q.elapsed &&
+        valid_holds(HoldRequest { run:q.run.clone(),job:q.job.clone() },view)
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HoldDeadline { pub reason: str, pub until: str }
+
+pub fn hold_time(text: str) -> i64 {
+    let t = std.time.parse_rfc3339(text) ?? return 0
+    if t.ns <= 0 || std.time.format_rfc3339(t) != text { return 0 }
+    t.ns
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ArtifactHolds {
+    pub run: str, pub job: str, pub attempt: str, pub artifact: Artifact,
+    pub revision: u64, pub expired: bool, pub holds: Vec<str>,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub deadlines: Vec<HoldDeadline> = [],
+    @std.Json(omit_empty) pub elapsed: Option<u64> = .None,
+}
+
+pub fn valid_hold_request(q: HoldRequest) -> bool {
+    if !token(q.run) || !token(q.job) { return false }
+    let .Some(c) = q.change else { return true }
+    digest(c.digest) && c.revision < 1024 && token(c.reason) && (c.generation.is_empty() || digest(c.generation)) &&
+        (c.until.is_empty() || (c.action == .Add && hold_time(c.until) > 0))
+}
+
+pub fn valid_holds(q: HoldRequest, view: ArtifactHolds) -> bool {
+    if !valid_hold_request(q) || view.run != q.run || view.job != q.job || !token(view.attempt) ||
+        !digest(view.artifact.digest) || view.artifact.bytes > ARTIFACT_LIMIT ||
+        (!view.generation.is_empty() && !digest(view.generation)) || view.holds.len() > 16 ||
+        view.revision > 1024 || view.revision < view.holds.len() { return false }
+    if view.expired {
+        if !view.holds.is_empty() || view.revision == 0 || !expiry_revision(view.revision-1,view.elapsed) { return false }
+    } else if view.elapsed.is_some() || (view.revision - view.holds.len()) % 2 != 0 || view.revision + view.holds.len() >= 1024 {
+        return false
+    }
+    for i in 0..view.holds.len() {
+        if !token(view.holds[i]) { return false }
+        for j in 0..i { if view.holds[i] == view.holds[j] { return false } }
+    }
+    // Deadlines form an ordered subsequence of the outstanding names.
+    let pos = 0u64
+    for deadline in view.deadlines {
+        if hold_time(deadline.until) == 0 { return false }
+        while pos < view.holds.len() && view.holds[pos] != deadline.reason { pos += 1 }
+        if pos == view.holds.len() { return false }
+        pos += 1
+    }
+    let .Some(c) = q.change else { return true }
+    let until = for d in view.deadlines { if d.reason == c.reason { break d.until.clone() } } else { "" }
+    !view.expired && view.artifact.digest == c.digest && view.revision == c.revision+1 &&
+        view.generation == c.generation && until == c.until && view.holds.contains(c.reason) == (c.action == .Add)
+}
+
+/// Shared by the online operator commands and offline retention.
+pub struct RetentionOptions { pub generation: str = "", pub until: str = "", pub elapsed: Option<u64> = .None }
+
+pub fn retention_options(args: [str]) -> Option<RetentionOptions> {
+    if args.len() < 6 { return .None }
+    let options = RetentionOptions {}
+    let direct = args[0] == "expire-artifact"
+    let i = if direct { 6u64 } else { 7u64 }
+    let action = if direct { "expire" } else { args[3].clone() }
+    if i+1 < args.len() && args[i] == "--until" && (action == "hold" || action == "add") {
+        if hold_time(args[i+1]) == 0 { return .None }
+        options.until = args[i+1].clone()
+        i += 2
+    } else if i+1 < args.len() && args[i] == "--elapsed" && action == "expire" {
+        let n = std.num.parse_u64(args[i+1]) ?? return .None
+        if n == 0 || n > 16 || "$n" != args[i+1] { return .None }
+        options.elapsed = .Some(n)
+        i += 2
+    }
+    if i+1 < args.len() && args[i] == "--recovery" && digest(args[i+1]) {
+        options.generation = args[i+1].clone()
+        i += 2
+    }
+    if i != args.len() { return .None }
+    .Some(options)
+}
+
+test "receipts preserve timed hold identity, outstanding names and the count closed on expiry" {
+    let hash = std.text.repeat("a",64)
+    let end = "2027-01-02T00:00:00Z"
+    let deadline = HoldDeadline { reason:"qa",until:end.clone() }
+    let change = HoldChange { action:.Add,digest:hash.clone(),revision:0,reason:"qa",until:end }
+    let q = HoldRequest { run:"r",job:"j",change:.Some(change.clone()) }
+    let view = ArtifactHolds { run:"r",job:"j",attempt:"a",artifact:Artifact { digest:hash.clone(),bytes:1 },
+        revision:1,expired:false,holds:["qa"] }
+    assert !valid_holds(q,view)
+    view.deadlines = [deadline.clone()]
+    assert valid_holds(q,view)
+    change.action = .Remove
+    q.change = .Some(change)
+    assert !valid_hold_request(q)
+    q.change = .None
+    view.deadlines.push(deadline.clone())
+    assert !valid_holds(q,view)
+    view.deadlines = [deadline]
+    view.holds = ["different"]
+    assert !valid_holds(q,view)
+    view.deadlines = []
+    view.holds = []
+    view.revision = 2
+    view.expired = true
+    view.elapsed = .Some(1)
+    let expiry = ExpireArtifact { run:"r",job:"j",digest:hash,revision:1,reason:"cleanup",elapsed:.Some(1) }
+    assert expired_receipt(expiry,view)
+    expiry.elapsed = .None
+    assert !expired_receipt(expiry,view)
+    assert !expiry_revision(2,.Some(0)) && !expiry_revision(2,.Some(4))
+    assert !expiry_revision(17,.Some(17)) && !expiry_revision(1023,.Some(1))
+}
+
+test "a live hold reply must match the requested change, generation and possible custody history" {
+    let hash = std.text.repeat("c",64)
+    let change = HoldChange { action:.Add,digest:hash.clone(),revision:0,reason:"qa" }
+    let q = HoldRequest { run:"run",job:"pack",change:.Some(change.clone()) }
+    let view = ArtifactHolds { run:"run",job:"pack",attempt:"a",artifact:Artifact { digest:hash,bytes:0 },
+        revision:1,expired:false,holds:["qa"] }
+    assert valid_holds(q,view)
+    view.revision = 3
+    assert !valid_holds(q,view)
+    change.revision = 3
+    change.action = .Remove
+    q.change = .Some(change)
+    view.revision = 4
+    view.holds = []
+    assert valid_holds(q,view)
+    view.generation = std.text.repeat("e",64)
+    assert !valid_holds(q,view)
+    q.change = .None
+    view.holds = ["qa","qa"]
+    assert !valid_holds(q,view)
+    view.holds = []
+    view.expired = true
+    assert !valid_holds(q,view)
+    view.revision = 5
+    assert valid_holds(q,view)
+    let expiry = ExpireArtifact { run:"run",job:"pack",reason:"aged",digest:view.artifact.digest.clone(),
+        revision:4,generation:view.generation.clone() }
+    assert expired_receipt(expiry,view)
+    expiry.generation = ""
+    assert !expired_receipt(expiry,view)
+    expiry.revision = 3
+    assert !valid_expiry(expiry)
+}

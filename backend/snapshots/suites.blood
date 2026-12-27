@@ -1,0 +1,22 @@
+namespace snapshots
+
+/// Reconstruct the frozen shard input before accepting its result. Only
+/// the ordinal and the session binding may vary within one suite.
+pub fn suite_template(record: flow.SuiteRecord, snap: Snapshot) -> bool {
+    let plan = snap.plan
+    plan.stages.len() == 1 && plan.stages[0].tasks.len() == 1 && plan.stages[0].tasks[0].shard.is_some() &&
+        plan.stages[0].tasks[0].retry == record.suite.retry &&
+        snap.shard.is_none() && snap.candidate == record.suite.candidate &&
+        flow.matches_candidate(snap.imports,snap.candidate) &&
+        std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(snap)))) == record.suite.template
+}
+
+pub fn matches_shard(record: flow.SuiteRecord, template: Snapshot, index: u64, work: flow.Work) -> bool {
+    if index >= record.results.len() { return false }
+    let snap = template.clone()
+    snap.shard = .Some(flow.shard_at(record,index))
+    let .Some(graph) = concrete_graph(snap) else { return false }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(snap)))) == work.source &&
+        snap.plan.messages == work.graph.messages && flow.prefix(graph,work.graph) &&
+        flow.shard_evidence(record,index,work) == .Some(record.results[index].clone())
+}

@@ -1,0 +1,7 @@
+# Local operator state, private installation and development handoffs
+/.server-home/
+/HANDOFF.md
+.env
+.env.*
+!.env.example
+/danube-linux-x64.tar.gz

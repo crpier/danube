@@ -1,0 +1,105 @@
+namespace local
+
+/// A shorthand for explicit --input and --project-tree arguments. This
+/// identifies relative paths only. The snapshot still pins the actual bytes
+/// and the exact selected recipes; registration has its own activation pin.
+@derive(std.Json)
+priv struct ProjectInputs {
+    files: Vec<str> = [],
+    project_trees: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct InputReview { inputs: ProjectInputs, digest: str }
+
+priv fn intersects(a: str, b: str) -> bool {
+    a == b || a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+/// Review the entire initial proposal, even when only one task will run.
+/// Never expand a tree or open an input to compute this digest.
+priv fn input_review(plan: ci.Plan) -> InputReview fails { Problem } {
+    let inputs = ProjectInputs {}
+    for stage in plan.stages {
+        for task in stage.tasks {
+            for name in ci.sources(task) {
+                if inputs.files.contains(name) { continue }
+                if !ci.file_path(name) || inputs.files.len() >= 64 { fail problem("Invalid project input files") }
+                inputs.files.push(name.clone())
+            }
+            for name in task.trees {
+                if inputs.project_trees.contains(name) { continue }
+                if !ci.file_path(name) || inputs.project_trees.len() >= flow.WORKSPACE_DESTINATIONS {
+                    fail problem("Invalid project input directories")
+                }
+                inputs.project_trees.push(name.clone())
+            }
+        }
+    }
+    if inputs.project_trees.is_empty() && inputs.files.len() > 16 { fail problem("Too many distinct source files") }
+    let names = inputs.files.clone()
+    for root in inputs.project_trees { names.push(root.clone()) }
+    for i in 0..names.len() {
+        for j in 0..i {
+            if intersects(names[i],names[j]) { fail problem("Overlapping project inputs") }
+        }
+    }
+    inputs.files.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    inputs.project_trees.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    let digest = hash("danube-project-inputs-v1\n${std.json.encode(inputs)}")
+    InputReview { inputs,digest }
+}
+
+priv fn apply_project_inputs(mut options: Options, plan: ci.Plan) fails { Problem } {
+    if options.project_inputs.is_empty() { return }
+    let review = input_review(plan)?
+    if review.digest != options.project_inputs {
+        fail problem("Project inputs changed; review danube inputs before granting new paths")
+    }
+    options.allowed = review.inputs.files.clone()
+    for root in review.inputs.project_trees { grant_tree(mut options,root,true)? }
+}
+
+priv fn review_options(args: [str]) -> Options fails { Problem } {
+    let options = parse_options(args,1)?
+    if options.explain || options.retain || !options.expect.is_empty() || !options.guest.is_empty() ||
+        !options.grants.is_empty() || !options.candidate.is_empty() || !options.allowed.is_empty() ||
+        !options.trees.is_empty() || options.scope == .Changed || options.scope == .Since {
+        fail problem("Usage: danube ${args[0]} [--pipeline NAME] [--library NAME ...] [--commit SHA | --staged]")
+    }
+    options
+}
+
+test "reviewed project inputs bind the full path set and kind independently of task order" {
+    let job = ci.Task { id:"build",label:"Build",script:"true",files:["manifest"],input:"version",trees:["src","lib"] }
+    let other = ci.Task { id:"test",label:"Test",script:"true",files:["version"],trees:["src"] }
+    let plan = ci.Plan { stages:[ci.Stage { label:"First",tasks:[job.clone(),other.clone()] }] }
+    let review = input_review(plan)?
+    assert review.inputs.files == ["manifest","version"] && review.inputs.project_trees == ["lib","src"]
+    plan.stages[0].tasks = [other,job]
+    let options = task_options(["run","build","--project-inputs",review.digest.clone()])?
+    apply_project_inputs(mut options,plan)?
+    assert options.allowed == review.inputs.files && options.trees == review.inputs.project_trees
+    assert options.projects == options.trees
+    plan.stages[0].tasks[0].files.push("extra")
+    let fresh = Options { project_inputs:review.digest.clone() }
+    assert (try apply_project_inputs(mut fresh,plan)).is_err()
+    assert fresh.allowed.is_empty() && fresh.trees.is_empty()
+    plan.stages[0].tasks[0].files = ["version","lib"]
+    assert (try input_review(plan)).is_err()
+    plan.stages[0].tasks[1].trees = ["src"]
+    assert input_review(plan)?.digest != review.digest
+    plan.stages[0].tasks[0].files = ["src/private"]
+    assert (try input_review(plan)).is_err()
+}
+
+test "input review cannot submit or be combined with additional path grants" {
+    let digest = std.text.repeat("a",64)
+    assert review_options(["inputs","--pipeline","build","--staged"])?.scope == .Staged
+    assert (try review_options(["inputs","--enqueue"])).is_err()
+    assert (try review_options(["inputs","--project-inputs",digest.clone()])).is_err()
+    assert (try task_options(["check","--project-inputs","bad"])).is_err()
+    assert (try task_options(["check","--project-inputs",digest.clone(),"--input","manifest"])).is_err()
+    assert (try task_options(["check","--tree","src","--project-inputs",digest.clone()])).is_err()
+    assert (try task_options(["check","--project-inputs",digest.clone(),"--project-inputs",digest.clone()])).is_err()
+}

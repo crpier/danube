@@ -1,0 +1,66 @@
+namespace local
+
+@derive(std.Json)
+priv struct TagReceipt { publication: flow.Publication, sample: flow.TagSample }
+
+/// One failed read must not hide another tag's result. Only expose digests
+/// computed from returned bytes with one corresponding registry header.
+priv fn read_tag(base: str, name: str, expected: str) -> (flow.TagState,str)
+    needs { http.Client } {
+    let get = http.ClientRequest.get("$base/manifests/$name")
+    let req = get.with_header("Accept", MANIFEST_TYPE) ?? return (.Unavailable,"")
+    let reply = registry_request(move req) ?? return (.Unavailable,"")
+    if reply.status == 404 { return (.Missing,"") }
+    if reply.status != 200 { return (.Unavailable,"") }
+    let actual = hash(reply.bytes())
+    if reply.headers.get_all("Docker-Content-Digest") != ["sha256:$actual"] ||
+        reply.headers.get_all("Content-Type") != [MANIFEST_TYPE] { return (.Invalid,"") }
+    let status: flow.TagState = if actual == expected { .Matched } else { .Conflict }
+    (status,"sha256:$actual")
+}
+
+/// The review lock serializes observations. This path can read a past
+/// publication after restore. It has no upload or reconciliation action.
+priv fn observe_tags(review: flow.Review, move record: flow.Publication, historical: bool) -> u8
+    needs { Channel, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let tags = review.policy.observe_tags
+    if !flow.valid_tags(tags) { fail problem("Expected reviewed tags") }
+    if !record.verified_once { fail problem("Expected verified publication of reviewed image") }
+    let dest = record.registry
+    let revision = record.revision
+    let root = Channel.storage()?
+    if !historical && std.sys.Env.var("DANUBE_TEST_REGISTRY") != .Some(flow.registry_path(dest)) {
+        fail problem("Expected DANUBE_TEST_REGISTRY matching the reviewed loopback destination")
+    }
+    let dir = "$root/tag-observations"
+    private_dir(dir,!historical)?
+    let path = "$dir/$revision"
+    let history = if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect tag history") {
+        flow.tag_history(read_file(path,524288)?,record,tags) ?? fail problem("Invalid tag history")
+    } else { flow.TagHistory { publication:record.clone() } }
+    if historical {
+        std.sys.Stdio.write_out("${std.json.encode(history)}\n") ?? fail problem("Cannot print tag history")
+        return 0
+    }
+    if history.samples.len() >= flow.MAX_TAG_SAMPLES { fail problem("Tag observation limit reached") }
+    let base = registry_base(dest)
+    let sample = flow.TagSample { tags:[] }
+    let code = 0u8
+    for name in tags {
+        let (state,manifest) = read_tag(base,name,record.manifest)
+        let at = std.time.format_rfc3339(std.sys.Clock.wall())
+        sample.tags.push(flow.TagObservation { name:name.clone(), state, at, manifest })
+        if state == .Unavailable || state == .Invalid { code = 2 }
+        else if state != .Matched && code == 0 { code = 1 }
+    }
+    history.samples.push(sample.clone())
+    if !flow.valid_tag_history(history,record,tags) { fail problem("Invalid tag history or clock regression") }
+    let journal = flow.TagJournal { checksum:flow.tag_checksum(history),history }
+    let text = std.json.encode(journal)
+    if text.len() > 524288 { fail problem("Tag history too large") }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail problem("Cannot sync tag history directory")
+    std.sys.Fs.write_durable(path,text,.Stable) ?? fail problem("Cannot record tag observations")
+    let receipt = TagReceipt { publication:record, sample }
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? fail problem("Cannot print tag observations")
+    code
+}

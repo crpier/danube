@@ -1,0 +1,125 @@
+namespace controller
+
+/// A retired attempt still proves that a smaller assignment passed this
+/// job. Resolve each reservation through its original approval interval.
+priv fn bypassed(tx: sql.Tx, fleet: flow.Fleet, pool: flow.PoolUsage, sequence: i64)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let generation = fleet.generation
+    let through = activity_revision(tx)?-1
+    for i in 0..fleet.history.len() {
+        let change = fleet.history[i]
+        let .Allow { target, .. } = change.change else { continue }
+        let .Some(other) = target.pool else { continue }
+        if (other.weight ?? 1u64) >= (pool.weight ?? 1u64) { continue }
+        if other.name != pool.name && (pool.fleet_project.is_none() || other.project != pool.project) { continue }
+        let pin = target.pin
+        let first = if change.after_transition > sequence { change.after_transition } else { sequence }
+        let last = interval_end(fleet,i,pin,through)
+        if last > first && tx.scalar_opt<i64>(sql"SELECT reserved FROM reservations WHERE generation=$generation AND pin=$pin AND reserved>$first AND reserved<=$last LIMIT 1")?.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// The clock begins at the exact transition into Queued. An old admission
+/// cannot age a new retry or a job that was only just discovered.
+priv fn waiting_job(fleet: flow.Fleet, work: flow.Work) -> Option<flow.WaitingJob>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Some(b) = work.budget else { return .None }
+    let .Some(p) = b.pool else { return .None }
+    let .Some(wait) = p.protect_after else { return .None }
+    let .Some(units) = p.weight else { return .None }
+    let .Some(v) = flow.branch_validator(work.graph) else { return .None }
+    let state = flow.queue_state(work)
+    if (state != .PoolLimit && state != .Ready) || work.graph.cancelled || work.ready_jobs.is_empty() ||
+        work.archived.is_some() || flow.worker_slots(b,work.graph) == 0 { return .None }
+    let .Some(period) = active_period(v.registration,v.activation) else { return .None }
+    let id = work.id
+    let first = work.ready_jobs[0]
+    let sequence = first.sequence
+    let now = std.sys.Clock.wall().ns
+    if work.revision == 1 && !work.queue_deadline.is_empty() && now >= instant(work.queue_deadline)? { return .None }
+    sql.tx { mut tx: sql.Tx =>
+        let since = tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE rowid=$sequence AND run=$id")?
+        let start = instant(since)?
+        if start <= 0 || now < start || now-start < wait.to_i64()*1_000_000_000 ||
+            !bypassed(tx,fleet,p,sequence)? { return Option.None }
+        .Some(flow.WaitingJob { run:id.clone(),first:first.clone(),since,worker:work.graph.worker.clone(),
+            generation:fleet.generation.clone(),revision:fleet.revision,period,pool:p.name.clone(),
+            project:p.project.clone(),registration:v.registration.clone(),units,shared:p.fleet_project.is_some() })
+    }?
+}
+
+/// An expired observation, a dead supervisor or a malformed file conveys
+/// no preference. The worker's actual reservations survive all three.
+priv fn standby(pin: str) -> Option<flow.Standby> needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("locks/standby-$pin",2048) ?? return .None
+    let raw = bytes.into_str() ?? return .None
+    let offer = std.json.decode<flow.Standby>(raw) ?? return .None
+    if offer.job.worker != pin || !flow.token(offer.job.run) ||
+        !flow.live_standby(offer,std.sys.Clock.wall().ns,std.sys.Clock.now()) { return .None }
+    let lock = statefiles.lock_file("locks/supervisor-$pin",false) ?? return .None
+    defer std.sys.Fs.close_quiet(move lock)
+    let .Err(error) = try std.sys.Fs.lock(lock,.SharedNonBlocking) else { return .None }
+    if !(error.kind is .WouldBlock) { return .None }
+    .Some(offer)
+}
+
+/// At most one observation per approved worker. Check grants, retained
+/// inputs and queue identity again, without consulting other preferences.
+priv fn live_protections(mut page: WorkPage) -> Vec<flow.WaitingJob>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let offers: Vec<flow.WaitingJob> = []
+    for target in page.fleet.allowed {
+        let .Some(pool) = target.pool else { continue }
+        if pool.protect_after.is_none() || pool.weight.is_none() { continue }
+        let .Some(s) = standby(target.pin) else { continue }
+        if s.job.generation != page.fleet.generation || s.job.revision != page.fleet.revision { continue }
+        let .Some(run) = read_run(s.job.run)? else { continue }
+        if run.graph.worker != target.pin { continue }
+        let work = base_work(mut page,run)?
+        let current = if work.waiting.is_some() { work.waiting.clone() } else { waiting_job(page.fleet,work)? }
+        if current == .Some(s.job.clone()) && flow.live_standby(s,std.sys.Clock.wall().ns,std.sys.Clock.now()) {
+            offers.push(s.job.clone())
+        }
+    }
+    offers.sort_by(|a: flow.WaitingJob,b: flow.WaitingJob| -> std.Ordering { flow.ready_order(a.first,b.first) })
+    let selected: Vec<flow.WaitingJob> = []
+    for offer in offers {
+        let taken = for other in selected { if flow.shares_capacity(other,offer) { break true } } else { false }
+        if !taken { selected.push(offer.clone()) }
+    }
+    selected
+}
+
+priv fn protection_for(work: flow.Work, holds: [flow.WaitingJob]) -> Option<flow.WaitingJob> {
+    let .Some(b) = work.budget else { return .None }
+    let .Some(p) = b.pool else { return .None }
+    let .Some(v) = flow.branch_validator(work.graph) else { return .None }
+    for hold in holds {
+        if hold.run == work.id || flow.encroaches(p,v.registration,work.graph.worker,b.free,hold) {
+            return .Some(hold.clone())
+        }
+    }
+    .None
+}
+
+/// Single controller, serialized requests. Sample liveness immediately
+/// before assignment validation. The writer still checks every hard cap,
+/// grant and project cursor; standby never authorizes a transition.
+priv fn protected_conflict(run: Run, job: str) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let page = work_page()?
+    let relevant = for target in page.fleet.allowed {
+        if target.pin == run.graph.worker && target.pool is .Some(p) {
+            break p.protect_after.is_some() || p.fleet_project.is_some()
+        }
+    } else { false }
+    if !relevant { return false }
+    let holds = live_protections(mut page)?
+    if holds.is_empty() { return false }
+    let work = base_work(mut page,run)?
+    let .Some(hold) = protection_for(work,holds.view_of()) else { return false }
+    hold.run != run.id || hold.first.job != job
+}

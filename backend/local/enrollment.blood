@@ -1,0 +1,203 @@
+namespace local
+
+/// One private worker directory per dedicated engine. The enrollment ID
+/// is a public pin; the forced command and SSH keys authenticate the peers.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Availability { Ready, Draining, Revoked }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Enrollment {
+    id: str, engine: str, revision: i64, state: Availability, image: str = IMAGE, slots: u64 = 2,
+    @std.Json(omit_empty) daemon: str = "",
+    @std.Json(omit_empty) held: Vec<str> = [],
+    @std.Json(omit_empty) launch_key: str = "",
+    @std.Json(omit_empty) budget: Option<flow.EnrollmentBudget> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Capacity {
+    state: Availability, slots: u64, free: u64,
+    @std.Json(omit_empty) sample_ns: Option<i64> = .None,
+    @std.Json(omit_empty) daemon: str = "",
+    @std.Json(omit_empty) budget: Option<flow.EnrollmentBudget> = .None,
+}
+
+/// Count the union of durable worker reservations and Casket IDs. An
+/// unexplained disappearance never frees a slot; an unknown container
+/// consumes one even when it has no corresponding reservation.
+priv fn free_slots(root: str, worker: str, slots: u64, held: [str]) -> u64 needs { std.sys.Fs } fails { Problem } {
+    count_free(slots,held,native_inventory(root,worker,.Capacity)?)?
+}
+
+priv fn count_free(slots: u64, held: [str], inventory: str) -> u64 fails { Problem } {
+    if held.len() >= slots { return 0 }
+    let remaining = slots - held.len()
+    for line in std.text.lines(std.text.trim(inventory)) {
+        if line.is_empty() { continue }
+        if !flow.digest(line) { fail problem("Invalid worker inventory") }
+        let covered = for id in held { if id == line { break true } } else { false }
+        if covered { continue }
+        remaining -= 1
+        if remaining == 0 { return 0 }
+    }
+    remaining
+}
+
+priv fn available_slots(dir: str, root: str, current: Enrollment) -> u64
+    needs { std.sys.Fs } fails { Problem } {
+    let ids: Vec<str> = []
+    for attempt in current.held {
+        let .Some(r) = read_attempt(dir,current,attempt)? else { fail problem("Missing held worker attempt") }
+        // A pending create can have an unknown ID. The conservative
+        // double count ends once the exact preparation is reconciled.
+        ids.push(r.bound.container.clone())
+    }
+    free_slots(root,current.id,current.slots,ids)?
+}
+
+/// The caller owns worker.lock. Administrative revisions only advance
+/// for drain, enable and revoke; these writes preserve their latest state.
+priv fn hold_attempt(dir: str, current: Enrollment, attempt: str, reserve: bool) needs { std.sys.Fs } fails { Problem } {
+    if current.held.contains(attempt) == reserve { return }
+    let next = current.clone()
+    if reserve {
+        if current.held.len() >= current.slots { fail problem("Worker capacity exhausted") }
+        next.held.push(attempt.clone())
+    } else {
+        next.held = []
+        for id in current.held { if id != attempt { next.held.push(id.clone()) } }
+    }
+    std.sys.Fs.write_durable("$dir/enrollment.json",std.json.encode(next),.Stable) ?? fail problem("Cannot persist worker reservation")
+}
+
+test "worker capacity counts a known container once and a missing one until reconciliation" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",64)
+    assert count_free(2,[a.clone()],"")? == 1
+    assert count_free(2,[a.clone()],"$a\n")? == 1
+    assert count_free(2,[a.clone()],"$b\n")? == 0
+    assert count_free(2,[""],"$b\n")? == 0
+    assert count_free(2,[],"$a\n$b\n")? == 0
+}
+
+priv fn engine_pins(root: str) -> (str,str) needs { std.sys.Fs } fails { Problem } {
+    let id = native_identity(root)?
+    (hash("danube-native-worker-v1:$root:$id"),hash("danube-native-capacity-v1:$id"))
+}
+
+priv fn engine_id(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let (pin,_) = engine_pins(root)?
+    pin
+}
+
+priv fn enrollment(dir: str) -> Enrollment needs { std.sys.Fs } fails { Problem } {
+    let record = std.json.decode<Enrollment>(read_file("$dir/enrollment.json", 1024)?)
+        ?? fail problem("Invalid worker enrollment")
+    if !flow.digest(record.id) || !flow.digest(record.engine) || record.revision < 1 || !supported_image(record.image) ||
+        record.slots < 1 || record.slots > 2 || record.held.len() > record.slots ||
+        (!record.launch_key.is_empty() && (record.slots != 1 || !flow.reviewer_key(record.launch_key))) ||
+        (flow.block_transfer(record.budget) && record.launch_key.is_empty()) ||
+        (snapshots.bulk_image(record.image) && record.budget != .Some(.BulkBuild)) ||
+        (!record.daemon.is_empty() && !flow.digest(record.daemon)) {
+        fail problem("Invalid worker identity")
+    }
+    for id in record.held { if !flow.token(id) { fail problem("Invalid worker reservation") } }
+    if record.held.len() == 2 && record.held[0] == record.held[1] { fail problem("Duplicate worker reservation") }
+    record
+}
+
+priv fn worker_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    private_dir(dir, false)?
+    let lock = statefiles.lock_file("$dir/worker.lock",true) ?? fail problem("Cannot open worker lock")
+    if (try std.sys.Fs.lock(lock, .Exclusive)).is_err() {
+        std.sys.Fs.close_quiet(move lock)
+        fail problem("Cannot lock worker")
+    }
+    move lock
+}
+
+priv fn authorize_worker(dir: str, root: str, request: Request) -> (Enrollment,str)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let current = enrollment(dir)?
+    if current.id != request.worker || current.state == .Revoked { fail problem("Inactive worker identity") }
+    if current.image != request.image { fail problem("Worker image differs from enrollment") }
+    preflight(root, current.image)?
+    let (pin,daemon) = engine_pins(root)?
+    if pin != current.engine || (!current.daemon.is_empty() && current.daemon != daemon) { fail problem("Worker engine changed") }
+    (current,daemon)
+}
+
+priv fn worker_admin(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Env } fails { Problem } {
+    let usage = "Usage: danube worker-admin DIR init NATIVE_DIR [--slots 1|2 | --controller-key FILE] [--budget build|build-artifacts|large-build|bulk-build] | status | attempt ATTEMPT | drain|enable|revoke ID REVISION | confirm-reboot ID REVISION ATTEMPT CONTAINER LAUNCH_BOOT NATIVE_DIR"
+    if args.len() < 3 { fail problem(usage) }
+    let dir = args[1]
+    let lock = worker_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "$dir/enrollment.json"
+    let action = args[2]
+    let record = if action == "init" {
+        let linked = args.len() >= 6 && args[4] == "--controller-key"
+        let specified = args.len() >= 6 && args[4] == "--slots"
+        let next = if specified || linked { 6u64 } else { 4u64 }
+        let budget: Option<flow.EnrollmentBudget> = if args.len() == next+2 && args[next] == "--budget" {
+            match args[next+1] {
+                "build" => .Some(.Build), "build-artifacts" => .Some(.BuildArtifacts),
+                "large-build" => .Some(.LargeBuild), "bulk-build" => .Some(.BulkBuild), _ => .None,
+            }
+        } else { .None }
+        if (args.len() != next && budget.is_none()) || (specified && args[5] != "1" && args[5] != "2") {
+            fail problem(usage)
+        }
+        if flow.block_transfer(budget) && !linked { fail problem("${args[args.len()-1]} requires --controller-key") }
+        let launch_key = if linked { signatures.public_key(args[5]) ?? fail problem("Expected controller Ed25519 public key") } else { "" }
+        let slots = if linked || (specified && args[5] == "1") { 1u64 } else { 2u64 }
+        if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect enrollment") { fail problem("Worker already enrolled") }
+        let image = configured_image()?
+        if snapshots.bulk_image(image) && budget != .Some(.BulkBuild) {
+            fail problem("Selected runtime requires a linked bulk-build enrollment")
+        }
+        preflight(args[3], image)?
+        let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate worker identity")
+        let (engine,daemon) = engine_pins(args[3])?
+        Enrollment { id: hash(uuid.text()), engine, daemon, revision: 1, state: .Ready, image, slots, launch_key, budget }
+    } else {
+        let current = enrollment(dir)?
+        if action == "confirm-reboot" {
+            if args.len() != 9 || args[3] != current.id || args[4] != "${current.revision}" { fail problem(usage) }
+            let expected = RebootConfirmation { attempt:args[5].clone(),container:args[6].clone(),boot:args[7].clone() }
+            let r = confirm_reboot(dir,current,expected,args[8])?
+            std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? fail problem("Cannot write reboot receipt")
+            return 0
+        }
+        if action == "attempt" && args.len() == 4 {
+            let .Some(r) = read_attempt(dir,current,args[3])? else { fail problem("No worker attempt record") }
+            std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? fail problem("Cannot write attempt receipt")
+            return 0
+        }
+        if action == "status" && args.len() == 3 {
+            std.sys.Stdio.write_out("${std.json.encode(current)}\n") ?? fail problem("Cannot write worker status")
+            return 0
+        }
+        if args.len() != 5 || args[3] != current.id || args[4] != "${current.revision}" {
+            fail problem("Expected the current worker ID and revision")
+        }
+        if current.state == .Revoked || current.revision == 9223372036854775807 { fail problem("Worker enrollment closed") }
+        current.state = if action == "drain" && current.state == .Ready { Availability.Draining }
+            else if action == "enable" && current.state == .Draining { Availability.Ready }
+            else if action == "revoke" { Availability.Revoked }
+            else { fail problem("Invalid worker state change") }
+        current.revision += 1
+        current
+    }
+    let payload = std.json.encode(record)
+    std.sys.Fs.write_durable(path, payload, .Stable) ?? fail problem("Cannot persist enrollment")
+    if flow.block_transfer(record.budget) && record.state != .Ready {
+        clear_input_blocks(dir) ?? std.sys.Stdio.eprintln("Worker state changed; inspect remaining private input checkpoints")
+    }
+    std.sys.Stdio.write_out("$payload\n") ?? fail problem("Cannot write worker receipt")
+    0
+}

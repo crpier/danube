@@ -1,0 +1,117 @@
+namespace local
+
+/// This is disposable assembly space. Only the matching cleanup journal
+/// and link checkpoints can recover a transfer after the driver stops.
+priv fn result_staging(attempt: str) -> str needs { Channel } fails { Problem } {
+    if !flow.token(attempt) { fail problem("Invalid result staging name") }
+    "${Channel.storage()?}/locks/result-$attempt"
+}
+
+priv fn discard_assembly(path: str) needs { std.sys.Fs } fails { Problem } {
+    if saved_block(path)? {
+        std.sys.Fs.remove(path) ?? fail problem("Cannot clear worker result staging")
+    }
+}
+
+/// The collector already verified the full receipt. Check it again over
+/// exactly what goes to disk: the saved prefix can change between passes.
+priv fn assemble_result(fd: std.os.Fd, prefix: str, file: flow.Artifact, parts: ResultParts)
+    needs { std.sys.Fs } fails { Problem } {
+    if block_width(file.bytes,0) == 0 || parts.blocks.len() != (file.bytes+TRANSFER_BLOCK-1)/TRANSFER_BLOCK {
+        fail problem("Invalid staged result inventory")
+    }
+    let digest = std.crypto.Sha256.new()
+    let last = parts.blocks.len()-1
+    for index in 0..last {
+        let block = transfer_checkpoint("$prefix-$index.part",TRANSFER_BLOCK,parts.blocks[index])?
+        digest.update(block.view_of())
+        std.sys.Fs.write_all(fd,block.view_of()) ?? fail problem("Cannot stage worker result")
+    }
+    if parts.tail.len() != block_width(file.bytes,last) || hash(parts.tail) != parts.blocks[last] {
+        fail problem("Final worker result block changed")
+    }
+    digest.update(parts.tail.view_of())
+    if std.enc.hex_32(digest.finish()) != file.digest { fail problem("Worker artifact mismatch") }
+    std.sys.Fs.write_all(fd,parts.tail.view_of()) ?? fail problem("Cannot stage worker result")
+}
+
+/// Called only after resuming state ownership. Two independent producers
+/// can race to publish identical content. Neither may replace an existing
+/// object, and the winner's bytes must pass complete verification.
+priv fn publish_result(target: Target, q: Collection, file: flow.Artifact, product: ReceivedProduct, members: [str])
+    needs { ImageExport, Channel, std.sys.Fs } fails { Problem } {
+    if !q.exporting || !valid_binding(q.bound) || !flow.digest(file.digest) || file.bytes == 0 || file.bytes > flow.ARTIFACT_LIMIT {
+        fail problem("Invalid worker result identity")
+    }
+    let source = match product {
+        .Direct => {
+            let .Local { root,image, .. } = target else { fail problem("Expected a direct result") }
+            let s = sandbox(root,q.bound.container)?
+            if (s.budget != .Some(.LargeBuild) && s.budget != .Some(.BulkBuild)) || s.image != image || s.run != q.bound.run ||
+                s.assignment.attempt != q.bound.attempt || s.assignment.source != q.bound.source ||
+                s.assignment.job != q.job || native_exit(root,q.bound.container)?.product != .Some(file.clone()) {
+                fail problem("Direct worker result changed")
+            }
+            "$root/attempts/${q.bound.container}"
+        },
+        .Parts(parts) => {
+            let .Linked { dir,pin,budget, .. } = target else { fail problem("Invalid result route") }
+            if !flow.block_transfer(budget) || file.bytes > flow.linked_artifact_limit(budget) { fail problem("Invalid result budget") }
+            if block_width(file.bytes,0) == 0 || result_transfer(pin,q,file) != parts.transfer { fail problem("Worker result identity changed") }
+            private_dir(dir,false)?
+            block_prefix(dir,pin,q.bound)
+        },
+        .Inline(_) => fail problem("Expected a staged worker product"),
+    }
+    let store = artifacts(true)?
+    let path = "$store/${file.digest}"
+    let staging = result_staging(q.bound.attempt)?
+    discard_assembly(staging)?
+    if !saved_block(path)? {
+        let fd = std.sys.Fs.open(staging,.CreateNew) ?? fail problem("Cannot create worker result staging")
+        defer { std.sys.Fs.remove(staging) ?? () }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd,0o600) ?? fail problem("Cannot restrict worker result staging")
+        match product {
+            .Parts(parts) => assemble_result(fd,source,file,parts)?,
+            .Direct => copy_product(fd,source,file)?,
+            .Inline(_) => fail problem("Unexpected inline product"),
+        }
+        std.sys.Fs.sync(fd,.Stable) ?? fail problem("Cannot sync worker result")
+        let stat = statefiles.inspect(fd,staging) ?? fail problem("Invalid worker result staging")
+        if stat.len != file.bytes { fail problem("Worker result length changed") }
+        if !publish_new(staging,path)? && !saved_block(path)? { fail problem("Cannot publish worker result") }
+    }
+    let hashes = InputHashes { running:std.crypto.Sha256.new() }
+    inspect_mount(.Retained(store.clone()),file,members,mut hashes) ?? fail problem("Stored worker result mismatch")
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store)) ?? fail problem("Cannot sync worker result directory")
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${Channel.storage()?}/locks")) ?? fail problem("Cannot sync result staging directory")
+}
+
+test "result publication rechecks saved blocks, short tail and the complete receipt" {
+    provide { std.sys.MemFs } {
+        let first = std.text.repeat("A",TRANSFER_BLOCK)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(std.bytes.of_str(first))
+        std.sys.Fs.write("/result-0.part",bytes.into_vec())?
+        let parts = ResultParts { transfer:IMAGE,blocks:[hash(first),hash("z")],tail:b"z" }
+        let file = flow.Artifact { digest:hash("${first}z"),bytes:TRANSFER_BLOCK+1 }
+        let fd = std.sys.Fs.open("/assembled",.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assemble_result(fd,"/result",file,parts)?
+        let value = std.sys.Fs.read_regular_bounded_nofollow("/assembled",file.bytes)?
+        assert value.len() == file.bytes && hash(value.view_of()) == file.digest
+        let other = std.sys.Fs.open("/failed",.CreateNew)?
+        defer std.sys.Fs.close_quiet(move other)
+        parts.tail = b"x"
+        assert (try assemble_result(other,"/result",file,parts)).is_err()
+        parts.blocks[1] = hash("x")
+        assert (try assemble_result(other,"/result",file,parts)).is_err()
+        parts.blocks = [hash(first)]
+        assert (try assemble_result(other,"/result",file,parts)).is_err()
+        parts.blocks = [hash(first),hash("z")]
+        parts.tail = b"z"
+        std.sys.Fs.write("/result-0.part",b"bad")?
+        assert (try assemble_result(other,"/result",file,parts)).is_err()
+    }
+}

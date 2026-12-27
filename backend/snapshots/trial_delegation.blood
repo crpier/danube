@@ -1,0 +1,56 @@
+namespace snapshots
+
+/// The predecessor pins the connection, grants, evaluator and team. The
+/// roster pins the installation, membership, generation and expiry. A
+/// pause and resume changes the period even when both digests survive.
+pub fn trial_policy(prior: flow.BranchValidator, period: u64, roster: str) -> str {
+    hash("danube-delegate-trial-v1:${prior.registration}:${prior.activation}:$period:$roster")
+}
+
+priv fn valid_trial_delegation(reg: Registration) -> bool {
+    if reg.trial_delegation.is_empty() { return true }
+    let .Some(link) = reg.from_trial else { return false }
+    let .Some(who) = reg.trial_reviewer else { return false }
+    let period = flow.parse_period(reg.prior_period) ?? return false
+    let prior = flow.BranchValidator { registration:reg.name.clone(),activation:reg.previous.clone() }
+    reg.trial_review_team.is_some() && period % 2 == 0 && reg.definition == link.trial.commit &&
+        reg.trial_delegation == trial_policy(prior,period,who.roster)
+}
+
+/// Construct the exact successor from retained trial bytes before running
+/// the compiler. Publication must independently reproduce this digest.
+pub fn delegated_trial(prior: Registration, period: u64, link: TrialLink, who: flow.TrialReviewer,
+    template: Snapshot) -> Option<Registration> {
+    let reg = prior.clone()
+    reg.previous = hash(std.json.encode(prior))
+    reg.prior_period = "$period"
+    reg.restoration = .None
+    reg.from_trial = .Some(link.clone())
+    reg.definition = link.trial.commit.clone()
+    reg.snapshot = hash(std.json.encode(template))
+    reg.validator = flow.validator_digest(validation_graph(template) ?? return .None)
+    reg.trial_reviewer = .Some(who.clone())
+    reg.trial_review = ""
+    let origin = flow.BranchValidator { registration:reg.name.clone(),activation:reg.previous.clone() }
+    reg.trial_delegation = trial_policy(origin,period,who.roster)
+    if trial_review_packet(reg,template).is_none() || activated_validator(reg,template).is_none() { return .None }
+    .Some(reg)
+}
+
+test "a team trial delegation selects only one predecessor period and directory observation" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",64)
+    let origin = flow.BranchValidator { registration:"verify",activation:a.clone() }
+    let policy = trial_policy(origin,0,b)
+    assert flow.digest(policy) && trial_policy(origin,2,b) != policy && trial_policy(origin,0,a) != policy
+    origin.activation = b.clone()
+    assert trial_policy(origin,0,b) != policy
+    origin.activation = a.clone()
+    origin.registration = "other"
+    assert trial_policy(origin,0,b) != policy
+    let reg = Registration { name:"verify",repository:"/repo/.git",branch:"main",definition:a.clone(),
+        snapshot:a.clone(),fixed:[],previous:a.clone(),prior_period:"0",validator:b,trial_delegation:policy }
+    assert registration(reg.name,std.json.encode(reg)).is_none()
+    reg.trial_delegation = ""
+    assert registration(reg.name,std.json.encode(reg)).is_some()
+}

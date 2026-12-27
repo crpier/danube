@@ -1,0 +1,128 @@
+namespace flow
+
+/// Reserve space for all 64 session headers, timestamps and the outer
+/// signed reader response. The operator and SSH reader use the same cap.
+pub const SESSION_RESPONSE_BYTES: u64 = 192*1024
+pub const ACTIVE_LOGIN_BYTES: u64 = SESSION_RESPONSE_BYTES-32*1024
+
+/// This API has no path to a session bearer, pending challenge, login
+/// public key or scope header. A session ID is a revocation handle only.
+@derive(std.Json)
+@std.Json(tag:"kind", rename_all:"snake_case", deny_unknown_fields)
+pub enum SessionAction { List, Revoke { id: str }, RevokePerson { person: PersonId }, History { before: i64 } }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum EndReason { SignOut, SignOutAll, Revoke, RevokePerson, SignOutOne }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SessionEnd { pub reason: EndReason, pub at: str }
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SessionInfo {
+    pub id: str, pub login: CheckLogin, pub roster: str,
+    pub signed_in: str, pub expires: str,
+    @std.Json(omit_empty) pub last_read: str = "",
+    @std.Json(omit_empty) pub membership_period: Option<u64> = .None,
+    @std.Json(omit_empty) pub ended: Option<SessionEnd> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LoginPage {
+    pub sign_ins: Vec<SessionInfo>,
+    @std.Json(omit_empty) pub before: Option<i64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SessionReceipt {
+    pub sessions: Vec<SessionInfo>,
+    @std.Json(omit_empty) pub revoked: str = "",
+    @std.Json(omit_empty) pub revoked_person: Option<PersonId> = .None,
+    @std.Json(omit_empty) pub history: Option<LoginPage> = .None,
+}
+
+pub fn valid_sessions(action: SessionAction, receipt: SessionReceipt) -> bool {
+    if action is .RevokePerson { person } {
+        return token(person.name) && receipt.sessions.is_empty() && receipt.history.is_none() &&
+            receipt.revoked.is_empty() && receipt.revoked_person == .Some(person.clone())
+    }
+    if receipt.revoked_person.is_some() { return false }
+    if action is .History { before } {
+        let .Some(page) = receipt.history else { return false }
+        if before < 0 || before == 1 || !receipt.sessions.is_empty() || !receipt.revoked.is_empty() { return false }
+        if before != 0 && page.before.is_none() && before-1 != page.sign_ins.len().to_i64() { return false }
+        if page.before is .Some(next) && (next <= 1 || page.sign_ins.len() != 16 ||
+            (before != 0 && next != before-16)) { return false }
+        return valid_session_rows(page.sign_ins,true)
+    }
+    if receipt.history.is_some() { return false }
+    if action is .Revoke { id } {
+        return digest(id) && receipt.sessions.is_empty() && receipt.revoked == id
+    }
+    receipt.revoked.is_empty() && valid_session_rows(receipt.sessions,false)
+}
+
+priv fn valid_session_rows(rows: [SessionInfo], historical: bool) -> bool {
+    if rows.len() > 64 || (historical && rows.len() > 16) { return false }
+    for i in 0..rows.len() {
+        if !valid_session_info(rows[i]) || (historical && !rows[i].last_read.is_empty()) { return false }
+        if !historical && rows[i].ended.is_some() { return false }
+        for j in 0..i { if rows[j].id == rows[i].id { return false } }
+    }
+    true
+}
+
+pub fn valid_session_info(session: SessionInfo) -> bool {
+    if !digest(session.id) || !digest(session.roster) || !valid_check_login(session.login) { return false }
+    if session.login.organization.is_some() != session.membership_period.is_some() { return false }
+    if session.membership_period is .Some(period) && (period == 0 || period > 1024) { return false }
+    let start = std.time.parse_rfc3339(session.signed_in) ?? return false
+    let end = std.time.parse_rfc3339(session.expires) ?? return false
+    if start.ns < 0 || end.ns <= start.ns || end.ns-start.ns > 300_000_000_000 { return false }
+    if session.ended is .Some(ended) {
+        let at = std.time.parse_rfc3339(ended.at) ?? return false
+        if !session.last_read.is_empty() || at.ns < start.ns || at.ns >= end.ns ||
+            std.time.format_rfc3339(at) != ended.at { return false }
+    }
+    if !session.last_read.is_empty() {
+        let last = std.time.parse_rfc3339(session.last_read) ?? return false
+        if last.ns < start.ns || last.ns >= end.ns { return false }
+    }
+    true
+}
+
+test "session management replies bind the requested revocation and bound activity by expiry" {
+    let id = std.text.repeat("c",64)
+    let session = SessionInfo { id:id.clone(),roster:std.text.repeat("b",64),
+        login:CheckLogin { person:"ada",check:.Some(ValidationSubject {
+            registration:"test",activation:std.text.repeat("d",64),commit:std.text.repeat("a",40) }) },
+        signed_in:"2026-12-23T12:00:00Z",expires:"2026-12-23T12:05:00Z" }
+    let receipt = SessionReceipt { sessions:[session.clone()] }
+    let history = SessionReceipt { sessions:[],history:.Some(LoginPage { sign_ins:[session.clone()] }) }
+    assert valid_sessions(.History { before:0 },history) && !valid_sessions(.List,history)
+    assert !valid_sessions(.History { before:0 },receipt)
+    assert valid_sessions(.List,receipt) && !valid_sessions(.Revoke { id:id.clone() },receipt)
+    receipt.sessions[0].ended = .Some(SessionEnd { reason:.SignOut,at:session.signed_in.clone() })
+    assert valid_session_info(receipt.sessions[0]) && !valid_sessions(.List,receipt)
+    receipt.sessions[0].ended = .Some(SessionEnd { reason:.Revoke,at:session.expires.clone() })
+    assert !valid_session_info(receipt.sessions[0])
+    receipt.sessions[0].ended = .None
+    receipt.sessions[0].last_read = session.expires.clone()
+    assert !valid_sessions(.List,receipt)
+    receipt.sessions = [session.clone(),session]
+    assert !valid_sessions(.List,receipt)
+    receipt.sessions = []
+    receipt.revoked = id.clone()
+    assert !valid_sessions(.List,receipt) && valid_sessions(.Revoke { id },receipt)
+    assert !valid_sessions(.Revoke { id:std.text.repeat("e",64) },receipt)
+    let person = PersonId { name:"ada" }
+    receipt.revoked_person = .Some(person.clone())
+    assert !valid_sessions(.RevokePerson { person:person.clone() },receipt)
+    receipt.revoked = ""
+    assert valid_sessions(.RevokePerson { person },receipt) && !valid_sessions(.List,receipt)
+    assert !valid_sessions(.RevokePerson { person:PersonId { name:"ben" } },receipt)
+}

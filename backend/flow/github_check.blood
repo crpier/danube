@@ -1,0 +1,119 @@
+namespace flow
+
+/// One terminal report per original GitHub check. The caller cannot
+/// supply a verdict, a destination, a check name or a provider ID.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum CheckAction { Status, Publish, Reconcile }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckRequest { pub subject: ValidationSubject, pub action: CheckAction }
+
+/// A selection hint for the reporter. Publishing requires a separate
+/// decision with a fully verified original verdict.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReportScan { pub registration: str, pub activation: str, pub after: i64 = 0 }
+
+pub fn valid_report_scan(q: ReportScan) -> bool {
+    token(q.registration) && digest(q.activation) && q.after >= 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReportTurn { pub through: i64, pub subject: Option<ValidationSubject> }
+
+@derive(Copy, Eq)
+pub enum ReportSource { MergeQueue, Unknown }
+
+pub fn valid_report_turn(q: ReportScan, source: ReportSource, turn: ReportTurn) -> bool {
+    if !valid_report_scan(q) || (turn.through != 0 && turn.through <= q.after) { return false }
+    let .Some(s) = turn.subject else { return true }
+    turn.through > 0 && s.registration == q.registration && s.activation == q.activation &&
+        s.merge_group.is_empty() == (source == .Unknown) && check_subject(s)
+}
+
+test "a GitHub reconciliation turn cannot switch activation, enter a queue or repeat a cursor" {
+    let q = ReportScan { registration:"verify",activation:std.text.repeat("c",64),after:4 }
+    let s = ValidationSubject { registration:"verify",activation:q.activation.clone(),commit:std.text.repeat("b",40) }
+    let turn = ReportTurn { through:5,subject:.Some(s.clone()) }
+    assert valid_report_turn(q,.Unknown,turn) && !valid_report_turn(q,.MergeQueue,turn)
+    turn.through = 4
+    assert !valid_report_turn(q,.Unknown,turn)
+    turn.through = 0
+    assert !valid_report_turn(q,.Unknown,turn)
+    turn.subject = .None
+    assert valid_report_turn(q,.Unknown,turn)
+    turn.through = 6
+    s.merge_group = "pr-1"
+    turn.subject = .Some(s)
+    assert valid_report_turn(q,.MergeQueue,turn) && !valid_report_turn(q,.Unknown,turn)
+    q.activation = std.text.repeat("e",64)
+    assert !valid_report_turn(q,.MergeQueue,turn)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum CheckPhase { Unsent, Pending, Unknown, Confirmed }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckReceipt {
+    pub verdict: ValidationVerdict, pub generation: str, pub external_id: str,
+    pub phase: CheckPhase, pub provider_id: i64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckResult {
+    pub receipt: CheckReceipt, @std.Json(omit_empty) pub problem: str = "",
+}
+
+pub fn check_subject(q: ValidationSubject) -> bool {
+    valid_event(validation_event(q)) && github_sha(q.commit)
+}
+
+pub fn check_conclusion(state: ValidationState) -> Option<str> {
+    match state {
+        .Succeeded => .Some("success"), .Failed => .Some("failure"), .Cancelled => .Some("cancelled"),
+        .Pending | .Missing => .None,
+    }
+}
+
+pub fn check_correlation(v: ValidationVerdict, generation: str) -> str {
+    let data = "danube-github-check-v1 $generation\n${std.json.encode(v)}"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+pub fn valid_check_receipt(r: CheckReceipt) -> bool {
+    let v = r.verdict
+    valid_verdict(v.subject,v) && check_subject(v.subject) && check_conclusion(v.state).is_some() &&
+        (r.generation.is_empty() || digest(r.generation)) && r.external_id == check_correlation(v,r.generation) &&
+        r.provider_id >= 0 && (r.phase == .Confirmed) == (r.provider_id > 0)
+}
+
+test "a GitHub check binds the terminal verdict, run and recovery generation" {
+    let q = ValidationSubject { registration:"verify",activation:std.text.repeat("c",64),commit:std.text.repeat("b",40) }
+    let v = ValidationVerdict { subject:q,definition:std.text.repeat("d",40),state:.Failed,
+        run:.Some("run"),revision:4,source:std.text.repeat("e",64) }
+    let r = CheckReceipt { verdict:v.clone(),generation:"",external_id:check_correlation(v,""),phase:.Unknown }
+    assert valid_check_receipt(r)
+    r.phase = .Confirmed
+    assert !valid_check_receipt(r)
+    r.provider_id = 1
+    assert valid_check_receipt(r)
+    r.generation = std.text.repeat("f",64)
+    assert !valid_check_receipt(r)
+    r.generation = ""
+    r.verdict.subject.merge_group = "pr-42"
+    assert !valid_check_receipt(r)
+    r.external_id = check_correlation(r.verdict,"")
+    assert valid_check_receipt(r)
+    r.verdict.state = .Succeeded
+    assert !valid_check_receipt(r)
+    r.verdict.state = .Pending
+    r.external_id = check_correlation(r.verdict,"")
+    assert !valid_check_receipt(r)
+    assert check_conclusion(.Missing).is_none() && check_conclusion(.Cancelled) == .Some("cancelled")
+}

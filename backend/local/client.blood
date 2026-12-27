@@ -1,0 +1,416 @@
+namespace local
+
+@derive(Show)
+pub struct Problem { pub message: str }
+
+pub fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+pub fn send(cmd: flow.Command) -> flow.Ack needs { Channel } fails { Problem } {
+    match Channel.call(.Commit(cmd.clone()))? {
+        .Accepted(ack) | .Replayed(ack) => ack.clone(),
+        .Conflict => fail problem("Controller conflict (409)"),
+        .Missing => fail problem("Run not found"),
+        _ => fail problem("Invalid controller response"),
+    }
+}
+
+pub fn read_work(run: str) -> flow.Work needs { Channel } fails { Problem } {
+    read_projection(run,false)?
+}
+
+priv fn read_projection(run: str, evidence: bool) -> flow.Work needs { Channel } fails { Problem } {
+    if !flow.token(run) { fail problem("Invalid run ID") }
+    let request = if evidence { flow.Query.Evidence(run.clone()) } else { flow.Query.Work(run.clone()) }
+    let result = Channel.call(request)?
+    if evidence && result is .Conflict { fail problem("Run evidence unavailable: digest mismatch or invalid retained proof") }
+    let .Work(work) = result else { fail problem("Run unavailable") }
+    if work.id != run || !flow.valid(work.graph, work.revision) { fail problem("Invalid graph") }
+    work
+}
+
+/// Each replay checks the immediate parent projection. Verify its commands
+/// too, through the original admission, yielding between controller calls.
+priv fn read_evidence(run: str) -> flow.Work needs { Channel } fails { Problem } {
+    let work = read_projection(run,true)?
+    let id = work.graph.parent.clone()
+    let seen: std.Set<str> = std.Set.new()
+    let _ = seen.insert_str_view(run)
+    while !id.is_empty() {
+        if seen.len() >= 4096 || !seen.insert_str_view(id) { fail problem("Invalid or excessive rerun history") }
+        let prior = read_projection(id,true)?
+        if prior.source != work.source || flow.conclusion(prior.graph).is_none() {
+            fail problem("Inconsistent rerun evidence")
+        }
+        id = prior.graph.parent.clone()
+    }
+    work
+}
+
+/// A durable stop closes admission even if the worker has disconnected.
+/// Already authorized attempts drain under their normal execution timeout.
+pub fn cancel_run(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    if args.len() != 2 || !flow.token(args[1]) || args[1].len() > 80 { fail problem("Usage: danube cancel RUN") }
+    let run = args[1]
+    let receipt = send(.Cancel { key: "cancel-$run", run: run.clone() })?
+    if receipt.run != run || receipt.attempt.is_some() { fail problem("Cancellation receipt mismatch") }
+    let work = read_work(run)?
+    if !work.graph.cancelled { fail problem("Missing cancellation record") }
+    if flow.conclusion(work.graph).is_none() {
+        std.sys.Stdio.eprintln("Cancellation recorded; waiting for authorized attempts to exit")
+    } else {
+        std.sys.Stdio.eprintln("Cancellation recorded; run finished")
+    }
+    0
+}
+
+@derive(std.Json)
+priv struct Status {
+    run: str, revision: i64, source: str, state: str,
+    @std.Json(omit_empty) worker: str = "",
+    @std.Json(omit_empty) qualification: str = "",
+    @std.Json(omit_empty) guest_issue: Option<flow.GuestIssue> = .None,
+    @std.Json(omit_empty) source_issue: Option<flow.SourceIssue> = .None,
+    @std.Json(omit_empty) queue_deadline: str = "",
+    @std.Json(omit_empty) queue_expired: str = "",
+    @std.Json(omit_empty) superseded_by: str = "",
+    @std.Json(omit_empty) image: str = "",
+    supervised: bool = false,
+    retained: bool = false,
+    @std.Json(omit_empty) parent: str = "",
+    @std.Json(omit_empty) checkout: Option<flow.Checkout> = .None,
+    @std.Json(omit_empty) trial: Option<flow.Trial> = .None,
+    @std.Json(omit_empty) imports: Vec<flow.Import> = [],
+    @std.Json(omit_empty) candidate: str = "",
+    @std.Json(omit_empty) shard: Option<flow.Shard> = .None,
+    conclusion: Option<flow.Outcome>, waiting: Option<str>, jobs: Vec<JobStatus>,
+    @std.Json(omit_empty) rejection: Option<flow.Rejection> = .None,
+}
+
+@derive(std.Json)
+priv struct JobStatus {
+    id: str, stage: str, dependencies: Vec<str>, state: str,
+    attempt: Option<str>, outcome: Option<flow.Outcome>, logs: bool,
+    @std.Json(omit_empty) artifact: Option<flow.Artifact> = .None,
+    @std.Json(omit_empty) artifact_files: Vec<str> = [],
+    @std.Json(omit_empty) artifact_expired: Option<bool> = .None,
+    @std.Json(omit_empty) failure: Option<FailedAttempt> = .None,
+    @std.Json(omit_empty) interrupted_attempt: str = "",
+    @std.Json(omit_empty) reboot: Option<flow.WorkerReboot> = .None,
+    @std.Json(omit_empty) reused_attempt: str = "",
+    @std.Json(omit_empty) tests: Option<flow.Tests> = .None,
+    @std.Json(omit_empty) exit_code: Option<u8> = .None,
+    @std.Json(omit_empty) lease: Option<LeaseStatus> = .None,
+    @std.Json(omit_empty) scratch: Option<flow.Scratch> = .None,
+    @std.Json(omit_empty) memory: Option<flow.MemoryState> = .None,
+    @std.Json(omit_empty) imports: Vec<str> = [],
+    @std.Json(omit_empty) on_failure: Option<flow.OnFailure> = .None,
+    @std.Json(omit_empty) service: Option<ServiceStatus> = .None,
+}
+
+@derive(std.Json)
+priv struct LeaseStatus { renewals: u64, finished: str, expired: bool }
+
+priv fn lease_status(report: flow.Report) -> Option<LeaseStatus> {
+    let .Some(e) = report.execution else { return .None }
+    .Some(LeaseStatus { renewals: e.step, finished: e.finished.clone(), expired: e.expired })
+}
+
+@derive(std.Json)
+priv struct ServiceStatus { name: str, state: flow.ServiceState, command_exit: Option<u8> }
+
+priv fn service_status(report: flow.Report) -> Option<ServiceStatus> {
+    let .Some(s) = report.service else { return .None }
+    .Some(ServiceStatus { name: s.name.clone(), state: s.state, command_exit: s.command_exit })
+}
+
+@derive(std.Json)
+priv struct FailedAttempt {
+    attempt: str, code: u8, decision: i64, deadline: str, choice: Option<flow.Choice>,
+    @std.Json(omit_empty) lease: Option<LeaseStatus> = .None,
+    @std.Json(omit_empty) memory: Option<flow.MemoryState> = .None,
+    @std.Json(omit_empty) tests: Option<flow.Tests> = .None,
+    @std.Json(omit_empty) service: Option<ServiceStatus> = .None,
+}
+
+/// Require the operator's observed attempt and decision revision. An exact
+/// replay is safe even if the second attempt has already completed.
+priv fn decide(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    if args.len() != 5 || !flow.token(args[1]) || !flow.token(args[2]) || !flow.token(args[3]) {
+        fail problem("Usage: danube retry|finish RUN JOB ATTEMPT DECISION")
+    }
+    let decision = std.num.parse_i64(args[4]) ?? 0i64
+    if decision < 1 || decision > 64 || args[3].len() > 80 { fail problem("Invalid attempt or decision revision") }
+    let retry = args[0] == "retry"
+    let ack = send(.Decide {
+        key: "${args[0]}-${args[3]}", run: args[1].clone(), job: args[2].clone(), attempt: args[3].clone(),
+        decision, choice: if retry { .Retry } else { .Finish },
+    })?
+    if ack.run != args[1] || ack.attempt != .Some(args[3].clone()) { fail problem("Retry decision mismatch") }
+    std.sys.Stdio.write_out("${std.json.encode(ack)}\n") ?? fail problem("Cannot write decision receipt")
+    if retry { std.sys.Stdio.eprintln("Retry reserved on the original inputs. Keep the supervisor running for queued work; use danube resume ${args[1]} for a retained foreground run.") }
+    0
+}
+
+priv fn run_query(args: [str]) -> flow.RunQuery fails { Problem } {
+    let usage = "Usage: danube runs [--active] [--before NUMBER] | danube runs --number NUMBER"
+    let q = flow.RunQuery {}
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--active" && !q.active { q.active = true; continue }
+        if i >= args.len() { fail problem(usage) }
+        let n = std.num.parse_i64(args[i]) ?? fail problem(usage)
+        if n <= 0 || "$n" != args[i] { fail problem(usage) }
+        if flag == "--before" && q.before == 0 { q.before = n }
+        else if flag == "--number" && q.number == 0 { q.number = n }
+        else { fail problem(usage) }
+        i += 1
+    }
+    if !flow.valid_run_query(q) { fail problem(usage) }
+    q
+}
+
+priv fn show_runs(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let q = run_query(args)?
+    let .Runs(page) = Channel.call(.Runs(q))? else { fail problem("Run history unavailable") }
+    if !flow.matches_runs(q,page) { fail problem("Inconsistent run history") }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot print run history")
+    0
+}
+
+test "run discovery accepts one exclusive cursor or one exact run number" {
+    assert run_query(["runs"])? == flow.RunQuery {}
+    assert run_query(["runs","--before","98","--active"])? == flow.RunQuery { before:98,active:true }
+    assert run_query(["runs","--number","1"])? == flow.RunQuery { number:1 }
+    for n in ["0","01","-1","+1","9223372036854775808"] {
+        assert (try run_query(["runs","--before",n.clone()])).is_err()
+    }
+    assert (try run_query(["runs","--before","1","--before","2"])).is_err()
+    assert (try run_query(["runs","--active","--active"])).is_err()
+    assert (try run_query(["runs","--active","--number","5"])).is_err()
+    assert (try run_query(["runs","--number","5","--before","7"])).is_err()
+}
+
+/// A bounded automation view. No scripts, Casket IDs, input contents or
+/// captured output. Read an exact attempt's logs separately.
+pub fn status(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    if args.len() != 2 { fail problem("Usage: danube status RUN") }
+    let work = read_work(args[1])?
+    let conclusion = flow.conclusion(work.graph)
+    let stopping = work.graph.cancelled
+    let state = if conclusion.is_some() { "finished" } else if stopping { "stopping" } else { "active" }
+    let jobs: Vec<JobStatus> = []
+    for stage in work.graph.stages {
+        for job in stage.jobs {
+            let attempt: Option<str> = .None
+            let outcome: Option<flow.Outcome> = .None
+            let failure: Option<FailedAttempt> = .None
+            let reused = ""
+            if job.failure is .Some(first) {
+                failure = .Some(FailedAttempt {
+                    attempt: first.attempt.clone(), code: first.report.code, decision: first.decision,
+                    deadline: first.deadline.clone(), choice: first.choice, tests: first.report.tests.clone(),
+                    service: service_status(first.report), memory: first.report.memory, lease: lease_status(first.report),
+                })
+            }
+            let phase = match job.phase {
+                .AwaitingRetry => "awaiting_retry",
+                .Exhausted => { outcome = .Some(.Failed); "finished" },
+                .Reused { attempt: id } => { outcome = .Some(.Succeeded); reused = id.clone(); "finished" },
+                .Queued => if work.source_issue.is_some() { "source_blocked" }
+                else if work.imports_blocked && (work.graph.checkout.is_none() || !work.graph.parent.is_empty()) {
+                    "imports_blocked"
+                } else if work.graph.guest.is_some() {
+                    match flow.queue_state(work) {
+                        .Preparing => "preparing",
+                        .BootBackoff => "boot_backoff",
+                        .BootSuspended => "boot_suspended",
+                        .PreparationLimit => "preparation_limit",
+                        .GuestBlocked => "guest_blocked",
+                        _ => "queued",
+                    }
+                } else { "queued" },
+                .Waiting => "waiting",
+                .Blocked => "blocked",
+                .Cancelled => "cancelled",
+                .Running { attempt: id } => {
+                    attempt = .Some(id.clone())
+                    if stopping || flow.draining(stage) { "stopping" }
+                    else if work.source_issue.is_some() && job.container.is_empty() { "source_blocked" }
+                    else if work.imports_blocked && job.container.is_empty() &&
+                        (work.graph.checkout.is_none() || !work.graph.parent.is_empty()) { "imports_blocked" }
+                    else if !job.recipe.is_empty() && job.container.is_empty() { "preparing" }
+                    else { "running" }
+                },
+                .Finished { attempt: id, outcome: result } => {
+                    attempt = .Some(id.clone())
+                    outcome = .Some(result)
+                    "finished"
+                },
+            }
+            let artifact: Option<flow.Artifact> = .None
+            if outcome == .Some(.Succeeded) && job.report is .Some(report) {
+                artifact = report.artifact.clone()
+            }
+            jobs.push(JobStatus {
+                artifact_expired: if flow.artifact_expired(work, job.id) { .Some(true) } else { .None },
+                artifact_files: job.artifact_files.clone(),
+                id: job.id.clone(), stage: stage.label.clone(), dependencies: job.dependencies.clone(),
+                state: phase, attempt, outcome, logs: job.report.is_some() && reused.is_empty(), artifact, failure, reused_attempt: reused,
+                tests: match job.report { .Some(r) => r.tests.clone(), .None => .None },
+                service: match job.report { .Some(r) => service_status(r), .None => .None },
+                exit_code: match job.report { .Some(r) => .Some(r.code), .None => .None },
+                memory: match job.report { .Some(r) => r.memory, .None => .None },
+                lease: match job.report { .Some(r) => lease_status(r), .None => .None },
+                imports: job.imports.clone(), on_failure: stage.on_failure, scratch: job.scratch.clone(),
+                interrupted_attempt: match job.interrupted { .Some(lost) => lost.attempt.clone(), .None => "" },
+                reboot: job.reboot.clone(),
+            })
+        }
+    }
+    let view = Status {
+        run: work.id.clone(), revision: work.revision, source: work.source.clone(), worker: work.graph.worker.clone(),
+        qualification: match work.graph.guest { .Some(route) => route.qualification.clone(), .None => "" },
+        guest_issue:work.guest_issue, source_issue:work.source_issue,
+        queue_deadline:work.queue_deadline.clone(), queue_expired:work.graph.queue_expired.clone(),
+        superseded_by:work.graph.superseded_by.clone(),
+        image: work.graph.image.clone(),
+        supervised: work.graph.supervised, parent: work.graph.parent.clone(), checkout: work.graph.checkout.clone(),
+        trial: work.graph.trial.clone(),
+        retained: flow.needs_snapshot(work.graph),
+        imports: work.graph.imports.clone(), candidate: work.graph.candidate.clone(), shard: work.graph.shard.clone(),
+        waiting: if state == "active" { flow.waiting(work.graph) } else { .None }, jobs, state, conclusion,
+        rejection: flow.rejection(work.graph),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write status")
+    0
+}
+
+pub fn show_logs(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    if args.len() > 1 && args[1] == "--pipeline" {
+        if args.len() != 3 || !flow.token(args[2]) { fail problem("Usage: danube logs --pipeline RUN") }
+        let .Messages(log) = Channel.call(.Messages(args[2].clone()))? else { fail problem("Pipeline log unavailable") }
+        if !flow.valid_pipeline_log(args[2], log) { fail problem("Invalid pipeline log") }
+        std.sys.Stdio.write_out("${std.json.encode(log)}\n") ?? fail problem("Cannot write pipeline log")
+        return 0
+    }
+    if args.len() > 1 && args[1] == "--search" { return search_logs(args)? }
+    if args.len() > 1 && args[1] == "--page" { return page_logs(args)? }
+    let service = args.len == 3 && args[2] == "--service"
+    if (!service && args.len != 2 && (args.len != 4 || args[2] != "--tail")) || !flow.token(args[1]) {
+        fail problem("Usage: danube logs ATTEMPT [--tail LINES | --service]")
+    }
+    if args.len == 4 {
+        let n = std.num.parse_i64(args[3]) ?? 0i64
+        if n < 1 { fail problem("Expected positive line count") }
+        let limit = if n.to_u64() > flow.MAX_TAIL { flow.MAX_TAIL } else { n.to_u64() }
+        let .Tail(data) = Channel.call(.Tail { attempt:args[1].clone(),lines:limit })? else { fail problem("Logs unavailable") }
+        if data.attempt != args[1] || data.lines.len() > limit { fail problem("Unexpected log tail") }
+        for line in data.lines {
+            if line.len() > 2048 || line.contains("\n") { fail problem("Invalid log line") }
+        }
+        for line in data.lines { std.sys.Stdio.write_out("$line\n") ?? fail problem("Cannot write logs") }
+        return 0
+    }
+    let .Logs(data) = Channel.call(.Logs(args[1].clone()))? else { fail problem("Logs unavailable") }
+    if data.attempt != args[1] { fail problem("Log identity mismatch") }
+    if service {
+        let log = data.service ?? fail problem("No service log for this attempt")
+        std.sys.Stdio.write_out(log) ?? fail problem("Cannot write service log")
+        return 0
+    }
+    for stream in [data.stdout,data.stderr] {
+        if !stream.contains("\r") && stream.ends_with("\n") {
+            std.sys.Stdio.write_out(stream) ?? fail problem("Cannot write logs")
+            continue
+        }
+        for line in std.text.lines_views(stream) { std.sys.Stdio.write_out("$line\n") ?? fail problem("Cannot write logs") }
+    }
+    0
+}
+
+priv fn page_logs(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube logs --page RUN JOB ATTEMPT [--head | --before RECORD | --around RECORD | --after CURSOR] [--stream stdout|stderr | --service NAME] [--text TEXT]"
+    if args.len() < 5 || args.len() > 11 || !flow.token(args[2]) { fail problem(usage) }
+    let q = log_window(args[4..],args[3],usage)?
+    q.run = args[2].clone()
+    let reply = Channel.call(.Output(q.clone()))?
+    if reply is .Conflict { fail problem("Log position unavailable; repeat without a position") }
+    let .Output(page) = reply else { fail problem("Attempt output unavailable") }
+    return print_output(q,page)?
+}
+
+priv fn log_window(args: [str], job: str, usage: str) -> flow.LogWindow fails { Problem } {
+    if args.is_empty() || args.len() > 7 { fail problem(usage) }
+    let q = flow.LogWindow { run:"",job:job.clone(),attempt:args[0].clone(),position:.Tail }
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--head" && q.position is .Tail { q.position = .Head; continue }
+        if i >= args.len() || args[i].is_empty() { fail problem(usage) }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--text" && q.text.is_empty() { q.text = value }
+        else if flag == "--service" && q.service.is_empty() { q.service = value }
+        else if flag == "--stream" && q.stream.is_none() {
+            q.stream = .Some(match value {
+                "stdout" => flow.LogStream.Stdout, "stderr" => flow.LogStream.Stderr, _ => fail problem(usage),
+            })
+        } else if q.position is .Tail {
+            q.position = match flag {
+                "--after" => .After { cursor:value },
+                "--before" => .Before { record:value },
+                "--around" => .Around { record:value },
+                _ => fail problem(usage),
+            }
+        } else { fail problem(usage) }
+    }
+    if !flow.valid_window_options(q) { fail problem(usage) }
+    q
+}
+
+priv fn print_output(q: flow.LogWindow, page: flow.OutputPage) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    if !flow.matches_output(q,page) { fail problem("Unexpected output page") }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write output page")
+    0
+}
+
+priv fn search_logs(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube logs --search RUN TEXT [--job JOB] [--stream stdout|stderr|service] [--after CURSOR]"
+    if args.len() < 4 || args.len() > 10 || args.len() % 2 != 0 || !flow.token(args[2]) { fail problem(usage) }
+    let query = log_query(args[3..],"",usage)?
+    query.run = args[2].clone()
+    let result = Channel.call(.Search(query.clone()))?
+    if result is .Conflict { fail problem("Log selection changed; repeat the search without --after") }
+    let .Search(page) = result else { fail problem("Run or job unavailable") }
+    print_search(query,page)?
+}
+
+priv fn log_query(args: [str], job: str, usage: str) -> flow.LogQuery fails { Problem } {
+    if args.len() > 7 || args.len() % 2 != 1 { fail problem(usage) }
+    let query = flow.LogQuery { run:"",job:job.clone(),text:args[0].clone() }
+    let i = 1u64
+    while i < args.len() {
+        let value = args[i + 1]
+        if value.is_empty() { fail problem(usage) }
+        if args[i] == "--job" && query.job.is_empty() { query.job = value.clone() }
+        else if args[i] == "--after" && query.after.is_empty() { query.after = value.clone() }
+        else if args[i] == "--stream" && query.stream.is_none() {
+            query.stream = .Some(match value {
+                "stdout" => flow.LogStream.Stdout, "stderr" => flow.LogStream.Stderr, "service" => flow.LogStream.Service,
+                _ => fail problem(usage),
+            })
+        } else { fail problem(usage) }
+        i += 2
+    }
+    if !flow.valid_search_options(query) { fail problem(usage) }
+    query
+}
+
+priv fn print_search(query: flow.LogQuery, page: flow.LogPage) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    if !flow.matches_search(query, page) { fail problem("Unexpected search results") }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write search results")
+    0
+}

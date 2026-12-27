@@ -1,0 +1,521 @@
+namespace local
+
+/// One private pointer per target. Every revision behind it is immutable.
+/// A local review is advisory and has no path to a deployment credential.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReviewHead { revision: str, closed: bool }
+
+priv layer LocalReview(move dir: str): flow.ReviewWitness needs { Channel, std.sys.Fs, std.sys.Process } {
+    fn observed(key: str, packet: str, signature: str) -> bool {
+        let signer = signatures.Signer { id:"observer",key:key.clone() }
+        signatures.verify(dir,.ServiceObservation,signer,packet,signature)
+    }
+
+    fn registration(run: str) -> Option<str> {
+        let work = read_evidence(run) ?? return .None
+        if work.graph.checkout is .Some(c) { return .Some(c.registration.clone()) }
+        .Some("")
+    }
+
+    fn directory(revision: str) -> Option<flow.RosterRecord> {
+        .Some(read_roster(revision) ?? return .None)
+    }
+
+    fn accepts(who: flow.Reviewer, packet: str, signature: str) -> bool {
+        (try verify_signature(dir,who,packet,signature)).is_ok()
+    }
+}
+
+@derive(std.Json)
+priv struct ReviewStatus {
+    revision: str, previous: str, status: str, expires: str,
+    policy: flow.ReviewPolicy, evidence: flow.CandidateEvidence, approved: Vec<flow.Seat>,
+    events: Vec<flow.ReviewEvent>, removed: Vec<str>,
+    @std.Json(omit_empty) roster: str = "",
+    @std.Json(omit_empty) roster_expires: str = "",
+    @std.Json(omit_empty) transfer_profile: str = "",
+}
+
+priv fn verify_signature(dir: str, who: flow.Reviewer, packet: str, signature: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let signer = signatures.Signer { id: who.id.clone(), key: who.key.clone() }
+    if !signatures.verify(dir, .Review, signer, packet, signature) { fail problem("Invalid reviewer signature") }
+}
+
+priv fn review_time(text: str) -> i64 fails { Problem } {
+    let stamp = std.time.parse_rfc3339(text) ?? fail problem("Invalid review timestamp")
+    stamp.ns
+}
+
+priv fn review_deadline(start: i64, lifetime: u64) -> str fails { Problem } {
+    if start < 0 || lifetime == 0 || lifetime > 86400 { fail problem("Invalid review lifetime") }
+    let delta = lifetime.to_i64() * 1000000000
+    if start > 9223372036854775807 - delta { fail problem("Invalid review clock") }
+    std.time.format_rfc3339(std.time.Timestamp { ns: start + delta })
+}
+
+priv fn review_inputs(proof: flow.CandidateEvidence) -> flow.Candidate
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let value = read_candidate(proof.candidate)?
+    for entry in value.components { let _ = imported_bytes(value.components, entry.alias)? }
+    let work = read_evidence(proof.run)?
+    if flow.candidate_evidence(proof.candidate, work, proof.job) != .Some(proof.clone()) {
+        fail problem("Review evidence changed")
+    }
+    value
+}
+
+/// A local policy may omit Git pins. That omission cannot authorize a
+/// registered component belonging to an organization. Only inspect the
+/// retained checkout identity; source availability is checked separately.
+priv fn owns_review(policy: flow.ReviewPolicy, roster: flow.Roster, value: flow.Candidate) -> bool
+    needs { Channel } fails { Problem } {
+    if !flow.review_ownership(policy,roster) { return false }
+    if !policy.sources.is_empty() || roster.check_organizations.is_empty() { return true }
+    for entry in value.components {
+        let run = read_evidence(entry.run)?
+        if run.graph.checkout is .Some(c) && flow.check_owner(roster,c.registration).is_some() { return false }
+    }
+    true
+}
+
+/// A new membership observation can reopen the freshness window within
+/// the same review. It can never extend the original signed expiry.
+@derive(Copy)
+priv struct ReviewTiming { checked_at: i64, deadline: i64 }
+
+priv fn roster_limit(policy: flow.ReviewPolicy, revision: str) -> i64
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let .Some(seconds) = policy.roster_max_age else { return 9223372036854775807 }
+    let record = read_roster(revision)?
+    flow.membership_deadline(record.roster,seconds) ?? fail problem("Invalid membership freshness policy")
+}
+
+/// Freshness starts with the first possible observation, at suite opening.
+/// Checking the immutable evidence is also required for historical exports.
+priv fn evidence_deadline(policy: flow.ReviewPolicy, candidate: str, opened: i64) -> str
+    needs { Channel, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let deadline = review_deadline(opened, policy.lifetime)?
+    if !policy.roster.is_empty() {
+        let record = read_roster(policy.roster)?
+        if opened >= roster_limit(policy,policy.roster)? { fail problem("Roster observation expired") }
+        let end = flow.roster_deadline(record.roster) ?? fail problem("Invalid roster time")
+        if opened < review_time(record.installed)? || opened >= end || !flow.roster_allows(policy, record.roster) {
+            fail problem("Stale roster or unauthorized reviewer, requester, key or team")
+        }
+        if end < review_time(deadline)? { deadline = std.time.format_rfc3339(std.time.Timestamp { ns: end }) }
+    }
+    let .Some(rule) = policy.acceptance else { return deadline }
+    let record = read_suite(rule.target, rule.revision)?
+    if !flow.satisfies(rule, record, candidate) { fail problem("Acceptance suite does not satisfy review policy") }
+    verify_suite(record, suite_template(record)?)?
+    let start = review_time(record.suite.opened)?
+    let expires = review_deadline(start, rule.max_age)?
+    if opened < start || opened >= review_time(expires)? { fail problem("Acceptance evidence expired or clock changed") }
+    if review_time(expires)? < review_time(deadline)? { return expires }
+    deadline
+}
+
+/// Caller holds the suite lock after acquiring the review lock. No suite
+/// operation takes a review lock, so the order is the same on every path.
+priv fn current_acceptance(rule: flow.Acceptance) -> bool needs { Channel, std.sys.Fs } fails { Problem } {
+    let dir = "${Channel.storage()?}/suites"
+    private_dir(dir, false)?
+    read_file("$dir/${rule.target}", 64)? == rule.revision
+}
+
+priv fn store_review(path: str, review: flow.Review) -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    if review.events.is_empty() {
+        if review.previous != "new" { after_publication(review.previous,review_time(review.opened)?)? }
+    } else {
+        let last = review.events[review.events.len()-1]
+        after_publication(last.revision,review_time(last.recorded)?)?
+    }
+    let raw = std.json.encode(review)
+    let revision = hash(raw)
+    publish(objects(false)?, revision, raw)?
+    let head = ReviewHead { revision: revision.clone(), closed: false }
+    std.sys.Fs.write_durable(path, std.json.encode(head), .Stable) ?? fail problem("Cannot commit review")
+    revision
+}
+
+priv fn review_ack(revision: str) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$revision\n") ?? fail problem("Cannot print review revision")
+    0
+}
+
+priv fn open_review(args: [str], path: str, previous: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process } fails { Problem } {
+    if args.len() != 8 || args[3] != previous || !args[4].starts_with("/") {
+        fail problem("Expected review open TARGET new|REVISION /absolute/policy.json CANDIDATE RUN JOB")
+    }
+    let policy = std.json.decode<flow.ReviewPolicy>(read_file(args[4], 16384)?) ?? fail problem("Invalid review policy")
+    if policy.build_policy is .Some(rule) && !flow.local_build_allowed(rule.minimum) {
+        fail problem("Builder ${flow.LOCAL_BUILDER} is unqualified; target requires ${std.json.encode(rule.minimum)}")
+    }
+    if policy.target != args[2] || !flow.valid_review_policy(policy) { fail problem("Invalid or infeasible review policy") }
+    if !flow.asserted_smoke(policy) { fail problem("Use candidate smoke with --expect-stdout SHA256 before opening an image review") }
+    if policy.prerequisite is .Some(prior) { let _ = prerequisite_blobs(prior)? }
+    let work = read_evidence(args[6])?
+    let .Some(proof) = flow.candidate_evidence(args[5], work, args[7]) else { fail problem("Missing candidate test evidence") }
+    if proof.source != policy.test_source || proof.job != policy.test_job || proof.skipped != 0 || proof.retried {
+        fail problem("Expected pinned clean test evidence")
+    }
+    let value = review_inputs(proof)?
+    let _ = reviewed_image(value,policy)?
+    if policy.test_registry.is_some() && policy.sources.is_empty() {
+        fail problem("Registry publication requires pinned Git sources")
+    }
+    if !policy.sources.is_empty() && (component_sources(value)? != policy.sources || !current_sources(policy.sources)?) {
+        fail problem("Expected exact current candidate sources")
+    }
+    if policy.test_registry.is_some() && policy.attestations.is_empty() {
+        fail problem("Registry publication requires signed provenance")
+    }
+    if policy.test_registry.is_some() && policy.build_policy.is_none() {
+        fail problem("Registry publication requires a build policy pinning each builder and signer")
+    }
+    if !policy.attestations.is_empty() {
+        let dir = verification_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let _ = reviewed_statements(dir, value, policy.attestations)?
+    }
+    if policy.acceptance is .Some(rule) {
+        let lock = exclusive("suite-${rule.target}")?
+        defer std.sys.Fs.close_quiet(move lock)
+        if !current_acceptance(rule)? { fail problem("Acceptance suite superseded") }
+        return start_review(path, previous, policy, proof, value)?
+    }
+    start_review(path, previous, policy, proof, value)?
+}
+
+priv fn prior_review(dir: str, id: str, target: str, until: i64) -> flow.Review needs { std.sys.Fs } fails { Problem } {
+    if !flow.digest(id) { fail problem("Invalid previous review revision") }
+    let raw = checked_object(dir,id)?.into_str() ?? fail problem("Invalid previous review encoding")
+    let prior = std.json.decode<flow.Review>(raw) ?? fail problem("Invalid previous review")
+    if prior.policy.target != target || std.json.encode(prior) != raw || prior.events.len() > 64 {
+        fail problem("Invalid previous review binding")
+    }
+    let last = review_time(prior.opened)?
+    for event in prior.events {
+        let at = review_time(event.recorded)?
+        if at < last { fail problem("Invalid previous review chronology") }
+        last = at
+    }
+    if last > until { fail problem("Invalid review replacement time") }
+    prior
+}
+
+/// Check the same replacement edges as offline recovery before advancing
+/// the pointer. Voting on the current review needs no extra history slot.
+priv fn replacement_allowed(target: str, previous: str, opened: i64)
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    if previous == "new" { return }
+    let dir = objects(false)?
+    let id = previous.clone()
+    let until = opened
+    for _ in 1..flow.MAX_REVIEWS_PER_TARGET {
+        let prior = prior_review(dir,id,target,until)?
+        if prior.previous == "new" { return }
+        until = review_time(prior.opened)?
+        id = prior.previous.clone()
+    }
+    fail problem("Review history limit reached for this target")
+}
+
+priv fn start_review(path: str, previous: str, policy: flow.ReviewPolicy, proof: flow.CandidateEvidence,
+    value: flow.Candidate) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process } fails { Problem } {
+    let nonce = std.Uuid.v4() ?? fail problem("Cannot allocate review ID")
+    require_roster(policy.roster)?
+    if !owns_review(policy,read_roster(policy.roster)?.roster,value)? {
+        fail problem("Review target, prerequisite or component is unauthorized for this organization")
+    }
+    let now = std.sys.Clock.wall()
+    if policy.test_service is .Some(service) {
+        if service.observer.is_empty() { fail problem("New service reviews require a pinned observer") }
+        if service.after.is_some() || service.dependency.is_some() {
+            let dir = verification_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            provide { LocalReview(dir.clone()) } {
+                reviewed_dependency(policy,service,now.ns)?
+                if service.after.is_some() {
+                    rollout_available("${Channel.storage()?}/rollouts",policy.target,policy.organization,service,now.ns)?
+                }
+            }
+        }
+    }
+    if policy.prerequisite is .Some(p) && flow.last_issue(p) > now.ns {
+        fail problem("Publication prerequisite postdates review")
+    }
+    replacement_allowed(policy.target,previous,now.ns)?
+    let expires = evidence_deadline(policy, proof.candidate, now.ns)?
+    let limit = roster_limit(policy,policy.roster)?
+    let at = std.sys.Clock.wall().ns
+    if at >= limit { fail problem("Roster observation expired") }
+    if at < now.ns || at >= review_time(expires)? { fail problem("Review expired or clock changed") }
+    let review = flow.Review {
+        nonce: nonce.text(), previous: previous.clone(), opened: std.time.format_rfc3339(now),
+        expires, policy: policy.clone(), evidence: proof.clone(), events: [],
+        transfer_profile: if policy.test_registry.is_some() { flow.TRANSFER_PROFILE } else { "" },
+    }
+    review_ack(store_review(path, review)?)?
+}
+
+priv fn parse_vote(text: str) -> flow.Vote fails { Problem } {
+    match text {
+        "approve" => .Approve, "withdraw" => .Withdraw, "reject" => .Reject,
+        _ => fail problem("Expected approve, reject or withdraw"),
+    }
+}
+
+priv fn review_command(args: [str]) -> u8
+    needs { Channel, ImageExport, http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    if args.len() < 3 || !flow.token(args[2]) { fail problem("Usage: danube review open|show|record|ballot|sign|vote|remove|close|export|verify|publish|publication|reconcile|visibility|tags|rollout TARGET ...") }
+    let action = args[1]
+    let target = args[2]
+    let state = Channel.storage()?
+    private_dir(state, false)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let lock = exclusive("review-$target")?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Publication checks under a fresh shared lock per registry write,
+    // allowing a suspension between uploads or while awaiting a read.
+    let dir = "$state/reviews"
+    private_dir(dir, action == "open")?
+    let path = "$dir/$target"
+    if action == "publish" || action == "tags" || action == "reconcile" || action == "rollout" ||
+        action == "visibility" { return locked_review(args, path)? }
+    let sources = state_lock("source-policy", false)?
+    defer std.sys.Fs.close_quiet(move sources)
+    let directory = state_lock("roster", false)?
+    defer std.sys.Fs.close_quiet(move directory)
+    locked_review(args, path)?
+}
+
+priv fn locked_review(args: [str], path: str) -> u8
+    needs { Channel, ImageExport, http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let action = args[1]
+    let target = args[2]
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot inspect review")) {
+        if action != "open" { fail problem("Unknown review target") }
+        return open_review(args, path, "new")?
+    }
+    let head = std.json.decode<ReviewHead>(read_file(path, 512)?) ?? fail problem("Invalid review pointer")
+    if !flow.digest(head.revision) { fail problem("Invalid review revision") }
+    if action == "close" && args.len() == 4 && args[3] == head.revision {
+        head.closed = true
+        std.sys.Fs.write_durable(path, std.json.encode(head), .Stable) ?? fail problem("Cannot close review")
+        return review_ack(head.revision)?
+    }
+    if action == "open" { return open_review(args, path, head.revision)? }
+    let bundle = action == "export" || action == "verify" || action == "publish"
+    if bundle && (args.len() != 5 || !flow.digest(args[3])) {
+        fail problem("Usage: danube review export|verify|publish TARGET REVISION DIRECTORY")
+    }
+    if action == "reconcile" && ((args.len() != 4 && args.len() != 5) || !flow.digest(args[3])) {
+        fail problem("Usage: danube review reconcile TARGET REVISION [DIRECTORY]")
+    }
+    if (action == "tags" || action == "visibility") &&
+        ((args.len() != 4 && !(args.len() == 5 && args[4] == "--history")) || !flow.digest(args[3])) {
+        fail problem("Usage: danube review $action TARGET REVISION [--history]")
+    }
+    if action == "publication" && (args.len() != 4 || !flow.digest(args[3])) {
+        fail problem("Usage: danube review publication TARGET REVISION")
+    }
+    if action == "rollout" && ((args.len() != 4 && !(args.len() == 5 && (args[4] == "--history" ||
+        args[4] == "--observe" || args[4] == "--outcome" || args[4] == "--current"))) ||
+        !flow.digest(args[3])) { fail problem("Usage: danube review rollout TARGET REVISION [--observe|--history|--outcome|--current]") }
+    let history = action == "tags" || action == "visibility" || action == "publication" || (action == "rollout" && args.len() == 5)
+    let historical = (action == "show" && args.len() == 4) || action == "verify" || action == "reconcile" || history
+    let revision = if historical { args[3].clone() } else { head.revision.clone() }
+    let data = checked_object(objects(false)?, revision)?
+    let raw = data.into_str() ?? fail problem("Invalid review encoding")
+    let review = std.json.decode<flow.Review>(raw) ?? fail problem("Invalid review record")
+    if review.policy.target != target || !flow.valid_review_policy(review.policy) || std.json.encode(review) != raw {
+        fail problem("Invalid review binding")
+    }
+    if !historical && review.policy.acceptance is .Some(rule) {
+        let lock = exclusive("suite-${rule.target}")?
+        defer std.sys.Fs.close_quiet(move lock)
+        let current = current_acceptance(rule)?
+        return apply_review(args, path, head, revision, move review, false, current)?
+    }
+    apply_review(args, path, head, revision, move review, historical, true)?
+}
+
+priv struct ReviewInputs {
+    value: flow.Candidate, image: Option<snapshots.ScratchContent>, statements: Vec<str>,
+}
+
+priv fn reviewed_inputs(review: flow.Review, scratch: str) -> ReviewInputs
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    if review.expires != evidence_deadline(review.policy, review.evidence.candidate, review_time(review.opened)?)? {
+        fail problem("Invalid review binding")
+    }
+    let value = review_inputs(review.evidence)?
+    if review.policy.test_service is .Some(service) {
+        provide { LocalReview(scratch.clone()) } {
+            let opened = review_time(review.opened)?
+            reviewed_dependency(review.policy,service,opened)?
+            if service.after.is_some() {
+                let _ = rollout_parent(service,review.policy.target,review.policy.organization,opened)?
+            }
+        }
+    }
+    let image = reviewed_image(value,review.policy)?
+    if !review.policy.sources.is_empty() && component_sources(value)? != review.policy.sources {
+        fail problem("Stored source bindings changed")
+    }
+    let statements = reviewed_statements(scratch,value,review.policy.attestations)?
+    ReviewInputs { value,image,statements }
+}
+
+priv fn apply_review(args: [str], path: str, head: ReviewHead, revision: str,
+    move review: flow.Review, historical: bool, current: bool) -> u8
+    needs { Channel, ImageExport, http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let action = args[1]
+    let deadline = review_time(review.expires)?
+    let scratch = verification_dir()?
+    defer { std.sys.Fs.remove_tree(scratch) ?? () }
+    let inputs = reviewed_inputs(review,scratch)?
+    let submitted = if action == "vote" && args.len() == 5 { read_file(args[3], 16384)? } else { "" }
+    let signature = if !submitted.is_empty() { read_file(args[4], 1024)? } else { "" }
+    let lookup: flow.ReviewLookup = if action == "remove" && args.len() == 5 {
+        .Remove { revision:args[3].clone(),person:args[4].clone() }
+    } else if !submitted.is_empty() { .Vote { packet:submitted.clone(),signature:signature.clone() } } else { .None }
+    let state = provide { LocalReview(scratch.clone()) } {
+        try { flow.replay_review(review,inputs.value,lookup)? } catch { e => fail problem(e.message) }
+    }
+    if !state.duplicate.is_empty() { return review_ack(state.duplicate)? }
+    let policy = state.policy.clone()
+    let tally = state.tally.clone()
+    let roster = state.roster.clone()
+    let votes = state.votes
+    let last = state.last
+    let now = std.sys.Clock.wall().ns
+    if now < last { fail problem("Review clock moved backwards") }
+    let allowed = !roster.is_empty()
+    let validated = flow.asserted_smoke(policy) && (policy.test_registry.is_none() || !policy.attestations.is_empty())
+    if !historical && !head.closed && validated { validated = current_sources(policy.sources)? }
+    if !historical && !head.closed && allowed {
+        let latest = roster_head()?
+        let (restricted, kept, continuous) = provide { LocalReview(scratch.clone()) } {
+            try { flow.membership(roster, latest.revision, last, now, policy, tally)? } catch { e => fail problem(e.message) }
+        }
+        policy = restricted
+        tally = kept
+        roster = latest.revision.clone()
+        allowed = continuous && latest.suspension.is_empty() &&
+            owns_review(policy,read_roster(roster)?.roster,inputs.value)?
+    }
+    let limit = roster_limit(policy,roster)?
+    let timing = ReviewTiming { checked_at:now, deadline:if limit < deadline { limit } else { deadline } }
+    let status = if historical { "historical" } else if head.closed { "closed" } else if tally.rejected { "rejected" }
+        else if now >= deadline { "expired" } else if !current || !allowed || !validated { "superseded" }
+        else if now >= limit { "stale_roster" }
+        else if tally.seats.len() == policy.slots.len() { "approved" }
+        else if !flow.can_complete(policy, tally) { "blocked" }
+        else { "waiting" }
+    if action == "show" && (args.len() == 3 || historical) {
+        let view = ReviewStatus {
+            revision: revision.clone(), previous: review.previous.clone(), status, expires: review.expires.clone(),
+            policy: review.policy.clone(), evidence: review.evidence.clone(), approved: tally.seats.clone(),
+            events: review.events.clone(), removed:state.removed, roster: roster.clone(),
+            transfer_profile:review.transfer_profile.clone(),
+            roster_expires: if policy.roster_max_age.is_some() { std.time.format_rfc3339(std.time.Timestamp { ns:limit }) } else { "" },
+        }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print review")
+        return 0
+    }
+    if action == "record" {
+        if args.len() != 4 || revision != args[3] { fail problem("Expected review record TARGET CURRENT_REVISION") }
+        std.sys.Stdio.write_out("${std.json.encode(review)}\n") ?? fail problem("Cannot print review record")
+        return 0
+    }
+    if action == "tags" || action == "publication" || action == "reconcile" || action == "rollout" || action == "visibility" {
+        if action == "rollout" && !historical && (status != "approved" || head.revision != args[3]) {
+            fail problem("Rollout requires the current approved revision")
+        }
+        if tally.rejected || tally.seats.len() != policy.slots.len() { fail problem("Review lacks required approvals") }
+        let (record,names) = provide { LocalReview(scratch.clone()) } {
+            publication_history(review,revision,state,inputs)?
+        }
+        if action == "visibility" {
+            return provide { LocalReview(scratch.clone()) } {
+                visibility(review,state,record,names,args.len() == 5)?
+            }
+        }
+        if action == "rollout" {
+            return provide { LocalReview(scratch.clone()) } {
+                service_rollout(args,review,state,record,names,timing,roster)?
+            }
+        }
+        if action == "reconcile" {
+            if args.len() == 5 {
+                let checked = layout(args[4],review,inputs.value,inputs.statements,inputs.image,false,timing)?
+                if checked.names != names { fail problem("Publication inventory differs from export") }
+            }
+            return confirm_registry(record,names)?
+        }
+        if action == "tags" { return observe_tags(review,move record,args.len() == 5)? }
+        std.sys.Stdio.write_out("${std.json.encode(record)}\n") ?? fail problem("Cannot print publication history")
+        return 0
+    }
+    if action == "export" || action == "verify" || action == "publish" {
+        if tally.rejected || tally.seats.len() != policy.slots.len() { fail problem("Review lacks required approvals") }
+        if !historical && (status != "approved" || head.revision != args[3]) {
+            fail problem("Operation requires the current approved revision")
+        }
+        let bundle = layout(args[4], review, inputs.value, inputs.statements, inputs.image, action == "export", timing)?
+        if action == "publish" {
+            return provide { LocalReview(scratch.clone()) } {
+                transfer(bundle,review,timing,roster,state)?
+            }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(bundle.receipt)}\n") ?? fail problem("Cannot print OCI receipt")
+        return 0
+    }
+    if head.closed || tally.rejected || now >= deadline { fail problem("Review closed or expired") }
+    if !allowed { fail problem("Review superseded by roster changes") }
+    if action == "remove" && args.len() == 5 && args[3] == head.revision {
+        let _ = flow.remove_reviewer(policy, tally, args[4]) ?? fail problem("Unknown or removed reviewer")
+        review.events.push(flow.ReviewEvent {
+            revision: head.revision.clone(), change: .Remove(args[4].clone()),
+            roster: roster.clone(),
+            recorded: std.time.format_rfc3339(std.time.Timestamp { ns: now }),
+        })
+        return review_ack(store_review(path, review)?)?
+    }
+    if votes >= 32 { fail problem("Review vote limit reached") }
+    let (seat, decision) = if action == "ballot" && args.len() == 7 && args[3] == head.revision {
+        (flow.Seat { person: args[4].clone(), slot: args[5].clone() }, parse_vote(args[6])?)
+    } else if !submitted.is_empty() {
+        let packet = std.json.decode<flow.Ballot>(submitted) ?? fail problem("Invalid ballot")
+        (packet.seat, packet.decision)
+    } else { fail problem("Expected current revision and ballot arguments") }
+    if !current && decision == .Approve { fail problem("Acceptance suite superseded") }
+    if decision == .Approve && now >= limit { fail problem("Roster observation expired") }
+    if !validated && decision == .Approve { fail problem("Candidate validation superseded") }
+    let packet = flow.ballot(review, inputs.value, head.revision, seat, decision, roster)
+    if packet.len() > 16384 { fail problem("Review ballot exceeds 16 KiB") }
+    if !submitted.is_empty() && submitted != packet { fail problem("Stale or changed ballot") }
+    let next = flow.cast(policy, tally, seat, decision) ?? fail problem("Ineligible or infeasible vote")
+    if decision == .Approve && votes + 1 + next.seats.len() > 32 {
+        fail problem("Open a new review to preserve withdrawal capacity")
+    }
+    if action == "ballot" {
+        std.sys.Stdio.write_out(packet) ?? fail problem("Cannot print ballot")
+        return 0
+    }
+    let who = flow.reviewer(policy, seat.person) ?? fail problem("Unknown reviewer")
+    verify_signature(scratch, who, packet, signature)?
+    let at = std.sys.Clock.wall()
+    if decision == .Approve && at.ns >= limit { fail problem("Roster observation expired") }
+    if at.ns < now || at.ns >= deadline { fail problem("Review expired or clock changed") }
+    let vote = flow.SignedVote { seat, decision, signature }
+    review.events.push(flow.ReviewEvent { revision: head.revision.clone(), change: .Vote(vote), recorded: std.time.format_rfc3339(at), roster })
+    review_ack(store_review(path, review)?)?
+}

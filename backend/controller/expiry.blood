@@ -1,0 +1,175 @@
+namespace controller
+
+/// Check the lock and the contents on the same inode. A stale file,
+/// unexpected lock error or oversized journal cannot establish ownership.
+priv fn owned_journal(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = statefiles.inspect(fd,path) ?? return .None
+    if stat.len > limit { return .None }
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd,0,limit+1,mut data) ?? return .None
+    if n != stat.len { return .None }
+    let .Err(error) = try std.sys.Fs.lock(fd,.SharedNonBlocking) else { return .None }
+    if !(error.kind is .WouldBlock) { return .None }
+    .Some(data.into_str() ?? return .None)
+}
+
+/// Live inventory accounts for every outstanding restricted assignment.
+/// Check the original placement even after withdrawal. Linked supervisors
+/// can advertise a fresh wait after a confirmed renewal or observed exit
+/// with the same locked journals as enrolled workers. Full inventory verifies
+/// the signed approval and replay verifies the binding and reservation.
+priv fn collecting_slots(mode: Inventory) -> std.Map<str,Occupant> needs { sql.Db } fails { BackupError, sql.Error } {
+    let rows = sql.query_as<Occupant>("SELECT pin,run,attempt,reserved FROM reservations WHERE released=0 LIMIT 129",[])?
+    let slots: std.Map<str,Occupant> = std.Map.new()
+    if rows.is_empty() { return slots }
+    if mode is .Offline || rows.len() > 128 { fail refuse("Reconcile pending worker reservations first") }
+    let fleet = sql.tx { mut tx: sql.Tx => current_fleet(tx)? }?
+    if sql.scalar<i64>("SELECT count(*) FROM reservations WHERE released=0 AND generation<>?",[sql.text(fleet.generation)])? != 0 {
+        fail refuse("Reservation outside current fleet")
+    }
+    for row in rows {
+        let .Some(grant) = flow.approval_at(fleet,row.pin,row.reserved) else { fail refuse("Missing worker approval") }
+        if grant.guest.is_some() || grant.signature.is_empty() != grant.launch_key.is_empty() ||
+            grant.enrollment.is_empty() || grant.daemon.is_empty() {
+            fail refuse("Reconcile pending worker reservations first")
+        }
+        slots.insert_str_view(row.attempt,row.clone())
+    }
+    slots
+}
+
+/// Only freshly launched attempts advertise a wait by locking their
+/// journals. The exclusive state lock prevents a waiting driver from
+/// staging bytes, reporting or cleaning up until inventory ends.
+priv fn collecting_driver(mut slots: std.Map<str,Occupant>, run: Run, job: flow.Job) -> bool needs { std.sys.Fs } {
+    let .Running { attempt } = job.phase else { return false }
+    if run.graph.guest.is_some() || !flow.token(run.id) || !flow.token(attempt) { return false }
+    let worker = run.graph.worker
+    if !worker.is_empty() {
+        let .Some(slot) = slots.remove(attempt) else { return false }
+        if slot.run != run.id || slot.pin != worker { return false }
+    }
+    let raw = owned_journal("locks/cleanup-$attempt",1024) ?? return false
+    flow.collecting_intent(raw,run.id,run.source,job,worker) && owned_journal("locks/run-${run.id}",0).is_some()
+}
+
+/// Keep every output until the producer is terminal, even during a
+/// manual retry or between discovery passes. A selective rerun pins
+/// the parent's reused jobs; a full restart owns its own outputs.
+priv fn protects_receipt(run: Run, producer: str, job: str) -> bool {
+    if run.id == producer { return true }
+    for entry in run.graph.imports {
+        if entry.run == producer && entry.job == job { return true }
+    }
+    if run.graph.parent != producer { return false }
+    let .Some(task) = flow.producer(run.graph,job,run.graph.stages.len()) else { return false }
+    task.phase is .Reused { .. }
+}
+
+/// Bound the number of guest records requiring external signature checks
+/// on the HTTP reactor. Larger histories still get a full offline audit.
+priv const LIVE_PROBES: i64 = 32
+
+/// Called only under exclusive state and database ownership. Refuse an
+/// oversized inventory rather than letting a truncated scan authorize it.
+priv fn live_inventory(mode: Inventory)
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Random, AttemptVerifier }
+    fails { BackupError, sql.Error } {
+    if sql.scalar<i64>("SELECT count(*) FROM runs",[])? > 128 ||
+        sql.scalar<i64>("SELECT count(*) FROM guest_probes WHERE held=1",[])? != 0 ||
+        sql.scalar<i64>("SELECT count(*) FROM guest_probes",[])? > LIVE_PROBES ||
+        listing("objects")?.len() > 256 { fail refuse("Live inventory unavailable") }
+    verify_worker_proofs(true)?
+    let _ = audit(mode)?
+}
+
+priv fn prune_artifact(q: flow.PruneRequest) -> flow.Reply
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Random, AttemptVerifier }
+    fails { sql.Error } {
+    if !flow.valid_prune(q) { return .Conflict }
+    let dir = std.sys.Fs.open(".",.ReadNonBlockNoFollow) ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move dir)
+    if (try std.sys.Fs.lock(dir,.ExclusiveNonBlocking)) is .Err(err) {
+        if err.kind is .WouldBlock { return .InventoryBusy }
+        return .Conflict
+    }
+    try {
+        live_inventory(.Pruning)?
+        let revision = sql.tx { mut tx: sql.Tx => activity_revision(tx)? }?
+        .PrunePlan(prune_digest(q,.Some(revision))?)
+    } catch {
+        BackupError { .. } => return .Conflict,
+        err => fail err,
+    }
+}
+
+/// Only one controller owns the database, and the HTTP reactor cannot
+/// interleave another admission or download during this operation.
+/// The nonblocking directory lock excludes local readers, publication,
+/// candidate creation and maintenance until the custody commit finishes.
+priv fn expire_artifact(q: flow.ExpireArtifact) -> flow.Reply
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, AttemptVerifier }
+    fails { sql.Error } {
+    if !flow.valid_expiry(q) { return .Conflict }
+    let .Some(run) = read_run(q.run)? else { return .Missing }
+    let .Some(job) = flow.producer(run.graph,q.job,run.graph.stages.len()) else { return .Missing }
+    if !(job.phase is .Finished { outcome:.Succeeded, .. }) || job.artifact.is_empty() ||
+        flow.conclusion(run.graph).is_none() { return .Conflict }
+    let (record,generation) = sql.tx { mut tx: sql.Tx =>
+        (disposition(tx,run.id,run.graph,job)?,recovery_generation(tx)?)
+    }?
+    if generation != q.generation || record.artifact.digest != q.digest { return .Conflict }
+    match custody_decision(record,q.revision,.Expire,q.reason,"",q.elapsed) {
+        .Stale => return .Conflict,
+        .Replay => {
+            // A retry can follow physical pruning. Verify the original
+            // report and its proofs without requiring the retired bytes.
+            let history = sql.tx { mut tx: sql.Tx => replay_run(tx,run,false)? }?
+            verify_attempts(history.proofs)?
+        },
+        .Apply => {
+            if record.expired || record.holds.len() != (q.elapsed ?? 0) ||
+                record.holds.len() != record.deadlines.len() { return .Conflict }
+            let dir = std.sys.Fs.open(".",.ReadNonBlockNoFollow) ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move dir)
+            if (try std.sys.Fs.lock(dir,.ExclusiveNonBlocking)) is .Err(err) {
+                if err.kind is .WouldBlock { return .InventoryBusy }
+                return .Conflict
+            }
+            let mode = Inventory.Expiring { run:q.run.clone(),job:q.job.clone() }
+            try {
+                live_inventory(mode)?
+                if !candidate_holds(q.run,q.job)?.is_empty() { return .Conflict }
+            } catch {
+                BackupError { .. } => return .Conflict,
+                err => fail err,
+            }
+            let applied = sql.tx_write { mut tx: sql.Tx =>
+                if recovery_generation(tx)? != generation { return false }
+                append_custody(tx,mut record,.Expire,q.reason,"",q.elapsed)?
+            }?
+            if !applied { return .Conflict }
+        },
+    }
+    let view = hold_view(record,generation)
+    if !flow.expired_receipt(q,view) { fail sql.Error.Decode }
+    .Holds(view)
+}
+
+test "active consumers pin direct imports and selectively reused products by producer and job" {
+    let graph = flow.Graph { parent:"original",stages:[flow.Stage { label:"Build",jobs:[
+        flow.Job { id:"pack",label:"Pack",dependencies:[],phase:.Reused { attempt:"a" } },
+        flow.Job { id:"check",label:"Check",dependencies:[],phase:.Queued },
+    ] }] }
+    let run = Run { id:"retry",number:3,source:"input",started:"",revision:1,graph }
+    assert protects_receipt(run,"retry","check")
+    assert protects_receipt(run,"original","pack")
+    assert !protects_receipt(run,"original","check")
+    assert !protects_receipt(run,"elsewhere","pack")
+    run.graph.imports.push(flow.Import { alias:"pkg",run:"elsewhere",source:"src",job:"pack",
+        attempt:"b",slot:"payload",artifact:flow.Artifact { digest:std.text.repeat("d",64),bytes:42 } })
+    assert protects_receipt(run,"elsewhere","pack")
+    assert !protects_receipt(run,"elsewhere","check")
+}

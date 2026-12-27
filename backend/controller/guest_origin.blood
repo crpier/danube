@@ -1,0 +1,167 @@
+namespace controller
+
+/// The immutable route carries the exact producer and reading period.
+/// Only fresh use needs the live pointer. Hold source-policy through the
+/// write so pause, replacement and entry suspension cannot race handoff.
+priv fn guest_validation_active(v: flow.GuestValidation) -> bool
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let b = v.validator
+    let (head,reg) = current_registration(b.registration,b.activation) ?? return false
+    flow.reading_period(head,b.activation) == .Some(v.resumes) &&
+        reg.connection is .Some(c) && c.project == v.project && ordinary_branch(reg)
+}
+
+/// Reconstruct the project from the retained activation, including for
+/// qualifications never approved and reservations cancelled before boot.
+priv fn guest_validation_known(history: Activations, source: Option<flow.LinkedSource>) -> bool {
+    let .Some(link) = source else { return true }
+    let .Some(v) = link.validation else { return true }
+    let info = history.records.get(v.validator.activation) ?? return false
+    info.name == v.validator.registration && info.worker == link.pin && info.connected_project == v.project &&
+        !info.connected_branch.is_empty() && info.period is .Some(period) && v.resumes <= period/2
+}
+
+test "guest history checks the project and period retained for a displaced activation" {
+    let history = Activations { records:std.Map.new() }
+    let activation = std.text.repeat("c",64)
+    let pin = std.text.repeat("a",64)
+    let info = ActivationInfo { name:"modules",cron:"",worker:pin.clone(),image:std.text.repeat("b",64),
+        connected_project:"library",connected_branch:"main",period:.Some(3) }
+    history.records.insert_str_view(activation,info)
+    let v = flow.GuestValidation { project:"library",validator:flow.BranchValidator { registration:"modules",activation },
+        resumes:1,job:"capture",recipe:std.text.repeat("d",64) }
+    let link = flow.LinkedSource { pin,approval:2,validation:.Some(v.clone()) }
+    assert guest_validation_known(history,.Some(link.clone()))
+    v.resumes = 2
+    link.validation = .Some(v.clone())
+    assert !guest_validation_known(history,.Some(link.clone()))
+    v.resumes = 0
+    v.project = "client"
+    link.validation = .Some(v)
+    assert !guest_validation_known(history,.Some(link))
+}
+
+priv fn guest_validation_guard(v: flow.GuestValidation) -> std.os.Fd
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { BackupError } {
+    let guard = source_reader("source-policy")?
+    if !guest_validation_active(v) {
+        std.sys.Fs.close_quiet(move guard)
+        fail refuse("Inactive guest source validation")
+    }
+    move guard
+}
+
+/// An advisory check for an operator assembling a qualification grant.
+/// A preview never consults a grant file, holds a slot or returns bytes.
+/// Reservation and readiness each reconstruct the evidence afresh.
+priv fn guest_preview(q: flow.GuestPreview) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let id = q.id
+    let .Some(entry) = id.input else { return .Conflict }
+    let .Some(scope) = id.scope else { return .Conflict }
+    let .Some(profile) = probe_profile() else { return .Conflict }
+    if profile.key != q.publisher || !flow.guest_permits(profile.bundle,id) ||
+        (signatures.public_key("guest-observer.pub") ?? "") != scope.observer { return .Conflict }
+    if !current_guest_input(entry,id.linked_source,id.generation,id.domain)? ||
+        !flow.guest_live(profile.bundle,std.sys.Clock.wall().ns) { return .Conflict }
+    if flow.guest_validation(id.linked_source) is .Some(v) && !guest_validation_active(v) { return .Conflict }
+    .GuestPreview(id.clone())
+}
+
+/// Check a proposed publisher pin before a matching guest bundle exists.
+/// This request grants neither execution nor access to the application.
+priv fn guest_build(q: flow.GuestBuild) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let source = flow.builder_source(q.builder)
+    if !current_guest_input(q.input,.Some(source),q.builder.generation,"")? { return .Conflict }
+    .GuestBuild(q.clone())
+}
+
+priv fn current_guest_input(entry: flow.Import, source: Option<flow.LinkedSource>, generation: str, domain: str)
+    -> bool needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let evidence = sql.tx { mut tx: sql.Tx =>
+        if current_fleet(tx)?.generation != generation || (!domain.is_empty() &&
+            tx.scalar<i64>(sql"SELECT count(*) FROM guest_probes WHERE domain=$domain")? != 0) { return Option.None }
+        let .Some(origin) = probe_origin(tx,entry,source,.Live)? else { return Option.None }
+        if custody(tx,entry.run,entry.job,entry.attempt,entry.artifact)?.expired { return Option.None }
+        Option.Some(origin.clone())
+    }?
+    let .Some(checked) = evidence else { return false }
+    check_origin(checked) && valid_product(entry.artifact,entry.members)
+}
+
+/// A producer must have completed under the same uninterrupted signed
+/// approval that the operator named. A new approval can reuse the public
+/// worker pin, including after restore, but cannot renew an old receipt.
+priv fn linked_retirement(tx: sql.Tx, run: Run, entry: flow.Import, link: flow.LinkedSource,
+    fleet: flow.Fleet, revision: u64, before: i64) -> Option<HostProof> needs { sql.Db } fails { sql.Error } {
+    if flow.linked_source_at(fleet,run.graph.worker,revision,link.validation) != .Some(link.clone()) { return .None }
+    let id = run.id
+    if link.validation is .Some(v) {
+        let .Some(c) = run.graph.checkout else { return .None }
+        let subject = flow.ValidationSubject { registration:v.validator.registration.clone(),
+            activation:v.validator.activation.clone(),commit:c.subject.clone() }
+        let key = flow.check_key(flow.validation_event(subject))
+        if tx.scalar<str>(sql"SELECT request_key FROM transitions WHERE run=$id AND revision=1")? != key { return .None }
+    }
+    let first = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1")?
+    if fleet.history[link.approval-1].after_transition >= first { return .None }
+    let attempt = entry.attempt
+    let .Some(row) = tx.query_opt<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE run=$id AND attempt=$attempt")?
+        else { return .None }
+    if row.generation != fleet.generation || row.pin != link.pin || row.reserved <= report_boundary(tx)? ||
+        row.released == 0 || (before != 0 && row.released >= before) || row.proof.is_empty() { return .None }
+    retirement_proof(tx,fleet,run,row,cleanup_record(row))?
+}
+
+/// Check the admission even if the run was cancelled before any boot.
+/// The producer's own command stream and signatures are audited separately.
+priv fn guest_source_at(tx: sql.Tx, graph: flow.Graph, fleet: flow.Fleet, sequence: i64)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(route) = graph.guest else { return false }
+    let entry = graph.imports[0]
+    let .Some(run) = load(tx,entry.run)? else { return false }
+    if flow.guest_input(run.graph,run.id,run.source,entry.job,route.linked_source) != .Some(entry.clone()) { return false }
+    let .Some(link) = route.linked_source else { return local_generation(tx,fleet.generation)? }
+    let through = 0u64
+    for event in fleet.history {
+        if event.after_transition >= sequence { break }
+        through += 1
+    }
+    linked_retirement(tx,run,entry,link,fleet,through,sequence)?.is_some()
+}
+
+priv enum GuestAccess { Live, Historical { generation: str, revision: u64 } }
+
+/// Direct local builds can precede the initial restriction. No subsequent
+/// generation permits them, even if a restored receipt is still in custody.
+priv fn local_generation(tx: sql.Tx, generation: str) -> bool needs { sql.Db } fails { sql.Error } {
+    !generation.is_empty() && tx.scalar<str>(sql"SELECT successor FROM fleet WHERE generation=''")? == generation
+}
+
+/// Verify only one-hop retained builds. Remote inputs require an explicit
+/// source on the qualified route and an independently signed retirement.
+priv fn probe_origin(tx: sql.Tx, entry: flow.Import, source: Option<flow.LinkedSource>, access: GuestAccess)
+    -> Option<ImportOrigin> needs { sql.Db } fails { sql.Error } {
+    let .Some(run) = load(tx,entry.run)? else { return .None }
+    if flow.guest_input(run.graph,run.id,run.source,entry.job,source) != .Some(entry.clone()) { return .None }
+    if access is .Live && archived_run(read_recovery(tx)?,run.number)?.is_some() { return .None }
+    let .Some(origin) = direct_origin(tx,run)? else { return .None }
+    if origin.initial.is_none() { return .None }
+    if source is .Some(link) {
+        let fleet = policy_for_run(tx,run.number)?
+        let revision = match access {
+            .Live => fleet.revision,
+            .Historical { generation, revision: past } => {
+                if generation != fleet.generation { return .None }
+                past
+            },
+        }
+        let .Some(proof) = linked_retirement(tx,run,entry,link,fleet,revision,0)? else { return .None }
+        origin.proofs.push(proof)
+    } else {
+        if !origin.proofs.is_empty() { return .None }
+        if access is .Historical { generation, .. } && !local_generation(tx,generation)? { return .None }
+    }
+    .Some(origin)
+}

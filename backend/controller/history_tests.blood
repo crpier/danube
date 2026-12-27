@@ -1,0 +1,290 @@
+namespace controller
+
+priv layer UnsignedFixtures: AttemptVerifier {
+    fn accepts(_proof: HostProof) -> bool { false }
+}
+
+test "timings derive retry waits from validated revisions and suppress durations across clock regression" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        pending_retry()?
+        assert run_timing("other")? is .Missing
+        let at = "2026-12-23T00:00:12.345678901Z"
+        assert commit(decision("retry",.Retry),"",at)? is .Accepted { .. }
+        sql.exec_script("UPDATE transitions SET payload='obsolete'")?
+        let .Timing(view) = run_timing("r")? else { assert false; return }
+        assert flow.valid_timing("r",view) && !view.terminal && !view.clock_regressed
+        assert view.elapsed_ms == .Some(12345) && view.jobs.len() == 3 && view.revision == 5
+        let .Some(totals) = view.totals else { assert false; return }
+        assert totals.awaiting_retry_ms == 12345 && totals.attempt_ms == 0
+        let altered = view.clone()
+        altered.totals = .None
+        assert !flow.valid_timing("r",altered)
+        let inflated = totals.clone()
+        inflated.bound_ms = 1
+        altered.totals = .Some(inflated)
+        assert !flow.valid_timing("r",altered)
+        let first = view.jobs[0].steps
+        assert first.len() == 5 && first[1].phase == .Assigned && first[2].phase == .Bound
+        assert first[3].phase == .AwaitingRetry && first[3].elapsed_ms == .Some(12345)
+        assert first[4].phase == .Queued && first[4].elapsed_ms == .Some(0)
+        assert view.jobs[1].steps.len() == 1 && view.jobs[1].steps[0].elapsed_ms == .Some(12345)
+        let changed = view.clone()
+        changed.jobs[0].steps[3].elapsed_ms = .Some(0)
+        assert !flow.valid_timing("r",changed)
+        changed.jobs[0].steps[3].from = 0
+        assert !flow.valid_timing("r",changed)
+        sql.exec_script("UPDATE transitions SET recorded='2026-12-22T23:59:59Z' WHERE revision=3")?
+        let .Timing(skew) = run_timing("r")? else { assert false; return }
+        assert flow.valid_timing("r",skew) && skew.clock_regressed && skew.elapsed_ms.is_none()
+        assert skew.totals.is_none()
+        for job in skew.jobs { for step in job.steps { assert step.elapsed_ms.is_none() } }
+        sql.exec_script("UPDATE transitions SET recorded='invalid' WHERE revision=3")?
+        assert (try run_timing("r")).is_err()
+        sql.exec_script("UPDATE transitions SET recorded='2026-12-23T00:00:00Z',attempt='wrong' WHERE revision=3")?
+        assert (try run_timing("r")).is_err()
+    }
+}
+
+priv fn audit_history(run: Run) needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx => let _ = reconstruct(tx, run)? }?
+}
+
+priv fn branch_replay_test(run: Run, prior: str, receipt: Option<BranchReceipt> = .None) -> str needs { sql.Db } fails { sql.Error } {
+    let memo = BranchReplay { enabled:true,digest:prior.clone(),receipt:receipt.clone() }
+    let route = branch_tip("a")
+    let .Some(.Submit { graph,.. }) = route.admission else { fail sql.Error.Internal }
+    let reg = snapshots.Registration { name:"app",branch:"main",repository:"/repo/.git",fixed:[],
+        definition:std.text.repeat("a",40),snapshot:run.source.clone(),previous:"",validator:flow.validator_digest(graph) }
+    sql.tx { mut tx: sql.Tx =>
+        let _ = validation_history(tx,run.clone(),reg,route.event,.History,mut memo)?
+    }?
+    memo.digest
+}
+
+test "a matching replay digest cannot excuse a different indexed first command" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let route = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:route.event.activation.clone() }
+        assert route_delivery(route,"one",START_RETRY)? is .Delivery(_)
+        let next = search_branch(BranchIndex { validator:v },current_horizon()?)?
+        let .Some(receipt) = next.selected else { assert false; return }
+        let .Some(run) = read_run("one")? else { assert false; return }
+        let prior = branch_replay_test(run,"")?
+        assert flow.digest(prior) && branch_replay_test(run,prior,next.selected)? == prior
+        for i in 0..4 {
+            let changed = receipt.clone()
+            if i == 0 { changed.id = "other" }
+            if i == 1 { changed.number += 1 }
+            if i == 2 { changed.sequence += 1 }
+            if i == 3 { changed.subject.commit = std.text.repeat("b",40) }
+            assert (try branch_replay_test(run,prior,.Some(changed))) is .Err(sql.Error.Decode)
+        }
+    }
+}
+
+test "a repeated direct replay checks the complete journal, graph and independent tables" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        assert route_delivery(branch_tip("a"),"one",START_RETRY)? is .Delivery(_)
+        assert commit(.Assign { key:"take",run:"one",job:"unit",revision:1 },"attempt",START_RETRY)? is .Accepted { .. }
+        let .Some(run) = read_run("one")? else { assert false; return }
+        let first = branch_replay_test(run,"")?
+        assert flow.digest(first) && branch_replay_test(run,first)? == first
+        let replaced = run.clone()
+        replaced.source = std.text.repeat("f",64)
+        assert (try branch_replay_test(replaced,first)) is .Err(sql.Error.Decode)
+        replaced = run.clone()
+        replaced.started = LIMIT_RETRY
+        assert (try branch_replay_test(replaced,first)) is .Err(sql.Error.Decode)
+        let initial = sql.scalar<str>("SELECT command FROM transitions WHERE revision=1",[])?
+        sql.exec_script("UPDATE transitions SET command='{}' WHERE revision=1")?
+        assert (try branch_replay_test(run,first)) is .Err(sql.Error.Decode)
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE transitions SET command=$initial WHERE revision=1")?
+        }?
+        assert branch_replay_test(run,first)? == first
+        let digest = std.text.repeat("d",64)
+        assert commit(.Bind { key:"launch",run:"one",attempt:"attempt",container:digest.clone() },"",START_RETRY)? is .Accepted { .. }
+        let .Some(bound) = read_run("one")? else { assert false; return }
+        let next = branch_replay_test(bound,first)?
+        assert flow.digest(next) && next != first
+        sql.exec_script("UPDATE transitions SET payload='obsolete'")?
+        assert branch_replay_test(bound,next)? == next
+        let changed = "2026-03-01T10:00:00Z"
+        let original = START_RETRY
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE transitions SET recorded=$changed WHERE revision=3")?
+        }?
+        assert branch_replay_test(bound,next)? != next
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE transitions SET recorded=$original WHERE revision=3")?
+        }?
+        assert branch_replay_test(bound,next)? == next
+        sql.exec_script("UPDATE transitions SET revision=4 WHERE revision=3")?
+        assert (try branch_replay_test(bound,next)) is .Err(sql.Error.Decode)
+        sql.exec_script("UPDATE transitions SET revision=3 WHERE revision=4")?
+        let command = sql.scalar<str>("SELECT command FROM transitions WHERE revision=3",[])?
+        sql.exec_script("UPDATE transitions SET command='{}' WHERE revision=3")?
+        assert (try branch_replay_test(bound,next)) is .Err(sql.Error.Decode)
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE transitions SET command=$command WHERE revision=3")?
+        }?
+        assert branch_replay_test(bound,next)? == next
+        sql.exec_script("UPDATE transitions SET attempt='another' WHERE revision=2")?
+        assert (try branch_replay_test(bound,next)) is .Err(sql.Error.Decode)
+        sql.exec_script("UPDATE transitions SET attempt='attempt' WHERE revision=2")?
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"INSERT INTO share_grants(run,revision,roster) VALUES('one',2,$digest)")?
+        }?
+        assert (try branch_replay_test(bound,next)) is .Err(sql.Error.Decode)
+        sql.exec_script("DELETE FROM share_grants")?
+        assert branch_replay_test(bound,next)? == next
+        sql.exec_script("INSERT INTO reservations(reserved,generation,pin,run,revision,attempt) VALUES(2,'','unexpected','one',2,'attempt')")?
+        assert (try branch_replay_test(bound,next)) is .Err(sql.Error.Decode)
+        sql.exec_script("DELETE FROM reservations")?
+        assert branch_replay_test(bound,next)? == next
+        sql.exec_script("UPDATE report_policy SET legacy_through=1")?
+        assert branch_replay_test(bound,next)?.is_empty()
+        sql.exec_script("UPDATE report_policy SET legacy_through=0")?
+        bound.graph.stages[0].jobs[0].label = "Changed"
+        assert flow.valid(bound.graph,bound.revision)
+        assert (try branch_replay_test(bound,next)) is .Err(sql.Error.Decode)
+    }
+}
+
+test "a registered admission key must still match its checkout if both stored copies change" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let route = branch_tip("a")
+        assert route_delivery(route,"one",START_RETRY)? is .Delivery(_)
+        let .Some(run) = read_run("one")? else { assert false; return }
+        audit_history(run)?
+        let other = flow.check_key(branch_tip("b").event)
+        let command = std.json.encode(flow.Command.Submit { key:other.clone(),graph:run.graph.clone(),
+            source:run.source.clone() })
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE transitions SET request_key=$other,command=$command WHERE run='one' AND revision=1")?
+        }?
+        assert (try audit_history(run)).is_err()
+    }
+}
+
+test "only a matching acceptance submission may claim a shard receipt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let shard = flow.Shard { session:std.text.repeat("c",64),ordinal:1,count:80,target:"qa",generation:"blue" }
+        let graph = flow.example()
+        graph.shard = .Some(shard.clone())
+        let key = flow.shard_key(shard)
+        assert submission_key(graph,key) && flow.reserved_shard_key(key)
+        assert !submission_key(graph,"suite-tests")
+        shard.ordinal = 80
+        let last = flow.shard_key(shard)
+        assert !submission_key(graph,last) && flow.reserved_shard_key(last)
+        assert commit(.Start { key:last,source:"test" },"r",START_RETRY)? is .Conflict
+        assert commit(.Start { key:"suite-tests",source:"test" },"r",START_RETRY)? is .Accepted { .. }
+        assert !flow.reserved_shard_key("suite-${shard.session}-01")
+        assert !flow.reserved_shard_key("suite-${shard.session}-81")
+    }
+}
+
+test "a rejected host signature stops recovery" {
+    provide { UnsignedFixtures } {
+        let p = HostProof { purpose: .WorkerResult, key: "key", packet: "packet", signature: "signature" }
+        assert (try verify_attempts([p])) is .Err(sql.Error.Decode)
+    }
+}
+
+test "historical verification selects the exact approval on either side of re-enrollment" {
+    let target = flow.Placement { pin: "pin", image: "image", slots: 1 }
+    let policy = flow.Fleet { generation: "g" }
+    for i in 0..2 {
+        let boundary = i.to_i64() * 4
+        let invitation = flow.WorkerInvite { generation: "g", revision: i*3, key: "key", challenge: "offer-$i", target: target.clone() }
+        policy.history.push(flow.WorkerDecision { at: START_RETRY, after_transition: boundary, change: .Invite { invitation } })
+        let grant = target.clone()
+        grant.signature = "signature-$i"
+        policy.history.push(flow.WorkerDecision { at: START_RETRY, after_transition: boundary,
+            change: .Allow { generation: "g", revision: i*3+1, target: grant } })
+        policy.history.push(flow.WorkerDecision { at: START_RETRY, after_transition: boundary+4,
+            change: .Withdraw { generation: "g", revision: i*3+2, pin: "pin" } })
+    }
+    let proofs: Vec<HostProof> = []
+    target.signature = "signature-0"
+    placement_proof(mut proofs,policy,target,1)?
+    placement_proof(mut proofs,policy,target,4)?
+    assert proofs.len() == 1 && proofs[0].packet.contains("offer-0")
+    assert (try placement_proof(mut proofs,policy,target,5)).is_err()
+    target.signature = "signature-1"
+    placement_proof(mut proofs,policy,target,5)?
+    assert proofs.len() == 2 && proofs[1].packet.contains("offer-1")
+}
+
+test "recovery state is mandatory even before the first restore" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        assert health()?.recovery.is_none()
+        sql.exec_script("UPDATE recovery SET body='{}'")?
+        assert (try verify()).is_err()
+        sql.exec_script("DELETE FROM recovery")?
+        assert (try verify()).is_err()
+    }
+}
+
+test "reconstruct checks report, assignment, decision time and exact revision" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed, UnsignedFixtures } {
+        pending_retry()?
+        verify()?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        audit_history(run)?
+        sql.exec_script("UPDATE transitions SET attempt='another' WHERE revision=2")?
+        assert (try verify()) is .Err(sql.Error.Decode)
+        sql.exec_script("UPDATE transitions SET attempt='a' WHERE revision=2")?
+        verify()?
+        assert expire(LIMIT_RETRY)?.len() == 1
+        verify()?
+        sql.exec_script("UPDATE transitions SET recorded='2026-12-23T00:00:10Z' WHERE revision=5")?
+        assert (try verify()) is .Err(sql.Error.Decode)
+        sql.exec_script("UPDATE transitions SET recorded='2026-12-23T00:01:00Z' WHERE revision=5")?
+        verify()?
+        sql.exec_script("UPDATE transitions SET request_key='wrong' WHERE revision=3")?
+        assert (try verify()) is .Err(sql.Error.Decode)
+    }
+}
+
+test "a subscription rebuilds the exact range and refuses an inconsistent intermediate command" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let .Accepted { payload:first, .. } = commit(.Start { key:"first",source:"local" },"r",START_RETRY)?
+            else { assert false; return }
+        let .Accepted { payload:assigned, .. } = commit(.Assign { key:"second",run:"r",job:"api",revision:1 },"a",START_RETRY)?
+            else { assert false; return }
+        let .Accepted { payload:finished, .. } = commit(.Cancel { key:"third",run:"r" },"",LIMIT_RETRY)?
+            else { assert false; return }
+        sql.exec_script("UPDATE transitions SET payload='obsolete'")?
+        let all = events("r",0)?
+        assert all.len() == 3 && std.json.encode(all[0]) == first &&
+            std.json.encode(all[1]) == assigned && std.json.encode(all[2]) == finished
+        let tail = events("r",2)?
+        assert tail.len() == 1 && tail[0].revision == 3 && std.json.encode(tail[0]) == finished
+        let head = event_range("r",0,1)?
+        assert head.len() == 1 && std.json.encode(head[0]) == first
+        sql.exec_script("UPDATE transitions SET attempt='different' WHERE revision=2")?
+        assert (try events("r",2)) is .Err(sql.Error.Decode)
+        assert (try event_range("r",0,1)) is .Err(sql.Error.Decode)
+    }
+}
+
+test "a structurally valid but different materialized graph cannot survive recovery" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let _ = commit(.Start { key: "push", source: "local" }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "assign", run: "r", job: "api", revision: 1 }, "attempt", START_RETRY)?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        audit_history(run)?
+        run.graph.stages[0].jobs[0].label = "Changed"
+        assert flow.valid(run.graph, run.revision)
+        assert (try audit_history(run)) is .Err(sql.Error.Decode)
+    }
+}

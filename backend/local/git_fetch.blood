@@ -1,0 +1,56 @@
+namespace local
+
+priv fn git_state(reg: snapshots.Registration) -> gittransport.Store needs { Channel, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let .Some(generation) = snapshots.private_git_generation(reg) else { return gittransport.Store {} }
+    if generation != current_generation()? { fail problem("Approve a fresh private Git activation after restore") }
+    let path = std.sys.Env.var("DANUBE_GIT_WRAP_KEY") ?? ""
+    if !path.starts_with("/") { fail problem("Set DANUBE_GIT_WRAP_KEY to the absolute private wrapping key path") }
+    gittransport.Store { state:Channel.storage()?,wrapping:path,history:std.sys.Env.var("DANUBE_GIT_HISTORY") ?? "" }
+}
+
+priv service RemoteGit {
+    fn fetch(reg: snapshots.Registration, directory: str) -> bool fails { Problem };
+    fn advertised(reg: snapshots.Registration) -> str fails { Problem };
+}
+
+priv layer ReviewedGit: RemoteGit needs { Channel, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, gittransport.Sodium } {
+    fn fetch(reg: snapshots.Registration, directory: str) -> bool fails { Problem } {
+        gittransport.fetch(reg,directory,git_state(reg)?)
+    }
+    fn advertised(reg: snapshots.Registration) -> str fails { Problem } {
+        gittransport.advertised_object(reg,git_state(reg)?) ?? fail problem("Cannot verify HTTPS Git ref advertisement")
+    }
+}
+
+/// Never put a credential in the mirror. Import the staged objects over
+/// a local-only transport after any installation token has been revoked.
+priv fn fetch_staged(reg: snapshots.Registration, group: str, destination: str)
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let state = Channel.storage()?
+    let uuid = std.Uuid.v4() ?? fail problem("Cannot name private Git staging directory")
+    let dir = "$state/locks/fetch-${uuid.text()}"
+    std.sys.Fs.create_dir_mode(dir,0o700) ?? fail problem("Cannot create private Git staging directory")
+    defer { std.sys.Fs.remove_tree(dir) ?? std.sys.Stdio.eprintln("Could not remove private Git staging directory $dir") }
+    if reg.remote.is_some() {
+        if !group.is_empty() || !RemoteGit.fetch(reg,dir)? { fail problem("Cannot fetch reviewed HTTPS Git ref") }
+    } else {
+        try { githubapp.fetch(state,reg,group,dir)? } catch { err => fail problem(err.message) }
+    }
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=file","LC_ALL=C"])
+    cmd.args = ["--git-dir=${reg.repository}","--no-lazy-fetch","--no-replace-objects",
+        "-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","fetch.fsckObjects=true",
+        "fetch","--quiet","--depth=1","--no-tags","--no-write-fetch-head","--no-recurse-submodules",
+        "--no-auto-maintenance","--refmap=","--",dir.clone(),gittransport.STAGED_REF.clone()]
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd,4096) ?? fail problem("Cannot read staged Git ref")
+    if out.timed_out || out.truncated || !(out.status is .Code { code:0 }) {
+        fail problem("Cannot import staged Git ref")
+    }
+    // Never follow a symbolic destination into the operator's branches.
+    let value = std.text.trim(git(["--git-dir=$dir","show-ref","--hash","--verify",gittransport.STAGED_REF.clone()],128)?)
+    if !oid(value) { fail problem("Invalid staged Git object") }
+    let _ = git(["update-ref","--no-deref",destination.clone(),value.clone()],128)?
+}

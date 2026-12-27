@@ -1,0 +1,16 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let task = ci.Task {
+        id: "compatibility", label: "Exercise paired artifacts", shard: ci.shard(),
+        mounts: [ci.materialize(ci.imported("web"), "web.bin"), ci.materialize(ci.imported("api"), "api.bin")],
+        testing: ci.inventory(.Json, ["paired"]),
+        script: r#"case "$1" in
+                1) cmp web.bin api.bin ;;
+                2) printf '\000\377' | cmp -n 2 - api.bin ;;
+                *) exit 1 ;;
+            esac
+            printf '[{"name":"shard-%s","result":"passed"},{"name":"paired","result":"passed"}]' "$1" > "$DANUBE_REPORT""#,
+    }
+    plan.stages.push(ci.Stage { label: "Acceptance", tasks: [task] })
+}

@@ -1,0 +1,256 @@
+namespace flow
+
+/// One binding must cover the complete request. The client label narrows
+/// the grant; proof of identity still comes from the signed invitation.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum ObserverSubject { Member { id: str }, Team { id: str } }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum ObserverResource {
+    Run { run: str },
+    Validation { registration: str, activation: str, recipe: str },
+    ValidationRetry { registration: str, activation: str, run: str },
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ObserverRule {
+    pub id: str, pub subject: ObserverSubject, pub resource: ObserverResource,
+    pub job: str, pub client: str, pub seconds: u64,
+    pub logs: bool = false, pub tests: bool = false,
+    @std.Json(omit_empty) pub artifact: Option<ArtifactGrant> = .None,
+    @std.Json(omit_empty) pub retry: Option<RetryGrant> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    @std.Json(omit_empty) pub diagnosis: Option<bool> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ObserverState { Allowed, Inactive, StaleRoster, Unavailable, NoBinding, InsufficientScope, Lifetime }
+
+@derive(Eq, Show, std.Json)
+pub struct ObserverDecision {
+    pub state: ObserverState,
+    @std.Json(omit_empty) pub rule: str = "",
+}
+
+priv fn valid_observer_rule(rule: ObserverRule) -> bool {
+    if !token(rule.id) || !token(rule.client) || !token(rule.job) || rule.job.len() > 32 ||
+        rule.seconds == 0 || rule.seconds > 3600 { return false }
+    if rule.diagnosis == .Some(false) { return false }
+    if rule.retry is .Some(g) && (rule.logs || rule.tests || rule.diagnosis.is_some() || rule.artifact.is_some() || !valid_retry_grant(g)) {
+        return false
+    }
+    match rule.resource {
+        .Run { run } => {
+            if !token(run) || (rule.retry.is_some() && rule.organization.is_some()) { return false }
+            if rule.artifact is .Some(a) && !valid_artifact_grant(a) { return false }
+        },
+        .Validation { registration, activation, recipe } => {
+            if rule.retry.is_some() || !token(registration) || !digest(activation) || !digest(recipe) || rule.artifact.is_some() {
+                return false
+            }
+        },
+        .ValidationRetry { registration, activation, run } => {
+            if rule.retry.is_none() || rule.organization.is_none() || !token(run) ||
+                !token(registration) || !digest(activation) { return false }
+        },
+    }
+    true
+}
+
+priv fn valid_observers(roster: Roster) -> bool {
+    if roster.observers.len() > 64 { return false }
+    for i in 0..roster.observers.len() {
+        let rule = roster.observers[i]
+        if !valid_observer_rule(rule) { return false }
+        for j in 0..i { if roster.observers[j].id == rule.id { return false } }
+        if rule.organization is .Some(org) {
+            let known = for entry in roster.check_organizations { if entry.id == org { break true } } else { false }
+            if !known { return false }
+        }
+        match rule.subject {
+            .Member { id } => {
+                let .Some(who) = member(roster,id) else { return false }
+                if (rule.organization.is_some() || who.job_service.is_some()) && !observer_recipient(roster,rule,who) { return false }
+            },
+            .Team { id } => { if !token(id) { return false } },
+        }
+        match rule.resource {
+            .Run { .. } => (),
+            .Validation { registration, .. } | .ValidationRetry { registration, .. } => {
+                if check_owner(roster,registration) != rule.organization { return false }
+            },
+        }
+    }
+    true
+}
+
+priv fn observer_subject(subject: ObserverSubject, who: Member) -> bool {
+    if !who.active { return false }
+    match subject {
+        .Member { id } => who.id == id,
+        .Team { id } => who.teams.contains(id),
+    }
+}
+
+priv fn observer_recipient(roster: Roster, rule: ObserverRule, who: Member) -> bool {
+    if who.job_service.is_some() { return service_recipient(rule,who) }
+    let .Some(org) = rule.organization else { return observer_subject(rule.subject,who) }
+    organization_period(roster,org,rule.subject,who).is_some()
+}
+
+/// Derived from the stored run, never from a requesting client. A run
+/// keeps its registration even when it cannot match a standing rule
+/// (for example a rerun, paused validation or replacement activation).
+@derive(Eq)
+pub enum ObserverTarget {
+    Local,
+    Registered { registration: str },
+    Validation { registration: str, activation: str, recipe: str },
+}
+
+pub fn observer_decision(roster: Roster, name: str, scope: Observation, target: ObserverTarget,
+    expected: str) -> ObserverDecision {
+    let .Some(who) = member(roster, name) else { return ObserverDecision { state: .Inactive } }
+    if !who.active { return ObserverDecision { state: .Inactive } }
+    if !valid_observation(scope) { return ObserverDecision { state: .InsufficientScope } }
+    let result = ObserverDecision { state: .NoBinding }
+    let owner: Option<OrganizationId> = match target {
+        .Local => .None,
+        .Registered { registration } | .Validation { registration, .. } => check_owner(roster,registration),
+    }
+    if owner != scope.organization { return result }
+    for rule in roster.observers {
+        if (!expected.is_empty() && expected != rule.id) || scope.job != rule.job || scope.client != rule.client { continue }
+        if owner != rule.organization || !observer_recipient(roster,rule,who) { continue }
+        match rule.resource {
+            .Run { run } => {
+                if run != scope.run || (scope.retry.is_some() && !(target is .Local)) { continue }
+            },
+            .Validation { registration,activation,recipe } => {
+                let .Validation { registration:r,activation:a,recipe:p } = target else { continue }
+                if registration != r || activation != a || recipe != p { continue }
+            },
+            .ValidationRetry { registration,activation,run } => {
+                let .Validation { registration:r,activation:a, .. } = target else { continue }
+                if registration != r || activation != a || run != scope.run || who.kind != .Person { continue }
+            },
+        }
+        if scope.retry != rule.retry || (scope.logs && !rule.logs) || (scope.tests && !rule.tests) ||
+            (scope.diagnosis.is_some() && scope.diagnosis != rule.diagnosis) ||
+            (scope.artifact.is_some() && scope.artifact != rule.artifact) {
+            if result.state == .NoBinding { result.state = .InsufficientScope }
+            continue
+        }
+        if scope.seconds > rule.seconds { result.state = .Lifetime; continue }
+        return ObserverDecision { state: .Allowed, rule: rule.id.clone() }
+    }
+    result
+}
+
+test "diagnosis needs one explicit binding and cannot extend a retry" {
+    let rule = ObserverRule { id:"agent",subject:.Member { id:"bot" },resource:.Run { run:"run" },
+        job:"test",client:"ci",seconds:60,logs:true,tests:true }
+    let roster = Roster { observed:"",members:[Member { id:"bot",kind:.Service,active:true,key:"" }],observers:[rule] }
+    let q = Observation { run:"run",job:"test",client:"ci",seconds:30 }
+    assert std.json.encode(q) == r#"{"client":"ci","run":"run","job":"test","seconds":30,"logs":false,"tests":false}"#
+    q.diagnosis = .Some(true)
+    assert observer_decision(roster,"bot",q,.Local,"").state == .InsufficientScope
+    roster.observers[0].diagnosis = .Some(true)
+    assert valid_observers(roster) && observer_decision(roster,"bot",q,.Local,"").state == .Allowed
+    q.retry = .Some(RetryGrant { attempt:"a",decision:4 })
+    assert !valid_observation(q)
+    roster.observers[0].diagnosis = .Some(false)
+    assert !valid_observers(roster)
+}
+
+test "a retry rule covers exactly one decision and never authorizes observation" {
+    let rule = ObserverRule { id:"retry", subject:.Team { id:"ops" }, resource:.Run { run:"one" },
+        job:"test", client:"agent", seconds:60, retry:.Some(RetryGrant { attempt:"a",decision:4 }) }
+    let roster = Roster { observed:"", members:[Member { id:"s",kind:.Service,active:true,key:"",teams:["ops"] }],
+        observers:[rule.clone()] }
+    let q = Observation { run:"one", job:"test", client:"agent", seconds:30 }
+    assert valid_observers(roster)
+    assert observer_decision(roster,"s",q,.Local,"").state == .InsufficientScope
+    q.retry = rule.retry.clone()
+    assert observer_decision(roster,"s",q,.Local,"").state == .Allowed
+    q.logs = true
+    assert !valid_observation(q)
+    q.logs = false
+    q.retry = .Some(RetryGrant { attempt:"a",decision:5 })
+    assert observer_decision(roster,"s",q,.Local,"").state == .InsufficientScope
+    roster.observers[0].tests = true
+    assert !valid_observers(roster)
+}
+
+test "one observer binding must cover the job, recipient, client, lifetime and all requested streams" {
+    let rule = ObserverRule {
+        id: "reader", subject: .Team { id: "build" }, resource: .Run { run: "one" },
+        job: "test", client: "bot", seconds: 60, logs: true,
+    }
+    let person = Member { id: "sam", kind: .Person, active: true, key: "", teams: ["build"] }
+    let roster = Roster { observed: "", members: [person], observers: [rule.clone()] }
+    rule.id = "results"
+    rule.logs = false
+    rule.tests = true
+    rule.subject = .Member { id: "sam" }
+    roster.observers.push(rule.clone())
+    assert valid_observers(roster)
+    let q = Observation { run: "one", job: "test", client: "bot", seconds: 60, logs: true }
+    assert observer_decision(roster, "sam", q, .Local, "").rule == "reader"
+    assert observer_decision(roster, "sam", q, .Local, "results").state == .InsufficientScope
+    q.tests = true
+    assert observer_decision(roster, "sam", q, .Local, "").state == .InsufficientScope
+    q.logs = false
+    roster.members[0].teams = []
+    assert observer_decision(roster, "sam", q, .Local, "").rule == "results"
+    q.seconds = 61
+    assert observer_decision(roster, "sam", q, .Local, "").state == .Lifetime
+    q.run = "two"
+    assert observer_decision(roster, "sam", q, .Local, "").state == .NoBinding
+    roster.observers.push(rule)
+    assert !valid_observers(roster)
+}
+
+test "a member permission cannot select adjacent bytes or widen to the archive" {
+    let id = std.text.repeat("b",64)
+    let pin = ArtifactGrant { attempt:"first",digest:id.clone() }
+    let q = Observation { run:"run",job:"pack",client:"bot",seconds:30,artifact:.Some(pin.clone()) }
+    pin.member = .Some(ArtifactMember { name:"dist/app",digest:id.clone() })
+    let rule = ObserverRule { id:"member",resource:.Run { run:"run" },subject:.Member { id:"s" },
+        job:"pack",client:"bot",seconds:60,artifact:.Some(pin.clone()) }
+    let roster = Roster { observed:"",members:[Member { id:"s",kind:.Service,active:true,key:"" }],observers:[rule] }
+    assert valid_observers(roster)
+    assert observer_decision(roster,"s",q,.Local,"").state == .InsufficientScope
+    q.artifact = .Some(pin.clone())
+    assert observer_decision(roster,"s",q,.Local,"").state == .Allowed
+    for name in ["other","dist/","../dist/app","/dist/app",""] {
+        pin.member = .Some(ArtifactMember { name:name.clone(),digest:id.clone() })
+        q.artifact = .Some(pin.clone())
+        assert observer_decision(roster,"s",q,.Local,"").state == .InsufficientScope
+        assert valid_observation(q) == (name == "other")
+    }
+    pin.member = .Some(ArtifactMember { name:"dist/app",digest:"" })
+    roster.observers[0].artifact = .Some(pin)
+    assert !valid_observers(roster)
+}
+
+test "a validation rule requires the pinned recipe and cannot delegate artifact downloads" {
+    let pin = std.text.repeat("b", 64)
+    let resource = ObserverResource.Validation { registration: "main", activation: pin.clone(), recipe: pin.clone() }
+    let rule = ObserverRule { id: "logs", resource, subject: .Member { id: "a" },
+        job: "test", client: "bot", seconds: 60 }
+    let roster = Roster { observed: "", members: [Member { id: "a", kind: .Service, active: true, key: "" }], observers: [rule] }
+    let q = Observation { run: "one", job: "test", client: "bot", seconds: 60 }
+    assert valid_observers(roster)
+    assert observer_decision(roster, "a", q, .Registered { registration:"main" }, "").state == .NoBinding
+    let target = ObserverTarget.Validation { registration:"main",activation:pin.clone(),recipe:pin.clone() }
+    assert observer_decision(roster, "a", q, target, "").state == .Allowed
+    let other = ObserverTarget.Validation { registration: "main", activation: pin.clone(), recipe: std.text.repeat("c", 64) }
+    assert observer_decision(roster, "a", q, other, "").state == .NoBinding
+    roster.observers[0].artifact = .Some(ArtifactGrant { attempt: "a", digest: pin })
+    assert !valid_observers(roster)
+}

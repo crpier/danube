@@ -1,0 +1,256 @@
+namespace local
+
+/// During publication exclusive registration ownership fences webhook
+/// intake. For a published successor the predecessor is already closed.
+priv fn check_tag_creation(reg: snapshots.Registration, prior: snapshots.Registration) needs { Channel } fails { Problem } {
+    let q = flow.PushHistoryQuery { registration:reg.name.clone(),activation:reg.previous.clone() }
+    let .PushHistory(page) = Channel.call(.PushHistory(q.clone()))? else { fail problem("Cannot verify tag history") }
+    let invalid = "Tag creation receipt changed"
+    if !flow.valid_push_history(q,page) || page.items.is_empty() { fail problem(invalid) }
+    let period = snapshots.previous_period(reg) ?? fail problem(invalid)
+    let expected = snapshots.tag_replacement(prior,page.items[0].push,period) ?? fail problem(invalid)
+    if std.json.encode(expected) != std.json.encode(reg) { fail problem(invalid) }
+}
+
+/// Approve a distinct validation identity without changing the source
+/// policy or carrying over a prior verdict. Fetch/admission stays separate.
+priv fn replace_tag_creation(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } fails { Problem } {
+    let preview = args.len() == 6 && args[5] == "--plan"
+    if (!preview && (args.len() != 7 || args[5] != "--expect" || !flow.digest(args[6]))) ||
+        !flow.digest(args[2]) || !flow.push_id(args[4]) {
+        fail problem("Usage: danube replace NAME PRIOR --from-tag-creation DELIVERY (--plan | --expect ACTIVATION)")
+    }
+    let name = args[1]
+    let previous = args[2]
+    let resumes = observation_period(name,path,previous)?
+    let prior = registered(name,previous)?
+    let .Some(tag) = prior.tag else { fail problem("Expected a GitHub tag registration") }
+    if prior.github.is_none() { fail problem("Expected a GitHub tag registration") }
+    check_lineage(name,previous,repository()?)?
+    let snap = activated_snapshot(prior)?
+    let coverage = tip_coverage(prior,previous,tag.commit)?
+    let observed = coverage.tag ?? fail problem("Missing tag observations")
+    let missing = "Expected the latest unforced creation of the approved tag object"
+    let item = observed.latest ?? fail problem(missing)
+    if item.push.event.id.delivery != args[4] { fail problem(missing) }
+    let reg = snapshots.tag_replacement(prior,item.push,2*resumes) ?? fail problem(missing)
+    if snapshots.activated_validator(reg,snap).is_none() { fail problem("Invalid retained tag validator") }
+    let raw = std.json.encode(reg)
+    let activation = hash(raw)
+    if !preview && args[6] != activation { fail problem("Activation differs from preview") }
+    let pin = snap.evaluator ?? fail problem("Missing retained evaluator")
+    let _ = try { planning.admission_evaluator(pin)? } catch { e => fail problem(e.message) }
+    let state = Channel.storage()?
+    let commit = try { githubapp.current_head(state,prior)? } catch { err => fail problem(err.message) }
+    let guard = exclusive("registration-$name")?
+    defer std.sys.Fs.close_quiet(move guard)
+    if commit != tag.commit || flow.reading_period(pointer(path)?,previous) != .Some(resumes) ||
+        current_generation()? != reg.approval_generation { fail problem("Registration changed during GitHub observation") }
+    check_tag_creation(reg,prior)?
+    if preview { return activation_diff(reg,snap,.Some(false))? }
+    publish(objects(false)?,activation,raw)?
+    set_pointer(path,flow.RegistrationHead { activation,paused:false })?
+    0
+}
+
+/// Keep the credential and the network request on the operator's side.
+/// A recent check and a recent signed event are separate observations.
+priv fn inspect_tip(name: str, path: str, active: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if !flow.digest(active) { fail problem("Expected the activation digest") }
+    let period = observation_period(name,path,active)?
+    let reg = registered(name,active)?
+    if !flow.digest(reg.validator) { fail problem("Replace this older activation before requesting a verdict") }
+    let state = Channel.storage()?
+    let commit = try { githubapp.current_head(state,reg)? } catch { err => fail problem(err.message) }
+    let observed_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let guard = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    if flow.reading_period(pointer(path)?,active) != .Some(period) {
+        fail problem("Registration changed during GitHub observation")
+    }
+    print_tip(observed_at,tip_coverage(reg,active,commit)?)?
+}
+
+/// Reuse the reviewed validator byte for byte. Bind the new base to
+/// the same active period and restore generation as the preview.
+priv fn refresh_base(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    let preview = args.len() == 4 && args[3] == "--plan"
+    if (!preview && (args.len() != 5 || args[3] != "--expect" || !flow.digest(args[4]))) || !flow.digest(args[2]) {
+        fail problem("Usage: danube refresh-base NAME ACTIVATION (--plan | --expect DIGEST)")
+    }
+    let name = args[1]
+    let previous = args[2]
+    let period = observation_period(name,path,previous)?
+    check_lineage(name,previous,repository()?)?
+    let reg = registered(name,previous)?
+    let .Some(repository) = reg.github else { fail problem("Expected a GitHub registration") }
+    let snap = activated_snapshot(reg)?
+    let state = Channel.storage()?
+    let base = try { githubapp.current_base(state,reg)? } catch { err => fail problem(err.message) }
+    let guard = state_lock("registration-$name",!preview)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let head = pointer(path)?
+    if flow.reading_period(head,previous) != .Some(period) {
+        fail problem("Registration changed during GitHub observation")
+    }
+    let remote = repository.clone()
+    if remote.pull_request is .Some(pr) {
+        if pr.base == base { fail problem("GitHub base is unchanged") }
+        remote.pull_request = .Some(flow.PullRequest { number:pr.number,base })
+    } else {
+        if remote.queue_base == base { fail problem("GitHub base is unchanged") }
+        remote.queue_base = base
+    }
+    reg.github = .Some(remote)
+    reg.renewal = .None
+    reg.previous = previous.clone()
+    let prior = flow.registration_period(head) ?? fail problem("Invalid registration period")
+    reg.prior_period = "$prior"
+    reg.approval_generation = current_generation()?
+    let raw = std.json.encode(reg)
+    if snapshots.registration(name,raw).is_none() || snapshots.activated_validator(reg,snap).is_none() {
+        fail problem("Invalid refreshed activation")
+    }
+    if preview { return activation_diff(reg,snap,.Some(false),std.sys.Clock.wall().ns)? }
+    let activation = hash(raw)
+    if args[4] != activation { fail problem("Activation differs from preview") }
+    publish(objects(false)?,activation,raw)?
+    set_pointer(path,flow.RegistrationHead { activation,paused:false,since:"" })?
+    0
+}
+
+/// Internal return from a watcher turn. A branch or PR can be polled
+/// independently even when the pending queue never becomes empty.
+priv const WATCH_TIP: u8 = 3
+
+/// Release registration and maintenance locks between turns. A failure
+/// exits with the delivery still pending; process supervision owns backoff.
+priv fn watch_github(args: [str]) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { Problem } {
+    let tracked = args.len() == 5 && args[4] == "--track"
+    if !tracked && args.len() != 4 { fail problem("Usage: danube pushes NAME ACTIVATION --watch [--track]") }
+    let reconcile = ["poll",args[1].clone(),if tracked { "--track" } else { "--fetch" },args[2].clone()]
+    let due = 0u64
+    loop {
+        let code = registration(args)?
+        if code != 0 && code != WATCH_TIP { return code }
+        if code == WATCH_TIP && std.sys.Clock.now() >= due {
+            let result = registration(reconcile)?
+            if result != 0 { return result }
+            due = std.sys.Clock.now()+300_000_000_000
+        }
+        std.sys.Clock.sleep(std.time.millis(2000))
+    }
+}
+
+priv fn github_pushes(args: [str], path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if args.len() >= 4 && args[3] == "--history" {
+        let q = flow.PushHistoryQuery { registration:args[1].clone(),activation:args[2].clone(),
+            before:if args.len() == 5 { args[4].clone() } else { "" } }
+        if args.len() > 5 || (args.len() == 5 && q.before.is_empty()) || !flow.valid_push_history_query(q) {
+            fail problem("Usage: danube pushes NAME ACTIVATION --history [BEFORE]")
+        }
+        let .PushHistory(page) = Channel.call(.PushHistory(q.clone()))? else { fail problem("Cannot verify GitHub push history") }
+        if !flow.valid_push_history(q,page) { fail problem("Unexpected GitHub push history") }
+        std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot print push history")
+        return 0
+    }
+    let tracked = args.len() == 5 && args[3] == "--watch" && args[4] == "--track"
+    let watch = tracked || (args.len() == 4 && args[3] == "--watch")
+    let list = args.len() == 5 && args[3] == "--after"
+    let exact = args.len() == 5 && args[3] == "--delivery"
+    if (args.len() != 3 && !watch && !list && !exact && (args.len() != 4 || args[3] != "--next")) ||
+        args.len() < 3 || !flow.digest(args[2]) || ((list || exact) && !flow.push_id(args[4])) {
+        fail problem("Usage: danube pushes NAME ACTIVATION [--after github-UUID | --delivery github-UUID | --next | --watch [--track] | --history [BEFORE] | --tip | --app-deliveries --key /private/key.pem [--cursor NEXT] | --delivery-scan [--page NUMBER --expect REVISION | --key /private/key.pem [--next REVISION | --restart REVISION]]]")
+    }
+    let name = args[1]
+    let active = args[2]
+    let current = pointer(path)?
+    if active != current.activation || current.paused { fail problem("Expected the current active registration") }
+    let reg = registered(name,active)?
+    if reg.tag.is_some() { fail problem("Git tags require an explicit poll") }
+    let .Some(remote) = reg.github else { fail problem("Expected a GitHub activation") }
+    if tracked && !remote.queue_base.is_empty() { fail problem("A merge queue requires a signed group") }
+    let guard = exclusive("fetch-$active")?
+    defer std.sys.Fs.close_quiet(move guard)
+    let rotate = watch && !remote.queue_base.is_empty()
+    let cursor = "${Channel.storage()?}/locks/github-turn-$active"
+    let query = flow.PushQuery { registration:name.clone(),activation:active.clone(),
+        after:if list { args[4].clone() } else { "" },delivery:if exact { args[4].clone() } else { "" } }
+    if rotate && (std.sys.Fs.exists(cursor) ?? fail problem("Cannot inspect merge queue cursor")) {
+        query.after = read_file(cursor,43)?
+        if !flow.push_id(query.after) { fail problem("Invalid merge queue cursor") }
+    }
+    let page = push_page(query,remote)?
+    if rotate && !query.after.is_empty() && page.pending.is_empty() {
+        query.after = ""
+        page = push_page(query,remote)?
+    }
+    if exact && page.pending.is_empty() { fail problem("No matching pending GitHub delivery") }
+    // A group exists only after signed intake. Never poll its target as
+    // a substitute when there are no pending groups.
+    if watch && page.pending.is_empty() { return if rotate { 0 } else { WATCH_TIP } }
+    if args.len() == 3 || list || page.pending.is_empty() {
+        std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write push queue")
+        return 0
+    }
+    let event = page.pending[0].event
+    // Persist the turn before I/O. A missing ref or lost response leaves
+    // the event pending, while a restarted watcher can try the next group.
+    if rotate {
+        std.sys.Fs.write_durable(cursor,event.id.delivery,.Stable) ?? fail problem("Cannot persist merge queue cursor")
+    }
+    fetch_github(reg,event.merge_group)?
+    let result = poll(name,path,.Delivery(event.clone()))?
+    if watch && !rotate && result == 0 { WATCH_TIP } else { result }
+}
+
+priv fn push_page(query: flow.PushQuery, remote: snapshots.GitHubRepository)
+    -> flow.Pushes needs { Channel } fails { Problem } {
+    let .Pushes(page) = Channel.call(.Pushes(query.clone()))? else { fail problem("Cannot read pending pushes") }
+    if page.pending.len() > 16 { fail problem("Invalid push queue length") }
+    for push in page.pending {
+        if !flow.valid_push(push) || push.tag.is_some() || push.event.id.registration != query.registration || push.event.activation != query.activation ||
+            push.event.id.delivery == query.after ||
+            (!query.delivery.is_empty() && (page.pending.len() != 1 || push.event.id.delivery != query.delivery)) ||
+            push.pull_action.is_some() != remote.pull_request.is_some() ||
+            push.event.merge_group.is_empty() != remote.queue_base.is_empty() {
+            fail problem("Push registration mismatch")
+        }
+    }
+    page
+}
+
+/// Explicit opt-in on a trusted, operator-maintained Git object store.
+/// Update only the activation's private ref. Never check out remote files.
+priv fn fetch_github(reg: snapshots.Registration, group: str)
+    needs { Channel, RemoteGit, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let .Some(remote) = reg.github else { fail problem("Expected a GitHub activation") }
+    if repository()? != reg.repository { fail problem("Unexpected GitHub registration or repository") }
+    let destination = snapshots.git_reference(reg,group) ?? fail problem("Invalid GitHub reference or missing merge group")
+    if remote.connection.is_some() { return fetch_staged(reg,group,destination)? }
+    if githubapp.public_limit(Channel.storage()?) is .Some(err) { fail problem(err.message) }
+    let source = snapshots.transfer_ref(reg,group) ?? fail problem("Invalid GitHub source")
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=https","LC_ALL=C"])
+    cmd.args = ["--git-dir=${reg.repository}","--no-lazy-fetch","--no-replace-objects",
+        "-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","http.followRedirects=false",
+        "-c","credential.helper=","-c","http.extraHeader=","-c","http.sslVerify=true","-c","fetch.fsckObjects=true",
+        "fetch","--quiet","--no-tags","--no-write-fetch-head","--no-recurse-submodules","--no-auto-maintenance",
+        "--refmap="]
+    if remote.pull_request.is_some() || reg.tag.is_some() || !group.is_empty() { cmd.args.push("--depth=1") }
+    cmd.args.push("https://github.com/${remote.name}.git")
+    cmd.args.push("+$source:$destination")
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.run_bytes(cmd,4096) ?? fail problem("Cannot fetch public GitHub ref")
+    if out.timed_out || out.truncated || !(out.status is .Code { code:0 }) {
+        fail problem("Public GitHub fetch failed; verify the repository, ref and network")
+    }
+}

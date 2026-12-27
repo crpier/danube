@@ -1,0 +1,69 @@
+namespace controller
+
+priv fn timing_step(job: flow.Job, revision: u64) -> flow.TimingStep fails { sql.Error } {
+    let step = flow.TimingStep { phase:.Waiting,from:revision }
+    step.phase = match job.phase {
+        .Waiting => .Waiting, .Queued => .Queued,
+        .Running { attempt } => {
+            step.attempt = attempt.clone()
+            if job.container.is_empty() { .Assigned } else { .Bound }
+        },
+        .AwaitingRetry => {
+            let .Some(first) = job.failure else { fail sql.Error.Decode }
+            step.attempt = first.attempt.clone()
+            .AwaitingRetry
+        },
+        .Finished { outcome:.Cancelled, .. } | .Cancelled => .Cancelled,
+        .Finished { .. } => .Finished, .Reused { .. } => .Reused,
+        .Blocked => .Blocked, .Exhausted => .Exhausted,
+    }
+    step
+}
+
+/// Attach the observation to the exact binding the report closes. This
+/// retains a failed attempt through retry and excludes linked reuse.
+priv fn record_native_usage(mut jobs: Vec<flow.JobTiming>, job: str, attempt: str, usage: flow.NativeUsage) fails { sql.Error } {
+    for i in 0..jobs.len() {
+        if jobs[i].job != job { continue }
+        let n = jobs[i].steps.len()
+        if n == 0 { fail sql.Error.Decode }
+        let step = jobs[i].steps[n-1]
+        if step.phase != .Bound || step.attempt != attempt || step.native.is_some() { fail sql.Error.Decode }
+        jobs[i].steps[n-1].native = .Some(usage.clone())
+        return
+    }
+    fail sql.Error.Decode
+}
+
+/// Only timing reads pay for this projection. An expansion appends jobs;
+/// it cannot backdate their wait to the admission of the original graph.
+priv fn timing_boundary(mut jobs: Vec<flow.JobTiming>, current: Run) fails { sql.Error } {
+    let i = 0u64
+    for stage in current.graph.stages {
+        for job in stage.jobs {
+            if i == jobs.len() { jobs.push(flow.JobTiming { job:job.id.clone() }) }
+            if jobs[i].job != job.id { fail sql.Error.Decode }
+            let step = timing_step(job,current.revision.to_u64())?
+            let n = jobs[i].steps.len()
+            if n == 0 || jobs[i].steps[n-1].phase != step.phase || jobs[i].steps[n-1].attempt != step.attempt {
+                jobs[i].steps.push(step)
+            }
+            i += 1
+        }
+    }
+    if i != jobs.len() { fail sql.Error.Decode }
+}
+
+priv fn run_timing(id: str, estimates: bool = false) -> flow.Reply needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let checked = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,id)? else { return Option.None }
+        let replay = replay_projection(tx,run,false,.Timing)?
+        let .Some(timing) = replay.timing else { fail sql.Error.Decode }
+        let view = timing.clone()
+        if estimates { view.estimates = .Some(estimate_window(tx,run,mut replay.proofs)?) }
+        Option.Some((view,replay.proofs))
+    }?
+    let .Some((view,proofs)) = checked else { return .Missing }
+    verify_attempts(proofs)?
+    .Timing(view.clone())
+}

@@ -1,0 +1,125 @@
+namespace snapshots
+
+@derive(std.Json)
+priv struct ImageManifest {
+    @std.Json(rename: "schemaVersion") version: u64 = 2,
+    @std.Json(rename: "mediaType") media: str = flow.MANIFEST_TYPE,
+    config: flow.Descriptor, layers: Vec<flow.Descriptor>,
+}
+
+/// One header, a block-aligned payload and two zero end blocks.
+pub const LAYER_LIMIT: u64 = flow.ARTIFACT_LIMIT + 1536
+
+priv fn layer_size(size: u64) -> u64 { 1536 + ((size+511)/512)*512 }
+
+priv fn app_header(block: [u8], size: u64) -> bool {
+    if block.len() != 512 || block[156] != '0' { return false }
+    let reader = tar.Reader.new()
+    reader.push(block)
+    let .Entry { header } = reader.next() ?? return false else { return false }
+    header.path == "app" && header.kind is .Regular && header.mode == 0o755 &&
+        header.uid == 0 && header.gid == 0 && header.mtime == 0 && header.link.is_empty() &&
+        header.size == size && reader.offset() == 512
+}
+
+/// Exactly one USTAR member, no links, extension records or trailing data.
+/// Compare against custody bytes without unpacking anything on the host.
+pub fn app_layer(layer: [u8], data: [u8]) -> bool {
+    if data.len() > flow.ARTIFACT_LIMIT || layer.len() != layer_size(data.len()) ||
+        !app_header(layer[0..512],data.len()) { return false }
+    if !std.bytes.eq(layer[512..512+data.len()],data) { return false }
+    for i in 512+data.len()..layer.len() { if layer[i] != 0 { return false } }
+    true
+}
+
+pub fn scratch_documents(layer: flow.Descriptor) -> (str,str,str) {
+    let config = r#"{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],"Entrypoint":["/app"],"Cmd":[],"WorkingDir":"/","User":"65534:65534"},"rootfs":{"type":"layers","diff_ids":[""#
+    config.push(layer.digest)
+    config.push("\"]}}")
+    let cfg = flow.Descriptor { media: "application/vnd.oci.image.config.v1+json", digest: "sha256:${hash(config)}", size: config.len() }
+    let manifest = std.json.encode(ImageManifest { config: cfg, layers: [layer.clone()] })
+    let index = "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"${flow.MANIFEST_TYPE}\",\"digest\":\"sha256:${hash(manifest)}\",\"size\":${manifest.len()},\"annotations\":{\"org.opencontainers.image.ref.name\":\"local\",\"io.containerd.image.name\":\"localhost/danube:local\"}}]}"
+    (config,manifest,index)
+}
+
+/// A scratch root has no program interpreter. Reject PT_INTERP and
+/// malformed program header tables before assigning the check. The kernel
+/// remains the authority on whether a native ELF executable can load.
+priv fn standalone_elf(data: [u8]) -> bool {
+    if data.len() < 64 || data.len() > flow.ARTIFACT_LIMIT || !std.bytes.eq(data[0..7],"\x7fELF\x02\x01\x01") ||
+        (data[16] != 2 && data[16] != 3) || data[17] != 0 || data[18] != 62 || data[19] != 0 { return false }
+    let start = std.bytes.load_u64_le(data,32)
+    let count = std.bytes.load_u16_le(data,56).to_u64()
+    if start < 64 || start > data.len() || std.bytes.load_u16_le(data,54) != 56 ||
+        count == 0 || count > (data.len()-start)/56 { return false }
+    let executable = false
+    for i in 0..count {
+        let offset = start+i*56
+        let kind = std.bytes.load_u32_le(data,offset)
+        if kind == 3 { return false }
+        if kind == 1 && (std.bytes.load_u32_le(data,offset+4) & 1u32) != 0 { executable = true }
+    }
+    executable
+}
+
+test "a scratch entry point cannot request an interpreter or an out-of-range program table" {
+    let elf: [u8; 176] = [0;176]
+    let magic = "\x7fELF\x02\x01\x01"
+    for i in 0..7 { elf[i] = magic.byte(i) }
+    elf[16] = 2
+    elf[18] = 62
+    elf[32] = 64
+    elf[54] = 56
+    elf[56] = 2
+    elf[64] = 1
+    elf[68] = 5
+    assert standalone_elf(elf[0..176])
+    assert !standalone_elf(elf[0..175])
+    elf[120] = 3
+    assert !standalone_elf(elf[0..176])
+    elf[120] = 0
+    elf[39] = 255
+    assert !standalone_elf(elf[0..176])
+}
+
+pub struct ScratchContent { pub layer: Vec<u8>, pub config: str, pub manifest: str, pub index: str }
+
+/// Recheck the sole possible layer, config, manifest and index without a
+/// builder or registry. Transfer only the original 512-byte tar header
+/// alongside the ordinary custody-checked artifact. Padding is all zero.
+priv fn scratch_parts(image: flow.Scratch, header: str, data: [u8]) -> Option<(Vec<u8>,str,str,str)> {
+    if header.len() != 684 || !standalone_elf(data) { return .None }
+    let bytes = std.enc.base64_decode_vec(header,.Standard) ?? return .None
+    if !app_header(bytes,data.len()) || std.enc.base64_str(bytes,.Standard) != header { return .None }
+    let total = layer_size(data.len())
+    let zeros: [u8; 1536] = [0;1536]
+    let running = std.crypto.Sha256.new()
+    running.update(bytes)
+    running.update(data)
+    running.update(zeros[0..total-512-data.len()])
+    let digest = std.enc.hex_32(running.finish())
+    let layer = flow.Descriptor { media: "application/vnd.oci.image.layer.v1.tar", digest: "sha256:$digest", size: total }
+    let (config,manifest,index) = scratch_documents(layer)
+    if image.manifest != "sha256:${hash(manifest)}" || image.index != "sha256:${hash(index)}" { return .None }
+    .Some((bytes,config,manifest,index))
+}
+
+/// The driver and worker can verify the image without making a second
+/// application-sized buffer. Only release export and audit need the tar.
+pub fn matches_scratch(image: flow.Scratch, header: str, data: [u8]) -> bool {
+    scratch_parts(image,header,data).is_some()
+}
+
+pub fn scratch_content(image: flow.Scratch, header: str, data: [u8]) -> Option<ScratchContent> {
+    let (layer,config,manifest,index) = scratch_parts(image,header,data) ?? return .None
+    layer.push_bytes(data)
+    for _ in layer.len()..layer_size(data.len()) { layer.push(0) }
+    .Some(ScratchContent { layer,config,manifest,index })
+}
+
+test "a full scratch payload adds only the USTAR header and end blocks" {
+    assert layer_size(32769) == 34816
+    assert layer_size(flow.ARTIFACT_LIMIT-511) == LAYER_LIMIT
+    assert layer_size(flow.ARTIFACT_LIMIT) == LAYER_LIMIT
+    assert layer_size(flow.ARTIFACT_LIMIT+1) > LAYER_LIMIT
+}

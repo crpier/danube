@@ -1,0 +1,89 @@
+namespace controller
+
+@derive(std.Json)
+priv struct SuiteWait {
+    target: str, generation: str, session: str, expires: str, accepted: u64, count: u64,
+    pending: bool,
+    @std.Json(omit_empty) run: str = "",
+}
+
+@derive(std.Json)
+priv struct SuiteBacklog {
+    active: u64 = 0, pending: u64 = 0, first: Option<SuiteWait> = .None,
+    @std.Json(omit_empty) primary: Option<snapshots.Evaluator> = .None,
+}
+
+/// A pending marker is written before submission. The original receipt
+/// can exist even when the process lost the reply before recording its ID.
+priv fn pending_shard(record: flow.SuiteRecord, source: str, graph: flow.Graph) -> str
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let key = flow.shard_key(flow.shard_at(record,record.results.len()))
+    let cmd = flow.Command.Submit { key:key.clone(),source:source.clone(),graph:graph.clone() }
+    let prior = sql.tx { mut tx: sql.Tx => prior_decision(tx,key,std.json.encode(cmd))? }?
+    if prior.is_none() && record.run.is_empty() { return "" }
+    let .Some(.Replayed(receipt)) = prior else { fail refuse("Missing or conflicting acceptance admission") }
+    if !record.pending || receipt.revision != 1 || receipt.attempt.is_some() ||
+        (!record.run.is_empty() && record.run != receipt.run) { fail refuse("Unexpected acceptance admission") }
+    let .Some(run) = read_run(receipt.run)? else { fail refuse("Missing pending shard") }
+    let history = sql.tx { mut tx: sql.Tx => replay_run(tx,run,false)? }?
+    if run.source != source || std.json.encode(history.admission) != std.json.encode(cmd) {
+        fail refuse("Pending shard differs from template")
+    }
+    let _ = object(source,snapshots.SNAPSHOT_BYTES)?
+    verify_attempts(history.proofs)?
+    receipt.run.clone()
+}
+
+/// Suite targets can be reserved between runs, when the SQL active index
+/// is empty. Check the same immutable proposal, candidate and direct
+/// producer evidence required by the next admission without evaluating it.
+priv fn upgrade_suites() -> Option<SuiteBacklog>
+    needs { sql.Db, std.sys.Fs, std.sys.Env, AttemptVerifier } fails { BackupError, sql.Error } {
+    let backlog = SuiteBacklog {}
+    for entry in listing("suites")? {
+        if !flow.token(entry.name) { fail refuse("Invalid suite target") }
+        let revision = bounded("suites/${entry.name}",.Suite)?.into_str() ?? fail refuse("Invalid suite pointer")
+        let raw = object(revision)?.into_str() ?? fail refuse("Invalid suite record")
+        let record = std.json.decode<flow.SuiteRecord>(raw) ?? fail refuse("Invalid suite record")
+        let suite = record.suite
+        if !flow.valid_suite(record) || suite.target != entry.name || raw != std.json.encode(record) {
+            fail refuse("Invalid acceptance session")
+        }
+        if record.state != .Active && !record.pending {
+            if flow.suite_reserved(record) { fail refuse("Waiting for signed acceptance target cleanup") }
+            continue
+        }
+        audit_suite(record)?
+        let snap = captured_inputs(suite.template)?
+        let accepted = record.results.len()
+        snap.shard = .Some(flow.shard_at(record,accepted))
+        let .Some(graph) = snapshots.submission(snap,.Retained) else { fail refuse("Invalid acceptance proposal") }
+        if !snapshots.matches_submission(snap,graph) { fail refuse("Invalid acceptance inputs") }
+        let checked = retained_inputs(graph)?
+        if !(checked is .Some(inputs) && check_origins(inputs)) { fail refuse("Unavailable acceptance candidate") }
+        let run = pending_shard(record,sha(std.json.encode(snap)),graph)?
+        if record.state == .Active { backlog.active += 1 }
+        if record.pending { backlog.pending += 1 }
+        // Even invalidation may need to recover a missing admission.
+        // An existing final shard can finish without a new evaluator.
+        if run.is_empty() || (record.state == .Active && accepted+1 < suite.count) {
+            let .Some(pin) = snap.evaluator else { fail refuse("Missing acceptance evaluator") }
+            if backlog.primary != snap.evaluator {
+                let primary = try { planning.admission_evaluator(pin)? } catch {
+                    err => fail refuse("Cannot admit next shard for ${suite.target}: ${err.message}; required primary ${pin.executable}, Wasmtime ${pin.wasmtime}"),
+                }
+                backlog.primary = .Some(primary)
+            }
+        }
+        if backlog.first is .Some(first) {
+            let current = instant(first.expires)?
+            let next = instant(suite.expires)?
+            if current < next || (current == next && first.target.cmp(suite.target) != .Greater) { continue }
+        }
+        backlog.first = .Some(SuiteWait { target:suite.target.clone(),generation:suite.generation.clone(),
+            session:record.session.clone(),expires:suite.expires.clone(),accepted,count:suite.count,
+            pending:record.pending,run })
+    }
+    if backlog.first.is_none() { return .None }
+    .Some(backlog)
+}

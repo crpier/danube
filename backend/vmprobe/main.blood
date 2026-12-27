@@ -1,0 +1,178 @@
+namespace vmprobe
+
+/// One preselected smoke program. The peer cannot supply the program
+/// policy, network authority, paths or process arguments.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Challenge {
+    boot: str, nonce: str, @std.Json(omit_empty) input: str = "",
+    @std.Json(omit_empty) scratch: Option<flow.Scratch> = .None,
+    @std.Json(omit_empty) service: Option<flow.GuestService> = .None,
+    @std.Json(omit_empty) members: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Ready {
+    boot: str, version: str, @std.Json(omit_empty) transfer: str = "",
+    @std.Json(omit_empty) scratch: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Response {
+    boot: str, digest: str, artifact: str, @std.Json(omit_empty) output: str = "",
+    @std.Json(omit_empty) stdout: str = "",
+}
+
+priv const FRAME: u64 = 44032
+priv const TRANSFER: str = "danube-probe-sqlite-v1"
+priv const SMOKE: str = "danube-probe-scratch-v1"
+priv const WHEEL: str = "danube-probe-wheel-v1"
+priv const WHEEL_FILES: str = "danube-probe-wheel-files-v1"
+priv const MODULE_FRAME: u64 = 44544
+
+priv fn payload_bytes(encoded: str) -> Option<Vec<u8>> {
+    if encoded.is_empty() || encoded.len() > 43692 { return .None }
+    let data = std.enc.base64_decode_vec(encoded,.Standard) ?? return .None
+    if data.is_empty() || data.len() > 32768 || std.enc.base64_str(data,.Standard) != encoded { return .None }
+    .Some(data)
+}
+
+priv fn hex_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn challenge(raw: str, boot: str, program: flow.GuestProgram) -> Option<Challenge> {
+    if raw.len() > MODULE_FRAME { return .None }
+    let q = std.json.decode<Challenge>(raw) ?? return .None
+    if q.boot != boot || !hex_digest(q.nonce) || raw != std.json.encode(q) ||
+        (!q.input.is_empty() && payload_bytes(q.input).is_none()) { return .None }
+    if q.scratch.is_some() && program_bytes(q,program).is_none() { return .None }
+    if q.service.is_some() && (q.input.is_empty() || q.scratch.is_some()) { return .None }
+    if q.service == .Some(.WheelFiles) {
+        if !flow.wheel_modules(q.members) { return .None }
+    } else if !q.members.is_empty() || raw.len() > FRAME { return .None }
+    .Some(q)
+}
+
+priv fn receive(fd: i32, limit: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let frame = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let count = std.sys.read_fd_within(fd,"probe",mut frame,deadline-now,false) ?? return .None
+        let bytes = frame.view_of()
+        if count == 0 || bytes.len() > limit+1 { return .None }
+        if bytes[bytes.len()-1] == 10 {
+            let text = frame.into_str() ?? return .None
+            let raw = std.text.strip_suffix(text,"\n") ?? return .None
+            return .Some(raw)
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let text = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? return 10
+    let boot = std.text.trim(text)
+    if boot.len() != 36 { return 11 }
+    let interfaces = std.sys.Fs.list_lossless("/sys/class/net") ?? return 12
+    if !interfaces.invalid.is_empty() || interfaces.entries.len() != 1 || interfaces.entries[0].name != "lo" { return 13 }
+    let ready = Ready { boot:boot.clone(), version:"danube-vm-probe-v1",transfer:TRANSFER,scratch:SMOKE }
+    let pin: Option<flow.GuestProgram> = .None
+    if std.sys.Fs.exists("/wheel.json") ?? return 14 {
+        let tool = std.sys.Fs.read_regular_bounded_nofollow("/uv",50331648) ?? return 14
+        if sha(tool.view_of()) != flow.WHEEL_TOOL { return 14 }
+        ready.scratch = if std.sys.Fs.exists("/wheel-files") ?? return 14 { WHEEL_FILES } else { WHEEL }
+    }
+    if std.sys.Fs.exists("/program.json") ?? return 14 {
+        if ready.scratch == WHEEL || ready.scratch == WHEEL_FILES { return 14 }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("/program.json",512) ?? return 14
+        let p = flow.decode_program(bytes.into_str() ?? return 14) ?? return 14
+        ready.scratch = pinned_protocol(flow.program_id(p))
+        pin = .Some(p)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(ready)}\n") ?? return 14
+    let raw = receive(0,if ready.scratch == WHEEL_FILES { MODULE_FRAME } else { FRAME }) ?? return 15
+    let program = flow.smoke_program(pin)
+    let .Some(q) = challenge(raw,boot,program) else { return 15 }
+    if flow.wheel_service(q.service) {
+        let expected = if q.service == .Some(.WheelFiles) { WHEEL_FILES } else { WHEEL }
+        if ready.scratch != expected { return 15 }
+        return build_wheel(q)
+    }
+    if (ready.scratch == WHEEL || ready.scratch == WHEEL_FILES) && (q.service.is_some() || q.scratch.is_some()) { return 15 }
+    if q.scratch.is_some() { return smoke(q,program) }
+    let seed = std.bytes.Bytes.new()
+    seed.push_str(q.nonce)
+    if !q.input.is_empty() {
+        let .Some(data) = payload_bytes(q.input) else { return 15 }
+        seed.push_bytes(data.view_of())
+    }
+    let input = std.sys.Fs.open("/seed/input",.CreateNew) ?? return 16
+    let written = try std.sys.Fs.write_all(input,seed.view_of())
+    std.sys.Fs.close_quiet(move input)
+    if written.is_err() { return 17 }
+    let cmd = std.sys.command("/casket")
+    cmd.args = ["run","/action.json","/work/result"]
+    cmd.env = .Some(["PATH=/bin:/usr/bin"])
+    cmd.cwd = "/work"
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? return 18
+    if out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout != flow.SQLITE_OUTPUT {
+        std.sys.Stdio.eprintln("Casket failed: ${out.stderr}")
+        return 19
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/work/result/out/response",32832) ?? return 20
+    let raw_output = bytes.view_of()
+    if !std.bytes.eq(raw_output,seed.view_of()) { return 22 }
+    let result = Response { boot,digest:sha(raw_output),artifact:q.nonce.clone() }
+    if !q.input.is_empty() {
+        let payload = raw_output[64..raw_output.len()]
+        result.output = std.enc.base64_str(payload,.Standard)
+        result.digest = sha(payload)
+        if q.service == .Some(.Sqlite) {
+            result.stdout = out.stdout.clone()
+            result.digest = flow.sqlite_digest(q.nonce,result.digest)
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 23
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args == ["guest"] { return run() }
+        try {
+            if args == ["limits"] { return report_limits()? }
+            if args == ["witness"] { return witness()? }
+            provide { Peer } {
+                if args == ["qualify"] || args == ["scoped"] { return qualify(args[0] == "scoped","")? }
+                if args == ["qualify","--wheel"] { return qualify(false,"--wheel")? }
+                if args == ["qualify","--wheel-files"] { return qualify(false,"--wheel-files")? }
+                if args.len() == 2 && args[0] == "qualify" && flow.digest(args[1]) { return qualify(false,args[1])? }
+                host(args,.None,"")?
+            }
+        } catch {
+            err => { std.sys.Stdio.eprintln(err.message); 1u8 },
+        }
+    }
+}
+
+test "probe accepts one canonical challenge for this boot only" {
+    let q = Challenge { boot:"one",nonce:std.text.repeat("0",64) }
+    let raw = std.json.encode(q)
+    let program = flow.smoke_program(.None)
+    assert challenge(raw,"one",program).is_some()
+    assert challenge(raw,"two",program).is_none()
+    assert challenge("$raw\n$raw","one",program).is_none()
+    q.nonce = std.text.repeat("z",64)
+    assert challenge(std.json.encode(q),"one",program).is_none()
+}

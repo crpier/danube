@@ -1,0 +1,65 @@
+namespace flow
+
+/// Keep the operator's person-wide and history actions out of the signed
+/// reader protocol. A specific sign-out covers exactly one public handle.
+@derive(Eq, std.Json)
+@std.Json(tag:"kind", rename_all:"snake_case", deny_unknown_fields)
+pub enum ReaderAction { List, Revoke { id: str } }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReaderClaim { pub action: ReaderAction, pub claim: Claim }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReaderReceipt { pub challenge: str, pub result: SessionReceipt }
+
+@derive(std.Json)
+priv struct ReaderPacket { challenge: CheckChallenge, action: ReaderAction }
+
+pub fn intent_packet(challenge: CheckChallenge, intent: CheckIntent) -> str {
+    let .Sessions(action) = intent else { return check_packet(challenge) }
+    let packet = ReaderPacket { challenge:challenge.clone(),action:action.clone() }
+    "${std.json.encode(packet)}\n"
+}
+
+pub fn valid_reader_action(action: ReaderAction) -> bool {
+    match action { .List => true, .Revoke { id } => digest(id) }
+}
+
+pub fn valid_reader_receipt(login: CheckLogin, challenge: str, action: ReaderAction, reply: ReaderReceipt) -> bool {
+    if !valid_check_login(login) || login.diagnostic.is_some() || !digest(challenge) ||
+        reply.challenge != challenge { return false }
+    let expected = match action {
+        .List => SessionAction.List,
+        .Revoke { id } => SessionAction.Revoke { id:id.clone() },
+    }
+    if !valid_sessions(expected,reply.result) { return false }
+    for row in reply.result.sessions {
+        if row.login.person != login.person || row.login.organization != login.organization ||
+            (row.login.installation.is_some() && login.installation.is_some() && row.login.installation != login.installation) {
+            return false
+        }
+    }
+    true
+}
+
+test "a reader session response stays with its challenge, person and organization" {
+    let id = std.text.repeat("c",64)
+    let login = CheckLogin { person:"ada",organization:.Some(OrganizationId { name:"north" }),
+        check:.Some(ValidationSubject { registration:"test",activation:std.text.repeat("d",64),commit:std.text.repeat("a",40) }) }
+    let row = SessionInfo { id:id.clone(),roster:std.text.repeat("b",64),login:login.clone(),membership_period:.Some(1),
+        signed_in:"2026-12-23T12:00:00Z",expires:"2026-12-23T12:05:00Z" }
+    let nonce = std.text.repeat("e",64)
+    let reply = ReaderReceipt { challenge:nonce.clone(),result:SessionReceipt { sessions:[row] } }
+    assert valid_reader_receipt(login,nonce,.List,reply) && !valid_reader_receipt(login,id,.List,reply)
+    login.person = "ben"
+    assert !valid_reader_receipt(login,nonce,.List,reply)
+    login.person = "ada"
+    login.organization = .None
+    assert !valid_reader_receipt(login,nonce,.List,reply)
+    reply.result = SessionReceipt { sessions:[],revoked:id.clone() }
+    assert !valid_reader_receipt(login,nonce,.List,reply)
+    assert valid_reader_receipt(login,nonce,.Revoke { id },reply)
+    assert !valid_reader_receipt(login,nonce,.Revoke { id:nonce.clone() },reply)
+}

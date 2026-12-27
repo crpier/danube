@@ -1,0 +1,254 @@
+namespace flow
+
+pub const MAX_REVIEWS_PER_TARGET: u64 = 1024
+
+/// The immutable representation is shared by the client and the offline
+/// controller. Preserve field order: both revision and ballot cover it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SignedVote { pub seat: Seat, pub decision: Vote, pub signature: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewChange { Vote(SignedVote), Remove(str) }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReviewEvent {
+    pub revision: str, pub recorded: str, pub change: ReviewChange,
+    @std.Json(omit_empty) pub roster: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Review {
+    pub nonce: str, pub previous: str, pub opened: str, pub expires: str,
+    pub policy: ReviewPolicy, pub evidence: CandidateEvidence, pub events: Vec<ReviewEvent>,
+    @std.Json(omit_empty) pub transfer_profile: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Ballot {
+    pub purpose: str, pub revision: str, pub target: str, pub requester: str, pub expires: str,
+    pub policy: str, pub evidence: CandidateEvidence, pub components: Vec<Import>,
+    pub seat: Seat, pub decision: Vote,
+    @std.Json(omit_empty) pub acceptance: Option<Acceptance> = .None,
+    @std.Json(omit_empty) pub test_registry: Option<TestRegistry> = .None,
+    @std.Json(omit_empty) pub window: Option<WriteWindow> = .None,
+    @std.Json(omit_empty) pub prerequisite: Option<Publication> = .None,
+    @std.Json(omit_empty) pub roster: str = "",
+    @std.Json(omit_empty) pub sources: Vec<ComponentSource> = [],
+    @std.Json(omit_empty) pub attestations: Vec<Attestation> = [],
+    @std.Json(omit_empty) pub scratch: Option<SmokeEvidence> = .None,
+    @std.Json(omit_empty) pub observe_tags: Vec<str> = [],
+    @std.Json(omit_empty) pub roster_max_age: Option<u64> = .None,
+    @std.Json(omit_empty) pub transfer_profile: str = "",
+    @std.Json(omit_empty) pub build_policy: Option<BuildPolicy> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    @std.Json(omit_empty) pub test_service: Option<TestService> = .None,
+}
+
+priv fn review_hash(raw: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+}
+
+pub fn ballot(review: Review, value: Candidate, revision: str, seat: Seat, decision: Vote, roster: str) -> str {
+    let p = review.policy
+    let packet = Ballot {
+        purpose:"danube-local-candidate-review-v1",revision:revision.clone(),target:p.target.clone(),
+        requester:p.requester.clone(),expires:review.expires.clone(),policy:review_hash(std.json.encode(p)),
+        evidence:review.evidence.clone(),components:value.components.clone(),seat:seat.clone(),decision,
+        acceptance:p.acceptance.clone(),test_registry:p.test_registry.clone(),window:p.window.clone(),
+        prerequisite:p.prerequisite.clone(),roster:roster.clone(),sources:p.sources.clone(),
+        attestations:p.attestations.clone(),scratch:p.scratch.clone(),observe_tags:p.observe_tags.clone(),
+        roster_max_age:p.roster_max_age,transfer_profile:review.transfer_profile.clone(),
+        build_policy:p.build_policy.clone(),organization:p.organization.clone(),test_service:p.test_service.clone(),
+    }
+    "${std.json.encode(packet)}\n"
+}
+
+/// Offline comparison against a separately pinned review. The signing host
+/// has no live directory, vote tally, artifacts or Git authority. The receiver
+/// must replay the review and check current eligibility at submission.
+pub fn checked_ballot(review: Review, revision: str, packet: Ballot, now: i64) -> Option<Reviewer> {
+    let p = review.policy
+    if packet.decision == .Approve && !asserted_smoke(p) { return .None }
+    let evidence = review.evidence
+    if !digest(revision) || revision != review_hash(std.json.encode(review)) ||
+        !digest(p.roster) || !digest(packet.roster) || !token(evidence.run) ||
+        !token(evidence.attempt) || !digest(evidence.recipe) || !digest(evidence.evidence) ||
+        evidence.passed == 0 { return .None }
+    let value = candidate(packet.components) ?? return .None
+    let (start,end) = review_binding(review,value) ?? return .None
+    if now < start || now >= end ||
+        ballot(review,value,revision,packet.seat,packet.decision,packet.roster) != "${std.json.encode(packet)}\n" {
+        return .None
+    }
+    if p.test_registry.is_some() && (review.transfer_profile != TRANSFER_PROFILE || p.build_policy.is_none()) {
+        return .None
+    }
+    if p.build_policy is .Some(rule) && !local_build_allowed(rule.minimum) { return .None }
+    if !p.sources.is_empty() {
+        if p.sources.len() != value.components.len() { return .None }
+        for i in 0..p.sources.len() {
+            let pin = p.sources[i]
+            let entry = value.components[i]
+            if pin.alias != entry.alias || pin.job != entry.job || pin.validation.source != entry.source ||
+                pin.validation.run != .Some(entry.run.clone()) { return .None }
+        }
+    }
+    let seat = packet.seat
+    if !(for slot in p.slots {
+        if slot.id == seat.slot && eligible(p,slot,seat.person) { break true }
+    } else { false }) { return .None }
+    let last = start
+    for event in review.events {
+        let at = review_instant(event.recorded) ?? return .None
+        if at < last || at > now || !digest(event.roster) { return .None }
+        last = at
+        if event.change is .Remove(person) && person == seat.person { return .None }
+        if event.change is .Vote(vote) && vote.decision == .Reject { return .None }
+    }
+    reviewer(p,seat.person)
+}
+
+pub service ReviewWitness {
+    fn directory(revision: str) -> Option<RosterRecord>;
+    /// Empty for a local trial, None if the producer cannot be verified.
+    fn registration(run: str) -> Option<str>;
+    fn accepts(who: Reviewer, packet: str, signature: str) -> bool;
+    fn observed(key: str, packet: str, signature: str) -> bool;
+}
+
+pub struct ReviewError { pub message: str }
+priv fn invalid_review(message: str) -> ReviewError { ReviewError { message:message.clone() } }
+
+priv fn review_instant(raw: str) -> i64 fails { ReviewError } {
+    let t = std.time.parse_rfc3339(raw) ?? fail invalid_review("Invalid review timestamp")
+    if t.ns <= 0 || std.time.format_rfc3339(t) != raw { fail invalid_review("Invalid review clock") }
+    t.ns
+}
+
+/// Walk backwards once per interval. Intersecting relationships in any
+/// order can only narrow the original eligibility and remove dependent votes.
+pub fn membership(previous: str, revision: str, since: i64, until: i64, policy: ReviewPolicy, tally: Tally)
+    -> (ReviewPolicy, Tally, bool) needs { ReviewWitness } fails { ReviewError } {
+    if previous == revision { return (policy.clone(),tally.clone(),true) }
+    let id = revision.clone()
+    let current = ReviewWitness.directory(id) ?? fail invalid_review("Missing roster or digest mismatch")
+    let permitted = policy.clone()
+    let remaining = tally.clone()
+    let continuous = true
+    while id != previous {
+        let at = review_instant(current.installed)?
+        if at < since || at > until || current.previous.is_empty() { fail invalid_review("Inconsistent roster history") }
+        let (restricted, kept) = restrict_review(permitted,remaining,current.roster)
+        permitted = restricted
+        remaining = kept
+        if current.reset || !recorded_membership(permitted,current) { continuous = false }
+        id = current.previous.clone()
+        let prior = ReviewWitness.directory(id) ?? fail invalid_review("Missing roster or digest mismatch")
+        if !roster_successor(prior,current) { fail invalid_review("Inconsistent roster history") }
+        current = prior
+    }
+    (permitted,remaining,continuous)
+}
+
+pub enum ReviewLookup {
+    None, Vote { packet: str, signature: str }, Remove { revision: str, person: str },
+}
+
+pub struct Reviewed {
+    pub policy: ReviewPolicy, pub tally: Tally, pub roster: str, pub last: i64,
+    pub removed: Vec<str> = [], pub votes: u64 = 0, pub duplicate: str = "",
+}
+
+priv fn review_binding(review: Review, value: Candidate) -> (i64,i64) fails { ReviewError } {
+    let policy = review.policy
+    let opened = review_instant(review.opened)?
+    let deadline = review_instant(review.expires)?
+    if !valid_review_policy(policy) || review.events.len() > 64 || deadline <= opened ||
+        (!review.transfer_profile.is_empty() && (review.transfer_profile != TRANSFER_PROFILE ||
+            policy.test_registry.is_none() || policy.attestations.is_empty())) ||
+        deadline-opened > policy.lifetime.to_i64()*1_000_000_000 || !token(review.nonce) ||
+        (review.previous != "new" && !digest(review.previous)) ||
+        review.evidence.candidate != candidate_id(value) || policy.test_source != review.evidence.source ||
+        policy.test_job != review.evidence.job || review.evidence.retried || review.evidence.skipped != 0 {
+        fail invalid_review("Invalid review binding")
+    }
+    (opened,deadline)
+}
+
+/// Reconstruct decisions only. The caller verifies the underlying candidate,
+/// acceptance evidence and exact expiry and separately checks live authority.
+pub fn replay_review(review: Review, value: Candidate, lookup: ReviewLookup) -> Reviewed
+    needs { ReviewWitness } fails { ReviewError } {
+    let policy = review.policy
+    let (opened,deadline) = review_binding(review,value)?
+    if !policy.roster.is_empty() {
+        let initial = ReviewWitness.directory(policy.roster) ?? fail invalid_review("Missing opening roster")
+        let end = membership_deadline(initial.roster,policy.roster_max_age ?? 86400) ?? fail invalid_review("Invalid roster time")
+        if opened < review_instant(initial.installed)? || opened >= end || !recorded_membership(policy,initial) {
+            fail invalid_review("Invalid opening membership")
+        }
+    }
+    let state = Reviewed { policy:policy.clone(),tally:Tally {},roster:policy.roster.clone(),last:opened }
+    let prefix = review.clone()
+    prefix.events = []
+    for event in review.events {
+        let at = review_instant(event.recorded)?
+        if at < state.last || at >= deadline || event.revision != review_hash(std.json.encode(prefix)) {
+            fail invalid_review("Invalid review history")
+        }
+        let (restricted, kept, continuous) = membership(state.roster,event.roster,state.last,at,state.policy,state.tally)?
+        if !continuous { fail invalid_review("Decision after roster suspension") }
+        state.policy = restricted
+        state.tally = kept
+        state.roster = event.roster.clone()
+        state.last = at
+        prefix.events.push(event.clone())
+        match event.change {
+            .Vote(vote) => {
+                if vote.decision == .Approve && policy.roster_max_age is .Some(seconds) {
+                    let record = ReviewWitness.directory(event.roster) ?? fail invalid_review("Missing approval roster")
+                    let limit = membership_deadline(record.roster,seconds) ?? fail invalid_review("Invalid roster time")
+                    if at >= limit { fail invalid_review("Approval after roster observation expired") }
+                }
+                let who = reviewer(state.policy,vote.seat.person) ?? fail invalid_review("Unknown stored reviewer")
+                let packet = ballot(review,value,event.revision,vote.seat,vote.decision,event.roster)
+                if !ReviewWitness.accepts(who,packet,vote.signature) { fail invalid_review("Invalid reviewer signature") }
+                state.tally = cast(state.policy,state.tally,vote.seat,vote.decision) ?? fail invalid_review("Invalid stored decision")
+                state.votes += 1
+                if state.votes > 32 || (vote.decision == .Approve && state.votes+state.tally.seats.len() > 32) {
+                    fail invalid_review("Invalid review vote count")
+                }
+                if lookup is .Vote { packet: raw, signature } && raw == packet && signature == vote.signature {
+                    state.duplicate = review_hash(std.json.encode(prefix))
+                }
+            },
+            .Remove(person) => {
+                let (remaining, updated) = remove_reviewer(state.policy,state.tally,person) ?? fail invalid_review("Invalid removal")
+                state.policy = remaining
+                state.tally = updated
+                state.removed.push(person.clone())
+                if lookup is .Remove { revision, person: id } && revision == event.revision && id == person {
+                    state.duplicate = review_hash(std.json.encode(prefix))
+                }
+            },
+        }
+    }
+    // An unpinned local review still has immutable component runs. Once
+    // assigned, registration ownership cannot be removed or transferred.
+    // Checking the last decision therefore covers every earlier decision.
+    if policy.sources.is_empty() && !state.roster.is_empty() {
+        let last = ReviewWitness.directory(state.roster) ?? fail invalid_review("Missing final review roster")
+        if last.review_scope.is_some() && !last.roster.check_organizations.is_empty() {
+            for entry in value.components {
+                let name = ReviewWitness.registration(entry.run) ?? fail invalid_review("Missing review producer")
+                if check_owner(last.roster,name).is_some() { fail invalid_review("Review omitted an owned source") }
+            }
+        }
+    }
+    state
+}

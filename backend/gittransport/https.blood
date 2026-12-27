@@ -1,0 +1,125 @@
+namespace gittransport
+
+/// Keep the direct object even for annotated tags.
+pub const STAGED_REF: str = "refs/danube/verified"
+
+@derive(Copy)
+priv enum Auth { Anonymous, Basic, App }
+
+/// Run networked Git outside the destination repository. Authenticated
+/// operations receive an ephemeral config on stdin, never in the mirror.
+priv fn network(directory: str, auth: Auth) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/bwrap")
+    cmd.cwd = "/"
+    let config = if auth is .Anonymous { "/dev/null" } else { "/config" }
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=$config",
+        "GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=https","LC_ALL=C","GIT_SSL_CAINFO=/ca.pem"])
+    cmd.args = ["--die-with-parent","--unshare-all","--share-net","--new-session","--ro-bind","/usr","/usr",
+        "--symlink","usr/lib","/lib","--symlink","usr/lib","/lib64","--symlink","usr/bin","/bin",
+        "--dev","/dev","--proc","/proc","--tmpfs","/tmp","--ro-bind","/etc/resolv.conf","/etc/resolv.conf",
+        "--ro-bind","/etc/ssl/certs/ca-certificates.crt","/ca.pem"]
+    if !(auth is .Anonymous) {
+        for arg in ["--ro-bind-data","0","/config"] { cmd.args.push(arg.clone()) }
+    }
+    if !(auth is .App) {
+        for arg in ["--ro-bind","/etc/hosts","/etc/hosts"] { cmd.args.push(arg.clone()) }
+    }
+    if !directory.is_empty() {
+        for arg in ["--bind",directory.clone(),"/mirror"] { cmd.args.push(arg.clone()) }
+    }
+    for arg in ["--chdir","/","--","/usr/bin/git"] { cmd.args.push(arg.clone()) }
+    if !directory.is_empty() { cmd.args.push("--git-dir=/mirror") }
+    for arg in ["--no-lazy-fetch","--no-replace-objects","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
+        "-c","http.followRedirects=false","-c","credential.helper=","-c","http.sslVerify=true"] { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+/// Initialize a fresh, private object store before sending a request.
+priv fn stage(directory: str, format: snapshots.GitFormat, auth: Auth, url: str, source: str)
+    -> Option<std.sys.Command> needs { std.sys.Fs, std.sys.Process } {
+    if !directory.starts_with("/") || directory.contains("\0") ||
+        (std.sys.Fs.resolve(directory) ?? return .None) != directory { return .None }
+    let git = std.sys.command("/usr/bin/git")
+    git.cwd = "/"
+    git.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"])
+    let algorithm = match format { .Sha1 => "sha1", .Sha256 => "sha256" }
+    git.args = ["init","--bare","--quiet","--template=","--initial-branch=verified","--object-format=$algorithm",directory.clone()]
+    git.timeout_ns = 5_000_000_000
+    let init = std.sys.run_bytes(git,4096) ?? return .None
+    if init.timed_out || init.truncated || !(init.status is .Code { code:0 }) { return .None }
+    let cmd = network(directory,auth)
+    for arg in ["-c","fetch.fsckObjects=true","fetch","--quiet","--depth=1","--no-tags","--no-write-fetch-head",
+        "--no-recurse-submodules","--no-auto-maintenance","--refmap=","--",url.clone(),"+$source:$STAGED_REF"] {
+        cmd.args.push(arg.clone())
+    }
+    cmd.timeout_ns = 30_000_000_000
+    .Some(cmd)
+}
+
+pub fn installed_fetch(reg: snapshots.Registration, group: str, directory: str)
+    -> Option<std.sys.Command> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(repo) = reg.github else { return .None }
+    if repo.connection.is_none() || reg.remote.is_some() { return .None }
+    let source = snapshots.transfer_ref(reg,group) ?? return .None
+    stage(directory,.Sha1,.App,"https://github.com/${repo.name}.git",source)
+}
+
+pub fn fetch(reg: snapshots.Registration, directory: str, store: Store)
+    -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sodium } {
+    let .Some(remote) = reg.remote else { return false }
+    let source = snapshots.remote_ref(reg) ?? return false
+    let mode: Auth = if remote.basic_pin.is_empty() { .Anonymous } else { .Basic }
+    let cmd = stage(directory,remote.format,mode,remote.url,source) ?? return false
+    if mode is .Basic { return authenticated(reg,store,cmd,0) == .Some("") }
+    let result = std.sys.run_bytes(cmd,4096) ?? return false
+    !result.timed_out && !result.truncated && result.status is .Code { code:0 } && result.stdout.is_empty()
+}
+
+/// ls-remote patterns can also match a suffix. Accept exactly one full
+/// advertised ref. The controller checks the object's local type and peel.
+priv fn advertised(raw: str, source: str, format: snapshots.GitFormat) -> Option<str> {
+    let fields = std.text.split_once(raw,"\t") ?? return .None
+    let id = fields.before
+    if id.len() != snapshots.git_width(format) || !std.enc.is_lower_hex(id) ||
+        id == std.text.repeat("0",id.len()) || fields.after != "$source\n" { return .None }
+    .Some(id.clone())
+}
+
+pub fn advertised_object(reg: snapshots.Registration, store: Store)
+    -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sodium } {
+    let .Some(remote) = reg.remote else { return .None }
+    let source = snapshots.remote_ref(reg) ?? return .None
+    let cmd = network("",if remote.basic_pin.is_empty() { .Anonymous } else { .Basic })
+    for arg in ["ls-remote","--refs","--exit-code","--",remote.url.clone(),source.clone()] { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 6_000_000_000
+    if !remote.basic_pin.is_empty() {
+        return advertised(authenticated(reg,store,cmd,4096) ?? return .None,source,remote.format)
+    }
+    let result = std.sys.run_bytes(cmd,4096) ?? return .None
+    if result.timed_out || result.truncated || !(result.status is .Code { code:0 }) { return .None }
+    advertised(std.bytes.to_str(result.stdout) ?? return .None,source,remote.format)
+}
+
+pub fn confirms(reg: snapshots.Registration, observed: str, store: Store)
+    -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sodium } {
+    let object = match reg.tag {
+        .Some(tag) => {
+            if tag.commit != observed { return false }
+            tag.object.clone()
+        },
+        .None => observed.clone(),
+    }
+    advertised_object(reg,store) == .Some(object)
+}
+
+test "remote Git confirmation binds a single exact direct ref and object format" {
+    let reference = "refs/tags/v1"
+    let id = std.text.repeat("a",40)
+    let line = "$id\t$reference\n"
+    assert advertised(line,reference,.Sha1) == .Some(id.clone())
+    assert advertised(line,reference,.Sha256).is_none()
+    for bad in ["","$line$line","$id\trefs/heads/$reference\n","$id\t$reference^{}\n","$id $reference\n",
+        "${std.text.repeat("0",40)}\t$reference\n","${std.text.repeat("A",40)}\t$reference\n"] {
+        assert advertised(bad,reference,.Sha1).is_none()
+    }
+}

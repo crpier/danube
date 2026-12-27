@@ -1,0 +1,35 @@
+#!/bin/sh
+# Trusted development tests only. No host paths in the recipe environment.
+set -eu
+set -o pipefail
+umask 077
+awk '
+  $1 == "Uid:" && $2 == 65534 && $3 == 65534 && $4 == 65534 && $5 == 65534 { uid=1 }
+  $1 == "Gid:" && $2 == 65534 && $3 == 65534 && $4 == 65534 && $5 == 65534 { gid=1 }
+  $1 == "NoNewPrivs:" && $2 == 1 { nnp=1 }
+  $1 == "Seccomp:" && $2 == 2 { sec=1 }
+  $1 ~ /^Cap(Inh|Prm|Eff|Bnd|Amb):$/ && $2 ~ /^0+$/ { caps++ }
+  END { exit !(uid && gid && nnp && sec && caps == 5) }
+' /proc/self/status || { echo 'Missing process restrictions' >&2; exit 125; }
+awk 'NR > 2 && $1 != "lo:" {exit 1}' /proc/net/dev
+cd /tmp
+mkdir work
+cp -R /source/. work/
+cp -R /usr/blood/pkgs pkgs
+cd work
+status=0
+env -i HOME=/tmp TMPDIR=/tmp PATH=/bin:/usr/bin BLOOD_CC=/usr/bin/clang \
+    BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_PKG_CACHE=/tmp/pkgs \
+    LD_LIBRARY_PATH=/lib:/usr/lib BLOOD_JOBS=4 BLOOD_THREADS=4 RAYON_NUM_THREADS=4 \
+    BLOOD_NO_VERDICT_CACHE=1 DANUBE_REPORT=/tmp/report \
+    /bin/sh -eu -c "$1" "$2" "" </dev/null >/tmp/out || status=$?
+if [ -L /tmp/report ]; then echo invalid
+elif [ ! -e /tmp/report ]; then echo missing
+elif [ ! -f /tmp/report ] || [ "$(wc -c </tmp/report)" -gt 16384 ]; then echo invalid
+else
+    printf 'data:'
+    base64 -w 0 /tmp/report
+    printf '\n'
+fi
+cat /tmp/out
+exit "$status"

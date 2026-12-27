@@ -1,0 +1,84 @@
+namespace local
+
+priv struct Grant { alias: str, run: str, job: str, digest: str, layout: str = "" }
+
+/// Preflight a proposed activation without persisting an approval or
+/// embedding artifact bytes into the registration template.
+priv fn check_upstreams(consumer: str, entries: [flow.Import]) needs { Channel, std.sys.Fs } fails { Problem } {
+    if entries.is_empty() { return }
+    let lock = state_lock("source-policy", false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let pins: Vec<flow.ComponentSource> = []
+    for entry in entries {
+        let work = read_evidence(entry.run)?
+        let .Some(pin) = flow.upstream_source(consumer,entry,work) else {
+            fail problem("Expected a direct artifact from another branch validation for ${entry.alias}")
+        }
+        let _ = retained(work)?
+        let _ = product(work,entry.job,entry.slot)?
+        pins.push(pin)
+    }
+    if !current_sources(pins)? { fail problem("Expected current successful upstream validations") }
+}
+
+priv fn resolve_grant(grant: Grant) -> flow.Import needs { Channel, std.sys.Fs } fails { Problem } {
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let work = read_evidence(grant.run)?
+    if work.graph.guest.is_some() { fail problem("Guest products are restricted to operator export") }
+    if work.graph.trial.is_some() { fail problem("Trial products are restricted to operator export") }
+    let .Some(entry) = flow.receipt_for(grant.alias, grant.run, work.source, work.graph, grant.job) else {
+        fail problem("Import requires an executed producer in a successful run")
+    }
+    if entry.artifact.digest != grant.digest { fail problem("Unexpected import digest for ${grant.alias}") }
+    let _ = product(work, entry.job, entry.slot)?
+    entry
+}
+
+/// Never resolve an author-supplied run ID or content hash. Match the
+/// selected plan to operator grants before accessing any producer state.
+priv fn capture_imports(plan: ci.Plan, grants: [Grant]) -> Vec<flow.Import>
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let names: Vec<str> = []
+    for stage in plan.stages {
+        for task in stage.tasks {
+            for mount in task.mounts {
+                if !mount.producer.is_empty() { continue }
+                let seen = for name in names { if name == mount.name { break true } } else { false }
+                if !seen { names.push(mount.name.clone()) }
+            }
+        }
+    }
+    if names.len() != grants.len() { fail problem("Match each selected artifact input with one --import ALIAS RUN JOB SHA256") }
+    for name in names {
+        let found = for grant in grants { if grant.alias == name { break true } } else { false }
+        if !found { fail problem("No artifact grant for $name") }
+    }
+    let entries: Vec<flow.Import> = []
+    for name in names {
+        for grant in grants {
+            if grant.alias != name { continue }
+            entries.push(resolve_grant(grant)?)
+        }
+    }
+    if !snapshots.matches_mounts(plan,entries) { fail problem("Artifact import does not match the declared files") }
+    entries
+}
+
+priv fn imported_receipt(entries: [flow.Import], alias: str) -> flow.Artifact
+    needs { Channel } fails { Problem } {
+    for entry in entries {
+        if entry.alias != alias { continue }
+        let origin = read_evidence(entry.run)?
+        if flow.receipt_for(alias, origin.id, origin.source, origin.graph, entry.job) != .Some(entry.clone()) {
+            fail problem("Import receipt mismatch for $alias")
+        }
+        return product_receipt(origin, entry.job, entry.slot)?
+    }
+    fail problem("Unbound artifact input: $alias")
+}
+
+priv fn imported_bytes(entries: [flow.Import], alias: str) -> std.bytes.Bytes
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    receipt_bytes(imported_receipt(entries,alias)?)?
+}

@@ -1,0 +1,73 @@
+namespace controller
+
+/// Reconstruct the signed statement from the actual authorization and
+/// historical login. No browser scope, invitation challenge or credential
+/// is needed to verify a recorded decision.
+@derive(Eq)
+priv struct RetryEvidence {
+    permission: flow.Permission, port: i64, target: flow.ObserverTarget,
+    at: i64, browser: Option<LoginRecord> = .None,
+}
+
+priv fn retry_proof(tx: sql.Tx, run: Run, permission: flow.Permission, seal: flow.RetrySignature, recorded: str)
+    -> HostProof needs { sql.Db } fails { sql.Error } {
+    let p = permission.clone()
+    let .Some(who) = p.recipient else { fail sql.Error.Decode }
+    if p.pending || p.scope.organization.is_none() || who.kind != .Person || !retry_target(run,p.scope) ||
+        !flow.valid_retry_signature(seal) { fail sql.Error.Decode }
+    p.pending = true
+    let at = instant(recorded)?
+    let target = branch_resource(run,p.scope.job)
+    if !(target is .Validation { .. }) { fail sql.Error.Decode }
+    let evidence = RetryEvidence { permission:p.clone(),port:seal.port,target,at }
+    let purpose = signatures.Purpose.ValidationRetry
+    let id = seal.session
+    if !id.is_empty() {
+        let record = decision_login(tx,id,at)?
+        let info = record.session
+        let login = info.login
+        let subject = login.check ?? fail sql.Error.Decode
+        if record.port != seal.port || info.roster != who.roster || login.person != who.member ||
+            login.browser.is_empty() || !login.follow.is_empty() || login.organization != p.scope.organization ||
+            !flow.retry_context(login,p.scope.job) ||
+            !flow.matches_event(flow.validation_event(subject),run.graph) { fail sql.Error.Decode }
+        purpose = .BrowserRetry
+        evidence.browser = .Some(record)
+    }
+    HostProof { purpose,key:"",packet:"",signature:seal.signature.clone(),retry:.Some(evidence) }
+}
+
+/// Only public data from the roster revision that authorized the grant
+/// selects a signer. Resolve it and run OpenSSH outside the SQL reader.
+priv fn verified_retry(evidence: RetryEvidence, purpose: signatures.Purpose, signature: str) -> bool
+    needs { std.sys.Fs, AttemptVerifier } {
+    let p = evidence.permission
+    let who = p.recipient ?? return false
+    let record = login_roster(who.roster) ?? return false
+    let installation = record.installation ?? return false
+    let roster = record.roster
+    let deadline = flow.roster_deadline(roster) ?? return false
+    let expires = instant(p.expires) ?? return false
+    let issued = expires-(p.scope.seconds*1_000_000_000).to_i64()
+    let installed = instant(record.installed) ?? return false
+    if installed > issued || evidence.at < issued || evidence.at >= expires || expires > deadline { return false }
+    let result = flow.observer_decision(roster,who.member,p.scope,evidence.target,p.rule)
+    if result.state != .Allowed || result.rule != p.rule { return false }
+    let key = for member in roster.members {
+        if member.id == who.member && member.kind == .Person && member.active { break member.key.clone() }
+    } else { return false }
+    let session = ""
+    let login: Option<flow.CheckLogin> = .None
+    if evidence.browser is .Some(signed) {
+        let .Validation { recipe,.. } = evidence.target else { return false }
+        let info = signed.session
+        if purpose != .BrowserRetry || info.login.installation != .Some(installation.clone()) ||
+            flow.diagnostic_account(roster,info.login,recipe).is_none() { return false }
+        let verified: Option<()> = try verify_login(signed)
+        if verified.is_none() { return false }
+        session = info.id.clone()
+        login = .Some(info.login.clone())
+    } else if purpose != .ValidationRetry { return false }
+    let packet = flow.retry_statement(installation,evidence.port,p,session,login)
+    AttemptVerifier.accepts(HostProof { purpose,key,packet,signature:signature.clone() })
+}

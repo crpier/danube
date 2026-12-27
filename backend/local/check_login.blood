@@ -1,0 +1,291 @@
+namespace local
+
+priv fn manage_sessions(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube sessions list | revoke ID | revoke-person PERSON | history [BEFORE]"
+    let action: flow.SessionAction = if args.len() == 2 && args[1] == "list" { .List }
+        else if args.len() == 3 && args[1] == "revoke" && flow.digest(args[2]) { .Revoke { id:args[2].clone() } }
+        else if args.len() == 3 && args[1] == "revoke-person" && flow.token(args[2]) {
+            .RevokePerson { person:flow.PersonId { name:args[2].clone() } }
+        }
+        else if (args.len() == 2 || args.len() == 3) && args[1] == "history" {
+            let before = if args.len() == 3 { std.num.parse_i64(args[2]) ?? fail problem(usage) } else { 0i64 }
+            if args.len() == 3 && (before <= 1 || args[2] != "$before") { fail problem(usage) }
+            .History { before }
+        } else { fail problem(usage) }
+    let result = Channel.sessions(action)?
+    if !flow.valid_sessions(action,result) { fail problem("Unexpected session response") }
+    let text = match result.history { .Some(page) => std.json.encode(page), .None => std.json.encode(result) }
+    std.sys.Stdio.write_out("$text\n") ?? fail problem("Cannot print check sessions")
+    0
+}
+
+/// This client runs before opening any operator channel. Keep the bearer
+/// in memory for one query or bounded wait, never in argv or on disk.
+priv fn login_request(move req: http.ClientRequest, status: u16) -> http.ClientResponse
+    needs { http.Client } fails { Problem } {
+    req.max_response_bytes = 4096
+    req.timeout = http.ClientTimeout { total_ms:10000 }
+    let response = http.Client.execute(req) ?? fail problem("Check service unavailable")
+    if response.status != status { fail problem("Check request refused: HTTP ${response.status}") }
+    response
+}
+
+priv fn check_claim(port: i64, login: flow.CheckLogin, key: str, intent: flow.CheckIntent) -> flow.Claim
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    sign_challenge(port,login,key,intent,begin_login(port,login)?)?
+}
+
+priv fn begin_login(port: i64, login: flow.CheckLogin) -> flow.CheckChallenge needs { http.Client } fails { Problem } {
+    let base = "http://127.0.0.1:$port/dev/checks"
+    let begin = http.ClientRequest.post("$base/challenge").with_json(login)
+    login_request(move begin,200)?.json<flow.CheckChallenge>() ?? fail problem("Invalid check challenge")
+}
+
+priv fn sign_challenge(port: i64, login: flow.CheckLogin, key: str, intent: flow.CheckIntent, packet: flow.CheckChallenge)
+    -> flow.Claim needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let end = std.time.parse_rfc3339(packet.expires) ?? fail problem("Invalid challenge expiry")
+    let wall = std.sys.Clock.wall().ns
+    if packet.login != login || packet.port != port || wall < 0 || end.ns <= wall || end.ns - wall > 30_000_000_000 {
+        fail problem("Unexpected or expired check challenge")
+    }
+    let signature = signatures.sign_check(key,packet,intent) ?? fail problem("Cannot sign check challenge with a private OpenSSH key")
+    flow.Claim { challenge:packet.challenge.clone(),signature }
+}
+
+priv fn check_sign_in(port: i64, login: flow.CheckLogin, claim: flow.Claim) -> flow.CheckSession
+    needs { http.Client } fails { Problem } {
+    let request = http.ClientRequest.post("http://127.0.0.1:$port/dev/checks/sign-in").with_json(claim)
+    let response = login_request(move request,200)?
+    let session = response.json<flow.CheckSession>() ?? fail problem("Invalid check session")
+    if session.login != login || !flow.digest(session.secret) || !flow.digest(session.scope) ||
+        session.secret == session.scope || response.headers.get_all("Danube-Scope") != [session.scope.clone()] {
+        fail problem("Unexpected check session")
+    }
+    session
+}
+
+priv fn check_sign_out_all(port: i64, claim: flow.Claim) needs { http.Client } fails { Problem } {
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/checks/sign-out-all").with_json(claim)
+    let _ = login_request(move req,204)?
+}
+
+priv const SESSION_LIMIT: u64 = flow.SESSION_RESPONSE_BYTES
+
+priv fn reader_sessions(port: i64, login: flow.CheckLogin, order: flow.ReaderClaim) -> flow.ReaderReceipt
+    needs { http.Client } fails { Problem } {
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/checks/sessions").with_json(order)
+    req.max_response_bytes = SESSION_LIMIT
+    req.timeout = http.ClientTimeout { total_ms:10000 }
+    let response = http.Client.execute(req) ?? fail problem("Check service unavailable")
+    if response.status != 200 { fail problem("Check request refused: HTTP ${response.status}") }
+    let reply = response.json<flow.ReaderReceipt>() ?? fail problem("Invalid session response")
+    if !flow.valid_reader_receipt(login,order.claim.challenge,order.action,reply) { fail problem("Unexpected reader sessions") }
+    reply
+}
+
+priv fn print_sessions(reply: flow.ReaderReceipt) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(reply.result)}\n") ?? fail problem("Cannot print check sessions")
+    0
+}
+
+priv fn signed_check(port: i64, session: flow.CheckSession, action: str, status: u16) -> http.ClientResponse
+    needs { http.Client } fails { Problem } {
+    if action == "sign-out" {
+        let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/checks/sign-out").with_json(session.login)
+        return session_request(move req,session,status,4096)?
+    }
+    let subject = session.login.check ?? fail problem("Missing check subject")
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/checks/$action").with_json(subject)
+    session_request(move req,session,status,4096)?
+}
+
+priv fn session_request(move req: http.ClientRequest, session: flow.CheckSession, status: u16, limit: u64) -> http.ClientResponse
+    needs { http.Client } fails { Problem } {
+    let auth = req.with_header("Authorization","Bearer ${session.secret}") ?? fail problem("Invalid check credential")
+    let scoped = auth.with_header("Danube-Scope",session.scope) ?? fail problem("Invalid check scope")
+    scoped.max_response_bytes = limit
+    scoped.timeout = http.ClientTimeout { total_ms:10000 }
+    let response = http.Client.execute(scoped) ?? fail problem("Check service unavailable")
+    if response.status != status { fail problem("Check request refused: HTTP ${response.status}") }
+    if response.headers.get_all("Danube-Scope") != [session.scope.clone()] { fail problem("Check scope changed") }
+    response
+}
+
+priv fn check_body(run: str, read: GrantRead) -> flow.CheckRead fails { Problem } {
+    match read {
+        .Status => .Status { run:run.clone() },
+        .CheckDiagnosis => .Diagnosis { run:run.clone() },
+        .CheckJobs => .Jobs { run:run.clone() },
+        .CheckArtifact { .. } => .Artifact { run:run.clone() },
+        .Tests(id) => .Tests { run:run.clone(),attempt:id.clone() },
+        .CompleteLogs(id) => .CompleteLogs { run:run.clone(),attempt:id.clone() },
+        .Output(q) => .Logs { window:q.clone() },
+        .Search(q) => .Search { query:q.clone() },
+        .Artifact(_) => fail problem("Expected a signed artifact selection"),
+        .Diagnosis(_) => fail problem("Diagnosis requires a job invitation"),
+    }
+}
+
+priv fn check_job(port: i64, session: flow.CheckSession, body: flow.CheckRead) -> http.ClientResponse
+    needs { http.Client } fails { Problem } {
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/checks/job").with_json(body)
+    let limit = match body {
+        .Timings { .. } => fail problem("Timing diagnostics require a browser session"),
+        .Diagnosis { .. } => read_limit(.CheckDiagnosis),
+        .Jobs { .. } => read_limit(.CheckJobs),
+        .Artifact { .. } => {
+            let d = session.login.diagnostic ?? fail problem("Expected artifact login")
+            read_limit(.CheckArtifact { pin:d.download.clone(),output:"" })
+        },
+        .CompleteLogs { .. } => flow.COMPLETE_LOG_BYTES,
+        .TestHistory { .. } => fail problem("Test history diagnostics require a browser session"),
+        .Status { .. } => read_limit(.Status), .Tests { attempt, .. } => read_limit(.Tests(attempt.clone())),
+        .Logs { window } => read_limit(.Output(window.clone())), .Search { query } => read_limit(.Search(query.clone())),
+    }
+    let reply = session_request(move req,session,200,limit)?
+    if body is .Artifact { .. } && session.login.diagnostic is .Some(d) && d.download is .Some(pin) {
+        if reply.headers.get_all("Content-Type") != ["application/octet-stream"] ||
+            reply.headers.get_all("ETag") != ["\"${flow.download_digest(pin)}\""] ||
+            hash(reply.bytes()) != flow.download_digest(pin) { fail problem("Unexpected artifact response") }
+    }
+    reply
+}
+
+priv const CHECK_JOB_USAGE: str = "Usage: --job JOB (status | diagnose | tests ATTEMPT | logs ATTEMPT [--all | OPTIONS] | search TEXT [OPTIONS] | artifact [OPTIONS])"
+
+/// Exact subject validation happens at decode. Once admitted, the same
+/// check must keep its original run, source and monotonic revision.
+priv fn check_progress(previous: Option<flow.ValidationVerdict>, next: flow.ValidationVerdict) -> bool fails { Problem } {
+    if previous is .Some(prior) && (prior.definition != next.definition ||
+        (prior.run.is_some() && (next.run != prior.run || next.source != prior.source ||
+            next.revision < prior.revision || (next.revision == prior.revision && next.state != prior.state)))) {
+        fail problem("Check changed while waiting; read the pinned commit again")
+    }
+    next.state == .Missing || next.state == .Pending
+}
+
+priv fn read_check(args: [str]) -> u8
+    needs { ImageExport, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    if (args.len() >= 4 && args[3] == "--directory") || (args.len() >= 6 && args[5] == "--latest") {
+        return check_lookup(args)?
+    }
+    let usage = "Usage: danube checks PORT|auto PERSON NAME ACTIVATION COMMIT [--organization NAME] [--merge-group GROUP] [--installation ID | --ssh /private/directory] --key /absolute/key [--wait SECONDS | --sessions | --revoke-session ID | --sign-out-all | --jobs | --job JOB (status | diagnose | tests ATTEMPT | logs ATTEMPT [--all | OPTIONS] | search TEXT [OPTIONS] | artifact [OPTIONS])]"
+    let scoped = args.len() >= 8 && args[6] == "--organization" && flow.token(args[7])
+    let index = if scoped { 8u64 } else { 6u64 }
+    let grouped = args.len() >= index+2 && args[index] == "--merge-group" && flow.token(args[index+1])
+    let transport = if grouped { index+2 } else { index }
+    let remote = scoped && args.len() >= transport+2 && args[transport] == "--ssh" && args[transport+1].starts_with("/")
+    let pinned = scoped && args.len() >= transport+2 && args[transport] == "--installation" && flow.digest(args[transport+1])
+    let end = if remote || pinned { transport+4 } else { transport+2 }
+    let job = scoped && !grouped && args.len() >= end+3 && args[end] == "--job"
+    let jobs = scoped && !grouped && args.len() == end+1 && args[end] == "--jobs"
+    let logout = args.len() == end+1 && args[end] == "--sign-out-all"
+    let intent = if logout { flow.CheckIntent.SignOutAll }
+        else if args.len() == end+1 && args[end] == "--sessions" { flow.CheckIntent.Sessions(.List) }
+        else if args.len() == end+2 && args[end] == "--revoke-session" && flow.digest(args[end+1]) {
+            flow.CheckIntent.Sessions(.Revoke { id:args[end+1].clone() })
+        } else { flow.CheckIntent.SignIn }
+    let waiting = args.len() == end+2 && args[end] == "--wait"
+    if (!job && !jobs && intent == .SignIn && args.len() != end && !waiting) || args[end-2] != "--key" ||
+        !args[end-1].starts_with("/") { fail problem(usage) }
+    let port = if remote && args[1] == "auto" { 0i64 } else { flow.check_port(args[1]) ?? fail problem(usage) }
+    let wait = if waiting { std.num.parse_i64(args[end+1]) ?? fail problem(usage) } else { 0i64 }
+    let subject = flow.ValidationSubject {
+        registration:args[3].clone(),activation:args[4].clone(),commit:args[5].clone(),
+        merge_group:if grouped { args[index+1].clone() } else { "" } }
+    let login = flow.CheckLogin { person:args[2].clone(),check:.Some(subject.clone()) }
+    if scoped { login.organization = .Some(flow.OrganizationId { name:args[7].clone() }) }
+    if pinned { login.installation = .Some(flow.InstallationId { id:args[transport+1].clone() }) }
+    let selection: Option<GrantRead> = .None
+    if jobs {
+        if !remote && !pinned { fail problem("Use --installation ID or --ssh /private/directory before --key to list jobs") }
+        selection = .Some(.CheckJobs)
+        login.diagnostic = .Some(flow.DiagnosticRequest { job:"",access:.Jobs })
+    } else if job {
+        let read = if args.len() == end+3 && args[end+2] == "diagnose" { GrantRead.CheckDiagnosis }
+            else if args[end+2] == "artifact" { check_selection(args[end+2..])? }
+            else { parse_diagnostic(args[end+1],args[end+2..],CHECK_JOB_USAGE)? }
+        let download: Option<flow.ArtifactGrant> = .None
+        let access: flow.DiagnosticAccess = match read {
+            .CheckArtifact { pin,.. } => {
+                if !remote && !pinned { fail problem("Use --installation ID or --ssh /private/directory before --key for artifacts") }
+                download = pin.clone()
+                .Artifact
+            },
+            .CheckDiagnosis => .Diagnosis,
+            .CompleteLogs(_) => {
+                if !remote && !pinned { fail problem("Use --installation ID or --ssh /private/directory before --key for complete logs") }
+                .Logs
+            },
+            .Status => .Status, .Tests(_) => .Tests, .Output(_) | .Search(_) => .Logs,
+            .CheckJobs | .Artifact(_) | .Diagnosis(_) => fail problem(usage),
+        }
+        selection = .Some(read)
+        login.diagnostic = .Some(flow.DiagnosticRequest { job:args[end+1].clone(),access,download })
+    }
+    // The SSH endpoint supplies the required installation pin before
+    // remote_check validates the complete login and launches OpenSSH.
+    let deferred = remote && (jobs || selection is .Some(.CheckArtifact { .. }))
+    if wait < 0 || wait > 240 || (!deferred && !flow.valid_check_login(login)) { fail problem(usage) }
+    if remote {
+        return remote_check(args[transport+1],port,login,args[end-1],selection,intent,wait.to_u64())?
+    }
+    if intent is .Sessions(action) {
+        let claim = check_claim(port,login,args[end-1],intent)?
+        let order = flow.ReaderClaim { action:action.clone(),claim }
+        return print_sessions(reader_sessions(port,login,order)?)?
+    }
+    if logout {
+        let claim = check_claim(port,login,args[end-1],.SignOutAll)?
+        check_sign_out_all(port,claim)?
+        return 0
+    }
+    let session = check_sign_in(port,login,check_claim(port,login,args[end-1],.SignIn)?)?
+    defer { let _ = try signed_check(port,session,"sign-out",204) }
+    let start = std.sys.Clock.now()
+    let previous: Option<flow.ValidationVerdict> = .None
+    loop {
+        let response = signed_check(port,session,"verdict",200)?
+        let result = match decode_verdict(response,subject)? {
+            .ArchivedVerdict(record) => {
+                if login.diagnostic.is_some() { fail problem("Check diagnostics unavailable for archived runs") }
+                return print_archive(record)?
+            },
+            .Verdict(value) => value.clone(),
+            _ => fail problem("Invalid check verdict"),
+        }
+        if login.diagnostic is .Some(d) {
+            let .Some(run) = result.run else { fail problem("No validation run for this check") }
+            let read = bind_diagnostic(run,selection ?? fail problem(usage))?
+            let reply = check_job(port,session,check_body(run,read)?)?
+            return print_check_job(run,d.job,read,reply)?
+        }
+        if !check_progress(previous,result)? ||
+            std.sys.Clock.now() - start >= wait.to_u64()*1_000_000_000 { return print_verdict(result)? }
+        previous = .Some(result)
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+test "a waiting reader accepts admission and progress but refuses replacement or regression" {
+    let subject = flow.ValidationSubject { registration:"check",activation:IMAGE.clone(),commit:PYTHON.clone() }
+    let v = flow.ValidationVerdict { subject,definition:IMAGE.clone(),state:.Missing }
+    let absent: Option<flow.ValidationVerdict> = .Some(v.clone())
+    assert check_progress(.None,v)?
+    v.run = .Some("first")
+    v.source = IMAGE.clone()
+    v.revision = 2
+    v.state = .Pending
+    assert check_progress(absent,v)?
+    let last: Option<flow.ValidationVerdict> = .Some(v.clone())
+    assert check_progress(last,v)?
+    v.revision = 1
+    assert (try check_progress(last,v)).is_err()
+    v.revision = 2
+    v.state = .Succeeded
+    assert (try check_progress(last,v)).is_err()
+    v.revision = 3
+    assert !check_progress(last,v)?
+    v.run = .Some("second")
+    assert (try check_progress(last,v)).is_err()
+}

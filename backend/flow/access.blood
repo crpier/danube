@@ -1,0 +1,287 @@
+namespace flow
+
+/// One local automation client may observe one job in one concrete run
+/// or receive an independent, single-decision retry permission.
+/// Labels, dependencies, other runs and copied producer evidence are private.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Observation {
+    pub client: str, pub run: str, pub job: str, pub seconds: u64,
+    pub logs: bool = false, pub tests: bool = false,
+    @std.Json(omit_empty) pub artifact: Option<ArtifactGrant> = .None,
+    @std.Json(omit_empty) pub retry: Option<RetryGrant> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    @std.Json(omit_empty) pub diagnosis: Option<bool> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct RetryGrant { pub attempt: str, pub decision: i64 }
+
+pub fn valid_retry_grant(g: RetryGrant) -> bool {
+    token(g.attempt) && g.decision >= 4 && g.decision < 64
+}
+
+pub fn invitation_purpose(scope: Observation) -> str {
+    if scope.retry.is_some() { "danube-job-retry-v1" } else { "danube-observation-v1" }
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ArtifactGrant {
+    pub attempt: str, pub digest: str,
+    @std.Json(omit_empty) pub member: Option<ArtifactMember> = .None,
+}
+
+/// One regular file within an immutable receipt. The caller cannot
+/// specify an offset or switch names after the permission is issued.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ArtifactMember { pub name: str, pub digest: str }
+
+priv fn valid_artifact_grant(pin: ArtifactGrant) -> bool {
+    if !token(pin.attempt) || !digest(pin.digest) { return false }
+    if pin.member is .Some(m) { return repository_path(m.name) && digest(m.digest) }
+    true
+}
+
+pub fn download_digest(pin: ArtifactGrant) -> str {
+    if pin.member is .Some(m) { return m.digest.clone() }
+    pin.digest.clone()
+}
+
+pub fn valid_observation(scope: Observation) -> bool {
+    if scope.organization is .Some(org) && !token(org.name) { return false }
+    if scope.diagnosis == .Some(false) { return false }
+    if scope.retry is .Some(g) && (scope.logs || scope.tests || scope.diagnosis.is_some() || scope.artifact.is_some() || !valid_retry_grant(g)) {
+        return false
+    }
+    if scope.artifact is .Some(file) && !valid_artifact_grant(file) { return false }
+    token(scope.client) && token(scope.run) && token(scope.job) && scope.job.len() <= 32 &&
+        scope.seconds >= 1 && scope.seconds <= 3600
+}
+
+/// Keep the narrower selection in the resolved permission. A caller must
+/// explicitly handle a member before it can read any archive bytes.
+@derive(Eq)
+pub enum GrantedArtifact {
+    Whole(Artifact),
+    Selected { archive: Artifact, names: Vec<str>, pin: ArtifactMember },
+}
+
+/// Reads are pinned to a successful original producer. Neither reuse nor
+/// equal content from another attempt transfers a grant.
+pub fn granted_artifact(scope: Observation, run: str, source: str, graph: Graph) -> Option<GrantedArtifact> {
+    let .Some(grant) = scope.artifact else { return .None }
+    if !valid_observation(scope) || run != scope.run { return .None }
+    let .Some(entry) = receipt_for("download", run, source, graph, scope.job) else { return .None }
+    if grant.attempt != entry.attempt || grant.digest != entry.artifact.digest { return .None }
+    if grant.member is .Some(m) {
+        if !valid_members(entry.members) || !entry.members.contains(m.name) { return .None }
+        return .Some(.Selected { archive:entry.artifact,names:entry.members,pin:m.clone() })
+    }
+    .Some(.Whole(entry.artifact))
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum AccessChange {
+    Issue { scope: Observation },
+    Invite { member: str, roster: str, scope: Observation },
+    Explain { member: str, roster: str, scope: Observation },
+    History { run: str, before: i64 },
+    Revoke { id: str }, List,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Recipient { pub member: str, pub kind: PrincipalKind, pub roster: str }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Permission {
+    pub id: str, pub scope: Observation, pub expires: str,
+    @std.Json(omit_empty) pub recipient: Option<Recipient> = .None,
+    @std.Json(omit_empty) pub rule: str = "",
+    pub pending: bool = false,
+}
+
+/// Bind the recipient's entire expected permission to a live HTTP
+/// operation. The identifier alone only commits to the random challenge.
+pub fn grant_digest(permission: Permission) -> str {
+    let text = std.json.encode(permission)
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-job-grant-v1:$text")))
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Invitation {
+    pub purpose: str = "danube-observation-v1", pub port: i64,
+    pub permission: Permission, pub challenge: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Claim { pub challenge: str, pub signature: str }
+
+pub fn invitation_id(challenge: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-invitation-v1:$challenge")))
+}
+
+pub fn valid_invitation(invite: Invitation) -> bool {
+    let p = invite.permission
+    let .Some(recipient) = p.recipient else { return false }
+    invite.purpose == invitation_purpose(p.scope) && invite.port > 0 && invite.port <= 65535 &&
+        digest(invite.challenge) && p.pending && p.id == invitation_id(invite.challenge) &&
+        token(recipient.member) && digest(recipient.roster) && token(p.rule) && valid_observation(p.scope) &&
+        (try std.time.parse_rfc3339(p.expires)).is_ok()
+}
+
+pub fn invitation_packet(invite: Invitation) -> str { "${std.json.encode(invite)}\n" }
+
+@derive(std.Json)
+pub struct AccessReceipt {
+    pub grants: Vec<Permission>,
+    @std.Json(omit_empty) pub secret: str = "",
+    @std.Json(omit_empty) pub invitation: Option<Invitation> = .None,
+    @std.Json(omit_empty) pub decision: Option<ObserverDecision> = .None,
+    @std.Json(omit_empty) pub history: Option<AccessPage> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ObservedState {
+    Queued, Waiting, Blocked, Cancelled, AwaitingRetry, Preparing, Running, Stopping, Finished, Reused,
+}
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JobObservation {
+    pub run: str, pub job: str, pub state: ObservedState,
+    pub attempt: Option<str>, pub previous: Option<str>, pub outcome: Option<Outcome>,
+}
+
+pub fn matches_observation(scope: Observation, view: JobObservation) -> bool {
+    scope.retry.is_none() && matches_job_status(scope.run,scope.job,view)
+}
+
+pub fn matches_job_status(run: str, job: str, view: JobObservation) -> bool {
+    if run != view.run || job != view.job { return false }
+    if view.attempt is .Some(id) && (!token(id) || view.previous == view.attempt) { return false }
+    if view.previous is .Some(id) && !token(id) { return false }
+    match view.state {
+        .Preparing | .Running | .Stopping => view.attempt.is_some() && view.outcome.is_none(),
+        .Finished => view.outcome.is_some() && (view.attempt.is_some() ||
+            (view.outcome == .Some(.Failed) && view.previous.is_some())),
+        .Reused => view.attempt.is_none() && view.previous.is_none() && view.outcome == .Some(.Succeeded),
+        .AwaitingRetry => view.attempt.is_none() && view.previous.is_some() && view.outcome.is_none(),
+        .Waiting | .Blocked => view.attempt.is_none() && view.previous.is_none() && view.outcome.is_none(),
+        .Queued | .Cancelled => view.attempt.is_none() && view.outcome.is_none(),
+    }
+}
+
+pub fn observe(scope: Observation, graph: Graph) -> Option<JobObservation> {
+    observe_job(scope.run,scope.job,graph)
+}
+
+pub fn observe_job(run: str, name: str, graph: Graph) -> Option<JobObservation> {
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.id == name { return .Some(project_job(run, job, graph.cancelled || draining(stage))) }
+        }
+    }
+    .None
+}
+
+priv fn project_job(run: str, job: Job, stopping: bool) -> JobObservation {
+    let attempt: Option<str> = .None
+    let outcome: Option<Outcome> = .None
+    let previous: Option<str> = match job.failure { .Some(first) => .Some(first.attempt.clone()), .None => .None }
+    let state: ObservedState = match job.phase {
+        .Queued => .Queued, .Waiting => .Waiting, .Blocked => .Blocked,
+        .Cancelled => .Cancelled, .AwaitingRetry => .AwaitingRetry,
+        .Exhausted => { outcome = .Some(.Failed); .Finished },
+        .Running { attempt: id } => {
+            attempt = .Some(id.clone())
+            if stopping { .Stopping } else if job.container.is_empty() { .Preparing } else { .Running }
+        },
+        .Finished { attempt: id, outcome: result } => {
+            attempt = .Some(id.clone())
+            outcome = .Some(result)
+            .Finished
+        },
+        .Reused { .. } => { outcome = .Some(.Succeeded); .Reused },
+    }
+    JobObservation { run: run.clone(), job: job.id.clone(), state, attempt, previous, outcome }
+}
+
+test "a scoped job view distinguishes exhausted retries, replacement attempts and reused output" {
+    let scope = Observation { client:"reader",run:"r",job:"suite",seconds:30 }
+    let view = JobObservation { run:"r",job:"suite",state:.AwaitingRetry,previous:.Some("first"),
+        attempt:.None,outcome:.None }
+    assert matches_observation(scope,view)
+    view.state = .Finished
+    assert !matches_observation(scope,view)
+    view.outcome = .Some(.Failed)
+    assert matches_observation(scope,view)
+    view.outcome = .Some(.Succeeded)
+    assert !matches_observation(scope,view)
+    view.attempt = .Some("first")
+    assert !matches_observation(scope,view)
+    view.attempt = .Some("second")
+    assert matches_observation(scope,view)
+    view.state = .Reused
+    assert !matches_observation(scope,view)
+    view.attempt = .None
+    view.previous = .None
+    assert matches_observation(scope,view)
+    view.job = "other"
+    assert !matches_observation(scope,view)
+}
+
+/// Never follow a .Reused reference into its parent's permission scope.
+pub fn observed_report(job: Job, attempt: str) -> Option<Report> {
+    if job.failure is .Some(first) && first.attempt == attempt { return .Some(first.report.clone()) }
+    if job.phase is .Finished { attempt: id, .. } && attempt == id { return job.report.clone() }
+    .None
+}
+
+test "a reused result carries no access to the origin attempt" {
+    let scope = Observation { client: "bot", run: "r", job: "j", seconds: 1, logs: true, tests: true }
+    assert valid_observation(scope)
+    let job = Job { id: "j", label: "Private", dependencies: [], phase: .Reused { attempt: "parent" },
+        report: .Some(Report { image: std.text.repeat("d", 64), code: 0, stdout: "private", stderr: "" }) }
+    assert observed_report(job, "parent").is_none()
+    assert project_job(scope.run, job, false).attempt.is_none()
+    scope.seconds = 3601
+    assert !valid_observation(scope)
+}
+
+test "artifact permission requires the exact successful direct origin" {
+    let file = Artifact { digest: std.text.repeat("b", 64), bytes: 42 }
+    let source = std.text.repeat("c", 64)
+    let graph = Graph { stages: [
+        Stage { label: "Build", jobs: [
+            Job { id: "pack", label: "Pack", dependencies: [], artifact: "payload",
+                phase: .Finished { outcome: .Succeeded, attempt: "one" },
+                report: .Some(Report { image: source.clone(), code: 0, stdout: "", stderr: "", artifact: .Some(file.clone()) }) },
+        ] },
+    ] }
+    let scope = Observation { client: "bot", run: "build", job: "pack", seconds: 60 }
+    assert granted_artifact(scope, "build", source, graph).is_none()
+    scope.artifact = .Some(ArtifactGrant { attempt: "one", digest: file.digest.clone() })
+    assert granted_artifact(scope, "build", source, graph) == .Some(.Whole(file.clone()))
+    assert granted_artifact(scope, "other", source, graph).is_none()
+    let pin = ArtifactGrant { attempt:"one",digest:file.digest.clone() }
+    assert std.json.encode(pin) == "{\"attempt\":\"one\",\"digest\":\"${file.digest}\"}"
+    assert download_digest(pin) == file.digest
+    pin.member = .Some(ArtifactMember { name:"bin/tool",digest:source.clone() })
+    scope.artifact = .Some(pin.clone())
+    assert download_digest(pin) == source && granted_artifact(scope,"build",source,graph).is_none()
+    graph.stages[0].jobs[0].artifact_files = ["bin/tool","other"]
+    assert granted_artifact(scope,"build",source,graph) is .Some(.Selected { .. })
+    graph.stages[0].jobs[0].phase = .Finished { outcome: .Succeeded, attempt: "two" }
+    assert granted_artifact(scope, "build", source, graph).is_none()
+    graph.stages[0].jobs[0].phase = .Reused { attempt: "one" }
+    assert granted_artifact(scope, "build", source, graph).is_none()
+}

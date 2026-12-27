@@ -1,0 +1,109 @@
+namespace flow
+
+/// Each entry is an ordinary, exact single-use proposal. The installed
+/// batch is a distinct authority, with no wildcard runs or fresh domains.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestBatch { pub pin: str, pub issued: str, pub expires: str, pub grants: Vec<ProbeId> }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BatchPermit { pub pin: str, pub issued: str, pub expires: str, pub digest: str }
+
+priv fn valid_batch_permit(b: BatchPermit) -> bool {
+    let start = probe_time(b.issued)
+    let end = probe_time(b.expires)
+    digest(b.pin) && digest(b.digest) && start > 0 && end > start && end-start <= 300_000_000_000
+}
+
+/// Preserve the canonical list digest (including LF) in every observation.
+/// A grant extracted from this list cannot authorize an ordinary handoff.
+pub fn batch_ids(raw: str) -> Option<Vec<ProbeId>> {
+    if raw.len() > 16384 { return .None }
+    let batch = std.json.decode<GuestBatch>(raw) ?? return .None
+    if "${std.json.encode(batch)}\n" != raw { return .None }
+    members(batch,raw)
+}
+
+pub fn batch_members(batch: GuestBatch) -> Option<Vec<ProbeId>> {
+    members(batch,"${std.json.encode(batch)}\n")
+}
+
+priv fn members(batch: GuestBatch, raw: str) -> Option<Vec<ProbeId>> {
+    if raw.len() > 16384 || batch.grants.is_empty() || batch.grants.len() > 8 { return .None }
+    let permit = BatchPermit { pin:batch.pin.clone(),issued:batch.issued.clone(),expires:batch.expires.clone(),digest:guest_hash(raw) }
+    if !valid_batch_permit(permit) { return .None }
+    let ids: Vec<ProbeId> = []
+    let runs: Vec<str> = []
+    let domains: Vec<str> = []
+    for grant in batch.grants {
+        let .Some(w) = grant.work else { return .None }
+        if grant.batch.is_some() || grant.generation != batch.grants[0].generation ||
+            grant.profile != batch.grants[0].profile || grant.scope != batch.grants[0].scope ||
+            grant.service != batch.grants[0].service || grant.linked_source != batch.grants[0].linked_source ||
+            runs.contains(w.run) || domains.contains(grant.domain) { return .None }
+        let id = grant.clone()
+        id.batch = .Some(permit.clone())
+        if !valid_probe_request(.Reserve { id:id.clone() }) { return .None }
+        runs.push(w.run.clone())
+        domains.push(grant.domain.clone())
+        ids.push(id)
+    }
+    .Some(ids)
+}
+
+pub fn batch_live(id: ProbeId, now: i64) -> bool {
+    let .Some(b) = id.batch else { return true }
+    valid_batch_permit(b) && id.work.is_some() && now >= probe_time(b.issued) && now < probe_time(b.expires)
+}
+
+test "a batch fences preparation and handoff, never cleanup or completed assignments" {
+    let hash = std.text.repeat("b",64)
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let run = "11111111-1111-1111-1111-111111111111"
+    let id = ProbeId { generation:hash.clone(),profile:hash.clone(),domain:"22222222-2222-2222-2222-222222222222",
+        scope:.Some(ProbeScope { host_boot:"33333333-3333-3333-3333-333333333333",observer:key.clone(),revision:.Some(1) }),
+        scratch:.Some(guest_image()),work:.Some(GuestJob { run,source:hash.clone(),job:"smoke",recipe:hash.clone() }),
+        input:.Some(Import { alias:"probe",run:"parent",job:"pack",source:hash.clone(),attempt:"test",slot:"app",artifact:guest_fixture() }) }
+    let batch = GuestBatch { pin:hash,issued:"2026-01-01T00:00:00Z",expires:"2026-01-01T00:00:04Z",grants:[id.clone()] }
+    let raw = std.json.encode(batch)
+    assert batch_ids(raw).is_none()
+    let .Some(ids) = batch_ids("$raw\n") else { assert false; return }
+    let o = ProbeOffer { id:ids[0].clone(),policy:1,reserved:batch.issued.clone(),deadline:"2026-01-01T00:00:08Z",observer:key }
+    assert valid_offer(o) && probe_deadline(o) == batch.expires && o.id != id
+    let ready = Probe.Ready { id:o.id.clone(),boot:"44444444-4444-4444-4444-444444444444" }
+    let attempt = "55555555-5555-5555-5555-555555555555"
+    let stamped = o.clone()
+    stamped.batch_through = .Some(1)
+    assert !valid_offer(stamped)
+    stamped.boot_policy = .Some(GuestBoot { qualification:attempt.clone(),prior_failures:0 })
+    assert valid_offer(stamped) && guest_readiness(stamped,attempt).contains("\"batch_through\":1")
+    stamped.batch_through = .Some(0)
+    assert !valid_offer(stamped)
+    stamped.batch_through = .Some(1)
+    stamped.id.batch = .None
+    assert !valid_offer(stamped)
+    assert change_offer(o,ready,batch.expires,1,attempt).is_none()
+    let .Some(assigned) = change_offer(o,ready,"2026-01-01T00:00:03Z",1,attempt) else { assert false; return }
+    let retire = Probe.Retire { id:o.id.clone(),attempt }
+    assert change_offer(assigned,retire,o.deadline,1,"").is_some()
+    let timed = o.clone()
+    let .Some(work) = timed.id.work else { assert false; return }
+    let task = work.clone()
+    task.queue_deadline = batch.expires.clone()
+    timed.id.work = .Some(task)
+    let close = Probe.Retire { id:timed.id.clone(),attempt:"" }
+    let .Some(early) = change_offer(timed,close,"2026-01-01T00:00:03Z",1,"") else { assert false; return }
+    assert change_offer(early,close,o.deadline,1,"") == .Some(early.clone())
+    assert change_offer(timed,close,batch.expires,1,"").is_none()
+    let cancel = Probe.Cancel { id:timed.id.clone() }
+    let .Some(stopped) = change_offer(timed,cancel,batch.expires,1,"") else { assert false; return }
+    assert change_offer(stopped,close,batch.expires,1,"").is_some()
+    o.reserved = batch.expires.clone()
+    o.deadline = "2026-01-01T00:00:12Z"
+    assert !valid_offer(o)
+    batch.grants.push(id)
+    assert batch_ids("${std.json.encode(batch)}\n").is_none()
+    batch.grants = ids
+    assert batch_ids("${std.json.encode(batch)}\n").is_none()
+}

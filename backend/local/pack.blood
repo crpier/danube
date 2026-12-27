@@ -1,0 +1,170 @@
+namespace local
+
+/// Local scratch image. No project recipe, cache, network, base image or
+/// registry credentials. The caller pins a directly executed artifact.
+priv const RECIPE: str = "FROM scratch\nCOPY app /app\nUSER 65534:65534\nENTRYPOINT [\"/app\"]\n"
+
+@derive(std.Json)
+priv struct Packed {
+    producer: flow.Import, manifest: str, index: str, config: str, layer: str,
+}
+
+priv fn build_scratch(root: str, work: str, data: [u8]) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let expected = std.text.trim(read_file("$root/bpack.sha256",65)?)
+    let binary = std.sys.Fs.read_regular_bounded_nofollow("$root/bpack",8388608) ?? fail problem("Missing bpack")
+    if hash(binary.view_of()) != expected { fail problem("bpack executable changed") }
+    let context = "$work/context"
+    std.sys.Fs.create_dir_mode(context,0o700) ?? fail problem("Cannot create image context")
+    std.sys.Fs.write_atomic("$context/Dockerfile",RECIPE) ?? fail problem("Cannot write scratch recipe")
+    let fd = std.sys.Fs.open("$context/app",.CreateNew) ?? fail problem("Cannot stage image input")
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) ?? fail problem("Cannot write image input")
+    std.sys.set_file_mode(fd,0o755) ?? fail problem("Cannot set image mode")
+    let output = "$work/images"
+    std.sys.Fs.create_dir_mode(output,0o700) ?? fail problem("Cannot create image output")
+    let cmd = std.sys.command("/usr/bin/prlimit")
+    cmd.args = [
+        "--as=268435456","--cpu=3","--fsize=${snapshots.LAYER_LIMIT}","--nofile=64","--core=0","--",
+        "/usr/bin/bwrap","--unshare-all","--unshare-user","--die-with-parent","--new-session",
+        "--cap-drop","ALL","--disable-userns","--assert-userns-disabled","--clearenv",
+        "--ro-bind","/usr/lib/libc.so.6","/usr/lib/libc.so.6",
+        "--ro-bind","/lib64/ld-linux-x86-64.so.2","/lib64/ld-linux-x86-64.so.2",
+        "--ro-bind","$root/bpack","/bpack","--ro-bind",context.clone(),"/context",
+        "--bind",output,"/images","--setenv","BPACK_STORE","/images","--chdir","/",
+        "--remount-ro","/","--","/bpack","build","-t","localhost/danube:local","--platform","linux/amd64","/context",
+    ]
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? fail problem("Cannot invoke bpack")
+    if out.timed_out || !(out.status is .Code { code: 0 }) { fail problem("Isolated bpack assembly failed") }
+}
+
+/// Derive all descriptors and exact JSON from the verified layer. Never
+/// follow filenames, foreign URLs or alternate tags declared by a layout.
+priv fn check_scratch(dir: str, entry: flow.Import, data: [u8]) -> Packed needs { std.sys.Fs } fails { Problem } {
+    let blobs = "$dir/blobs/sha256"
+    for path in [dir.clone(),"$dir/blobs",blobs.clone()] {
+        let st = std.sys.Fs.lstat(path) ?? fail problem("Missing image directory")
+        if !(st.kind is .Dir) { fail problem("Unsafe image directory") }
+    }
+    inventory_matches(dir,["index.json","oci-layout","blobs"])?
+    inventory_matches("$dir/blobs",["sha256"])?
+    let files = std.sys.Fs.list(blobs) ?? fail problem("Missing image blobs")
+    if files.len() != 3 { fail problem("Expected three image blobs") }
+    let layer = for file in files {
+        if !flow.digest(file.name) { fail problem("Invalid blob name") }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$blobs/${file.name}",snapshots.LAYER_LIMIT) ?? fail problem("Invalid image blob")
+        if hash(bytes.view_of()) != file.name { fail problem("Image blob digest mismatch") }
+        if snapshots.app_layer(bytes.view_of(),data) {
+            break flow.Descriptor { media: "application/vnd.oci.image.layer.v1.tar", digest: "sha256:${file.name}", size: bytes.view_of().len() }
+        }
+    } else { fail problem("Image layer differs from accepted artifact") }
+    let (config,manifest,index) = snapshots.scratch_documents(layer)
+    let names: Vec<str> = [std.text.strip_prefix(layer.digest,"sha256:") ?? fail problem("Invalid layer")]
+    let cfg = layout_blob(blobs,std.bytes.of_str(config),false,mut names)?
+    let mid = layout_blob(blobs,std.bytes.of_str(manifest),false,mut names)?
+    inventory_matches(blobs,names)?
+    layout_part("$dir/oci-layout",LAYOUT,false)?
+    layout_part("$dir/index.json",index,false)?
+    Packed { producer: entry.clone(), manifest: mid.digest, index: "sha256:${hash(index)}", config: cfg.digest, layer: layer.digest }
+}
+
+/// Publish only a complete, synced layout. RENAME_NOREPLACE protects
+/// even an empty directory or dangling symlink created during assembly.
+priv fn publish_image(src: str, dest: str, entry: flow.Import, data: [u8])
+    needs { ImageExport, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let original = check_scratch(src,entry,data)?
+    let staging = stage_layout(".")?
+    let published = false
+    defer { if !published { std.sys.Fs.remove_tree(staging) ?? () } }
+    for path in ["$staging/blobs","$staging/blobs/sha256"] {
+        std.sys.Fs.create_dir_mode(path,0o700) ?? fail problem("Cannot stage image blobs")
+    }
+    for digest in [original.config.clone(),original.manifest.clone(),original.layer.clone()] {
+        let name = std.text.strip_prefix(digest,"sha256:") ?? fail problem("Invalid blob digest")
+        let bytes = checked_object("$src/blobs/sha256",name,if digest == original.layer { snapshots.LAYER_LIMIT } else { 1024u64 })?
+        layout_part("$staging/blobs/sha256/$name",bytes.view_of(),true)?
+    }
+    sync_layout_dir("$staging/blobs/sha256")?
+    sync_layout_dir("$staging/blobs")?
+    layout_part("$staging/oci-layout",LAYOUT,true)?
+    layout_part("$staging/index.json",read_file("$src/index.json",1024)?,true)?
+    sync_layout_dir(staging)?
+    let verified = check_scratch(staging,entry,data)?
+    if verified.manifest != original.manifest { fail problem("Image changed during assembly") }
+    publish_layout(staging,dest)?
+    published = true
+    sync_layout_dir(".")?
+}
+
+priv fn verified_builder(work: flow.Work, job: str, pin: str) -> flow.GuestBuilder needs { Channel } fails { Problem } {
+    let fleet = worker_policy(.Show)?
+    let .Some(link) = flow.linked_source_at(fleet,pin,fleet.revision) else {
+        fail problem("Expected a current linked producer approval")
+    }
+    let .Some(input) = flow.guest_input(work.graph,work.id,work.source,job,.Some(link.clone())) else {
+        fail problem("Expected an original linked producer on the approved pin")
+    }
+    let builder = flow.guest_builder(fleet.generation,link)
+    let q = flow.GuestBuild { input,builder:builder.clone() }
+    if work.archived.is_some() || !flow.valid_guest_build(q) { fail problem("Expected a current linked app") }
+    let .GuestBuild(confirmed) = Channel.call(.GuestBuild(q.clone()))? else {
+        fail problem("Cannot verify linked producer evidence, custody or retirement")
+    }
+    if confirmed != q { fail problem("Unexpected controller guest build receipt") }
+    builder
+}
+
+priv fn pack_image(args: [str]) -> u8
+    needs { ImageExport, Channel, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let linked = args.len() == 9 && args[7] == "--from-link" && flow.digest(args[8])
+    let pin = (args.len() == 7 || linked) && args[0] == "verify-image" && args[5] == "--guest-line"
+    if (!pin && args.len() != 5) || !flow.token(args[1]) || !flow.token(args[2]) || !flow.digest(args[3]) ||
+        !ci.file_path(args[4]) || args[4].contains("/") {
+        fail problem("Usage: danube pack RUN JOB SHA256 DIRECTORY | verify-image RUN JOB SHA256 DIRECTORY [--guest-line TOKEN [--from-link PIN]]")
+    }
+    let lock = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let work = read_evidence(args[1])?
+    let .Some(entry) = flow.receipt_for("app",work.id,work.source,work.graph,args[2]) else {
+        fail problem("Expected an executed producer in a successful run")
+    }
+    if !entry.members.is_empty() { fail problem("Scratch images require a single executable blob") }
+    if pin && entry.artifact.bytes > 32768 { fail problem("Guest program input exceeds 32768 bytes") }
+    let data = product(work,entry.job,entry.slot)?
+    if entry.artifact.digest != args[3] || data.view_of().is_empty() { fail problem("Expected a nonempty pinned artifact") }
+    let dir = "./${args[4]}"
+    if args[0] == "pack" {
+        let root = runtime_dir(std.sys.Env.var("DANUBE_NATIVE_DIR") ?? fail problem("Set DANUBE_NATIVE_DIR"))?
+        let cwd = std.sys.Fs.resolve(".") ?? fail problem("Cannot resolve export directory")
+        let state = std.sys.Fs.resolve(Channel.storage()?) ?? fail problem("Cannot resolve controller state")
+        if cwd == state || cwd.starts_with("$state/") || cwd == root || cwd.starts_with("$root/") {
+            fail problem("Choose a destination outside Danube state and the native runtime")
+        }
+        let temp = compiler_dir()?
+        defer { std.sys.Fs.remove_tree(temp) ?? std.sys.Stdio.eprintln("Cannot remove $temp") }
+        build_scratch(root,temp,data.view_of())?
+        publish_image("$temp/images/localhost/danube:local",dir,entry,data.view_of())?
+    }
+    let receipt = check_scratch(dir,entry,data.view_of())?
+    if pin {
+        let image = flow.Scratch { manifest:receipt.manifest.clone(),index:receipt.index.clone() }
+        let program = flow.GuestProgram { artifact:entry.artifact.clone(),image,line:args[6].clone() }
+        if linked {
+            program.builder = .Some(verified_builder(work,entry.job,args[8])?)
+        } else if !work.graph.worker.is_empty() {
+            fail problem("Guest programs from an enrolled worker require --from-link PIN and a signed outbound build")
+        }
+        let layer = std.text.strip_prefix(receipt.layer,"sha256:") ?? fail problem("Invalid layer")
+        let bytes = checked_object("$dir/blobs/sha256",layer)?
+        if bytes.view_of().len() < 512 || entry.slot != "app" || !flow.valid_program(program) ||
+            !verify_scratch(program.image,std.enc.base64_str(bytes.view_of()[0..512],.Standard),data.view_of()) {
+            fail problem("Expected a standalone app and a guest output token of 1–32 characters")
+        }
+        std.sys.Stdio.write_out(flow.program_packet(program)) ?? fail problem("Cannot write guest pin")
+        return 0
+    }
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? fail problem("Cannot write image receipt")
+    0
+}

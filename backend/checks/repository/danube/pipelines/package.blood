@@ -1,0 +1,25 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let pack = ci.Task {
+        id: "pack", label: "Package", files: ["src/message.txt", "tools/pack.sh"], artifact: "payload", reuse: ci.reusable(),
+        script: r#"test ! -e tests/expected.txt; sh tools/pack.sh; printf 'packed\n'"#,
+    }
+    let payload = ci.artifact(pack)
+    let verify = ci.Task {
+        id: "verify", label: "Check contents", files: ["tests/expected.txt"],
+        mounts: [ci.materialize(payload, "dist/payload.bin")],
+        script: r#"test ! -e src/message.txt
+            test ! -e tools/pack.sh
+            tail -c +3 dist/payload.bin | cmp - tests/expected.txt
+            echo 'verified'"#,
+    }
+    let inspect = ci.Task {
+        id: "inspect", label: "Inspect prefix", mounts: [ci.materialize(payload, "data.bin")], reuse: ci.reusable(),
+        script: r#"test ! -e tests/expected.txt
+            printf '\000\377' | cmp -n 2 - data.bin
+            echo 'inspected'"#,
+    }
+    plan.stages.push(ci.Stage { label: "Build", tasks: [pack] })
+    plan.stages.push(ci.Stage { label: "Test", tasks: [verify, inspect] })
+}

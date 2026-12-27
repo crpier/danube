@@ -1,0 +1,146 @@
+{
+  "kind": "client-scenario",
+  "version": 1,
+  "case": "The pipeline sidebar and server status remain live while a reviewer or operator follows run 184.",
+  "detail": "run-184.json",
+  "base": "/api/v1",
+  "clock": "2026-12-20T14:32:00Z",
+  "confirmationScript": {
+    "normal": {"everySeconds": 5, "feeds": ["activity", "detail"], "position": "last_visible_cursor", "onTie": "apply_changes_first"},
+    "stalledActivity": {
+      "at": "a3",
+      "steps": [
+        {"at": "2026-12-20T14:32:10Z", "activity": {"type": "view.current", "cursor": "a3", "confirmedAt": "2026-12-20T14:32:10Z"}, "expect": "live"},
+        {"at": "2026-12-20T14:32:15Z", "activity": {"comment": "keepalive"}, "expect": "live"},
+        {"at": "2026-12-20T14:32:20Z", "activity": {"comment": "keepalive"}, "expect": "live"},
+        {"at": "2026-12-20T14:32:22Z", "expect": "stale", "resumeAfter": "a3", "detail": "live"},
+        {"at": "2026-12-20T14:32:23Z", "activity": {"type": "view.current", "cursor": "a3", "confirmedAt": "2026-12-20T14:32:10Z"}, "expect": "stale"},
+        {"at": "2026-12-20T14:32:25Z", "activity": {"type": "view.current", "cursor": "a3", "confirmedAt": "2026-12-20T14:32:25Z"}, "expect": "live", "detail": "live"}
+      ]
+    }
+  },
+  "timeline": [
+    {"at": "2026-12-20T14:32:00Z", "operator": "a1", "observer": "b1", "detailAt": "op17"},
+    {"at": "2026-12-20T14:32:05Z", "operator": "a2"},
+    {"at": "2026-12-20T14:32:07Z", "operator": "a3", "observer": "b2"},
+    {"at": "2026-12-20T14:34:00Z", "operator": "a4", "detailAt": "op18"},
+    {"at": "2026-12-20T14:34:03Z", "operator": "a5", "detailAt": "op19"},
+    {"at": "2026-12-20T14:35:00Z", "operator": "a6", "observer": "b3", "detailAt": "op20"},
+    {"at": "2026-12-20T14:36:00Z", "detailAt": "op21"},
+    {"at": "2026-12-20T14:36:10Z", "detailAt": "op22"},
+    {"at": "2026-12-20T14:38:00Z", "operator": "a7", "observer": "b4", "detailAt": "op23"}
+  ],
+  "operator": {
+    "viewer": "operator",
+    "snapshot": {
+      "revision": 1, "cursor": "a1", "next": null,
+      "entities": [
+        {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 3, "activeRuns": 2, "queuedJobs": 1},
+        {"kind": "server", "id": "host", "scope": "installation", "health": "healthy", "workersOnline": 3, "workersEnrolled": 3, "queuedJobs": 1},
+        {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 1, "queuedJobs": 0, "latest": "r184", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "pending", "attention": "retry"}},
+        {"kind": "pipeline", "id": "p2", "orgId": "o2", "project": "Docs", "name": "check", "activeRuns": 1, "queuedJobs": 1, "latest": "r31"},
+        {"kind": "pipeline", "id": "p3", "orgId": "o1", "project": "Store", "name": "soak", "activeRuns": 0, "queuedJobs": 0, "latest": null}
+      ]
+    },
+    "events": [
+      {
+        "type": "activity.changed", "baseRevision": 1, "revision": 2, "cursor": "a2",
+        "upsert": [
+          {"kind": "server", "id": "host", "scope": "installation", "health": "degraded", "workersOnline": 2, "workersEnrolled": 3, "queuedJobs": 1}
+        ]
+      },
+      {
+        "type": "activity.changed", "baseRevision": 2, "revision": 3, "cursor": "a3",
+        "upsert": [
+          {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 3, "activeRuns": 3, "queuedJobs": 1},
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 2, "queuedJobs": 0, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "pending", "attention": "retry"}}
+        ]
+      },
+      {
+        "type": "activity.changed", "baseRevision": 3, "revision": 4, "cursor": "a4",
+        "upsert": [
+          {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 3, "activeRuns": 3, "queuedJobs": 2},
+          {"kind": "server", "id": "host", "scope": "installation", "health": "degraded", "workersOnline": 2, "workersEnrolled": 3, "queuedJobs": 2},
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 2, "queuedJobs": 1, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "pending"}}
+        ]
+      },
+      {
+        "type": "activity.changed", "baseRevision": 4, "revision": 5, "cursor": "a5",
+        "upsert": [
+          {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 3, "activeRuns": 3, "queuedJobs": 1},
+          {"kind": "server", "id": "host", "scope": "installation", "health": "healthy", "workersOnline": 3, "workersEnrolled": 3, "queuedJobs": 1},
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 2, "queuedJobs": 0, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "pending"}}
+        ]
+      },
+      {
+        "type": "activity.changed", "baseRevision": 5, "revision": 6, "cursor": "a6",
+        "upsert": [
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 2, "queuedJobs": 0, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "passed"}}
+        ]
+      },
+      {
+        "type": "activity.changed", "baseRevision": 6, "revision": 7, "cursor": "a7",
+        "upsert": [
+          {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 3, "activeRuns": 2, "queuedJobs": 1},
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 1, "queuedJobs": 0, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "finished", "sourceCheck": "passed", "conclusion": "succeeded"}}
+        ]
+      }
+    ],
+    "finalSnapshot": {
+      "revision": 7, "cursor": "a7", "next": null,
+      "entities": [
+        {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 3, "activeRuns": 2, "queuedJobs": 1},
+        {"kind": "server", "id": "host", "scope": "installation", "health": "healthy", "workersOnline": 3, "workersEnrolled": 3, "queuedJobs": 1},
+        {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 1, "queuedJobs": 0, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "finished", "sourceCheck": "passed", "conclusion": "succeeded"}},
+        {"kind": "pipeline", "id": "p2", "orgId": "o2", "project": "Docs", "name": "check", "activeRuns": 1, "queuedJobs": 1, "latest": "r31"},
+        {"kind": "pipeline", "id": "p3", "orgId": "o1", "project": "Store", "name": "soak", "activeRuns": 0, "queuedJobs": 0, "latest": null}
+      ]
+    }
+  },
+  "observer": {
+    "viewer": "status_only",
+    "snapshot": {
+      "revision": 1, "cursor": "b1", "next": null,
+      "entities": [
+        {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 1, "activeRuns": 1},
+        {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 1, "latest": "r184", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "pending"}}
+      ]
+    },
+    "events": [
+      {
+        "type": "activity.changed", "baseRevision": 1, "revision": 2, "cursor": "b2",
+        "upsert": [
+          {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 1, "activeRuns": 2},
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 2, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "pending"}}
+        ]
+      },
+      {
+        "type": "activity.changed", "baseRevision": 2, "revision": 3, "cursor": "b3",
+        "upsert": [
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 2, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "active", "sourceCheck": "passed"}}
+        ]
+      },
+      {
+        "type": "activity.changed", "baseRevision": 3, "revision": 4, "cursor": "b4",
+        "upsert": [
+          {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 1, "activeRuns": 1},
+          {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 1, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "finished", "sourceCheck": "passed", "conclusion": "succeeded"}}
+        ]
+      }
+    ],
+    "finalSnapshot": {
+      "revision": 4, "cursor": "b4", "next": null,
+      "entities": [
+        {"kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 1, "activeRuns": 1},
+        {"kind": "pipeline", "id": "p1", "orgId": "o1", "project": "Store", "name": "validate-and-promote", "activeRuns": 1, "latest": "r190", "watched": {"id": "r184", "number": 184, "state": "finished", "sourceCheck": "passed", "conclusion": "succeeded"}}
+      ]
+    }
+  },
+  "alternatives": [
+    {"at": "a3", "change": "activity link silently stalls after the last confirmation", "afterSeconds": 12, "activity": "stale", "detail": "live", "resumeAfter": "a3"},
+    {"at": "a3", "change": "disconnected until the detail reaches op20", "resumeAfter": "a3", "pages": [["a4", "a5"], ["a6"]], "detailRestarts": 0},
+    {"at": "a5", "change": "activity projection expires while job log continues", "status": 410, "code": "cursor_expired", "refetch": "activity", "discardLogs": false},
+    {"at": "a5", "change": "actor loses installation metrics and all access except status on Store validation", "stream": "view.reset", "clearBeforeRefetch": true, "expectedActivityEntitiesLike": "b2", "expectedRunEntitiesLike": "s1", "issueNewViewerCursors": true, "clearLogs": true, "ignoreLatePackets": true},
+    {"at": "a7", "change": "background tab resumes with uncertain viewer identity", "revalidate": true, "showCachedDetailsBeforeCheck": false}
+  ]
+}

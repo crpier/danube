@@ -1,0 +1,43 @@
+namespace controller
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+priv struct CurrentView {
+    @std.Json(rename:"type") event: str = "view.current",
+    cursor: str, confirmed_at: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+priv struct ChangePage {
+    events: Vec<Change>, next: str, has_more: bool,
+    @std.Json(omit_empty) current: Option<CurrentView> = .None,
+}
+
+/// Polls and subscriptions share one cursor and one reconstruction.
+/// Leave space for the envelope under the browser's 1 MiB wire limit.
+/// Only a complete suffix can confirm a view as current.
+priv fn change_page(run: Run, after: i64) -> ChangePage
+    needs { sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
+    let page = ChangePage { events:[],next:cursor(run.id,after),has_more:false }
+    let bytes = 1024u64
+    let last = after
+    if after < run.revision {
+        let batch = event_range(run.id,after,4)?
+        for item in batch {
+            if item.base_revision != last || item.revision != last+1 ||
+                item.cursor != cursor(run.id,item.revision) { fail sql.Error.Decode }
+            bytes += std.json.encode(item).len()+1
+            if bytes > 1048576 { break }
+            page.events.push(item.clone())
+            last += 1
+        }
+        if last == after || last > run.revision { fail sql.Error.Decode }
+    }
+    page.next = cursor(run.id,last)
+    page.has_more = last < run.revision
+    if !page.has_more {
+        page.current = .Some(CurrentView { cursor:page.next.clone(),confirmed_at:utc(std.sys.Clock.wall().ns) })
+    }
+    page
+}

@@ -1,0 +1,336 @@
+namespace controller
+
+/// One row per restricted assignment. A report ends execution; capacity
+/// stays occupied until the driver has also reconciled the worker inventory.
+@derive(sql.Row, std.Json)
+priv struct Reserved {
+    generation: str, pin: str, run: str, attempt: str, reserved: i64, released: i64, container: str, proof: str,
+}
+
+priv fn reservation_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE reservations (reserved INTEGER PRIMARY KEY, generation TEXT NOT NULL REFERENCES fleet(generation), pin TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL, attempt TEXT NOT NULL UNIQUE, released INTEGER NOT NULL DEFAULT 0 CHECK(released=0 OR released>reserved), container TEXT NOT NULL DEFAULT '', proof TEXT NOT NULL DEFAULT '', FOREIGN KEY(run,revision) REFERENCES transitions(run,revision), UNIQUE(run,revision))")?
+    let _ = tx.exec(sql"CREATE INDEX reservation_worker ON reservations(generation,pin,released,reserved)")?
+}
+
+priv fn budget(tx: sql.Tx, fleet: flow.Fleet, pin: str) -> flow.Budget needs { sql.Db } fails { sql.Error } {
+    let generation = fleet.generation
+    let slots = 0u64
+    for target in fleet.allowed { if target.pin == pin { slots = target.slots } }
+    let rows = tx.query_as<RunReservation>(sql"SELECT run,attempt FROM reservations WHERE generation=$generation AND pin=$pin AND released=0 ORDER BY reserved LIMIT 3")?
+    if rows.len() > 2 { fail sql.Error.Decode }
+    let result = flow.Budget { generation: generation.clone(), slots,
+        free: if rows.len() < slots { slots - rows.len() } else { 0u64 } }
+    if flow.guest_pin(fleet,pin) && held_probe(tx)? is .Some(active) {
+        result.free = 0
+        let o = active.offer
+        if o.attempt.is_empty() && o.id.work is .Some(w) {
+            let .Some(owner) = load(tx,w.run)? else { fail sql.Error.Decode }
+            if owner.graph.worker == pin {
+                result.preparing = .Some(flow.GuestPreparation {
+                    run:w.run.clone(),domain:o.id.domain.clone(),reserved:o.reserved.clone(),deadline:flow.probe_deadline(o),
+                    fenced:owner.graph.cancelled || !o.cancelled.is_empty() || fleet.revision.to_i64() != o.policy,
+                })
+            }
+        }
+    }
+    for target in fleet.allowed {
+        if target.pin == pin {
+            result.validation = target.validation.clone()
+            result.per_validation = target.per_validation
+            result.validators = validator_usage(tx,target,rows)?
+            if target.pool is .Some(pool) { result.pool = .Some(pool_usage(tx,fleet,pool,0)?) }
+            result.enrollment = target.enrollment.clone()
+            result.daemon = target.daemon.clone()
+            if !target.signature.is_empty() { result.linked = .Some(true) }
+        }
+    }
+    for row in rows {
+        if !flow.token(row.run) || !flow.token(row.attempt) { fail sql.Error.Decode }
+        result.held.push(flow.Reservation { run: row.run.clone(), attempt: row.attempt.clone() })
+    }
+    result
+}
+
+@derive(sql.Row)
+priv struct RunReservation { run: str, attempt: str }
+
+@derive(sql.Row)
+priv struct Occupant { pin: str, run: str, attempt: str, reserved: i64 }
+
+priv struct Charge { row: Occupant, units: u64, project: str }
+
+/// Use the approval in force at each assignment. A withdrawal can outlive
+/// the route in the live fleet and still hold a place in its original pool.
+/// A fleet generation has at most 128 decisions with a withdrawal reserved
+/// per approval, so even across all workers at most 128 slots can overlap.
+priv fn pool_charges(tx: sql.Tx, fleet: flow.Fleet, pool: flow.Pool, sequence: i64)
+    -> (flow.PoolUsage, Vec<Charge>) needs { sql.Db } fails { sql.Error } {
+    let generation = fleet.generation
+    let rows = if sequence == 0 {
+        tx.query_as<Occupant>(sql"SELECT pin,run,attempt,reserved FROM reservations WHERE generation=$generation AND released=0 ORDER BY reserved LIMIT 129")?
+    } else {
+        tx.query_as<Occupant>(sql"SELECT pin,run,attempt,reserved FROM reservations WHERE generation=$generation AND reserved<=$sequence AND (released=0 OR released>=$sequence) LIMIT 129")?
+    }
+    if rows.len() > 128 { fail sql.Error.Decode }
+    let used = 0u64
+    let charges: Vec<Charge> = []
+    let registrations: Vec<flow.RegistrationUsage> = []
+    let projects: Vec<flow.ProjectUsage> = []
+    let fleet_used = 0u64
+    for row in rows {
+        let .Some(grant) = flow.approval_at(fleet,row.pin,row.reserved) else { fail sql.Error.Decode }
+        let .Some(scope) = grant.pool else { continue }
+        let local_pool = scope.name == pool.name
+        let same_project = pool.fleet_project.is_some() && scope.project == pool.project
+        if !local_pool && !same_project { continue }
+        let units = scope.weight ?? 1u64
+        if same_project {
+            if scope.fleet_project != pool.fleet_project { fail sql.Error.Decode }
+            fleet_used += units
+        }
+        if same_project || pool.per_registration.is_some() || pool.per_project.is_some() {
+            let .Some(owner) = load(tx,row.run)? else { fail sql.Error.Decode }
+            let .Some(v) = flow.branch_validator(owner.graph) else { fail sql.Error.Decode }
+            if owner.graph.worker != row.pin || !flow.permitted_at(fleet,owner.graph,row.reserved) { fail sql.Error.Decode }
+            if local_pool && pool.per_registration is .Some(cap) &&
+                !flow.charge_registration(mut registrations,v.registration,units,cap) { fail sql.Error.Decode }
+        }
+        if local_pool {
+            if scope.limit != pool.limit || scope.per_registration != pool.per_registration ||
+                scope.per_project != pool.per_project || scope.protect_after != pool.protect_after { fail sql.Error.Decode }
+            if pool.per_project is .Some(cap) {
+                if !flow.charge_project(mut projects,scope.project,units,cap) { fail sql.Error.Decode }
+            }
+            used += units
+            charges.push(Charge { row:row.clone(), units, project:scope.project.clone() })
+        }
+    }
+    if used > pool.limit { fail sql.Error.Decode }
+    let fleet_project: Option<flow.FleetProjectUsage> = .None
+    if pool.fleet_project is .Some(cap) {
+        if fleet_used > cap { fail sql.Error.Decode }
+        fleet_project = .Some(flow.FleetProjectUsage { limit:cap,reserved:fleet_used })
+    }
+    (flow.PoolUsage { name: pool.name.clone(), limit: pool.limit, reserved: used, weight: pool.weight,
+        per_registration:pool.per_registration,registrations,project:pool.project.clone(),per_project:pool.per_project,
+        projects,fleet_project,protect_after:pool.protect_after },charges)
+}
+
+priv fn pool_usage(tx: sql.Tx, fleet: flow.Fleet, pool: flow.Pool, sequence: i64)
+    -> flow.PoolUsage needs { sql.Db } fails { sql.Error } {
+    let (usage,_) = pool_charges(tx,fleet,pool,sequence)?
+    usage
+}
+
+/// One operator snapshot, including reservations that outlive the last
+/// active approval. No worker contact, so this also diagnoses a lost host.
+priv fn inspect_pool(name: str) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        let pool = for event in fleet.history {
+            if event.change is .Allow { target, .. } && target.pool is .Some(p) && p.name == name {
+                break p.clone()
+            }
+        } else { return flow.Reply.Missing }
+        let (usage,charges) = pool_charges(tx,fleet,pool,0)?
+        let result = flow.PoolStatus { generation:fleet.generation.clone(), revision:fleet.revision,
+            name:name.clone(), limit:usage.limit, reserved:usage.reserved, remaining:usage.limit-usage.reserved, holders:[],
+            per_registration:usage.per_registration,registrations:usage.registrations.clone(),
+            per_project:usage.per_project,projects:usage.projects.clone(),protect_after:usage.protect_after }
+        for charge in charges {
+            let row = charge.row
+            let .Some(owner) = load(tx,row.run)? else { fail sql.Error.Decode }
+            let .Some(v) = flow.branch_validator(owner.graph) else { fail sql.Error.Decode }
+            if owner.graph.worker != row.pin || !flow.permitted_at(fleet,owner.graph,row.reserved) {
+                fail sql.Error.Decode
+            }
+            let active = approved_pin(fleet,row.pin)
+            let phase = flow.holder_phase(owner.graph,row.attempt) ?? fail sql.Error.Decode
+            result.holders.push(flow.PoolHolder { pin:row.pin.clone(), run:row.run.clone(),
+                attempt:row.attempt.clone(), validation:v, units:charge.units, project:charge.project.clone(),withdrawn:!active, phase })
+        }
+        flow.Reply.Pool(result)
+    }?
+}
+
+/// Charge the original registration across every run, job and retry.
+/// Live assignment and replay use the same accounting on their respective
+/// sets of overlapping reservations, bounded by the two physical slots.
+priv fn validator_usage(tx: sql.Tx, target: flow.Placement, rows: [RunReservation])
+    -> Vec<flow.ValidatorStatus> needs { sql.Db } fails { sql.Error } {
+    let entries: Vec<flow.ValidatorStatus> = []
+    for v in target.validators {
+        entries.push(flow.ValidatorStatus { validation: v.clone(), active: false,
+            reserved: if target.per_validation.is_some() { .Some(0) } else { .None } })
+    }
+    let .Some(limit) = target.per_validation else { return entries }
+    for row in rows {
+        let .Some(owner) = load(tx,row.run)? else { fail sql.Error.Decode }
+        let .Some(scope) = flow.branch_validator(owner.graph) else { fail sql.Error.Decode }
+        if owner.graph.worker != target.pin || owner.graph.image != target.image { fail sql.Error.Decode }
+        let found = for i in 0..entries.len() {
+            if entries[i].validation != scope { continue }
+            let used = entries[i].reserved ?? fail sql.Error.Decode
+            if used >= limit { fail sql.Error.Decode }
+            entries[i].reserved = .Some(used+1)
+            break true
+        } else { false }
+        if !found { fail sql.Error.Decode }
+    }
+    entries
+}
+
+priv fn read_budget(pin: str, now: i64) -> (flow.Budget,Option<GuestExpectation>) needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        let result = budget(tx,fleet,pin)?
+        let expected: Option<GuestExpectation> = .None
+        for t in fleet.allowed {
+            if t.pin == pin && t.pool is .Some(pool) && !pool.project.is_empty() {
+                result.turn = .Some(project_turn(tx,fleet,pool,activity_revision(tx)?-1)?)
+            }
+            if t.pin == pin && t.guest is .Some(route) {
+                expected = .Some(guest_expectation(tx,t)?)
+                let history = boot_history(tx,fleet,route,.Budget)?
+                if history.decisive is .Some(record) { result.boot_failures = flow.boot_failures(record.offer) }
+                if route.preparations is .Some(limit) {
+                    let .Some(usage) = flow.preparation_usage(limit,history.starts,now) else { fail sql.Error.Decode }
+                    if usage.used >= limit.count { result.free = 0 }
+                    result.preparations = .Some(usage.clone())
+                }
+                if route.project_preparations is .Some(limit) {
+                    let .Some(usage) = flow.preparation_usage(limit,history.starts,now) else { fail sql.Error.Decode }
+                    if usage.used >= limit.count { result.free = 0 }
+                    result.project_preparations = .Some(usage.clone())
+                }
+            }
+        }
+        (result,expected)
+    }?
+}
+
+priv fn active_validator(v: flow.BranchValidator) -> bool needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let reader = registration_reader(v.registration) ?? return false
+    defer std.sys.Fs.close_quiet(move reader)
+    published_validator(v)
+}
+
+priv fn published_validator(v: flow.BranchValidator) -> bool needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let (head, _) = current_registration(v.registration,v.activation) ?? return false
+    !head.paused
+}
+
+/// Advisory only. Assign and bind repeat the check under the registration
+/// lock and the writer transaction regardless of this observation.
+priv fn live_budget(pin: str) -> flow.Budget needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns
+    let (result,expected) = read_budget(pin,now)?
+    if expected is .Some(guest) {
+        let issue = profile_issue(guest)
+        if issue.is_some() { result.free = 0 }
+        result.guest = .Some(flow.GuestCapacity { remaining:guest.remaining,issue })
+    }
+    if result.boot_failures is .Some(failures) && !flow.boot_allowed(failures,now) {
+        result.free = 0
+        result.boot_blocked = .Some(true)
+    }
+    if result.preparing is .Some(p) && now >= instant(p.deadline)? {
+        let expired = p.clone()
+        expired.fenced = true
+        result.preparing = .Some(expired)
+    }
+    if result.validation is .Some(v) {
+        result.active = .Some(active_validator(v))
+    } else if !result.validators.is_empty() {
+        result.active = .Some(false)
+        for i in 0..result.validators.len() {
+            if active_validator(result.validators[i].validation) {
+                result.validators[i].active = true
+                result.active = .Some(true)
+            }
+        }
+    }
+    result
+}
+
+priv fn reserve(tx: sql.Tx, run: Run, generation: str, attempt: str) needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let pin = run.graph.worker
+    let revision = run.revision + 1
+    let reserved = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=$revision AND attempt=$attempt")?
+    let _ = tx.exec(sql"INSERT INTO reservations(reserved,generation,pin,run,revision,attempt) VALUES($reserved,$generation,$pin,$id,$revision,$attempt)")?
+}
+
+priv fn apply_cleanup(q: flow.Cleanup, verified: Option<HostProof>) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    if !flow.valid_cleanup(q) { return .Conflict }
+    sql.tx_write { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        if fleet.generation != q.generation || flow.guest_pin(fleet,q.pin) { return flow.Reply.Conflict }
+        let attempt = q.attempt
+        let .Some(row) = tx.query_opt<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE attempt=$attempt")?
+            else { return flow.Reply.Conflict }
+        if row.generation != q.generation || row.run != q.run || row.pin != q.pin { return flow.Reply.Conflict }
+        let .Some(run) = load(tx,q.run)? else { fail sql.Error.Decode }
+        if run.graph.worker != q.pin || flow.retired_container(run.graph,q.attempt) != .Some(q.container.clone()) {
+            return flow.Reply.Conflict
+        }
+        let expected = retirement_proof(tx,fleet,run,row,q)?
+        if expected != verified || expected.is_none() != q.signature.is_empty() { return flow.Reply.Conflict }
+        if row.released == 0 {
+            let last = tx.scalar<i64>(sql"SELECT max(rowid) FROM transitions")?
+            let container = q.container
+            let proof = q.signature
+            if !row.proof.is_empty() || !row.container.is_empty() ||
+                tx.exec(sql"UPDATE reservations SET released=$last,container=$container,proof=$proof WHERE attempt=$attempt AND released=0")? != 1 {
+                fail sql.Error.Decode
+            }
+        } else if row.container != q.container || row.proof != q.signature { return flow.Reply.Conflict }
+        flow.Reply.Cleaned(q.clone())
+    }?
+}
+
+/// The sequence bounds count a release after N as occupied at N and free
+/// at N+1. Wall clock order cannot substitute for committed writer order.
+priv fn check_reservation(tx: sql.Tx, run: Run, policy: flow.Fleet, attempt: str, revision: i64, sequence: i64)
+    needs { sql.Db } fails { sql.Error } {
+    if policy.generation.is_empty() { return }
+    let generation = policy.generation
+    let pin = run.graph.worker
+    let id = run.id
+    let row = tx.query_one<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE run=$id AND revision=$revision")?
+    if row.generation != generation || row.pin != pin || row.attempt != attempt || row.reserved != sequence {
+        fail sql.Error.Decode
+    }
+    let .Some(target) = flow.placement_at(policy,run.graph,sequence) else { fail sql.Error.Decode }
+    if target.guest.is_some() && !guest_slot_idle(tx,policy,sequence)? { fail sql.Error.Decode }
+    let rows = tx.query_as<RunReservation>(sql"SELECT run,attempt FROM reservations WHERE generation=$generation AND pin=$pin AND reserved<=$sequence AND (released=0 OR released>=$sequence) LIMIT 3")?
+    if rows.is_empty() || rows.len() > target.slots { fail sql.Error.Decode }
+    if target.per_validation.is_some() { let _ = validator_usage(tx,target,rows)? }
+    if target.pool is .Some(pool) { let _ = pool_usage(tx,policy,pool,sequence)? }
+    if row.released == 0 {
+        if !row.container.is_empty() || !row.proof.is_empty() { fail sql.Error.Decode }
+    } else {
+        if flow.retired_container(run.graph,attempt) != .Some(row.container.clone()) { fail sql.Error.Decode }
+        if retirement_proof(tx,policy,run,row,cleanup_record(row))?.is_none() != row.proof.is_empty() { fail sql.Error.Decode }
+        let last = tx.scalar<i64>(sql"SELECT max(rowid) FROM transitions")?
+        if row.released > last { fail sql.Error.Decode }
+    }
+}
+
+priv fn check_release(tx: sql.Tx, current: Run, policy: flow.Fleet, sequence: i64) needs { sql.Db } fails { sql.Error } {
+    if policy.generation.is_empty() { return }
+    let id = current.id
+    let rows = tx.query_as<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE run=$id AND released>0 AND released<=$sequence AND reserved<=$sequence LIMIT 33")?
+    if rows.len() > 32 { fail sql.Error.Decode }
+    for row in rows {
+        if flow.retired_container(current.graph,row.attempt) != .Some(row.container.clone()) { fail sql.Error.Decode }
+    }
+}
+
+priv fn reservation_count(tx: sql.Tx, id: str, expected: i64) needs { sql.Db } fails { sql.Error } {
+    if expected == 0 {
+        if tx.scalar_opt<i64>(sql"SELECT reserved FROM reservations WHERE run=$id LIMIT 1")?.is_some() { fail sql.Error.Decode }
+        return
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM reservations WHERE run=$id")? != expected { fail sql.Error.Decode }
+}

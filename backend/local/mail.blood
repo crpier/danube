@@ -1,0 +1,78 @@
+namespace local
+
+/// One operator-reviewed envelope. No pipeline-controlled addresses,
+/// display names, custom headers, templates, attachments or links.
+@derive(std.Json)
+priv struct OperatorMail { relay: str, spki: str, sender: str, recipient: str }
+
+priv fn mailbox_domain(address: str) -> Option<str> {
+    if address.len() > 254 { return .None }
+    let parts = std.text.split_once(address,"@") ?? return .None
+    let name = parts.before
+    if name.is_empty() || name.len() > 64 || !flow.dns_name(parts.after) ||
+        name.ends_with(".") || name.contains("..") { return .None }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || !(c == '.' || c == '_' || c == '+' || c == '-') { return .None }
+    }
+    .Some(parts.after.clone())
+}
+
+priv fn valid_mail(mail: OperatorMail) -> bool {
+    let authority = std.text.strip_prefix(mail.relay,"smtps://") ?? return false
+    flow.tls_authority(authority,465) && valid_spki(mail.spki) &&
+        mailbox_domain(mail.sender).is_some() && mailbox_domain(mail.recipient).is_some() &&
+        mail.sender != mail.recipient
+}
+
+priv fn mail_text(mail: OperatorMail, event: flow.NoticeEvent, now: std.time.Timestamp) -> Option<str> {
+    if !valid_mail(mail) || !flow.token(event.run) || !flow.digest(event.id) { return .None }
+    let domain = mailbox_domain(mail.sender) ?? return .None
+    let bytes: Vec<u8> = []
+    for b in http.date_header(now) { bytes.push(b) }
+    let header = std.text.from_utf8(bytes) ?? return .None
+    let date = std.text.strip_suffix(header," GMT\r\n") ?? return .None
+    let subject = match event.purpose { .Retry => "retry decision requested", .Failure => "run failed" }
+    let body = "$date +0000\r\nFrom: ${mail.sender}\r\nTo: ${mail.recipient}\r\n"
+    body.push("Message-ID: <${event.id}@$domain>\r\nSubject: Danube: $subject\r\n")
+    body.push("Auto-Submitted: auto-generated\r\nContent-Type: text/plain; charset=us-ascii\r\n\r\n")
+    body.push("Run: ${event.run}\r\nCheck the current operator inbox with danube inbox before acting.\r\n")
+    .Some(body)
+}
+
+/// A successful SMTP submission proves relay acceptance only. A timeout,
+/// interruption or non-success leaves the precommitted unknown untouched.
+priv fn submit_mail(mail: OperatorMail, item: flow.Notice) -> Option<flow.Notify>
+    needs { std.sys.Process, std.sys.Clock } {
+    let data = mail_text(mail,item.event,std.sys.Clock.wall()) ?? return .None
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","LC_ALL=C",
+        "SENDER=${mail.sender}","RECIPIENT=${mail.recipient}"])
+    cmd.timeout_ns = 5_000_000_000
+    cmd.args = ["-q","--silent","--proto","=smtps","--tlsv1.2","--noproxy","*","--retry","0",
+        "--max-time","3","--pinnedpubkey","sha256//${mail.spki}","--variable","%SENDER","--variable","%RECIPIENT",
+        "--expand-mail-from","{{SENDER}}","--expand-mail-rcpt","{{RECIPIENT}}","--upload-file","-",
+        "--output","/dev/null","--write-out","%{response_code}","${mail.relay}/danube.invalid"]
+    let response = send_input(cmd,data) ?? return .None
+    if response != "250" { return .None }
+    .Some(.Record { id:item.event.id.clone(),attempt:item.attempts,result:.Accepted,delay:0 })
+}
+
+test "operator mail restricts the SMTP envelope and stable message identity" {
+    for bad in ["","a","a@localhost","a@127.0.0.1","a@host.test:123","a..b@host.test","a.@host.test",
+        ".a@host.test","-a@host.test","a@host.test,b@host.test","a@host.test\r\nBcc: b@host.test","a@b@host.test"] {
+        assert mailbox_domain(bad).is_none()
+    }
+    let mail = OperatorMail { relay:"smtps://relay.example.test",sender:"ci@example.test",recipient:"ops+ci@example.test",
+        spki:std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("test")),.Standard) }
+    let event = flow.NoticeEvent { id:std.text.repeat("e",64),run:"test",purpose:.Retry }
+    let .Some(text) = mail_text(mail,event,std.time.Timestamp { ns:0 }) else { assert false; return }
+    assert text.starts_with("Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n")
+    assert text.contains("Message-ID: <${event.id}@example.test>\r\nSubject: Danube: retry decision requested\r\n")
+    mail.relay = "smtps://relay.example.test:465"
+    assert !valid_mail(mail)
+    mail.relay = "smtp://relay.example.test"
+    assert !valid_mail(mail)
+}

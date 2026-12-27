@@ -1,0 +1,165 @@
+namespace local
+
+priv fn pipeline_paths(options: Options) -> (str,str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let binary = std.sys.Env.var("DANUBE_PIPELINE") ?? ""
+    if options.smoke.is_none() && options.scope != .Commit && options.pipeline.is_empty() && !binary.is_empty() {
+        if !options.helpers.is_empty() { fail problem("--library requires a source pipeline") }
+        return (binary,"")
+    }
+    let scratch = compiler_dir()?
+    ("$scratch/out/program.wasm",scratch)
+}
+
+priv fn clean_compiler(scratch: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !scratch.is_empty() { std.sys.Fs.remove_tree(scratch) ?? std.sys.Stdio.eprintln("Could not remove compiler scratch $scratch") }
+}
+
+priv fn compiler_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let base = std.sys.temp_dir()
+    if !base.starts_with("/") { fail problem("Expected absolute temporary directory") }
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate scratch name")
+    let dir = "$base/danube-compile-${id.text()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail problem("Cannot create private compiler scratch")
+    dir
+}
+
+@derive(Copy)
+priv enum LibrarySource { Local, Git, Published }
+priv struct Helper { name: str, pin: str, source: LibrarySource, root: str = "", publisher: str = "" }
+
+priv fn definition_file(scope: snapshots.Scope, mut view: View, folder: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let path = "danube/$folder/$name.blood"
+    repository_source(scope, mut view, folder, path, 65536)?
+}
+
+priv fn repository_source(scope: snapshots.Scope, mut view: View, folder: str, path: str, limit: u64) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let source = if scope == .Staged || scope == .Commit {
+        staged_file(view, path, limit)?
+    } else {
+        for dir in ["danube", "danube/$folder"] {
+            let stat = std.sys.Fs.lstat(dir) ?? fail problem("Missing $path")
+            if !(stat.kind is .Dir) { fail problem("Expected a real directory at $dir") }
+        }
+        read_file(path, limit)?
+    }
+    if scope == .Changed || scope == .Since {
+        let prior = original(view.base, path)?
+        if !(prior is .Some(entry) && (entry.mode == "100644" || entry.mode == "100755") && blob(entry, 65536)? == source) {
+            view.paths.push(path.clone())
+        }
+    }
+    source
+}
+
+/// Pass the entry on stdin and bind only explicitly selected helper bytes
+/// under generated filenames. The author never supplies manifests, ABI
+/// entry, linker flags, tool paths, package cache or a directory mount.
+priv fn compile(options: Options, mut view: View, scratch: str, mut libraries: Vec<snapshots.Library>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let backend = std.sys.Env.var("DANUBE_BACKEND") ?? ""
+    let blood = planning.tool_path(.Compiler)
+    let rust = planning.tool_path(.Linker)
+    if !backend.starts_with("/") || !blood.starts_with("/") || !rust.starts_with("/") {
+        fail problem("Set absolute DANUBE_BACKEND, DANUBE_BLOOD_DIR and DANUBE_RUST_LIB for source compilation")
+    }
+    let name = if options.pipeline.is_empty() { "check" } else { options.pipeline.clone() }
+    let path = if options.smoke.is_some() { "danube:smoke:v1" } else { "danube/pipelines/$name.blood" }
+    let source = if options.smoke is .Some(image) {
+        if options.grants.len() != 1 || !options.helpers.is_empty() { fail problem(SMOKE_USAGE) }
+        smoke_source(options.grants[0].alias,image)?
+    } else { definition_file(options.scope, mut view, "pipelines", name)? }
+    let outdir = "$scratch/out"
+    std.sys.Fs.create_dir_mode(outdir, 0o700) ?? fail problem("Cannot create compiler output directory")
+    let shared = !options.helpers.is_empty()
+    let workspace = if shared { "shared" } else { "workspace" }
+    let consumer = if shared { "consumer" } else { "pipeline" }
+    let bridge = if options.describe { "description" } else { "bridge" }
+    let cmd = std.sys.command("/usr/bin/prlimit")
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 45_000_000_000
+    cmd.args = [
+        "--as=4294967296", "--cpu=30", "--fsize=67108864", "--nofile=256", "--core=0", "--",
+        "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session",
+        "--cap-drop", "ALL", "--disable-userns", "--assert-userns-disabled", "--clearenv",
+        "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/blood:/usr/bin",
+        "--setenv", "BLOOD_TOOLCHAIN_AUTO", "0",
+        "--setenv", "BLOOD_WASM_LD", "/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld",
+        "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/usr/bin/clang", "/usr/bin/clang",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--symlink", "usr/bin", "/bin",
+        "--proc", "/proc", "--dev", "/dev", "--size", "134217728", "--tmpfs", "/tmp",
+        "--size", "268435456", "--tmpfs", "/build", "--ro-bind", blood, "/blood",
+        // Avoid preparing a full second standard library proof cache
+        // in each disposable HOME. Only the released store can be reused.
+        "--ro-bind", "$blood/std-store/k2-std", "/tmp/.cache/blood/k2-std",
+        "--ro-bind", rust, "/rust/lib", "--ro-bind", "$backend/compiler/$bridge", "/build/bridge",
+        "--ro-bind", "$backend/compiler/$workspace.template", "/build/workspace.blood",
+        "--ro-bind", "$backend/compiler/$consumer.template", "/build/pipeline/package.blood",
+        "--ro-bind-data", "0", "/build/pipeline/main.blood", "--bind", outdir, "/out",
+    ]
+    // Keep host validation, scheduling, credentials and execution history
+    // out of the pipeline workspace. These are the same source files the
+    // native packages use for recipe encoding and result playback.
+    for file in ["flow/package", "flow/recipe", "flow/branch", "sdk/package", "sdk/plan", "sdk/mounts", "sdk/results", "sdk/logging", "sdk/forms"] {
+        cmd.args.push("--ro-bind")
+        cmd.args.push("$backend/$file.blood")
+        cmd.args.push("/build/$file.blood")
+    }
+    if shared {
+        cmd.args.push("--ro-bind")
+        cmd.args.push("$backend/compiler/helpers.template")
+        cmd.args.push("/build/helpers/package.blood")
+    }
+    for helper in options.helpers {
+        let commit = ""
+        let publisher: Option<snapshots.LibraryPublisher> = .None
+        let content = if helper.source is .Local {
+            definition_file(options.scope, mut view, "lib", helper.name)?
+        } else {
+            let path = "danube/lib/${helper.name}.pin"
+            let raw = repository_source(options.scope, mut view, "lib", path, 512)?
+            let lock = std.json.decode<snapshots.LibraryPin>(raw) ?? fail problem("Invalid library pin: $path")
+            if lock.name != helper.name || !flow.digest(lock.digest) { fail problem("Library pin mismatch: $path") }
+            publisher = library_publisher(helper,options.scope,mut view,scratch,lock,raw)?
+            commit = lock.commit.clone()
+            let source = if helper.source is .Published { published_source(helper.root,lock,publisher)? }
+                else { shared_source(helper.root, helper.name, commit)? }
+            if hash(source) != lock.digest { fail problem("Shared library digest mismatch: ${helper.name}") }
+            source
+        }
+        let digest = hash(content)
+        if !helper.pin.is_empty() && helper.pin != digest { fail problem("Library digest mismatch: ${helper.name}") }
+        let index = libraries.len()
+        let file = "$scratch/helper-$index.blood"
+        std.sys.Fs.write_atomic(file, content) ?? fail problem("Cannot stage library ${helper.name}")
+        cmd.args.push("--ro-bind")
+        cmd.args.push(file)
+        cmd.args.push("/build/helpers/helper$index.blood")
+        libraries.push(snapshots.Library { name: helper.name.clone(), digest,
+            pinned: !helper.pin.is_empty() || !commit.is_empty(), commit, publisher })
+    }
+    for arg in [
+        "--chdir", "/build", "--", "/blood/blood", "build", "bridge", "--target", "wasm32-unknown-unknown",
+        "--emit", "cdylib", "-o", "/out/program.wasm",
+    ] { cmd.args.push(arg.clone()) }
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem("Cannot start isolated compiler")
+    if (try child.write_all(source)) is .Err(_) {
+        child.abort()
+        fail problem("Cannot submit source to isolated compiler")
+    }
+    let out = child.close() ?? fail problem("Cannot complete isolated compilation")
+    if out.timed_out || !(out.status is .Code { code: 0 }) {
+        let reason = if out.timed_out { "45-second timeout" }
+            else { match out.status {
+                .Code { code } => "exit $code",
+                .Signal { number } => "signal $number",
+                _ => "unknown process status",
+            } }
+        let detail = if out.stderr.is_empty() { "" } else { ": ${out.stderr}" }
+        fail problem("Compilation failed for $path ($reason)$detail")
+    }
+    snapshots.definition_digest(path,source)
+}

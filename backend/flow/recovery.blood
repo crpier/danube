@@ -1,0 +1,113 @@
+namespace flow
+
+pub const STATE_FORMAT: str = "danube-dev-20"
+pub const HISTORY_PREDECESSOR: str = "danube-dev-19"
+pub const END_PREDECESSOR: str = "danube-dev-18"
+pub const LOGIN_PREDECESSOR: str = "danube-dev-17"
+
+pub fn supported_predecessor(version: str) -> bool {
+    version == LOGIN_PREDECESSOR || version == END_PREDECESSOR || version == HISTORY_PREDECESSOR
+}
+
+/// The snapshot was taken with all writers stopped. Copying its inventory
+/// can take time; only the earlier instant determines the recovery point.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CaptureTime { pub snapshot: str, pub copied: str }
+
+/// Absent only on recovery receipts from before the fleet recorded
+/// the receipt checksum. A marked receipt must have a matching witness.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RecoveryBinding { FleetV1 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Recovery {
+    pub generation: str, pub manifest: str, pub capture: CaptureTime,
+    pub started: str, pub verified: str, pub elapsed_ms: u64, pub max_age_seconds: i64,
+    @std.Json(omit_empty) pub through_run: Option<i64> = .None,
+    @std.Json(omit_empty) pub upgraded_from: str = "",
+    @std.Json(omit_empty) pub history: str = "",
+    @std.Json(omit_empty) pub binding: Option<RecoveryBinding> = .None,
+    @std.Json(omit_empty) pub witness_head: str = "",
+}
+
+pub fn recovery_age(capture: CaptureTime, now: i64) -> Option<i64> {
+    let start = std.time.parse_rfc3339(capture.snapshot) ?? return .None
+    let end = std.time.parse_rfc3339(capture.copied) ?? return .None
+    if start.ns <= 0 || start.ns > end.ns || end.ns > now ||
+        std.time.format_rfc3339(start) != capture.snapshot || std.time.format_rfc3339(end) != capture.copied {
+        return .None
+    }
+    .Some(now - start.ns)
+}
+
+pub fn within_recovery_limit(age_ns: i64, seconds: i64) -> bool {
+    seconds >= 1 && seconds <= 9223372036 && age_ns >= 0 && age_ns <= seconds * 1000000000
+}
+
+pub fn valid_recovery(r: Recovery) -> bool {
+    if r.through_run is .Some(n) && n < 0 { return false }
+    if r.binding.is_some() && r.through_run.is_none() { return false }
+    if !r.upgraded_from.is_empty() && (!supported_predecessor(r.upgraded_from) || r.through_run.is_none()) { return false }
+    if !r.history.is_empty() && (!digest(r.history) || r.through_run.is_none()) { return false }
+    if !r.witness_head.is_empty() && (!digest(r.witness_head) || r.history.is_empty() || r.binding.is_none()) { return false }
+    let start = std.time.parse_rfc3339(r.started) ?? return false
+    let end = std.time.parse_rfc3339(r.verified) ?? return false
+    let .Some(age) = recovery_age(r.capture, start.ns) else { return false }
+    digest(r.generation) && digest(r.manifest) && end.ns >= start.ns &&
+        r.started == std.time.format_rfc3339(start) && r.verified == std.time.format_rfc3339(end) &&
+        within_recovery_limit(age, r.max_age_seconds)
+}
+
+pub fn recovered_observation(r: Recovery, observed: str) -> bool {
+    let restored = std.time.parse_rfc3339(r.verified) ?? return false
+    let observed_at = std.time.parse_rfc3339(observed) ?? return false
+    valid_recovery(r) && observed_at.ns > restored.ns
+}
+
+test "age includes copying and refuses future clocks and one nanosecond past the limit" {
+    let capture = CaptureTime { snapshot: "2026-12-01T00:00:00Z", copied: "2026-12-01T00:00:05Z" }
+    let start = std.time.parse_rfc3339(capture.copied)?
+    assert recovery_age(capture, start.ns) == .Some(5000000000)
+    assert recovery_age(capture, start.ns - 1).is_none()
+    assert within_recovery_limit(5000000000, 5)
+    assert !within_recovery_limit(5000000001, 5)
+    assert !within_recovery_limit(1, 9223372036854775807)
+    let r = Recovery { generation: std.text.repeat("b", 64), manifest: std.text.repeat("a", 64),
+        capture, started: "2026-12-01T00:00:05Z", verified: "2026-12-01T00:00:06Z",
+        elapsed_ms: 1000, max_age_seconds: 5 }
+    assert valid_recovery(r)
+    r.history = std.text.repeat("c",64)
+    assert !valid_recovery(r)
+    r.history = ""
+    r.upgraded_from = LOGIN_PREDECESSOR
+    assert !valid_recovery(r)
+    r.through_run = .Some(0)
+    assert valid_recovery(r)
+    r.history = std.text.repeat("c",64)
+    assert valid_recovery(r)
+    r.witness_head = std.text.repeat("e",64)
+    assert !valid_recovery(r)
+    r.binding = .Some(.FleetV1)
+    assert valid_recovery(r)
+    r.history = ""
+    assert !valid_recovery(r)
+    r.witness_head = ""
+    r.binding = .None
+    r.history = "bad"
+    assert !valid_recovery(r)
+    r.history = ""
+    r.upgraded_from = END_PREDECESSOR
+    assert valid_recovery(r)
+    r.upgraded_from = HISTORY_PREDECESSOR
+    assert valid_recovery(r)
+    r.upgraded_from = "future"
+    assert !valid_recovery(r)
+    r.upgraded_from = ""
+    assert !recovered_observation(r, r.verified)
+    assert recovered_observation(r, "2026-12-01T00:00:07Z")
+    r.capture.snapshot = "2026-12-01T00:00:06Z"
+    assert !valid_recovery(r)
+}

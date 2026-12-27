@@ -1,0 +1,175 @@
+namespace local
+
+priv const TRANSFER_BLOCK: u64 = flow.BUILD_ARTIFACT_LIMIT
+priv const MAX_BLOCKS: u64 = flow.ARTIFACT_LIMIT/TRANSFER_BLOCK
+priv const BLOCK_FRAME_LIMIT: u64 = ((TRANSFER_BLOCK+2)/3)*4 + 1024
+
+/// One verified exit per single-slot SSH connection. A reconnect always
+/// obtains a fresh signed result from the journaled container.
+priv enum WorkerPayload { Legacy(Vec<u8>), Stored(Vec<str>) }
+priv struct BlockSource {
+    transfer: str, query: Collection, launch: flow.Launch, file: flow.Artifact, payload: WorkerPayload,
+}
+
+priv fn result_transfer(pin: str, q: Collection, file: flow.Artifact) -> str {
+    hash("danube-result-blocks-v1:$pin:${std.json.encode(q)}:${std.json.encode(file)}")
+}
+
+priv fn block_width(size: u64, index: u64) -> u64 {
+    if size <= TRANSFER_BLOCK || size > flow.ARTIFACT_LIMIT || index >= MAX_BLOCKS { return 0 }
+    let start = index*TRANSFER_BLOCK
+    if start >= size { return 0 }
+    if size-start > TRANSFER_BLOCK { TRANSFER_BLOCK } else { size-start }
+}
+
+priv fn block_digests(data: [u8]) -> Vec<str> {
+    let blocks: Vec<str> = []
+    let offset = 0u64
+    loop {
+        let width = block_width(data.len(),blocks.len())
+        if width == 0 { return blocks }
+        blocks.push(hash(data[offset..offset+width]))
+        offset += width
+    }
+}
+
+/// Never derive an attempt or file path from a block request. Recheck
+/// the same live route, launch, collection policy and held slot each time.
+priv fn result_block(host: LinkHost, req: Request, active: BlockSource, transfer: str, index: u64) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let width = block_width(active.file.bytes,index)
+    if width == 0 || transfer != active.transfer || !flow.block_transfer(host.route.budget) ||
+        active.file.bytes > flow.linked_artifact_limit(host.route.budget) {
+        fail problem("Invalid worker result block")
+    }
+    let q = active.query
+    let lock = worker_lock(host.dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,daemon) = authorize_worker(host.dir,host.root,req)?
+    if current.id != host.route.worker || current.slots != 1 || daemon != host.route.daemon ||
+        current.launch_key != host.route.launch_key || current.budget != host.route.budget {
+        fail problem("Worker result route changed")
+    }
+    let r = bound_attempt(host.dir,current,q.bound)?
+    if r.launch != .Some(active.launch.clone()) || r.phase != .StartIssued || !r.exporting ||
+        r.testing != q.testing.is_some() || r.service != q.service || r.collection != collection_digest(q.job,q.testing) {
+        fail problem("Worker result binding changed")
+    }
+    let start = index*TRANSFER_BLOCK
+    match active.payload {
+        .Legacy(data) => .Block(std.enc.base64_str(data.view_of()[start..start+width],.Standard)),
+        .Stored(blocks) => {
+            let data = std.bytes.Bytes.with_capacity(width)
+            retained_piece("${host.root}/attempts/${q.bound.container}",active.file,start,width,mut data)?
+            if index >= blocks.len() || hash(data.view_of()) != blocks[index] { fail problem("Native result block changed") }
+            .Block(std.enc.base64_str(data.view_of(),.Standard))
+        },
+    }
+}
+
+/// Checkpoints live only in the driver's private link directory, separate
+/// from controller objects. Removal can recover the same names using the
+/// journaled binding even after an interrupted report acknowledgment.
+priv fn block_prefix(dir: str, pin: str, bound: Binding) -> str {
+    let key = hash("danube-result-staging-v1:$pin:${std.json.encode(bound)}")
+    "$dir/result-$key"
+}
+
+priv fn saved_block(path: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(stat) => {
+            if !statefiles.single(stat) { fail problem("Unsafe worker transfer checkpoint") }
+            true
+        },
+        .Err(err) => {
+            if err.kind is .NotFound { return false }
+            fail problem("Cannot inspect worker transfer checkpoint")
+        },
+    }
+}
+
+priv fn clear_result_blocks(target: Target, bound: Binding) needs { std.sys.Fs } fails { Problem } {
+    let .Linked { dir,pin,budget, .. } = target else { return }
+    if !flow.block_transfer(budget) { return }
+    private_dir(dir,false)?
+    let prefix = block_prefix(dir,pin,bound)
+    let changed = false
+    for index in 0..(flow.linked_artifact_limit(budget)/TRANSFER_BLOCK-1) {
+        let path = "$prefix-$index.part"
+        if !saved_block(path)? { continue }
+        std.sys.Fs.remove(path) ?? fail problem("Cannot remove worker result checkpoint")
+        changed = true
+    }
+    if changed { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail problem("Cannot sync worker result cleanup") }
+}
+
+/// Reopen a checkpoint for each pass. Validate the descriptor and its
+/// current name as well as the bytes; never follow a replacement link.
+priv fn transfer_checkpoint(path: str, width: u64, digest: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Problem } {
+    let invalid = "Worker transfer checkpoint changed"
+    if width == 0 || width > TRANSFER_BLOCK { fail problem(invalid) }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail problem(invalid)
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = statefiles.inspect(fd,path) ?? fail problem("Unsafe worker transfer checkpoint")
+    if stat.len != width { fail problem(invalid) }
+    let saved = std.bytes.Bytes.with_capacity(width)
+    let n = std.sys.Fs.read_at(fd,0,width,mut saved) ?? fail problem(invalid)
+    if n != width || saved.len() != width || hash(saved.view_of()) != digest ||
+        statefiles.inspect(fd,path) != .Some(stat) { fail problem(invalid) }
+    saved
+}
+
+priv struct ResultParts { transfer: str, blocks: Vec<str>, tail: Vec<u8> }
+
+/// Collectors may run without controller state ownership. Keep only the
+/// last block and the inventory in memory and leave publication to finish.
+priv fn receive_result_blocks(target: Target, q: Collection, file: flow.Artifact, blocks: Vec<str>) -> ResultParts
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let .Linked { dir,pin,budget, .. } = target else { fail problem("Invalid worker result route") }
+    if !flow.block_transfer(budget) || file.bytes > flow.linked_artifact_limit(budget) { fail problem("Invalid worker result budget") }
+    if !q.exporting || !valid_binding(q.bound) || !flow.digest(file.digest) || block_width(file.bytes,0) == 0 ||
+        blocks.len() != (file.bytes+TRANSFER_BLOCK-1)/TRANSFER_BLOCK { fail problem("Invalid worker result inventory") }
+    for digest in blocks { if !flow.digest(digest) { fail problem("Invalid worker block digest") } }
+    private_dir(dir,false)?
+    let transfer = result_transfer(pin,q,file)
+    let prefix = block_prefix(dir,pin,q.bound)
+    let digest = std.crypto.Sha256.new()
+    for index in 0..blocks.len() {
+        let width = block_width(file.bytes,index)
+        let path = "$prefix-$index.part"
+        let checkpoint = index+1 < blocks.len()
+        if checkpoint && saved_block(path)? {
+            let saved = transfer_checkpoint(path,width,blocks[index])?
+            digest.update(saved.view_of())
+            continue
+        }
+        let .Block(content) = exchange(target,.ResultBlock { transfer:transfer.clone(),index })?
+            else { fail problem("Missing worker result block") }
+        if content.len() != ((width+2)/3)*4 { fail problem("Invalid worker result block length") }
+        let part = std.enc.base64_decode_vec(content,.Standard) ?? fail problem("Invalid worker result block encoding")
+        if part.len() != width || hash(part) != blocks[index] { fail problem("Worker result block changed") }
+        digest.update(part.view_of())
+        if !checkpoint {
+            if std.enc.hex_32(digest.finish()) != file.digest { fail problem("Worker artifact mismatch") }
+            return ResultParts { transfer:transfer.clone(),blocks:blocks.clone(),tail:part }
+        }
+        std.sys.Fs.write_durable(path,part.view_of(),.Stable) ?? fail problem("Cannot save worker result checkpoint")
+    }
+    fail problem("Missing final worker result block")
+}
+
+test "linked transfer blocks have bounded coordinates and an exact short tail" {
+    assert block_width(TRANSFER_BLOCK,0) == 0
+    assert block_width(TRANSFER_BLOCK+1,0) == TRANSFER_BLOCK
+    assert block_width(TRANSFER_BLOCK+1,1) == 1
+    assert block_width(TRANSFER_BLOCK+1,2) == 0
+    assert block_width(flow.LARGE_ARTIFACT_LIMIT,7) == TRANSFER_BLOCK
+    assert block_width(flow.LARGE_ARTIFACT_LIMIT,8) == 0
+    assert block_width(flow.ARTIFACT_LIMIT,31) == TRANSFER_BLOCK
+    assert block_width(flow.ARTIFACT_LIMIT,32) == 0
+    assert block_width(flow.ARTIFACT_LIMIT,18446744073709551615u64) == 0
+    assert block_width(flow.ARTIFACT_LIMIT+1,0) == 0
+    let first = std.text.repeat("x",TRANSFER_BLOCK)
+    assert block_digests(std.bytes.of_str("${first}a")) == [hash(first),hash("a")]
+}

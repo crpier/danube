@@ -1,0 +1,357 @@
+.traces {
+  --summary: clamp(265px, 26%, 370px);
+  font-variant-numeric: tabular-nums;
+  overflow: auto;
+}
+.trace-heading,
+.traces .trace-row {
+  display: grid;
+  grid-template-columns: var(--summary) minmax(0, 1fr);
+  gap: 0;
+  padding: 0;
+  color: var(--ink);
+  align-items: stretch;
+}
+.traces[data-wide] :is(.trace-heading, .trace-row) {
+  min-width: calc(265px + var(--count) * 172px);
+}
+.trace-heading {
+  background: var(--faint);
+  color: var(--sub);
+  font-size: 11px;
+  font-weight: 660;
+  letter-spacing: 0.085em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border);
+  align-items: center;
+  min-height: 36px;
+}
+.trace-heading > span {
+  padding-left: 18px;
+}
+.trace-heading > div,
+.trace-field {
+  display: grid;
+  grid-template-columns: var(--tracks);
+  align-items: center;
+  text-align: center;
+}
+.trace-heading > div > span {
+  padding: 5px;
+  overflow-wrap: anywhere;
+}
+.traces .trace-row:focus-visible {
+  outline-offset: -3px;
+}
+.traces .trace-row:hover b {
+  text-decoration: underline;
+}
+.traces .trace-row .trace-meta {
+  display: flex;
+  flex-flow: column nowrap;
+  align-items: stretch;
+  justify-content: center;
+  min-width: 0;
+  gap: 3px;
+  padding: 10px 16px;
+  line-height: 1.42;
+  overflow-wrap: anywhere;
+}
+.trace-title,
+.trace-meta small {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.trace-title b {
+  font-size: 14px;
+}
+.trace-title .trace-total,
+.trace-meta time {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.trace-total {
+  font-size: 13px;
+  font-weight: 600;
+}
+.traces .trace-meta strong {
+  font-weight: 600;
+  font-size: 13px;
+  margin: 0;
+}
+.trace-meta time,
+.trace-meta code {
+  font-size: 11.5px;
+}
+.trace-error {
+  color: var(--red);
+}
+.trace-field {
+  position: relative;
+  background:
+    radial-gradient(var(--grid) 0.75px, transparent 1px) 0 0/15px 15px,
+    var(--faint);
+  border-left: 1px solid var(--border);
+  min-height: 108px;
+  padding: 10px 0;
+}
+.trace-row:hover .trace-field {
+  background-color: color-mix(in srgb, var(--tint) 48%, var(--faint));
+}
+.trace-field > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: color-mix(in srgb, var(--green) 85%, var(--bg));
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.trace-field path.pending {
+  stroke: var(--sub);
+  stroke-dasharray: 4 5;
+  opacity: 0.8;
+}
+.traces .trace-field > .trace-stage {
+  position: relative;
+  display: grid;
+  justify-content: center;
+  grid-template-columns: minmax(0, 132px);
+  gap: 12px;
+  text-align: left;
+  padding-inline: 16px;
+  min-width: 0;
+}
+.traces .trace-field > .trace-stage:not(:first-of-type):not(:last-of-type),
+.traces .trace-field > .trace-stage:nth-of-type(2) {
+  grid-template-columns: minmax(0, 184px);
+}
+.trace-job {
+  justify-self: start;
+}
+.trace-job:has(.trace-progress) {
+  min-width: min(100%, 150px);
+}
+.trace-missing {
+  grid-column: 1/-1;
+  color: var(--sub);
+}
+.trace-local {
+  color: var(--sub);
+  font-weight: 600;
+}
+.trace-job {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  min-width: 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.trace-job > div {
+  min-width: 0;
+}
+.trace-job code {
+  font-size: 13.5px;
+  font-weight: 620;
+  display: block;
+}
+.traces[data-wide] .trace-job code {
+  font-size: 12px;
+}
+.trace-time {
+  display: block;
+  font-size: 12px;
+  color: var(--sub);
+  font-weight: 560;
+}
+.trace-job:is([data-state="executing"], [data-state="dispatched"]) .trace-time {
+  color: var(--running);
+}
+.trace-job[data-state="awaiting_retry"] .trace-time {
+  color: var(--amber);
+}
+.trace-job:is([data-state="failed"], [data-state="timed_out"]) .trace-time {
+  color: var(--red);
+}
+.trace-status {
+  display: inline-flex;
+  flex: none;
+  position: relative;
+  border-radius: 50%;
+}
+.trace-status:hover::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 5px);
+  width: max-content;
+  padding: 4px 8px;
+  font:
+    500 12px/1.4 "Inter Variable",
+    sans-serif;
+  background: var(--ink);
+  color: var(--bg);
+  border-radius: 5px;
+  z-index: 1;
+}
+.trace-job .trace-status:hover::after {
+  left: 50%;
+  transform: translateX(-50%);
+}
+.trace-job .dot,
+.trace-progress {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+}
+.traces .trace-job .icon {
+  width: 15px;
+  height: 15px;
+}
+.trace-status:is([data-state="skipped"], [data-state="blocked"]) .dot {
+  background: transparent;
+  color: var(--sub);
+  border: 1.5px solid currentColor;
+}
+.trace-status:is([data-state="skipped"], [data-state="blocked"]) .icon {
+  display: none;
+}
+.trace-status:is([data-state="skipped"], [data-state="blocked"]) .dot::after {
+  content: "";
+  width: 9px;
+  border-top: 2px solid currentColor;
+}
+.trace-status[data-state="blocked"] .dot::after {
+  transform: rotate(45deg);
+}
+.trace-progress {
+  color: var(--running);
+}
+.trace-progress svg {
+  width: 100%;
+  height: 100%;
+}
+.trace-progress:not([aria-valuenow]) circle {
+  stroke-dasharray: 4 3;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .trace-progress circle {
+    transition: stroke-dashoffset 350ms linear;
+  }
+}
+@container (max-width:970px) {
+  .traces .trace-row,
+  .trace-heading {
+    grid-template-columns: 1fr;
+  }
+  .trace-heading > span {
+    display: none;
+  }
+  .traces .trace-row .trace-meta {
+    display: grid;
+    grid-template-columns: 140px 1fr auto;
+    align-items: center;
+    gap: 4px 14px;
+    padding-block: 9px;
+  }
+  .trace-error {
+    grid-column: 2/-1;
+  }
+  .trace-field {
+    border: 0;
+    min-height: 96px;
+  }
+  .traces[data-wide] :is(.trace-heading, .trace-row) {
+    min-width: calc(var(--count) * 154px);
+  }
+}
+@container (max-width:720px) {
+  .traces .trace-row .trace-meta {
+    grid-template-columns: 1fr auto;
+    gap: 3px 12px;
+    padding-inline: 12px;
+  }
+  .trace-meta strong,
+  .trace-error {
+    grid-column: 1/-1;
+  }
+  .trace-meta small {
+    grid-area: 1/2;
+    flex-wrap: wrap;
+  }
+  .trace-title .trace-total {
+    margin-left: 2px;
+  }
+  .traces .trace-row .trace-field {
+    display: grid;
+    grid-column: 1;
+    align-items: center;
+  }
+  .traces .trace-field > .trace-stage {
+    padding-inline: 6px;
+    gap: 12px;
+  }
+  .trace-job {
+    width: 100%;
+    flex-direction: column;
+    gap: 3px;
+    text-align: center;
+    min-height: 48px;
+  }
+  .trace-job code,
+  .trace-time {
+    font-size: 11.5px;
+  }
+  .trace-heading {
+    letter-spacing: 0.03em;
+    font-size: 10px;
+  }
+  .trace-stage:first-of-type .trace-status:hover::after {
+    left: -15px;
+    transform: none;
+  }
+  .trace-stage:last-of-type .trace-status:hover::after {
+    left: auto;
+    right: -15px;
+    transform: none;
+  }
+  .traces[data-wide] :is(.trace-heading, .trace-row) {
+    min-width: calc(var(--count) * 117px);
+  }
+  .trace-job .trace-status {
+    background: var(--faint);
+    box-shadow: 0 0 0 3px var(--faint);
+  }
+}
+@container (max-width:430px) {
+  .traces .trace-row .trace-meta {
+    grid-template-columns: 1fr;
+  }
+  .trace-meta small {
+    grid-area: auto;
+  }
+  .trace-job code,
+  .trace-time {
+    font-size: 11px;
+  }
+  .traces .trace-field > .trace-stage {
+    padding-inline: 2px;
+  }
+}
+@media (forced-colors: active) {
+  .trace-status .dot {
+    border: 1px solid CanvasText;
+  }
+  .trace-field > svg,
+  .trace-field path.pending {
+    stroke: CanvasText;
+  }
+  .trace-status:hover::after {
+    border: 1px solid CanvasText;
+  }
+}

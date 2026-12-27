@@ -1,0 +1,106 @@
+namespace controller
+
+/// This installation-wide topic belongs only to the local viewer and
+/// operator. A run id cannot contain '/', so its stream is disjoint.
+priv const ACTIVITY_TOPIC: str = "local/activity"
+
+/// Both keys are SQLite rowids. Read the last leaf directly: computing
+/// max inside an expression can scan the entire journal on every refresh.
+priv fn activity_revision(tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    let tail = tx.scalar_opt<i64>(sql"SELECT rowid FROM transitions ORDER BY rowid DESC LIMIT 1")?
+    let last = tail ?? return 1
+    if last < 1 || last == std.i64.MAX { fail sql.Error.Decode }
+    last+1
+}
+
+priv fn last_run_number(tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    let tail = tx.scalar_opt<i64>(sql"SELECT number FROM runs ORDER BY number DESC LIMIT 1")?
+    let number = tail ?? return 0
+    if number < 1 || number == std.i64.MAX { fail sql.Error.Decode }
+    number
+}
+
+/// Share one membership rule with the local history view. Never infer
+/// membership from the current registration head or a trigger label.
+priv fn recent_keys(tx: sql.Tx, q: flow.RunQuery) -> Vec<RunKey> needs { sql.Db } fails { sql.Error } {
+    let number = q.number
+    let before = q.before
+    if number != 0 { return tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number=$number")? }
+    if q.active {
+        if before == 0 { return tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE active=1 ORDER BY number DESC LIMIT 33")? }
+        return tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE active=1 AND number<$before ORDER BY number DESC LIMIT 33")?
+    }
+    if before == 0 { return tx.query_as<RunKey>(sql"SELECT id FROM runs ORDER BY number DESC LIMIT 33")? }
+    tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number<$before ORDER BY number DESC LIMIT 33")?
+}
+
+/// A complete replacement is small and permits reconnects to skip
+/// intermediate states. Read all fields at one commit boundary. Count
+/// older active runs too, without sending their full graphs or reports.
+priv fn run_page(q: flow.RunQuery) -> flow.RunPage needs { sql.Db } fails { sql.Error } {
+    if !flow.valid_run_query(q) { fail sql.Error.Usage }
+    sql.tx { mut tx: sql.Tx =>
+        let revision = activity_revision(tx)?
+        let active = tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE active=1")?
+        let keys = recent_keys(tx,q)?
+        let page = flow.RunPage { revision,active,runs:[] }
+        for key in keys {
+            if page.runs.len() == 32 {
+                page.next = .Some(page.runs[31].number)
+                break
+            }
+            let .Some(run) = load(tx,key.id)? else { fail sql.Error.Decode }
+            let conclusion = flow.conclusion(run.graph)
+            let about = about_run(run)
+            let reason = ""
+            if !run.graph.cancelled && conclusion.is_none() {
+                for stage in run.graph.stages {
+                    for job in stage.jobs {
+                        if job.phase == .AwaitingRetry { reason = "awaiting_retry" }
+                    }
+                }
+            }
+            page.runs.push(flow.RunSummary { id:key.id.clone(),number:run.number,state:run_state(run.graph,conclusion),
+                conclusion,reason,pipeline_id:about.pipeline_id,source_ref:about.source_ref,
+                source_revision:about.source_revision,started_at:run.started.clone() })
+        }
+        if !flow.matches_runs(q,page) { fail sql.Error.Decode }
+        page
+    }?
+}
+
+/// Keep source revisions and operator paging out of the compact viewer stream.
+priv fn activity_window() -> flow.RunPage needs { sql.Db } fails { sql.Error } {
+    let window = run_page(flow.RunQuery {})?
+    window.next = .None
+    for r in mut window.runs { r.source_revision = "" }
+    window
+}
+
+priv fn activity_frame(window: flow.RunPage) -> http.SseFrame {
+    http.SseFrame { event:"activity.snapshot",id:"${window.revision}",data:std.json.encode(window) }
+}
+
+/// The request has already committed. A failed projection cannot change
+/// its receipt. A confirmation read or reconnect repairs missed frames.
+priv fn publish_activity() needs { sql.Db, http.SseHub, CheckReaders, InboxFeed } {
+    InboxFeed.refresh(false)
+    CheckReaders.refresh(.Change)
+    if http.SseHub.subscriber_count(ACTIVITY_TOPIC) == 0 { return }
+    let window = activity_window() ?? return
+    let _ = http.SseHub.publish(ACTIVITY_TOPIC,activity_frame(window))
+}
+
+priv fn follow_activity(conn: http.ConnId, cursor: str) -> http.Outcome
+    needs { sql.Db, http.SseHub } fails { sql.Error } {
+    let after = std.num.parse_i64(cursor) ?? return .Reply(http.Response.status(400))
+    if after < 1 || cursor != "$after" { return .Reply(http.Response.status(400)) }
+    let window = activity_window()?
+    if after > window.revision { return .Reply(http.Response.status(409)) }
+    if !http.SseHub.subscribe(conn,ACTIVITY_TOPIC) { return .Reply(http.Response.status(503)) }
+    if after < window.revision && !http.SseHub.push_to(conn,activity_frame(window)) {
+        http.SseHub.unsubscribe_all(conn)
+        return .Reply(http.Response.status(503))
+    }
+    local_stream()
+}

@@ -1,0 +1,133 @@
+namespace local
+
+priv fn install_profile(args: [str]) -> str fails { Problem } {
+    if args.len() == 2 { return IMAGE }
+    if args.len() == 4 && args[2] == "--runtime" {
+        if args[3] == "python" { return PYTHON }
+        if args[3] == "blood-locked" { return snapshots.BLOOD_LOCKED }
+        if args[3] == "blood-static" { return snapshots.BLOOD_STATIC }
+    }
+    fail problem("Usage: danube worker-install /absolute/new-directory [--runtime python|blood-locked|blood-static]")
+}
+
+/// This installs one reviewed offline build. Never adopt a bundled worker
+/// identity, inventory, checksum file or enrollment. The CLI pins the
+/// exact tar bytes before the extractor sees any path in that archive.
+priv fn kit_file(source: str, name: str, digest: str, limit: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Problem } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$source/$name",limit)
+        ?? fail problem("Missing or invalid $name; build with WITH_WORKER=1 for Alpine or the requested runtime for an expanded kit")
+    if hash(data.view_of()) != digest { fail problem("Worker kit digest mismatch: $name") }
+    data
+}
+
+priv fn install_tree(source: str, dir: str, image: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let limit = if image == IMAGE { 8570880u64 } else if image == PYTHON { 91699200u64 }
+        else if image == snapshots.BLOOD_LOCKED { 286115840u64 }
+        else if image == snapshots.BLOOD_STATIC { 628224000u64 } else { fail problem("Unsupported installation profile") }
+    let name = tools(image)?
+    let archive = kit_file(source,"$name.tar",runtime_tree_pin(image)?,limit)?
+    std.sys.Fs.create_dir_mode("$dir/$name",0o700) ?? fail problem("Cannot stage $name directory")
+    let cmd = std.sys.command("/usr/bin/tar")
+    cmd.cwd = "$dir/$name"
+    cmd.env = .Some(["PATH=/usr/bin","LC_ALL=C"])
+    cmd.args = ["--extract","--no-same-owner","--same-permissions","--file=-"]
+    cmd.timeout_ns = 30_000_000_000
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem("Cannot start worker installation")
+    if (try child.write_all(archive.view_of())).is_err() {
+        child.abort()
+        fail problem("Cannot unpack $name")
+    }
+    let out = child.close() ?? fail problem("Cannot complete $name extraction")
+    if out.timed_out || !(out.status is .Code { code:0 }) || !out.stderr.is_empty() || !out.stdout.is_empty() {
+        fail problem("Cannot unpack $name")
+    }
+    verify_tree(dir,image)?
+}
+
+/// The first check may not have created state yet. Check the nearest
+/// existing ancestor, including dangling aliases, before comparing paths.
+priv fn installation_state(path: str) needs { std.sys.Fs } fails { Problem } {
+    let message = "Set a canonical absolute controller state directory"
+    if !path.starts_with("/") || path == "/" || std.path.normalize(path) != path { fail problem(message) }
+    let existing = path.clone()
+    loop {
+        let .Err(err) = try std.sys.Fs.lstat(existing) else { break }
+        if !(err.kind is .NotFound) { fail problem(message) }
+        existing = std.path.parent(existing) ?? fail problem(message)
+    }
+    if (std.sys.Fs.resolve(existing) ?? fail problem(message)) != existing { fail problem(message) }
+}
+
+priv fn worker_install(args: [str]) -> u8
+    needs { ImageExport, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let profile = install_profile(args)?
+    let dest = args[1]
+    check_runtime_path(dest)?
+    let parent = std.path.parent(dest) ?? fail problem("Missing worker parent")
+    let resolved = std.sys.Fs.resolve(parent) ?? fail problem("Missing worker parent")
+    if resolved != parent { fail problem("Use a canonical worker parent path") }
+    private_dir(parent,false)?
+    let backend = std.sys.Env.var("DANUBE_BACKEND") ?? ""
+    if !backend.starts_with("/") { fail problem("Set DANUBE_BACKEND to the trusted installation") }
+    let bundle = std.sys.Fs.resolve(backend) ?? fail problem("Cannot resolve installation")
+    let state = local_state()
+    installation_state(state)?
+    let .Err(err) = try std.sys.Fs.lstat(dest) else { fail problem("Worker installation requires a new directory") }
+    if !(err.kind is .NotFound) { fail problem("Cannot check worker destination") }
+    if bundle == "/" || dest.starts_with("$bundle/") || intersects(dest,state) {
+        fail problem("Choose a directory outside the installation and controller state")
+    }
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate worker installation")
+    let staging = "$parent/.danube-worker-${id.text()}"
+    std.sys.Fs.create_dir_mode(staging,0o700) ?? fail problem("Cannot stage worker")
+    let published = false
+    defer { if !published { std.sys.Fs.remove_tree(staging) ?? () } }
+    for sub in ["attempts","scratch"] {
+        std.sys.Fs.create_dir_mode("$staging/$sub",0o700) ?? fail problem("Cannot stage worker directory")
+    }
+    let source = "$bundle/worker"
+    for (name,pin) in [
+        ("casket","67592d487f99fef770cd1680149e362ad8cb8c6eaf3479a0da33c9ef19d86437"),
+        ("bpack","14162fb0c6363ddd25c57e3c229ca04a5df12a079ec3e8554fdb265aa1fc3a4e"),
+        ("bpack.LICENSE","b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021"),
+    ] {
+        let data = kit_file(source,name,pin,1048576)?
+        let binary = name != "bpack.LICENSE"
+        export_member("$staging/$name",data.view_of(),binary)?
+        if binary { export_member("$staging/$name.sha256","$pin\n",false)? }
+    }
+    install_tree(source,staging,IMAGE)?
+    if profile != IMAGE { install_tree(source,staging,profile)? }
+    let fresh = std.Uuid.v4() ?? fail problem("Cannot allocate worker identity")
+    export_member("$staging/identity","${hash(fresh.text())}\n",false)?
+    preflight(staging,IMAGE)?
+    if profile != IMAGE { preflight(staging,profile)? }
+    sync_native(staging)?
+    publish_layout(staging,dest,"worker")?
+    published = true
+    sync_native(parent)?
+    std.sys.Stdio.write_out("$dest\n") ?? fail problem("Worker installed; cannot print destination")
+    0
+}
+
+test "offline worker installation only unpacks explicitly selected pinned runtimes" {
+    assert install_profile(["worker-install","/new"])? == IMAGE
+    assert install_profile(["worker-install","/new","--runtime","python"])? == PYTHON
+    assert install_profile(["worker-install","/new","--runtime","blood-locked"])? == snapshots.BLOOD_LOCKED
+    assert install_profile(["worker-install","/new","--runtime","blood-static"])? == snapshots.BLOOD_STATIC
+    assert runtime_tree_pin(snapshots.BLOOD_STATIC)? == snapshots.BLOOD_STATIC
+    assert runtime_tree_pin(PYTHON)? != PYTHON && runtime_tree_pin(IMAGE)? != IMAGE
+    assert runtime_tree_pin(snapshots.BLOOD_LOCKED)? == snapshots.BLOOD_LOCKED
+    assert (try runtime_tree_pin("other")).is_err()
+    for name in ["","../python","blood-native","blood-kvm","latest"] {
+        assert (try install_profile(["worker-install","/new","--runtime",name.clone()])).is_err()
+    }
+}
+
+test "a fresh worker must have a usable absolute runtime path" {
+    check_runtime_path("/home/ci/.local/danube-worker_1")?
+    for path in ["", "/", "./worker", "/a/../worker", "/a//worker", "/a/worker/", "/a/worker name", "/a/worker\n"] {
+        assert (try check_runtime_path(path)).is_err()
+    }
+}

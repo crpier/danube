@@ -1,0 +1,326 @@
+namespace local
+
+/// The sender rereads its private configuration on every turn. Only a
+/// destination fingerprint crosses the controller boundary.
+priv enum HookTarget { Loopback(i64), Https { origin: str, spki: str }, Mail(OperatorMail) }
+priv struct Hook { target: HookTarget, key: str, destination: str, binding: Option<NotifyBinding> = .None }
+
+priv fn notification_target() -> HookTarget needs { std.sys.Env } fails { Problem } {
+    let raw = std.sys.Env.var("DANUBE_NOTIFY_PORT") ?? ""
+    let origin = std.sys.Env.var("DANUBE_NOTIFY_ORIGIN") ?? ""
+    let spki = std.sys.Env.var("DANUBE_NOTIFY_SPKI") ?? ""
+    let relay = std.sys.Env.var("DANUBE_NOTIFY_RELAY") ?? ""
+    let sender = std.sys.Env.var("DANUBE_NOTIFY_FROM") ?? ""
+    let recipient = std.sys.Env.var("DANUBE_NOTIFY_TO") ?? ""
+    if relay.is_empty() && sender.is_empty() && recipient.is_empty() {
+        hook_target(raw,origin,spki)?
+    } else {
+        if !raw.is_empty() || !origin.is_empty() { fail problem("Choose exactly one notification transport") }
+        let mail = OperatorMail { relay,spki,sender,recipient }
+        if !valid_mail(mail) { fail problem("Expected a pinned SMTPS relay, sender and recipient") }
+        HookTarget.Mail(mail)
+    }
+}
+
+priv fn private_notification(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    if !path.starts_with("/") { fail problem("Expected an absolute private notification file") }
+    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail problem("Cannot open notification key")
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = statefiles.inspect(file,path) ?? fail problem("Cannot inspect notification key")
+    if (stat.mode & 0o077u16) != 0 { fail problem("Expected a private notification key file") }
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(file,0,limit+1,mut data) ?? fail problem("Cannot read notification key")
+    if n != stat.len || n == 0 || n > limit { fail problem("Unexpected notification key size") }
+    data.into_str() ?? fail problem("Invalid notification key")
+}
+
+priv fn notification_hex(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let text = private_notification(path,65)?
+    defer std.text.zeroize(mut text)
+    let key = std.text.trim(text)
+    if !flow.digest(key) || (text.len() == 65 && !text.ends_with("\n")) { fail problem("Expected a 64-character lowercase hex development key") }
+    key.clone()
+}
+
+priv fn notification_binding(target: HookTarget) -> str {
+    match target {
+        .Loopback(port) => "danube-hook-v1:$port",
+        .Https { origin,spki } => "danube-hook-https-v1:$origin:$spki",
+        .Mail(mail) => "danube-mail-v1:${std.json.encode(mail)}",
+    }
+}
+
+priv fn hook() -> Hook needs { KeyStore, Channel, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let target = notification_target()?
+    if std.sys.Env.var("DANUBE_NOTIFY_NEXT_WRAP_KEY").is_some() { fail problem("Unexpected replacement wrapping key") }
+    if std.sys.Env.var("DANUBE_NOTIFY_SEALED").is_some() || std.sys.Env.var("DANUBE_NOTIFY_WRAP_KEY").is_some() {
+        return sealed_hook(target)?
+    }
+    let path = std.sys.Env.var("DANUBE_NOTIFY_KEY") ?? fail problem("Set DANUBE_NOTIFY_KEY or configure a sealed credential")
+    let key = notification_hex(path)?
+    let destination = hook_mac(key,notification_binding(target))
+    Hook { target,key,destination }
+}
+
+priv fn hook_mac(key: str, data: str) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(data)))
+}
+
+priv fn notifications(q: flow.Notify) -> flow.Notices needs { Channel } fails { Problem } {
+    if !flow.valid_notify(q) { fail problem("Invalid notification request") }
+    let .Notices(page) = Channel.call(.Notify(q.clone()))? else {
+        fail problem("Notification route, revision or delivery state changed; check danube notify status")
+    }
+    if page.items.len() > 16 || !flow.valid_notice_routing(page.route) {
+        fail problem("Invalid notification route")
+    }
+    for item in page.items { if !flow.valid_notice(item) { fail problem("Invalid delivery receipt") } }
+    page
+}
+
+/// A lost or unrecognized reply is ambiguous. Only an authenticated,
+/// explicit refusal can schedule another POST. GET can establish acceptance
+/// but cannot authorize a retry, even if the provider no longer knows the ID.
+priv fn hook_response(h: Hook, item: flow.Notice, nonce: str, lookup: bool) -> Option<flow.Notify>
+    needs { http.Client, std.sys.Process } {
+    let id = item.event.id
+    let method = if lookup { "GET" } else { "POST" }
+    let body = if lookup { "" } else { std.json.encode(item.event) }
+    let packet = match h.target {
+        .Loopback(_) => "danube-request-v1:$method:$id:$nonce:$body",
+        .Https { origin,.. } => "danube-request-https-v1:$origin:$method:$id:$nonce:$body",
+        .Mail(_) => return .None,
+    }
+    let request = HookRequest { body,nonce:nonce.clone(),signature:hook_mac(h.key,packet) }
+    let reply = match h.target {
+        .Loopback(port) => loopback_hook("http://127.0.0.1:$port/danube-lab/notifications/$id",request),
+        .Https { origin,spki } => https_hook("$origin/danube/v1/notifications/$id",spki,request),
+        .Mail(_) => return .None,
+    }
+    let .Some(response) = reply else { return .None }
+    hook_receipt(h,item,request.signature,lookup,response)
+}
+
+priv struct HookRequest { body: str, nonce: str, signature: str }
+priv struct HookReply { status: i64, proof: Vec<str>, delays: Vec<str> }
+
+priv fn loopback_hook(base: str, request: HookRequest) -> Option<HookReply> needs { http.Client } {
+    let unsigned = if request.body.is_empty() { http.ClientRequest.get(base) } else { http.ClientRequest.post(base).with_json_body(request.body) }
+    let req = unsigned.with_header("Danube-Nonce", request.nonce) ?? return .None
+    let signed = req.with_header("Danube-Signature", request.signature) ?? return .None
+    signed.timeout = http.ClientTimeout { total_ms: 3000 }
+    signed.max_response_bytes = 4096
+    let reply = http.Client.execute(signed) ?? return .None
+    .Some(HookReply { status:reply.status.to_i64(),proof:reply.headers.get_all("Danube-Receipt"),
+        delays:reply.headers.get_all("Retry-After") })
+}
+
+priv fn hook_receipt(h: Hook, item: flow.Notice, signature: str, lookup: bool, reply: HookReply) -> Option<flow.Notify> {
+    let status = reply.status
+    let delay = 0i64
+    let result = if status == 204 { flow.NoticeResult.Accepted }
+        else if !lookup && status == 422 { flow.NoticeResult.Rejected }
+        else if !lookup && status == 429 {
+            let values = reply.delays
+            if values.len() != 1 { return .None }
+            delay = std.num.parse_i64(values[0]) ?? return .None
+            if delay < 1 || delay > 3600 || values[0] != "$delay" { return .None }
+            flow.NoticeResult.Retry
+        } else { return .None }
+    let proof = reply.proof
+    let expected = hook_mac(h.key, "danube-receipt-v1:$signature:$status:$delay")
+    if proof.len() != 1 || !std.crypto.ct_eq(proof[0], expected) { return .None }
+    .Some(.Record { id: item.event.id.clone(), attempt: item.attempts, result, delay })
+}
+
+priv fn send_notice(h: Hook, id: str, expected: str) -> flow.Notices
+    needs { Channel, http.Client, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let nonce = std.Uuid.v4() ?? fail problem("Cannot allocate notification nonce")
+    let lookup = !id.is_empty()
+    if lookup && h.target is .Mail(_) { fail problem("SMTP has no delivery lookup; inspect the relay by Message-ID") }
+    let revision = expected.clone()
+    if h.binding.is_some() || (!lookup && expected.is_empty()) {
+        let routes = notifications(.Status { before:0 })?.route
+        if !lookup && expected.is_empty() { revision = routes.revision.clone() }
+        // Bind the controller's existing revision fence to the exact
+        // purpose and scope before an irreversible claim.
+        if h.binding is .Some(b) {
+            let route = flow.for_purpose(routes,b.purpose)
+            if routes.split.is_none() || (!lookup && routes.revision != revision) ||
+                route.destination != h.destination || route.scope != b.scope || route.credential != hook_credential(h) {
+                fail problem("Notification credential differs from current route")
+            }
+        }
+    }
+    let q = if lookup { flow.Notify.Inspect { id: id.clone(), destination: h.destination.clone() } }
+        else { flow.Notify.Claim { destination: h.destination.clone(), revision: revision.clone() } }
+    let page = notifications(q)?
+    if page.items.len() > 1 || (!lookup && page.route.revision != revision) ||
+        (flow.for_purpose(page.route,.Failure).destination != h.destination &&
+        flow.for_purpose(page.route,.Retry).destination != h.destination) { fail problem("Unexpected notification destination") }
+    if page.items.is_empty() { return page }
+    let item = page.items[0]
+    let current = flow.for_purpose(page.route,item.event.purpose)
+    if !permitted_hook(h,.Some(item.event.purpose),item.route.scope) ||
+        item.state != .Unknown || item.route.destination != h.destination || current.destination != h.destination ||
+        item.route.scope != current.scope || item.route.credential != current.credential || current.credential != hook_credential(h) ||
+        (lookup && id != item.event.id) || (!lookup && current != item.route) {
+        fail problem("Invalid delivery claim")
+    }
+    if !lookup && item.event.purpose == .Retry {
+        let end = page.expires ?? fail problem("Missing reminder deadline")
+        let deadline = std.time.parse_rfc3339(end) ?? fail problem("Invalid reminder deadline")
+        if deadline.ns <= std.sys.Clock.wall().ns { return page }
+    }
+    // The writer may have committed the claim just before expiry.
+    // Leave it unknown rather than opening a new connection after expiry.
+    if h.binding is .Some(b) && !flow.notice_window(b.credential,std.sys.Clock.wall().ns) { return page }
+    let result = match h.target {
+        .Mail(mail) => submit_mail(mail,item),
+        _ => hook_response(h,item,nonce.text(),lookup),
+    }
+    let .Some(change) = result else { return page }
+    let done = notifications(change)?
+    if done.items.len() != 1 || done.items[0].event != item.event || done.items[0].attempts != item.attempts {
+        fail problem("Unexpected notification receipt")
+    }
+    done
+}
+
+priv fn notify_once(args: [str]) -> flow.Notices
+    needs { KeyStore, Channel, std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let usage = "Usage: danube notify status [BEFORE] | enable new|REVISION [--plan|--expect DIGEST] | disable REVISION | route failure|retry REVISION --plan|--expect DIGEST|--off | suppress ID | send [--watch REVISION] | reconcile ID"
+    let pinned = args.len() == 5 && args[1] == "enable" && args[3] == "--expect" && flow.digest(args[4])
+    if args.len() < 2 || (args.len() > 3 && !pinned && !(args.len() == 4 && args[1] == "send" && args[2] == "--watch")) {
+        fail problem(usage)
+    }
+    let viewing = args[1] == "status"
+    let disabling = args[1] == "disable"
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    if viewing {
+        let before = if args.len() == 3 { std.num.parse_i64(args[2]) ?? fail problem(usage) } else { 0i64 }
+        notifications(.Status { before })?
+    } else if args[1] == "suppress" && args.len() == 3 {
+        let page = notifications(.Suppress { id:args[2].clone() })?
+        if page.items.len() != 1 || page.items[0].event.id != args[2] || page.items[0].state != .Suppressed {
+            fail problem("Unexpected suppression receipt")
+        }
+        page
+    } else {
+        let owner = state_lock("notification",disabling || args[1] == "enable")?
+        defer std.sys.Fs.close_quiet(move owner)
+        if disabling && args.len() == 3 {
+            notifications(.Configure { previous: args[2].clone(), destination: "" })?
+        } else {
+            let h = hook()?
+            defer std.text.zeroize(mut h.key)
+            // Distinct recipients may send concurrently. Only the trusted
+            // local configuration can select a destination fingerprint.
+            let sender = exclusive("notify-${h.destination}")?
+            defer std.sys.Fs.close_quiet(move sender)
+            if args[1] == "enable" && (args.len() == 3 || pinned) {
+                if h.binding.is_some() { fail problem("Use notify route with a sealed credential") }
+                if pinned {
+                    if hook_plan(h,args[2])?.digest != args[4] { fail problem("Notification destination differs from preview") }
+                } else if !(h.target is .Loopback(_)) { fail problem("Remote notifications require --plan then --expect DIGEST") }
+                notifications(.Configure { previous: args[2].clone(), destination: h.destination.clone() })?
+            } else if args[1] == "send" && args.len() == 2 { send_notice(h, "", "")? }
+            else if args.len() == 4 && flow.token(args[3]) { send_notice(h, "", args[3])? }
+            else if args[1] == "reconcile" && args.len() == 3 && flow.digest(args[2]) { send_notice(h, args[2], "")? }
+            else { fail problem(usage) }
+        }
+    }
+}
+
+priv fn notice_scope(name: str, activation: str) -> flow.NoticeScope needs { Channel, std.sys.Fs } fails { Problem } {
+    if !flow.token(name) || !flow.digest(activation) { fail problem("Expected registration and activation digest") }
+    let state = Channel.storage()?
+    let period = observation_period(name,"$state/registrations/$name",activation)?
+    let reg = registered(name,activation)?
+    if reg.tag.is_some() || snapshots.pull_request(reg).is_some() || !snapshots.queue_base(reg).is_empty() {
+        fail problem("Expected an ordinary branch registration")
+    }
+    if !activated_snapshot(reg)?.imports.is_empty() { fail problem("Expected a branch without imported products") }
+    let v = flow.BranchValidator { registration:name.clone(),activation:activation.clone() }
+    flow.NoticeScope { validator:v,resumes:period }
+}
+
+priv fn route_command(args: [str]) -> u8 needs { KeyStore, Channel, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let usage = "Usage: danube notify route failure|retry new|REVISION [--branch NAME ACTIVATION] --plan|--expect DIGEST | --off"
+    let flag = if args.len() >= 8 && args[4] == "--branch" { 7u64 } else { 4u64 }
+    let preview = args.len() == flag+1 && args[flag] == "--plan"
+    let off = args.len() == 5 && args[4] == "--off"
+    if !preview && !off && !(args.len() == flag+2 && args[flag] == "--expect" && flow.digest(args[flag+1])) { fail problem(usage) }
+    let purpose = match args[2] { "failure" => flow.Purpose.Failure,"retry" => flow.Purpose.Retry,_ => fail problem(usage) }
+    let previous = args[3]
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let owner = state_lock("notification",!preview)?
+    defer std.sys.Fs.close_quiet(move owner)
+    let scope: Option<flow.NoticeScope> = if flag == 7 { .Some(notice_scope(args[5],args[6])?) } else { .None }
+    let destination = ""
+    let credential: Option<flow.NoticeCredential> = .None
+    if !off {
+        let h = hook()?
+        defer std.text.zeroize(mut h.key)
+        let plan = hook_plan(h,previous,.Some(purpose),scope)?
+        if preview {
+            let routes = notifications(.Status { before:0 })?.route
+            if plan.credential is .Some(c) && c.previous != flow.for_purpose(routes,purpose).revision {
+                fail problem("Notification credential no longer matches the prior recipient")
+            }
+            if routes.revision != previous || flow.for_purpose(routes,.Failure).destination == plan.destination ||
+                flow.for_purpose(routes,.Retry).destination == plan.destination {
+                fail problem("Expected the current revision and a distinct destination")
+            }
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print notification preview")
+            return 0
+        }
+        if plan.digest != args[flag+1] { fail problem("Notification route differs from preview") }
+        destination = plan.destination.clone()
+        credential = plan.credential.clone()
+    }
+    let page = if scope is .Some(s) {
+        notifications(.Subscribe { previous:previous.clone(),purpose,destination:destination.clone(),scope:s.clone(),credential:credential.clone() })?
+    } else {
+        notifications(.Route { previous:previous.clone(),purpose,destination:destination.clone(),credential:credential.clone() })?
+    }
+    let configured = flow.for_purpose(page.route,purpose)
+    if page.route.revision == previous || configured.destination != destination || configured.scope != scope || configured.credential != credential {
+        fail problem("Unexpected notification route")
+    }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot print notification receipt")
+    0
+}
+
+priv fn notify_command(args: [str]) -> u8
+    needs { ImageExport, KeyStore, Channel, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if args.len() >= 2 && (args[1] == "seal" || args[1] == "rewrap") { return seal_notification(args)? }
+    if args.len() >= 2 && args[1] == "route" { return route_command(args)? }
+    if args.len() == 4 && args[1] == "enable" && args[3] == "--plan" {
+        let maintenance = hold_state(Channel.storage()?)?
+        defer std.sys.Fs.close_quiet(move maintenance)
+        let h = hook()?
+        defer std.text.zeroize(mut h.key)
+        let plan = hook_plan(h,args[2])?
+        let page = notifications(.Status { before:0 })?
+        if page.route.revision != plan.previous || page.route.split.is_some() || page.route.destination == plan.destination {
+            fail problem("Expected the current revision and a different notification destination")
+        }
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print notification preview")
+        return 0
+    }
+    let watch = args.len() == 4
+    loop {
+        let page = notify_once(args)?
+        if !watch || !page.items.is_empty() {
+            std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot print notification receipt")
+        }
+        if !watch {
+            if args[1] != "status" && args[1] != "suppress" && !page.items.is_empty() && page.items[0].state != .Accepted { return 1 }
+            return 0
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}

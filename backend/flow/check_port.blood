@@ -1,0 +1,17 @@
+namespace flow
+
+/// Only the listener number crosses into the SSH account's directory.
+pub const CHECK_PORT_FILE: str = "check.port"
+
+pub fn check_port(text: str) -> Option<i64> {
+    let port = std.num.parse_i64(text) ?? return .None
+    if port < 1 || port > 65535 || "$port" != text { return .None }
+    .Some(port)
+}
+
+test "check listener numbers are canonical and never select an address or automatic mode" {
+    assert check_port("1") == .Some(1) && check_port("65535") == .Some(65535)
+    for bad in ["","auto","0","01","-1","+1","65536","1\n"," 22","127.0.0.1:8000"] {
+        assert check_port(bad).is_none()
+    }
+}

@@ -1,0 +1,189 @@
+namespace flow
+
+/// One custody object for an exact, ordered set of portable paths.
+/// A trailing slash declares an empty directory. All other directories
+/// are implied by their children. Never accept a path from the archive.
+pub fn valid_members(names: [str]) -> bool {
+    if names.is_empty() || names.len() > 8 { return false }
+    for i in 0..names.len() {
+        let name = names[i]
+        let path = std.text.strip_suffix(name,"/") ?? name.clone()
+        if !repository_path(path) { return false }
+        if i > 0 && name.cmp(names[i-1]) != .Greater { return false }
+        // A sibling such as "a-1" can sort between "a" and "a/b".
+        for j in 0..i {
+            let prior = names[j]
+            if name.starts_with("$prior/") || (prior.ends_with("/") && name.starts_with(prior)) { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum MemberKind { File, Executable, Directory }
+
+@derive(Eq, Show, std.Json)
+pub struct FileMember {
+    pub name: str, pub offset: u64, pub bytes: u64, pub digest: str,
+    @std.Json(omit_empty) pub kind: Option<MemberKind> = .None,
+}
+
+/// Flat declarations always retain their original bytes and CLI shape.
+/// A tree declares the entry kind in each header, including empty leaves.
+priv fn member_header(name: str, header: str, tree: bool) -> Option<FileMember> {
+    let fields = std.text.split(header,":")
+    let index = if tree { 2u64 } else { 1u64 }
+    if fields.len() != index+2 || fields[0] != name || !digest(fields[index+1]) { return .None }
+    let size = std.num.parse_u64(fields[index]) ?? return .None
+    if fields[index] != "$size" { return .None }
+    let entry = FileMember { name:name.clone(),offset:0,bytes:size,digest:fields[index+1].clone() }
+    if tree {
+        let kind = match fields[1] {
+            "file" => MemberKind.File, "executable" => MemberKind.Executable,
+            "directory" => MemberKind.Directory, _ => return .None,
+        }
+        if name.ends_with("/") != (kind == .Directory) || (kind == .Directory && size != 0) { return .None }
+        entry.kind = .Some(kind)
+    }
+    .Some(entry)
+}
+
+/// Retain only the unfinished header, the running member hash and the
+/// verified entries. A transport boundary can split even the magic line.
+pub struct FileSetReader {
+    names: Vec<str>, tree: bool, header: Vec<u8> = [], offset: u64 = 0,
+    entries: Vec<FileMember> = [], remaining: u64 = 0, magic: bool = true,
+    running: std.crypto.Sha256, failed: bool = false,
+}
+
+pub fn file_set_reader(names: [str]) -> Option<FileSetReader> {
+    if !valid_members(names) { return .None }
+    let tree = for name in names { if name.contains("/") { break true } } else { false }
+    let copy: Vec<str> = []
+    for name in names { copy.push(name.clone()) }
+    .Some(FileSetReader { names:copy,tree,running:std.crypto.Sha256.new() })
+}
+
+priv fn next_header(mut r: FileSetReader) -> bool {
+    let header = std.bytes.to_str(r.header.view_of()) ?? return false
+    r.header = []
+    if r.magic {
+        r.magic = false
+        return header == (if r.tree { "danube-tree-v1" } else { "danube-files-v1" })
+    }
+    if r.entries.len() >= r.names.len() { return false }
+    let entry = member_header(r.names[r.entries.len()],header,r.tree) ?? return false
+    if entry.bytes > ARTIFACT_LIMIT-r.offset { return false }
+    entry.offset = r.offset
+    r.remaining = entry.bytes
+    r.running = std.crypto.Sha256.new()
+    r.entries.push(entry)
+    true
+}
+
+/// Treat a rejected chunk as terminal, even if a caller retries finish.
+pub fn read_file_set(mut r: FileSetReader, data: [u8]) -> bool {
+    if r.failed { return false }
+    r.failed = true
+    if data.len() > ARTIFACT_LIMIT-r.offset { return false }
+    let pos = 0u64
+    while pos < data.len() {
+        if r.remaining == 0 {
+            let byte = data[pos]
+            pos += 1
+            r.offset += 1
+            if byte != 10u8 {
+                if r.header.len() >= 277 { return false }
+                r.header.push(byte)
+                continue
+            }
+            if !next_header(mut r) { return false }
+            if r.entries.is_empty() { continue }
+        } else {
+            let size = if data.len()-pos < r.remaining { data.len()-pos } else { r.remaining }
+            r.running.update(data[pos..pos+size])
+            r.remaining -= size
+            r.offset += size
+            pos += size
+        }
+        if r.remaining == 0 && std.enc.hex_32(r.running.finish()) != r.entries[r.entries.len()-1].digest { return false }
+    }
+    r.failed = false
+    true
+}
+
+pub fn finish_file_set(r: FileSetReader) -> Option<Vec<FileMember>> {
+    if r.failed || r.magic || !r.header.is_empty() || r.remaining != 0 || r.entries.len() != r.names.len() { return .None }
+    .Some(r.entries.clone())
+}
+
+pub fn file_members(names: [str], data: [u8]) -> Option<Vec<FileMember>> {
+    let r = file_set_reader(names) ?? return .None
+    if !read_file_set(mut r,data) { return .None }
+    finish_file_set(r)
+}
+
+@tag("core")
+test "all archive splits preserve binary payloads, empty leaves, offsets and terminal errors" {
+    let empty = std.enc.hex_32(std.crypto.sha256(""))
+    let id = std.enc.hex_32(std.crypto.sha256("a\n\0"))
+    let first = "danube-tree-v1\nbin/x:executable:3:$id\n"
+    let text = "${first}a\n\0cache/:directory:0:$empty\n"
+    let data = std.bytes.of_str(text)
+    let names = ["bin/x","cache/"]
+    let expected: Vec<FileMember> = [FileMember { name:"bin/x",kind:.Some(.Executable),digest:id,offset:first.len(),bytes:3 },
+        FileMember { name:"cache/",kind:.Some(.Directory),digest:empty,offset:text.len(),bytes:0 }]
+    for split in 0..(data.len()+1) {
+        let .Some(r) = file_set_reader(names) else { assert false; return }
+        assert read_file_set(mut r,data[0..split])
+        if split < data.len() { assert finish_file_set(r).is_none() }
+        assert read_file_set(mut r,data[split..data.len()])
+        assert finish_file_set(r) == .Some(expected.clone())
+        assert !read_file_set(mut r,"\n") && finish_file_set(r).is_none()
+        assert !read_file_set(mut r,"")
+    }
+    let .Some(wrong) = file_set_reader(names) else { assert false; return }
+    assert read_file_set(mut wrong,first)
+    assert !read_file_set(mut wrong,"bad") && finish_file_set(wrong).is_none()
+}
+
+@tag("core")
+test "a file set is canonical and complete, including zero-length members" {
+    let empty = std.enc.hex_32(std.crypto.sha256(""))
+    let id = std.enc.hex_32(std.crypto.sha256("a\nb"))
+    let start = "danube-files-v1\nempty:0:$empty\n"
+    let body = "${start}text:3:$id\na\nb"
+    let names = ["empty","text"]
+    let .Some(entries) = file_members(names,body) else { assert false; return }
+    assert entries.len() == 2 && entries[0].bytes == 0 && entries[1].bytes == 3
+    for wrong in [start.clone(),"${body}\n","${start}text:03:$id\na\nb","${start}text:3:$id\na\nc",
+        "${start}text:18446744073709551615:$id\na\nb","${start}other:3:$id\na\nb"] {
+        assert file_members(names,wrong).is_none()
+    }
+    assert file_members(["empty"],body).is_none()
+    assert !valid_members(["same","same"]) && !valid_members(["z","a"])
+    assert !valid_members([".git"]) && !valid_members([".."])
+}
+
+@tag("core")
+test "tree leaves pin paths, types, sizes and executable status" {
+    assert valid_members(["bin/app","bin/data","cache/","readme"])
+    assert !valid_members(["a","a-1","a/b"]) && !valid_members(["a/","a/b"]) && !valid_members(["a","a/"])
+    for bad in ["/","out//","a//b","a/./b","a/.git/x","a/../x","/a","a/-b","a:b","a b","a/*"] {
+        assert !valid_members([bad.clone()])
+    }
+    let id = std.enc.hex_32(std.crypto.sha256("x"))
+    let empty = std.enc.hex_32(std.crypto.sha256(""))
+    let names = ["bin/app","cache/"]
+    let body = "bin/app:executable:1:$id\nxcache/:directory:0:$empty\n"
+    let .Some(entries) = file_members(names,"danube-tree-v1\n$body") else { assert false; return }
+    assert entries[0].kind == .Some(.Executable) && entries[1].kind == .Some(.Directory)
+    assert file_members(names,"danube-files-v1\n$body").is_none()
+    assert file_members(["app"],"danube-tree-v1\napp:file:1:$id\nx").is_none()
+    for bad in ["cache/:file:0:$empty\n","cache/:directory:1:$id\nx","cache/:directory:0:$id\n",
+        "cache/:link:0:$empty\n","cache/:directory:00:$empty\n","cache:directory:0:$empty\n"] {
+        assert file_members(["cache/"],"danube-tree-v1\n$bad").is_none()
+    }
+    assert file_members(["bin/app"],"danube-tree-v1\nbin/app:directory:0:$empty\n").is_none()
+}

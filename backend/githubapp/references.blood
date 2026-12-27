@@ -1,0 +1,269 @@
+namespace githubapp
+
+@derive(std.Json)
+priv struct GitHubObject {
+    sha: str, url: str,
+    @std.Json(rename:"type") kind: str,
+}
+
+@derive(std.Json)
+priv struct GitHubRef {
+    @std.Json(rename:"ref") reference: str,
+    url: str, object: GitHubObject,
+}
+
+@derive(std.Json)
+pub struct PushRepo { pub id: i64, pub full_name: str }
+
+@derive(std.Json)
+pub struct PullSide {
+    pub repo: PushRepo, pub sha: str,
+    @std.Json(rename:"ref") pub reference: str,
+}
+
+@derive(std.Json)
+pub struct GitHubPull {
+    pub number: i64, pub state: str, pub url: str, pub head: PullSide, pub base: PullSide,
+}
+
+/// A refs/pull/N/head ref can survive closing the PR and can name a
+/// fork. Check the live API projection independently of the local mirror.
+priv fn same_pull(repo: snapshots.GitHubRepository, expected: flow.PullRequest, branch: str, value: GitHubPull) -> bool {
+    value.state == "open" && value.number == expected.number &&
+        value.url == "https://api.github.com/repos/${repo.name}/pulls/${expected.number}" &&
+        value.base.repo.id == repo.id && value.base.repo.full_name == repo.name &&
+        value.head.repo.id == repo.id && value.head.repo.full_name == repo.name &&
+        value.base.reference == branch && flow.github_sha(value.base.sha) && flow.github_sha(value.head.sha)
+}
+
+pub fn matches_pull(repo: snapshots.GitHubRepository, expected: flow.PullRequest, branch: str,
+    observed: str, value: GitHubPull) -> bool {
+    same_pull(repo,expected,branch,value) && value.base.sha == expected.base && value.head.sha == observed
+}
+
+/// Never follow a returned URL. Check GitHub's canonical name as well as
+/// the ID used to address the API, rejecting transfers and renamed repos.
+priv fn github_matches(repo: snapshots.GitHubRepository, branch: str, observed: str, response: str) -> bool {
+    let body = std.text.strip_suffix(response,"\n200") ?? return false
+    github_body_matches(repo,branch,observed,body)
+}
+
+priv fn github_body_matches(repo: snapshots.GitHubRepository, branch: str, observed: str, body: str) -> bool {
+    if repo.pull_request is .Some(pr) {
+        return matches_pull(repo,pr,branch,observed,std.json.decode<GitHubPull>(body) ?? return false)
+    }
+    branch_tip(repo,branch,body) == .Some(observed.clone())
+}
+
+priv fn branch_tip(repo: snapshots.GitHubRepository, branch: str, body: str) -> Option<str> {
+    let value = std.json.decode<GitHubRef>(body) ?? return .None
+    let base = "https://api.github.com/repos/${repo.name}/git"
+    if value.reference != "refs/heads/$branch" || value.url != "$base/refs/heads/$branch" ||
+        value.object.kind != "commit" || !flow.github_sha(value.object.sha) ||
+        value.object.url != "$base/commits/${value.object.sha}" { return .None }
+    .Some(value.object.sha)
+}
+
+/// Queue checks require both observations from this authorization. Even
+/// a correct target branch is insufficient without the temporary head.
+pub fn app_matches(repo: snapshots.GitHubRepository, branch: str, group: str, observed: str,
+    refs: RemoteRefs) -> bool {
+    if !flow.github_sha(observed) || snapshots.github_source(repo,branch,group).is_none() { return false }
+    if group.is_empty() { return refs.base.is_empty() && github_body_matches(repo,branch,observed,refs.head) }
+    let queue = flow.queue_branch(branch,group) ?? return false
+    github_body_matches(repo,branch,repo.queue_base,refs.base) && github_body_matches(repo,queue,observed,refs.head)
+}
+
+/// A separate HTTPS observation is required only for fresh admission.
+/// The operator's activation fixes the destination. No repository config,
+/// user settings, credential helper or caller-provided URL reaches curl.
+pub fn public_confirms(repo: snapshots.GitHubRepository, branch: str, group: str, observed: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if repo.connection.is_some() || !snapshots.valid_github(repo) || !flow.branch(branch) || branch.starts_with("gh-readonly-queue/") ||
+        !flow.github_sha(observed) ||
+        repo.queue_base.is_empty() != group.is_empty() { return false }
+    if !group.is_empty() {
+        let queue = flow.queue_branch(branch,group) ?? return false
+        return github_read(repo,branch,repo.queue_base) && github_read(repo,queue,observed)
+    }
+    github_read(repo,branch,observed)
+}
+
+priv fn github_read(repo: snapshots.GitHubRepository, branch: str, observed: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let state = std.sys.Fs.resolve(".") ?? return false
+    github_matches(repo,branch,observed,public_response(state,.Confirmation,repo,branch) ?? return false)
+}
+
+priv fn public_response(state: str, purpose: PublicUse, repo: snapshots.GitHubRepository, branch: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let path = match repo.pull_request {
+        .Some(pr) => "pulls/${pr.number}",
+        .None => "git/ref/heads/$branch",
+    }
+    let limit = if repo.pull_request.is_some() { 262144u64 } else { 4096u64 }
+    public_get(state,purpose,repo,path,limit)?
+}
+
+/// GitHub returns the direct object. The controller independently peels
+/// that exact object in its checked Git mirror, including nested tags.
+priv fn tag_response(repo: snapshots.GitHubRepository, tag: flow.GitTag, response: str) -> bool {
+    let raw = std.text.strip_suffix(response,"\n200") ?? return false
+    tag_matches_body(repo,tag,raw)
+}
+
+priv fn tag_matches_body(repo: snapshots.GitHubRepository, tag: flow.GitTag, raw: str) -> bool {
+    let value = std.json.decode<GitHubRef>(raw) ?? return false
+    let base = "https://api.github.com/repos/${repo.name}/git"
+    let kind = if tag.object == tag.commit { "commit" } else { "tag" }
+    value.reference == tag.reference && value.url == "$base/${tag.reference}" &&
+        value.object.kind == kind && value.object.sha == tag.object &&
+        value.object.url == "$base/${kind}s/${tag.object}"
+}
+
+priv fn observe_tag(repo: snapshots.GitHubRepository, tag: flow.GitTag, token: str) -> Option<RemoteRefs>
+    needs { std.sys.Process } {
+    let name = std.text.strip_prefix(tag.reference,"refs/tags/") ?? return .None
+    let raw = app_request(.Tag { repository:repo.id,name:name.clone() },token) ?? return .None
+    if !tag_matches_body(repo,tag,raw) { return .None }
+    .Some(RemoteRefs {})
+}
+
+/// Return the reviewed peel only after GitHub confirms the direct object.
+/// The API response alone cannot establish the target of an annotation.
+priv fn checked_tag(state: str, purpose: PublicUse, reg: snapshots.Registration) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(repo) = reg.github else { fail problem("Expected a GitHub registration") }
+    let .Some(tag) = reg.tag else { fail problem("Expected a tag registration") }
+    if !reg.branch.is_empty() || !snapshots.github_tag(repo,tag) { fail problem("Invalid GitHub tag") }
+    if repo.connection.is_some() {
+        let _ = read(repo,key_path(state,reg),.Tag(tag.clone()))?
+    } else {
+        let name = std.text.strip_prefix(tag.reference,"refs/tags/") ?? fail problem("Invalid GitHub tag")
+        let response = public_get(state,purpose,repo,"git/ref/tags/$name",4096)?
+        if !tag_response(repo,tag,response) { fail problem("GitHub tag no longer matches activation") }
+    }
+    tag.commit.clone()
+}
+
+pub fn confirms_tag(reg: snapshots.Registration) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let state = std.sys.Fs.resolve(".") ?? return false
+    let _ = checked_tag(state,.Confirmation,reg) ?? return false
+    true
+}
+
+test "GitHub tags require the exact direct object, object kind and repository URLs" {
+    let repo = snapshots.GitHubRepository { id:123,name:"example/test" }
+    let sha = std.text.repeat("c",40)
+    let base = "https://api.github.com/repos/example/test/git"
+    let tag = flow.GitTag { reference:"refs/tags/versions/a",object:sha.clone(),commit:sha.clone() }
+    let value = GitHubRef { reference:tag.reference.clone(),url:"$base/refs/tags/versions/a",
+        object:GitHubObject { sha:sha.clone(),kind:"commit",url:"$base/commits/$sha" } }
+    assert tag_response(repo,tag,"${std.json.encode(value)}\n200")
+    tag.commit = std.text.repeat("d",40)
+    assert !tag_response(repo,tag,"${std.json.encode(value)}\n200")
+    value.object.kind = "tag"
+    assert !tag_response(repo,tag,"${std.json.encode(value)}\n200")
+    value.object.url = "$base/tags/$sha"
+    let response = "${std.json.encode(value)}\n200"
+    assert tag_response(repo,tag,response)
+    assert !tag_response(repo,tag,"${std.json.encode(value)}\n302")
+    assert !tag_response(snapshots.GitHubRepository { id:123,name:"other/test" },tag,response)
+    tag.object = std.text.repeat("e",40)
+    assert !tag_response(repo,tag,response)
+    tag.object = sha
+    tag.reference = "refs/tags/versions/b"
+    assert !tag_response(repo,tag,response)
+    repo.connection = .Some(snapshots.GitHubApp { app:1,installation:1 })
+    assert snapshots.github_tag(repo,tag)
+    repo.queue_base = std.text.repeat("b",40)
+    assert !snapshots.github_tag(repo,tag)
+}
+
+@derive(Copy)
+priv enum ObservationKind { Head, Base }
+
+/// Read a target without touching the Git mirror. A head lookup checks
+/// the existing base pin; only an explicit base review may observe a new one.
+priv fn observed_commit(state: str, reg: snapshots.Registration, kind: ObservationKind) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(repository) = reg.github else { fail problem("Expected a GitHub registration") }
+    if !snapshots.valid_github(repository) { fail problem("Invalid GitHub binding") }
+    if kind is .Head && !repository.queue_base.is_empty() { fail problem("A merge queue requires a signed group") }
+    if kind is .Base && repository.pull_request.is_none() && repository.queue_base.is_empty() {
+        fail problem("Expected a GitHub pull request or merge queue")
+    }
+    // The target has a normal branch ref. Keep the queue activation's
+    // original key path and request only Contents read for that branch.
+    let repo = repository.clone()
+    repo.queue_base = ""
+    if snapshots.github_source(repo,reg.branch,"").is_none() { fail problem("Invalid GitHub target") }
+    let body = if repo.connection.is_some() {
+        read(repo,key_path(state,reg),.Reference { branch:reg.branch.clone(),group:"" })?.data.head
+    } else {
+        let response = public_response(state,.Observation,repo,reg.branch)?
+        (std.text.strip_suffix(response,"\n200") ?? fail problem("Unexpected GitHub response")).clone()
+    }
+    if repo.pull_request is .Some(pr) {
+        let value = std.json.decode<GitHubPull>(body) ?? fail problem("Invalid GitHub pull request")
+        if !same_pull(repo,pr,reg.branch,value) { fail problem("GitHub pull request no longer matches activation") }
+        if kind is .Head {
+            if value.base.sha != pr.base { fail problem("GitHub base changed; review refresh-base") }
+            return value.head.sha
+        }
+        return value.base.sha
+    }
+    branch_tip(repo,reg.branch,body) ?? fail problem("GitHub target no longer matches activation")
+}
+
+pub fn current_base(state: str, reg: snapshots.Registration) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    observed_commit(state,reg,.Base)?
+}
+
+pub fn current_head(state: str, reg: snapshots.Registration) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if reg.tag.is_some() { return checked_tag(state,.Observation,reg)? }
+    observed_commit(state,reg,.Head)?
+}
+
+test "a GitHub PR check verifies both repository identities and exact revisions on an open PR" {
+    let base = std.text.repeat("b",40)
+    let head = std.text.repeat("a",40)
+    let repo = snapshots.GitHubRepository { id:123,name:"example/test",
+        pull_request:.Some(flow.PullRequest { number:42,base:base.clone() }) }
+    let identity = PushRepo { id:123,full_name:"example/test" }
+    let value = GitHubPull { number:42,state:"open",url:"https://api.github.com/repos/example/test/pulls/42",
+        head:PullSide { repo:identity.clone(),reference:"feature",sha:head.clone() },
+        base:PullSide { repo:identity,reference:"main",sha:base.clone() } }
+    let body = "${std.json.encode(value)}\n200"
+    assert github_matches(repo,"main",head,body)
+    assert !github_matches(repo,"main",base,body) && !github_matches(repo,"other",head,body)
+    value.state = "closed"
+    assert !github_matches(repo,"main",head,"${std.json.encode(value)}\n200")
+    value.state = "open"
+    value.head.repo.id = 124
+    assert !github_matches(repo,"main",head,"${std.json.encode(value)}\n200")
+    value.head.repo.id = 123
+    value.base.sha = head.clone()
+    assert !github_matches(repo,"main",head,"${std.json.encode(value)}\n200")
+    value.base.sha = base
+    value.number = 43
+    assert !github_matches(repo,"main",head,"${std.json.encode(value)}\n200")
+}
+
+test "remote confirmation requires an exact repository, full branch, commit and successful response" {
+    let repo = snapshots.GitHubRepository { id:123,name:"example/test" }
+    let sha = std.text.repeat("c",40)
+    let base = "https://api.github.com/repos/example/test/git"
+    let value = GitHubRef { reference:"refs/heads/develop",url:"$base/refs/heads/develop",
+        object:GitHubObject { sha:sha.clone(),kind:"commit",url:"$base/commits/$sha" } }
+    let body = std.json.encode(value)
+    assert github_matches(repo,"develop",sha,"$body\n200")
+    assert !github_matches(repo,"develop",sha,"$body\n301")
+    assert !github_matches(repo,"develop",std.text.repeat("d",40),"$body\n200")
+    assert !github_matches(repo,"dev",sha,"$body\n200")
+    assert !github_matches(snapshots.GitHubRepository { id:123,name:"other/test" },"develop",sha,"$body\n200")
+    value.object.kind = "tag"
+    assert !github_matches(repo,"develop",sha,"${std.json.encode(value)}\n200")
+}

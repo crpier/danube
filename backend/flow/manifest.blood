@@ -1,0 +1,55 @@
+namespace flow
+
+pub const MANIFEST_TYPE: str = "application/vnd.oci.image.manifest.v1+json"
+
+@derive(std.Json)
+pub struct Title { @std.Json(rename: "org.opencontainers.image.title") pub name: str }
+
+@derive(std.Json)
+pub struct Descriptor {
+    @std.Json(rename: "mediaType") pub media: str,
+    pub digest: str, pub size: u64,
+    @std.Json(omit_empty) pub annotations: Option<Title> = .None,
+}
+
+@derive(std.Json)
+priv struct DataManifest {
+    @std.Json(rename: "schemaVersion") version: u64 = 2,
+    @std.Json(rename: "mediaType") media: str = MANIFEST_TYPE,
+    @std.Json(rename: "artifactType") kind: str = "application/vnd.danube.local.candidate.v1",
+    config: Descriptor, layers: Vec<Descriptor>,
+}
+
+priv fn layer_descriptor(media: str, name: str, id: str, size: u64) -> Descriptor {
+    Descriptor { media:media.clone(),digest:"sha256:$id",size,annotations:.Some(Title { name:name.clone() }) }
+}
+
+/// Reconstruct the exact OCI data artifact without an export directory
+/// or registry. The caller verifies each component's retained bytes. Two
+/// equal component digests still produce two separately named layers.
+pub fn data_manifest(review: Review, value: Candidate, statements: [str], suite: str) -> Option<str> {
+    let policy = review.policy
+    let id = review.evidence.candidate
+    if policy.scratch.is_some() || !matches_candidate(value.components,id) || candidate_id(value) != id ||
+        statements.len() != policy.attestations.len() || (!statements.is_empty() && statements.len() != value.components.len()) {
+        return .None
+    }
+    let raw = std.json.encode(review)
+    let config = Descriptor { media:"application/vnd.danube.local.review.v1+json",
+        digest:"sha256:${review_hash(raw)}",size:raw.len() }
+    let layers: Vec<Descriptor> = [layer_descriptor("application/vnd.danube.candidate.v1+json","candidate.json",
+        id,std.json.encode(value).len())]
+    for entry in value.components {
+        layers.push(layer_descriptor("application/octet-stream","${entry.alias}.bin",entry.artifact.digest,entry.artifact.bytes))
+    }
+    for i in 0..statements.len() {
+        let proof = policy.attestations[i]
+        if proof.alias != value.components[i].alias || review_hash(statements[i]) != proof.digest { return .None }
+        layers.push(layer_descriptor("application/vnd.in-toto+json","${proof.alias}.intoto.json",proof.digest,statements[i].len()))
+    }
+    if policy.acceptance is .Some(rule) {
+        if suite.is_empty() || review_hash(suite) != rule.revision { return .None }
+        layers.push(layer_descriptor("application/vnd.danube.local.suite.v1+json","acceptance.json",rule.revision,suite.len()))
+    } else if !suite.is_empty() { return .None }
+    .Some(std.json.encode(DataManifest { config,layers }))
+}

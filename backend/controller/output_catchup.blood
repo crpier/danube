@@ -1,0 +1,83 @@
+namespace controller
+
+/// Supplemental records only between two previews on one subscription.
+/// A direct read, reconnect, retry or final report starts with a fresh tail.
+@derive(std.Json)
+priv struct OutputGap { after: u64, omitted: u64 = 0, records: Vec<flow.OutputLine> = [] }
+
+@derive(std.Json)
+priv struct OutputCatchup {
+    run: str, job: str, attempt: str, next: str, stdout: OutputGap, stderr: OutputGap,
+}
+
+/// Count delivery per subscription. The same lines can reach multiple
+/// readers. A later history page does not undo an earlier omission.
+@derive(Copy,Eq)
+priv struct OutputCounts { supplemented: u64 = 0, omitted: u64 = 0, pages: u64 = 0 }
+
+@derive(Eq)
+priv struct OutputSupplement { raw: str = "", counts: OutputCounts = OutputCounts {} }
+
+priv fn output_gap(text: str, stream: flow.LogStream, after: u64, through: u64, budget: u64) -> Option<OutputGap> {
+    if after >= through { return .Some(OutputGap { after }) }
+    let rows = output_range(std.text.lines_views(text),stream,after,through,budget) ?? return .None
+    .Some(OutputGap { after,omitted:through-after-rows.records.len(),records:rows.records.clone() })
+}
+
+/// Reserve space for framing, scope, both offsets and a confirmation in
+/// the same 32 KiB queue. Share the remaining space when both streams
+/// jumped. Oversized gaps keep the lines nearest the new tail.
+priv fn output_catchup(view: OutputView, frame: OutputSnapshot, prior: PreviewProgress, data: flow.Preview)
+    -> Option<OutputSupplement> {
+    if frame.attempt != .Some(prior.attempt.clone()) ||
+        frame.state != "provisional" || view.raw.len() > 27000 { return .None }
+    let out = frame.stdout.total-frame.stdout.records.len()
+    let err = frame.stderr.total-frame.stderr.records.len()
+    let stdout = prior.stdout.lines
+    let stderr = prior.stderr.lines
+    if stdout >= out && stderr >= err { return .Some(OutputSupplement {}) }
+    if !view.query.catch_up {
+        let missed = 0u64
+        if stdout < out { missed += out-stdout }
+        if stderr < err { missed += err-stderr }
+        return .Some(OutputSupplement { counts:OutputCounts { omitted:missed } })
+    }
+    let budget = 30000-view.raw.len()
+    if stdout < out && stderr < err { budget = budget/2 }
+    let packet = OutputCatchup { run:frame.run.clone(),job:frame.job.clone(),attempt:prior.attempt.clone(),
+        next:output_cursor(view),
+        stdout:output_gap(data.stdout,.Stdout,stdout,out,budget) ?? return .None,
+        stderr:output_gap(data.stderr,.Stderr,stderr,err,budget) ?? return .None }
+    let raw = std.json.encode(packet)
+    if raw.len()+view.raw.len() > 31744 { return .None }
+    .Some(OutputSupplement { raw,counts:OutputCounts {
+        supplemented:packet.stdout.records.len()+packet.stderr.records.len(),
+        omitted:packet.stdout.omitted+packet.stderr.omitted } })
+}
+
+test "catch-up uses only skipped complete lines and accounts for both byte and record limits" {
+    let data = flow.Preview { stdout:std.text.repeat("one\r\n",302),stderr:std.text.repeat("two\n",150) }
+    let q = OutputRequest { run:"run",job:"job",catch_up:true }
+    let frame = output_snapshot(q,.Some("a"),"provisional",data) ?? { assert false; return }
+    let view = output_view(q,frame) ?? { assert false; return }
+    let prior = PreviewProgress { attempt:"a",launch:"start",stdout:output_prefix("one\r\n"),stderr:output_prefix("two\n") }
+    let extra = output_catchup(view,frame,prior,data) ?? { assert false; return }
+    assert extra.counts == OutputCounts { supplemented:149,omitted:101 }
+    let packet = std.json.decode<OutputCatchup>(extra.raw)?
+    assert packet.next == output_cursor(view) && packet.stdout.after == 1
+    assert packet.stdout.omitted == 101 && packet.stdout.records.len() == 100
+    assert packet.stdout.records[0].id == "stdout-103" && packet.stdout.records[99].id == "stdout-202"
+    assert packet.stderr.omitted == 0 && packet.stderr.records.len() == 49 && packet.stderr.records[0].id == "stderr-2"
+    view.query.catch_up = false
+    assert output_catchup(view,frame,prior,data) == .Some(OutputSupplement { counts:OutputCounts { omitted:250 } })
+    prior.stdout = output_prefix(data.stdout)
+    assert output_catchup(view,frame,prior,data) == .Some(OutputSupplement { counts:OutputCounts { omitted:49 } })
+    view.query.catch_up = true
+    prior.stderr = output_prefix(data.stderr)
+    assert output_catchup(view,frame,prior,data) == .Some(OutputSupplement {})
+    prior.attempt = "other"
+    assert output_catchup(view,frame,prior,data).is_none()
+    let large = std.text.repeat("\x01",2048)
+    let gap = output_gap("$large\n$large\n",.Stdout,0,2,3000) ?? { assert false; return }
+    assert gap.omitted == 2 && gap.records.is_empty()
+}

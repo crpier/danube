@@ -1,0 +1,79 @@
+{
+  "cancel": {
+    "status": 202,
+    "body": {
+      "commandId": "cmd12",
+      "result": "stop_requested",
+      "runId": "r184",
+      "controlRevision": 3,
+      "cleanup": "unconfirmed"
+    }
+  },
+  "rerun": {
+    "status": 202,
+    "body": {
+      "commandId": "cmd13",
+      "result": "rerun_queued",
+      "runId": "r184",
+      "newRunId": "rerun",
+      "number": 191,
+      "inheritedApprovals": 0
+    }
+  },
+  "linked": {
+    "pipelineId": "p1",
+    "id": "rerun",
+    "number": 191,
+    "ref": "main",
+    "commit": "91bd7f2",
+    "subject": "Rerun of #184 · Update checkout response handling",
+    "actor": "Operator",
+    "responsibility": "initiator"
+  },
+  "queue": {
+    "docs": {
+      "orgId": "o2",
+      "runId": "r31",
+      "number": 31,
+      "jobId": "preview",
+      "label": "preview",
+      "reason": "cleanup_pending",
+      "explanation": "Docs #30 still holds docs-preview. Waiting for confirmed cleanup before assignment.",
+      "workerHeld": false
+    },
+    "retry": {
+      "orgId": "o1",
+      "runId": "r184",
+      "number": 184,
+      "jobId": "jw",
+      "label": "build[web]",
+      "reason": "capacity",
+      "explanation": "Attempt 2 reserved. Waiting for an available isolated worker.",
+      "workerHeld": false
+    },
+    "cleanup": {
+      "orgId": "o1",
+      "runId": "r184",
+      "number": 184,
+      "jobId": "jw",
+      "label": "build[web]",
+      "reason": "stopping",
+      "explanation": "Waiting for worker-2 to confirm teardown. Capacity stays reserved.",
+      "workerHeld": true
+    },
+    "linked": {
+      "orgId": "o1",
+      "runId": "rerun",
+      "number": 191,
+      "jobId": "new-web",
+      "label": "build[web]",
+      "reason": "capacity",
+      "explanation": "Waiting for an available isolated worker.",
+      "workerHeld": false
+    },
+    "impossible": {
+      "reason": "isolation_unavailable",
+      "explanation": "No eligible VM pool. Freeing a cooperative worker cannot satisfy isolation. Restore an isolated pool."
+    }
+  }
+}

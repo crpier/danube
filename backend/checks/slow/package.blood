@@ -1,0 +1,6 @@
+Package {
+    name: "slow"
+    caps: []
+    deps: [Dep { name: "example", caps: [] }, Dep { name: "ci", caps: [] }]
+    ffi: Ffi { symbols: ["danube_plan"] }
+}

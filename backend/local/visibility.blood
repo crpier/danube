@@ -1,0 +1,69 @@
+namespace local
+
+@derive(Copy, std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum ServiceProgress { NotRequested, Unrecorded, Pending, Resolved }
+
+@derive(std.Json)
+priv struct VisibilityReport {
+    publication: flow.Publication, service: ServiceProgress, history: flow.VisibilityHistory,
+    @std.Json(omit_empty) issued: str = "",
+    @std.Json(omit_empty) outcome: Option<flow.ServiceOutcome> = .None,
+}
+
+priv fn visibility_report(review: flow.Review, state: flow.Reviewed, record: flow.Publication,
+    names: [str], path: str) -> VisibilityReport
+    needs { Channel, std.sys.Fs, flow.ReviewWitness } fails { Problem } {
+    let history = match try std.sys.Fs.lstat(path) {
+        .Err(err) => {
+            if !(err.kind is .NotFound) { fail problem("Cannot inspect visibility history") }
+            let h = flow.VisibilityHistory { binding:flow.publication_binding(record),names:[] }
+            for name in names { h.names.push(name.clone()) }
+            h
+        },
+        .Ok(stat) => {
+            if !statefiles.single(stat) { fail problem("Unsafe visibility history") }
+            flow.visibility_history(read_file(path,flow.VISIBILITY_BYTES)?,record,names) ?? fail problem("Invalid visibility history")
+        },
+    }
+    let report = VisibilityReport { publication:record.clone(),service:.NotRequested,history }
+    if review.policy.test_service.is_some() { report.service = .Unrecorded }
+    if read_rollout(record)? is .Some(r) {
+        try { flow.check_rollout(r,record,review,state)? } catch { e => fail problem(e.message) }
+        report.issued = r.decision.issued.clone()
+        report.outcome = flow.service_outcome(r)
+        report.service = if report.outcome.is_some() { .Resolved } else { .Pending }
+    }
+    report
+}
+
+/// Hold the existing review lock for the entire scan. A failed read is
+/// evidence about one object only; continue through the manifest.
+priv fn visibility(review: flow.Review, state: flow.Reviewed, record: flow.Publication, names: [str], historical: bool) -> u8
+    needs { Channel, flow.ReviewWitness, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let path = "${Channel.storage()?}/publications/visibility-${record.revision}"
+    let report = visibility_report(review,state,record,names,path)?
+    let code = 0u8
+    if !historical {
+        if report.history.samples.len() >= flow.VISIBILITY_LIMIT { fail problem("Registry visibility limit reached") }
+        let base = registry_destination(record.registry)?
+        let sample = flow.VisibilitySample { reads:[] }
+        for id in names {
+            let manifest = id == record.manifest
+            let seen: flow.ObjectVisibility = match try registry_get(base,id,manifest) {
+                .Ok(reply) => registry_visibility(reply,id,manifest),
+                .Err(_) => .Unavailable,
+            }
+            let at = std.time.format_rfc3339(std.sys.Clock.wall())
+            sample.reads.push(flow.VisibilityRead { state:seen,at })
+            if seen == .Invalid || seen == .Unavailable { code = 3 }
+            else if seen == .Missing && code == 0 { code = 1 }
+        }
+        report.history.samples.push(sample)
+        if !flow.valid_visibility(report.history,record,names) { fail problem("Invalid visibility history or clock regression") }
+        let raw = flow.visibility_text(report.history) ?? fail problem("Visibility history too large")
+        std.sys.Fs.write_durable(path,raw,.Stable) ?? fail problem("Cannot record visibility history")
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot print visibility history")
+    code
+}

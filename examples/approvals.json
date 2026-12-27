@@ -1,0 +1,89 @@
+{
+  "kind": "design-example",
+  "description": "Independent approval cases. All people, teams, bindings and targets are illustrative. No live publication or deployment.",
+  "users": ["ana", "ben", "cam", "dev", "lee", "mia", "pat", "val"],
+  "teams": {
+    "orders": ["ana", "cam", "dev"],
+    "billing": ["ben", "cam"],
+    "platform": ["pat"],
+    "release-managers": ["lee", "cam"],
+    "analytics": ["val"]
+  },
+  "defaults": {
+    "requester": "dev",
+    "excludeRequester": true,
+    "oneSlotPerPersonPerRequest": true,
+    "durationHours": 24
+  },
+  "requests": {
+    "publish-atlas": {
+      "action": "release.publish",
+      "target": "registry/pypi/atlas",
+      "subject": ["wheel-W", "sdist-S"],
+      "requiresAll": [
+        {"slot": "publisher", "anyOf": ["user:mia", "team:release-managers"]}
+      ]
+    },
+    "activate-orders": {
+      "action": "pipeline.activate",
+      "target": "orders/validate",
+      "subject": ["platform-rev-P7", "orders-closure-O7"],
+      "requiresAll": [
+        {"slot": "orders", "anyOf": ["team:orders"]}
+      ]
+    },
+    "activate-billing": {
+      "action": "pipeline.activate",
+      "target": "billing/validate",
+      "subject": ["platform-rev-P7", "billing-closure-B7"],
+      "requiresAll": [
+        {"slot": "billing", "anyOf": ["team:billing"]}
+      ]
+    },
+    "apply-infrastructure": {
+      "action": "infrastructure.apply",
+      "target": "aws/prod/commerce/queue",
+      "subject": ["plan-T5", "state-V3"],
+      "requiresAll": [
+        {"slot": "infrastructure", "anyOf": ["team:platform"]}
+      ]
+    },
+    "deploy-commerce": {
+      "action": "deployment.start",
+      "target": "aws/prod/commerce",
+      "subject": ["orders-O17", "billing-B9", "acceptance-A73", "verified-queue-Q2"],
+      "requiresAll": [
+        {"slot": "orders", "anyOf": ["team:orders"]},
+        {"slot": "billing", "anyOf": ["team:billing"]}
+      ]
+    }
+  },
+  "ballotCases": [
+    {"request": "publish-atlas", "approvals": [["publisher", "mia"]], "expect": "approved"},
+    {"request": "publish-atlas", "approvals": [["publisher", "lee"]], "expect": "approved"},
+    {"request": "publish-atlas", "approvals": [["publisher", "pat"]], "expect": "denied_vote"},
+    {"request": "activate-orders", "approvals": [["orders", "ana"]], "expect": "approved"},
+    {"request": "activate-billing", "approvals": [["billing", "ana"]], "expect": "denied_vote"},
+    {"request": "activate-orders", "approvals": [["orders", "dev"]], "expect": "denied_vote"},
+    {"request": "apply-infrastructure", "approvals": [["infrastructure", "pat"]], "expect": "approved"},
+    {"request": "deploy-commerce", "approvals": [["orders", "val"]], "expect": "denied_vote"},
+    {"request": "deploy-commerce", "approvals": [["orders", "ana"]], "expect": "waiting"},
+    {"request": "deploy-commerce", "approvals": [["orders", "cam"], ["billing", "cam"]], "expect": "denied_vote"},
+    {"request": "deploy-commerce", "approvals": [["orders", "cam"], ["billing", "ben"]], "expect": "approved"},
+    {"request": "deploy-commerce", "approvals": [["billing", "cam"], ["orders", "ana"]], "expect": "approved"},
+    {"request": "deploy-commerce", "approvals": [["orders", "ana"], ["billing", "ben"]], "expect": "approved"}
+  ],
+  "lifecycleCases": [
+    {"given": "approve activate-orders", "expect": "activate-billing still awaits its own decision"},
+    {"given": "publish-atlas approved; replace sdist-S with sdist-S2", "expect": "old decision cannot authorize publication"},
+    {"given": "orders approval delivered twice after restart", "expect": "one vote; billing still outstanding"},
+    {"given": "ben loses billing membership after his approval, before dispatch", "expect": "his vote stops counting; no dispatch"},
+    {"given": "val is added to billing after request creation", "expect": "cannot vote on old request; reopen for a new eligible set"},
+    {"given": "deployment policy changes after both approvals", "expect": "supersede request and reevaluate policy"},
+    {"given": "approve apply-infrastructure; no verified target receipt arrives", "expect": "commerce deployment remains blocked"},
+    {"given": "one required reviewer rejects", "expect": "this request closes; retrying the submission cannot reopen it"},
+    {"given": "a complete approval waits for capacity until its deadline", "expect": "expires; no dispatch"},
+    {"given": "worker disappears after the registry accepted the wheel", "expect": "reconcile each distribution before any further publication"}
+  ],
+  "notes": "A ballot is [slot, user]. denied_vote means refuse that attempted vote while preserving prior decisions. approved means all review slots are satisfied, not that dispatch is authorized. All other checks are assumed current for ballot cases. Subject labels stand for immutable records."
+}

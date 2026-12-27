@@ -1,0 +1,293 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct NoticeRow {
+    seq: i64, id: str, run: str, purpose: str, revision: i64, route: str, destination: str,
+    state: str, attempts: i64, due: i64,
+}
+
+priv fn notification_tables(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE notice_route (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision TEXT NOT NULL, destination TEXT NOT NULL, resume INTEGER NOT NULL CHECK(resume>=0))")?
+    let _ = tx.exec(sql"INSERT INTO notice_route VALUES(1,'new','',0)")?
+    let _ = tx.exec(sql"CREATE TABLE notices (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, run TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('retry','failure')), revision INTEGER NOT NULL, route TEXT NOT NULL, destination TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','scheduled','unknown','accepted','failed','suppressed')), attempts INTEGER NOT NULL CHECK(attempts BETWEEN 0 AND 3), due INTEGER NOT NULL CHECK(due>=0), FOREIGN KEY(run,revision) REFERENCES transitions(run,revision))")?
+    let _ = tx.exec(sql"CREATE INDEX notices_due ON notices(due,seq)")?
+    let _ = tx.exec(sql"CREATE INDEX notices_run ON notices(run,purpose)")?
+}
+
+/// Called once on the first failure or a new retry decision. Sibling
+/// failures update the summary without a second failure notification.
+priv fn enqueue_notice(tx: sql.Tx, origin: Run, kind: flow.Purpose, seq: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let route = flow.for_purpose(notice_route(tx)?,kind)
+    if route.destination.is_empty() { return }
+    if route.scope is .Some(scope) && flow.notice_subject(origin.graph,scope).is_none() { return }
+    let run = origin.id
+    let revision = origin.revision
+    let id = flow.notice_id(route, run, kind, revision)
+    let generation = stored_route(route)
+    let destination = route.destination
+    let purpose = label_for(kind)
+    let state = "pending"
+    let due = 1i64
+    if route.credential.is_some() {
+        let at = instant(tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE run=$run AND revision=$revision")?)?
+        if !live_credential(tx,route.credential,at)? {
+            state = "suppressed"
+            due = 0
+        }
+    }
+    let _ = tx.exec(sql"INSERT INTO notices(seq,id,run,purpose,revision,route,destination,state,attempts,due) VALUES ($seq,$id,$run,$purpose,$revision,$generation,$destination,$state,0,$due)")?
+}
+
+priv fn suppress_notice(tx: sql.Tx, run: str, purpose: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE notices SET state='suppressed',due=0 WHERE run=$run AND purpose=$purpose AND due>0")?
+}
+
+priv fn set_route(tx: sql.Tx, revision: str, destination: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE notices SET state='suppressed',due=0 WHERE due>0")?
+    let _ = tx.exec(sql"UPDATE notice_route SET revision=$revision,destination=$destination,resume=0 WHERE singleton=1")?
+}
+
+priv fn notice(tx: sql.Tx, row: NoticeRow, route: flow.NoticeRouting) -> flow.Notice needs { sql.Db } fails { sql.Error } {
+    let purpose = match row.purpose {
+        "retry" => flow.Purpose.Retry, "failure" => flow.Purpose.Failure, _ => fail sql.Error.Decode,
+    }
+    let state = match row.state {
+        "pending" => flow.NoticeState.Pending, "scheduled" => flow.NoticeState.Scheduled,
+        "unknown" => flow.NoticeState.Unknown, "accepted" => flow.NoticeState.Accepted,
+        "failed" => flow.NoticeState.Failed, "suppressed" => flow.NoticeState.Suppressed,
+        _ => fail sql.Error.Decode,
+    }
+    let run = row.run
+    let revision = row.revision
+    let event = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$run AND revision=$revision")?
+    let result = flow.Notice {
+        event: flow.NoticeEvent { id: row.id.clone(), run: run.clone(), purpose },
+        route: delivery_route(row)?,
+        revision, state, attempts: row.attempts, next: if state == .Scheduled { .Some(utc(row.due)) } else { .None },
+    }
+    if !flow.valid_notice(result) || row.seq < 2 || row.seq / 2 != event || (row.seq % 2 == 1) != (purpose == .Failure) ||
+        (row.due > 0) != (state == .Pending || state == .Scheduled) || (row.due == 1) != (state == .Pending) ||
+        (row.due > 0 && result.route != flow.for_purpose(route,purpose)) { fail sql.Error.Decode }
+    if result.route.scope is .Some(scope) {
+        let .Some(origin) = load(tx,run)? else { fail sql.Error.Decode }
+        if flow.notice_subject(origin.graph,scope).is_none() { fail sql.Error.Decode }
+    }
+    // Historical reads keep their original generation, even after restore.
+    if result.route.credential is .Some(c) {
+        let at = instant(tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE run=$run AND revision=$revision")?)?
+        if !flow.notice_window(c,at) && (state != .Suppressed || row.attempts != 0) { fail sql.Error.Decode }
+    }
+    result
+}
+
+/// Sending requires a currently unread summary. Unknown outcomes remain
+/// inspectable after closure; a late negative response can never requeue it.
+priv fn relevant(tx: sql.Tx, row: NoticeRow) -> Option<flow.InboxItem> needs { sql.Db } fails { sql.Error } {
+    let id = row.run
+    let purpose = row.purpose
+    let .Some(summary) = tx.query_opt<InboxRow>(sql"SELECT seq,run,purpose,revision,body,unread FROM inbox WHERE run=$id AND purpose=$purpose AND unread=1")?
+        else { return .None }
+    let .Some(run) = load(tx, id)? else { fail sql.Error.Decode }
+    let item = checked_item(summary, run)?
+    if item.revision < row.revision { fail sql.Error.Decode }
+    if item.purpose == .Retry {
+        for cause in item.causes {
+            if cause.decision is .Some(d) && d > row.revision { return .None }
+        }
+    }
+    .Some(item)
+}
+
+priv fn audit_notices(tx: sql.Tx, id: str) needs { sql.Db } fails { sql.Error } {
+    let route = notice_route(tx)?
+    let rows = tx.query_as<NoticeRow>(sql"SELECT seq,id,run,purpose,revision,route,destination,state,attempts,due FROM notices WHERE run=$id LIMIT 65")?
+    if rows.len() > 64 { fail sql.Error.Decode }
+    for row in rows {
+        let _ = notice(tx, row, route)?
+        if row.due > 0 && relevant(tx, row)?.is_none() { fail sql.Error.Decode }
+    }
+}
+
+@derive(std.Json)
+priv struct NoticeBacklog {
+    pending: i64 = 0, scheduled: i64 = 0, unknown: i64 = 0,
+    @std.Json(omit_empty) first_unknown: Option<flow.NoticeEvent> = .None,
+}
+
+/// A stopped controller can have outstanding sends on terminal runs or
+/// old routes. Walk by event sequence, without claiming or rescheduling.
+priv fn notice_backlog(tx: sql.Tx) -> NoticeBacklog needs { sql.Db } fails { sql.Error } {
+    let route = notice_route(tx)?
+    let backlog = NoticeBacklog {}
+    let after = 0i64
+    if tx.scalar<i64>(sql"SELECT count(*) FROM notices WHERE seq<=0")? != 0 { fail sql.Error.Decode }
+    loop {
+        let rows = tx.query_as<NoticeRow>(sql"SELECT seq,id,run,purpose,revision,route,destination,state,attempts,due FROM notices WHERE seq>$after ORDER BY seq LIMIT 32")?
+        for row in rows {
+            let item = notice(tx,row,route)?
+            if row.due > 0 && relevant(tx,row)?.is_none() { fail sql.Error.Decode }
+            match item.state {
+                .Pending => backlog.pending += 1,
+                .Scheduled => backlog.scheduled += 1,
+                .Unknown => {
+                    backlog.unknown += 1
+                    if backlog.first_unknown.is_none() { backlog.first_unknown = .Some(item.event.clone()) }
+                },
+                .Accepted | .Failed | .Suppressed => (),
+            }
+            after = row.seq
+        }
+        if rows.len() < 32 { break }
+    }
+    backlog
+}
+
+priv fn read_notice(tx: sql.Tx, id: str) -> Option<NoticeRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<NoticeRow>(sql"SELECT seq,id,run,purpose,revision,route,destination,state,attempts,due FROM notices WHERE id=$id")?
+}
+
+/// One reminder summarizes all remaining decisions in the run.
+priv fn last_deadline(summary: flow.InboxItem) -> i64 fails { sql.Error } {
+    let end = 0i64
+    for cause in summary.causes {
+        let t = instant(cause.deadline)?
+        if t > end { end = t }
+    }
+    if end == 0 { fail sql.Error.Decode }
+    end
+}
+
+priv fn can_reschedule(tx: sql.Tx, row: NoticeRow, due: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(summary) = relevant(tx,row)? else { return false }
+    summary.purpose != .Retry || due < last_deadline(summary)?
+}
+
+priv fn write_notice(q: flow.Notify, fresh: str, approval: Option<NoticeApproval> = .None) -> flow.Reply
+    needs { sql.Db, DecisionTime } fails { sql.Error } {
+    if !flow.valid_notify(q) { return .Conflict }
+    sql.tx_write { mut tx: sql.Tx =>
+        let now = instant(DecisionTime.timestamp())?
+        if now <= 1 || now > 9223368436854775807 { return flow.Reply.Conflict }
+        let settings = notice_settings(tx)?
+        let route = settings.route
+        let page = notice_page(settings,now)
+        match q {
+            .Routing => page.generation = .Some(recovery_generation(tx)?),
+            .Status { before } => {
+                let end = if before == 0 { 9223372036854775807i64 } else { before }
+                let rows = tx.query_as<NoticeRow>(sql"SELECT seq,id,run,purpose,revision,route,destination,state,attempts,due FROM notices WHERE seq<$end ORDER BY seq DESC LIMIT 17")?
+                for i in 0..rows.len() {
+                    if i == 16 { page.before = .Some(rows[15].seq); break }
+                    page.items.push(notice(tx, rows[i], route)?)
+                }
+            },
+            .Configure { previous, destination } => {
+                if previous != route.revision || !flow.token(fresh) || fresh == "new" || fresh == previous ||
+                    (if route.split.is_some() { !destination.is_empty() } else { route.destination == destination }) {
+                    return flow.Reply.Conflict
+                }
+                set_route(tx, fresh, destination)?
+                page = notice_page(notice_settings(tx)?,now)
+            },
+            .Route { previous,purpose,destination,credential } | .Subscribe { previous,purpose,destination,credential,.. } => {
+                if route.revision != previous || !live_credential(tx,credential,now)? { return flow.Reply.Conflict }
+                let scope: Option<flow.NoticeScope> = .None
+                if q is .Subscribe { scope:requested,.. } {
+                    if approval != .Some(NoticeApproval { scope:requested.clone() }) { return flow.Reply.Conflict }
+                    scope = .Some(requested.clone())
+                }
+                let .Some(next) = flow.change_recipient(route,purpose,destination,fresh,scope,credential) else { return flow.Reply.Conflict }
+                let kind = label_for(purpose)
+                let _ = tx.exec(sql"UPDATE notices SET state='suppressed',due=0 WHERE purpose=$kind AND due>0")?
+                let updated = NoticeSettings { route:next,
+                    resume:if purpose == .Failure { 0i64 } else { settings.resume },
+                    retry_resume:if purpose == .Retry { 0i64 } else { settings.retry_resume } }
+                save_settings(tx,updated)?
+                page = notice_page(notice_settings(tx)?,now)
+            },
+            .Suppress { id } => {
+                let .Some(row) = read_notice(tx,id)? else { return flow.Reply.Conflict }
+                let item = notice(tx,row,route)?
+                if item.state == .Pending || item.state == .Scheduled {
+                    if tx.exec(sql"UPDATE notices SET state='suppressed',due=0 WHERE id=$id AND due>0")? != 1 {
+                        fail sql.Error.Decode
+                    }
+                    item.state = .Suppressed
+                    item.next = .None
+                } else if item.state != .Suppressed { return flow.Reply.Conflict }
+                page.items.push(item)
+            },
+            .Claim { destination, revision } => {
+                let retry = flow.for_purpose(route,.Retry).destination == destination
+                if revision != route.revision || (!retry && flow.for_purpose(route,.Failure).destination != destination) {
+                    return flow.Reply.Conflict
+                }
+                let resume = if retry { settings.retry_resume } else { settings.resume }
+                let recipient = flow.for_purpose(route,if retry { .Retry } else { .Failure })
+                if !live_credential(tx,recipient.credential,now)? { return flow.Reply.Conflict }
+                if recipient_scope(route,destination) != approved_scope(approval) { return flow.Reply.Conflict }
+                if resume > now { return flow.Reply.Notices(page) }
+                let row = next_notice(tx,destination,now)?
+                if row is .Some(r) {
+                    // A scheduled item may have become due since preflight.
+                    if approval is .Some(proof) && proof.id.is_empty() { return flow.Reply.Notices(page) }
+                    let item = notice(tx, r, route)?
+                    if !approved_notice(tx,approval,item)? { return flow.Reply.Conflict }
+                    let .Some(summary) = relevant(tx, r)? else { fail sql.Error.Decode }
+                    if summary.purpose == .Retry {
+                        let end = last_deadline(summary)?
+                        // The deadline can pass between the sweep and this
+                        // writer. Leave the transition to the next sweep.
+                        if end <= now { return flow.Reply.Notices(page) }
+                        page.expires = .Some(utc(end))
+                    }
+                    // This commit precedes network I/O. A lost claim or a
+                    // dead sender leaves only read-only reconciliation.
+                    let id = r.id
+                    let _ = tx.exec(sql"UPDATE notices SET state='unknown',attempts=attempts+1,due=0 WHERE id=$id")?
+                    item.state = .Unknown
+                    item.attempts += 1
+                    item.next = .None
+                    page.items.push(item)
+                }
+            },
+            .Inspect { destination, id } => {
+                let .Some(row) = read_notice(tx, id)? else { return flow.Reply.Conflict }
+                let item = notice(tx, row, route)?
+                let current = flow.for_purpose(route,item.event.purpose)
+                if current.destination != destination || item.route.destination != destination ||
+                    current.scope != item.route.scope || item.state != .Unknown ||
+                    current.credential != item.route.credential || !live_credential(tx,current.credential,now)? ||
+                    !approved_notice(tx,approval,item)? { return flow.Reply.Conflict }
+                page.items.push(item)
+            },
+            .Record { id, attempt, result, delay } => {
+                let .Some(row) = read_notice(tx, id)? else { return flow.Reply.Conflict }
+                let item = notice(tx, row, route)?
+                if item.state != .Unknown || item.attempts != attempt { return flow.Reply.Conflict }
+                let due = 0i64
+                let state = match result {
+                    .Accepted => "accepted",
+                    .Rejected => "failed",
+                    .Retry => {
+                        let end = now + delay * 1000000000
+                        let current = flow.for_purpose(route,item.event.purpose) == item.route &&
+                            live_credential(tx,item.route.credential,now)? && live_credential(tx,item.route.credential,end)?
+                        if current {
+                            pause_delivery(tx,settings,item.event.purpose,end)?
+                            page = notice_page(notice_settings(tx)?,now)
+                        }
+                        if attempt >= 3 { "failed" }
+                        else if !current || !can_reschedule(tx,row,end)? { "suppressed" }
+                        else { due = end; "scheduled" }
+                    },
+                }
+                let _ = tx.exec(sql"UPDATE notices SET state=$state,due=$due WHERE id=$id")?
+                let .Some(updated) = read_notice(tx, id)? else { fail sql.Error.Internal }
+                page.items.push(notice(tx, updated, route)?)
+            },
+        }
+        flow.Reply.Notices(page)
+    }?
+}

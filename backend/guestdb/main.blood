@@ -1,0 +1,107 @@
+namespace guestdb
+
+/// One fixture per disposable VM. The guest supplies the first 64 bytes
+/// (an attempt nonce); the remaining bytes are opaque, including NULs.
+/// The service accepts only fixed-size lookup keys, never SQL or paths.
+priv const DATABASE: str = "/tmp/fixture.db"
+
+priv fn seed(data: [u8]) needs { sql.Db } fails { sql.Error } {
+    if data.len() < 64 || data.len() > 32832 { fail sql.Error.Decode }
+    let key = std.bytes.Bytes.new()
+    key.push_bytes(data[0..64])
+    let nonce = key.into_str() ?? fail sql.Error.Decode
+    for c in std.bytes.of_str(nonce) {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { fail sql.Error.Decode }
+    }
+    let payload = std.enc.base64_str(data,.Standard)
+    sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"CREATE TABLE fixture (nonce TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)")?
+        if tx.exec(sql"INSERT INTO fixture VALUES ($nonce,$payload)")? != 1 { fail sql.Error.Decode }
+    }?
+}
+
+priv fn lookup(key: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    if key.len() != 64 { fail sql.Error.Decode }
+    let row = sql.tx { mut tx: sql.Tx =>
+        tx.scalar_opt<str>(sql"SELECT payload FROM fixture WHERE nonce=$key")?
+    }?
+    let .Some(text) = row else { return .None }
+    if text.len() > 43776 { fail sql.Error.Decode }
+    let bytes = std.enc.base64_decode_vec(text,.Standard) ?? fail sql.Error.Decode
+    if bytes.len() < 64 || bytes.len() > 32832 || !std.bytes.eq(bytes[0..64],std.bytes.of_str(key)) ||
+        std.enc.base64_str(bytes.view_of(),.Standard) != text { fail sql.Error.Decode }
+    .Some(bytes)
+}
+
+/// A readiness check, a miss and an exact hit. The enclosing Casket
+/// action has a hard five-second deadline for all three exchanges.
+priv fn serve() -> u8 needs { sql.Db, std.sys.Net } fails { sql.Error, std.sys.IoError } {
+    if sql.scalar<i64>("SELECT count(*) FROM fixture",[])? != 1 { return 11 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8080),std.sys.ListenOptions { backlog:1 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    for turn in 0..3 {
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        if turn == 0 {
+            std.sys.Net.send(peer,"ready\n")?
+            continue
+        }
+        let request = std.bytes.Bytes.new()
+        while request.len() < 64 {
+            let left = 64-request.len()
+            if std.sys.Net.recv_upto(peer,mut request,left)? == 0 { return 12 }
+        }
+        let key = request.into_str() ?? return 13
+        let item = lookup(key)?
+        if turn == 1 {
+            if item.is_some() { return 14 }
+            std.sys.Net.send(peer,"missing\n")?
+        } else {
+            let .Some(data) = item else { return 15 }
+            std.sys.Net.send(peer,data.view_of())?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            if std.sys.Fs.exists(DATABASE)? { return 10 }
+            let input = std.sys.Fs.read_regular_bounded_nofollow("/input",32832)?
+            provide { sql.sqlite.Open(DATABASE,busy_ms:100) } { seed(input.view_of())? }
+            // Reopen before declaring readiness so the client observes
+            // the committed fixture through a separate connection.
+            provide { sql.sqlite.Open(DATABASE,busy_ms:100) } { serve()? }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Guest fixture I/O failed")
+                16u8
+            },
+            err => {
+                std.sys.Stdio.eprintln("Guest fixture database failed: ${std.text.show(err)}")
+                17u8
+            },
+        }
+    }
+}
+
+test "a fresh guest fixture stores binary data and answers only the bound key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let key = std.text.repeat("c",64)
+        let data = std.bytes.Bytes.new()
+        data.push_str(key)
+        for i in 0..32768 { data.push_byte(if i%2 == 0 { 0u8 } else { 255u8 }) }
+        assert (try seed("short")).is_err()
+        assert (try seed(std.text.repeat("Z",64))).is_err()
+        seed(data.view_of())?
+        assert (try seed(data.view_of())).is_err()
+        assert lookup(std.text.repeat("?",64))?.is_none()
+        let .Some(found) = lookup(key)? else { assert false; return }
+        assert std.bytes.eq(found.view_of(),data.view_of())
+        data.push_byte(0)
+        assert (try seed(data.view_of())).is_err()
+        sql.exec_script("UPDATE fixture SET payload='QQ=='")?
+        assert (try lookup(key)).is_err()
+    }
+}

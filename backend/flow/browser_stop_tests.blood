@@ -1,0 +1,98 @@
+namespace flow
+
+priv fn stop_fixture() -> (Roster,BrowserStop) {
+    let roster = scoped_directory()
+    roster.members[0].key = "signer"
+    let rule = roster.check_readers[0]
+    let check = ValidationSubject { registration:rule.validator.registration.clone(),
+        activation:rule.validator.activation.clone(),commit:std.text.repeat("c",40) }
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",
+        installation:.Some(InstallationId { id:std.text.repeat("1",64) }),
+        organization:rule.organization.clone(),check:.Some(check) }
+    let q = BrowserStop { login,scope:std.text.repeat("a",64),run:"work",revision:3 }
+    roster.stops = [StopRule { subject:.Team { id:"qa" },organization:OrganizationId { name:"north" },
+        validator:rule.validator.clone(),run:q.run.clone() }]
+    (roster,q)
+}
+
+test "stop grants intersect exact reads and organization membership independently" {
+    let (roster,request) = stop_fixture()
+    let q = stop_statement(request) ?? { assert false; return }
+    assert valid_stops(roster) && stop_signer(roster,q) == .Some("signer")
+    let other = roster.clone()
+    other.stops = []
+    assert check_account(other,q.login).is_some() && stop_signer(other,q).is_none()
+    assert roster_delta(roster,other).stops[0].members == ["ada"]
+    other = roster.clone()
+    other.check_readers = []
+    assert stop_signer(other,q).is_none()
+    other.check_readers = roster.check_readers.clone()
+    other.check_readers[0].subject = .Member { id:"ada" }
+    other.check_organizations[0].members[0].teams = []
+    assert check_account(other,q.login).is_some() && stop_signer(other,q).is_none()
+    assert roster_delta(roster,other).stops[0].members == ["ada"]
+    other.stops[0].subject = .Member { id:"ada" }
+    assert stop_signer(other,q) == .Some("signer")
+    other.stops[0].organization = OrganizationId { name:"south" }
+    assert !valid_stops(other) && stop_signer(other,q).is_none()
+    other = roster.clone()
+    other.stops[0].validator.activation = std.text.repeat("2",64)
+    assert stop_signer(other,q).is_none()
+    other.stops.push(roster.stops[0].clone())
+    other.stops.push(roster.stops[0].clone())
+    assert !valid_stops(other)
+    q.run = "other"
+    assert stop_signer(roster,q).is_none()
+}
+
+test "browser stop statements pin one session and revision without retaining a scope" {
+    let (roster,request) = stop_fixture()
+    let q = stop_statement(request) ?? { assert false; return }
+    let packet = stop_packet(q)
+    assert packet.contains(check_session_id(request.scope)) && !packet.contains(request.scope)
+    let cmd = stop_command(q,"-----BEGIN SSH SIGNATURE-----\nproof\n-----END SSH SIGNATURE-----\n")
+    assert valid_command(cmd) && !std.json.encode(cmd).contains(request.scope)
+    assert !valid_command(.Cancel { key:request_key(cmd),run:q.run.clone() })
+    assert valid_command(.Cancel { key:"stop-signed-example",run:q.run.clone() })
+    assert !valid_command(stop_command(q,""))
+    let altered = q.clone()
+    altered.revision += 1
+    assert stop_digest(altered) != stop_digest(q)
+    altered.revision = 64
+    assert !valid_stop(altered)
+    altered = q.clone()
+    altered.session = std.text.repeat("f",64)
+    assert stop_digest(altered) != stop_digest(q)
+    altered.login.follow = [roster.stops[0].validator.clone()]
+    assert valid_check_login(altered.login) && !valid_stop(altered)
+    altered = q.clone()
+    altered.login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.Status })
+    assert !valid_stop(altered)
+    altered = q.clone()
+    altered.login.browser = ""
+    assert !valid_stop(altered)
+}
+
+test "a stop receipt cannot postdate diagnosis or double as supersession" {
+    let view = RunDiagnosis { run:"work",revision:5,archived:true,conclusion:.Some(.Cancelled),
+        failures:[],decisions:[] }
+    let stop = StopDiagnosis { organization:OrganizationId { name:"north" },person:"ada",revision:4,
+        recorded:"2026-12-01T00:00:00Z",digest:std.text.repeat("c",64) }
+    view.browser_stop = .Some(stop.clone())
+    assert matches_run_diagnosis("work",view)
+    view.revision = 3
+    assert !matches_run_diagnosis("work",view)
+    view.revision = 4
+    view.conclusion = .None
+    assert matches_run_diagnosis("work",view)
+    view.superseded_by = "newer"
+    assert !matches_run_diagnosis("work",view)
+    view.superseded_by = ""
+    view.queue_expired = stop.recorded.clone()
+    assert !matches_run_diagnosis("work",view)
+    stop.revision = 2
+    view.revision = 2
+    view.conclusion = .Some(.Cancelled)
+    view.browser_stop = .Some(stop)
+    assert matches_run_diagnosis("work",view)
+}

@@ -1,0 +1,127 @@
+namespace flow
+
+/// Pre-start interruption. No process exit, log or test evidence exists.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Interrupted { pub attempt: str, pub container: str, pub started: str, pub finished: str }
+
+/// Only the trusted driver may report a verified, retired preparation.
+/// Reserve a fresh attempt in the same revision. If cancellation or a
+/// stage failure won the race, no new start can be granted.
+pub fn replace_unstarted(graph: Graph, revision: i64, attempt: str, container: str, now: str) -> Option<Graph> {
+    if !digest(container) { return .None }
+    let next = graph.clone()
+    for s in 0..graph.stages.len() {
+        for j in 0..graph.stages[s].jobs.len() {
+            let job = graph.stages[s].jobs[j]
+            if !(job.phase is .Running { attempt: id } && id == attempt) || job.container != container { continue }
+            if job.interrupted.is_some() || job.failure.is_some() { return .None }
+            let replacement = job.clone()
+            replacement.interrupted = .Some(Interrupted {
+                attempt: attempt.clone(), container: container.clone(), started: job.started.clone(), finished: now.clone(),
+            })
+            replacement.phase = if graph.cancelled || closed(graph.stages[s]) { .Cancelled } else { .Queued }
+            replacement.container = ""
+            replacement.started = ""
+            next.stages[s].jobs[j] = replacement
+            if !settle(mut next, now) || !valid(next, revision + 1) { return .None }
+            return .Some(next)
+        }
+    }
+    .None
+}
+
+/// Authorization to start exactly one container. An assignment alone
+/// permits preparation; a cancellation can still revoke it before bind.
+pub fn bind(graph: Graph, revision: i64, attempt: str, container: str) -> Option<Graph> {
+    if graph.cancelled || !digest(container) { return .None }
+    let next = graph.clone()
+    for s in 0..graph.stages.len() {
+        for j in 0..graph.stages[s].jobs.len() {
+            let job = graph.stages[s].jobs[j]
+            if job.phase is .Running { attempt: id } && id == attempt && job.container.is_empty() {
+                next.stages[s].jobs[j].container = container.clone()
+                if !valid(next, revision + 1) { return .None }
+                return .Some(next)
+            }
+        }
+    }
+    .None
+}
+
+/// Stop granting new starts. Already bound attempts must provide exit
+/// evidence; the stop request alone cannot establish that they exited.
+pub fn cancel(graph: Graph, revision: i64, now: str) -> Option<Graph> {
+    if graph.cancelled || conclusion(graph).is_some() { return .None }
+    let next = graph.clone()
+    next.cancelled = true
+    for s in 0..graph.stages.len() {
+        for j in 0..graph.stages[s].jobs.len() {
+            let job = graph.stages[s].jobs[j]
+            match job.phase {
+                .Queued | .Waiting | .AwaitingRetry => next.stages[s].jobs[j].phase = .Cancelled,
+                .Running { attempt } => {
+                    if job.container.is_empty() {
+                        next.stages[s].jobs[j].phase = .Finished { attempt: attempt.clone(), outcome: .Cancelled }
+                        next.stages[s].jobs[j].finished = now.clone()
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !valid(next, revision + 1) { return .None }
+    .Some(next)
+}
+
+/// The enrolled operator confirmed a change of kernel on the same host.
+/// The previous execution's outcome remains unknown.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerReboot { pub launched: str, pub observed: str }
+
+pub fn valid_reboot(r: WorkerReboot) -> bool {
+    probe_uuid(r.launched) && probe_uuid(r.observed) && r.launched != r.observed
+}
+
+/// Retire an unused preparation or an explicitly cancelled attempt on a
+/// rebooted worker. Neither supplies an exit code, output or test evidence.
+pub fn retire(graph: Graph, revision: i64, attempt: str, container: str, now: str,
+    reboot: Option<WorkerReboot> = .None) -> Option<Graph> {
+    if !digest(container) { return .None }
+    let next = graph.clone()
+    for s in 0..graph.stages.len() {
+        if !graph.cancelled && !draining(graph.stages[s]) { continue }
+        for j in 0..graph.stages[s].jobs.len() {
+            let job = graph.stages[s].jobs[j]
+            if job.phase is .Running { attempt: id } && id == attempt && job.container == container {
+                next.stages[s].jobs[j].phase = .Finished { attempt: id.clone(), outcome: .Cancelled }
+                next.stages[s].jobs[j].reboot = reboot.clone()
+                next.stages[s].jobs[j].finished = now.clone()
+                if !settle(mut next, now) || !valid(next, revision + 1) { return .None }
+                return .Some(next)
+            }
+        }
+    }
+    .None
+}
+
+test "a reboot closes only the cancelled binding and cannot supply an execution result" {
+    let id = std.text.repeat("e",64)
+    let graph = Graph { worker:std.text.repeat("d",64),image:std.text.repeat("b",64),
+        stages:[Stage { label:"Build",jobs:[Job { id:"job",label:"Build",dependencies:[],
+            recipe:std.text.repeat("c",64),phase:.Running { attempt:"a" },container:id.clone(),started:"then" }] }] }
+    let r = WorkerReboot { launched:"d4d70cae-a349-49c7-8ba3-6cd1b9ed38d9",observed:"19391f23-413b-4c87-b75d-7fb78eaf61e4" }
+    assert valid(graph,3)
+    assert retire(graph,3,"a",id,"now",.Some(r.clone())).is_none()
+    let .Some(stopping) = cancel(graph,3,"then") else { assert false; return }
+    assert retire(stopping,4,"wrong",id,"now",.Some(r.clone())).is_none()
+    let .Some(closed) = retire(stopping,4,"a",id,"now",.Some(r.clone())) else { assert false; return }
+    assert conclusion(closed) == .Some(.Cancelled) && closed.stages[0].jobs[0].report.is_none()
+    let .Some(fresh) = rerun("parent",closed,"",true) else { assert false; return }
+    assert fresh.stages[0].jobs[0].reboot.is_none()
+    r.observed = r.launched.clone()
+    assert retire(stopping,4,"a",id,"now",.Some(r)).is_none()
+    closed.stages[0].jobs[0].report = .Some(Report { image:graph.image.clone(),code:1,stdout:"",stderr:"" })
+    assert !valid(closed,5)
+}

@@ -1,0 +1,351 @@
+namespace snapshots
+
+pub const PROJECT_FILES: u64 = 1024
+pub const PROJECT_FILE_BYTES: u64 = 256 * 1024
+pub const PROJECT_BYTES: u64 = 8 * 1024 * 1024
+pub const SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024
+
+pub fn tree_budget(trees: [Tree]) -> bool {
+    if trees.len() > flow.WORKSPACE_DESTINATIONS { return false }
+    let ordinary = 0u64
+    for tree in trees {
+        if tree.binary.is_some() && (tree.binary != .Some(true) || tree.project != .Some(true)) { return false }
+        if tree.project != .Some(true) { ordinary += 1 }
+    }
+    ordinary <= 8
+}
+
+pub fn workspace_limit(task: ci.Task, trees: [Tree]) -> u64 {
+    let ordinary = task.files.len() + task.mounts.len()
+    if ordinary + task.trees.len() > flow.WORKSPACE_DESTINATIONS { return 0 }
+    let project = false
+    for root in task.trees {
+        let large = for tree in trees {
+            if tree.root == root { break tree.project == .Some(true) }
+        } else { false }
+        if large { project = true } else { ordinary += 1 }
+    }
+    if ordinary > 16 { return 0 }
+    if project { PROJECT_FILES } else { 64 }
+}
+
+@tag("core")
+test "only explicitly larger directories can exceed the sixteen ordinary destinations" {
+    let task = ci.Task { id:"build",label:"Build",script:"true" }
+    let trees: Vec<Tree> = []
+    for i in 0..8 {
+        task.files.push("file$i")
+        task.trees.push("dir$i")
+        trees.push(Tree { root:"dir$i",paths:["dir$i/data"] })
+    }
+    assert tree_budget(trees) && workspace_limit(task,trees) == 64
+    for i in 8..24 {
+        task.trees.push("dir$i")
+        trees.push(Tree { root:"dir$i",paths:["dir$i/data"],project:.Some(true) })
+    }
+    assert tree_budget(trees) && workspace_limit(task,trees) == PROJECT_FILES
+    trees[8].project = .None
+    assert !tree_budget(trees) && workspace_limit(task,trees) == 0
+    trees[8].project = .Some(true)
+    task.trees.push("one-more")
+    assert workspace_limit(task,trees) == 0
+}
+
+pub fn project_path(trees: [Tree], name: str) -> bool {
+    for tree in trees {
+        if tree.project == .Some(true) && name.starts_with("${tree.root}/") && tree.paths.contains(name) { return true }
+    }
+    false
+}
+
+pub fn binary_path(trees: [Tree], name: str) -> bool {
+    for tree in trees {
+        if tree.binary == .Some(true) && name.starts_with("${tree.root}/") && tree.paths.contains(name) { return true }
+    }
+    false
+}
+
+/// Keep the old allowance for every ordinary input even when another
+/// root has a larger grant. Charge shared paths only once per snapshot.
+@derive(Copy)
+pub struct CaptureBudget { count: u64 = 0, small: u64 = 0, bytes: u64 = 0, ordinary: u64 = 0 }
+
+pub fn charge(mut budget: CaptureBudget, project: bool, size: u64) -> bool {
+    if size > PROJECT_FILE_BYTES || budget.count >= PROJECT_FILES || budget.bytes+size > PROJECT_BYTES { return false }
+    if !project {
+        if size > 8192 || budget.small >= 64 || budget.ordinary+size > 131072 { return false }
+        budget.small += 1
+        budget.ordinary += size
+    }
+    budget.count += 1
+    budget.bytes += size
+    true
+}
+
+@tag("core")
+test "project grants preserve ordinary file and byte limits and pin the larger allowance to each root" {
+    let budget = CaptureBudget {}
+    assert !charge(mut budget,false,8193)
+    assert !charge(mut budget,true,PROJECT_FILE_BYTES+1)
+    for _ in 0..16 { assert charge(mut budget,false,8192) }
+    assert !charge(mut budget,false,1)
+    let full = PROJECT_BYTES / PROJECT_FILE_BYTES - 1
+    for _ in 0..full { assert charge(mut budget,true,PROJECT_FILE_BYTES) }
+    assert charge(mut budget,true,131072)
+    assert !charge(mut budget,true,1)
+    for _ in 17+full..PROJECT_FILES { assert charge(mut budget,true,0) }
+    assert !charge(mut budget,true,0)
+    let snap = Snapshot { scope:.Commit,plan:ci.Plan { stages:[] },files:[],image:"image",module:"module",base:"head",
+        trees:[Tree { root:"src",paths:[] },Tree { root:"app",paths:[],project:.Some(true) }] }
+    let tree = Tree { root:"src",paths:["src/x"],project:.Some(true) }
+    assert bind_tree(mut snap,0,tree) == .Some(.Directory)
+    tree.project = .None
+    assert bind_tree(mut snap,0,tree).is_none()
+    tree = Tree { root:"app",paths:["app/x"] }
+    assert bind_tree(mut snap,1,tree) == .Some(.Directory)
+    tree.project = .Some(true)
+    assert bind_tree(mut snap,1,tree).is_none()
+    snap.files[1].text = std.text.repeat("x",PROJECT_FILE_BYTES)
+    assert matches_inventory(snap,flow.Workspace {})
+    snap.files[0].text = std.text.repeat("x",8193)
+    assert !matches_inventory(snap,flow.Workspace {})
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureIssue { Directory, Outside, Conflict, Count, Input, Template }
+
+/// Open roots in an activation are filled once, in declaration order. Both
+/// Git capture and reconstruction append exactly the same file slots.
+pub fn bind_tree(mut snap: Snapshot, index: u64, tree: Tree) -> Option<CaptureIssue> {
+    if index >= snap.trees.len() || !snap.trees[index].paths.is_empty() ||
+        tree.root != snap.trees[index].root || !tree.untracked.is_empty() ||
+        tree.project != snap.trees[index].project || tree.project == .Some(false) ||
+        tree.binary != snap.trees[index].binary || (tree.binary.is_some() && (tree.binary != .Some(true) || tree.project.is_none())) ||
+        tree.paths.is_empty() || (tree.project.is_none() && tree.paths.len() > 64) ||
+        snap.files.len() + tree.paths.len() > PROJECT_FILES { return .Some(.Directory) }
+    for i in 0..tree.paths.len() {
+        let path = tree.paths[i]
+        if !flow.repository_path(path) || !path.starts_with("${tree.root}/") { return .Some(.Outside) }
+        if i > 0 && path.cmp(tree.paths[i-1]) != .Greater { return .Some(.Conflict) }
+        for j in 0..i {
+            if path.starts_with("${tree.paths[j]}/") { return .Some(.Conflict) }
+        }
+        for other in snap.files {
+            if other.name == path || path.starts_with("${other.name}/") || other.name.starts_with("$path/") {
+                return .Some(.Conflict)
+            }
+        }
+    }
+    for path in tree.paths { snap.files.push(Input { name: path.clone(), text: "" }) }
+    snap.trees[index] = tree.clone()
+    .None
+}
+
+@tag("core")
+test "a rejected branch inventory cannot partially fill a template" {
+    let snap = Snapshot { scope: .Commit, plan: ci.Plan { stages: [] }, files: [],
+        trees: [Tree { root: "src", paths: [] }], image: "image", module: "module", base: "commit" }
+    let original = snap.clone()
+    let tree = Tree { root: "src", paths: ["src/a","src/a-1","src/a/b"] }
+    assert bind_tree(mut snap,0,tree) == .Some(.Conflict)
+    assert snap == original
+    tree.paths = ["src/b","src/a"]
+    assert bind_tree(mut snap,0,tree) == .Some(.Conflict)
+    assert snap == original
+    tree.paths = ["src/a","src/b"]
+    assert bind_tree(mut snap,0,tree).is_none()
+    assert snap.files.len() == 2 && snap.files[0].name == "src/a" && snap.files[1].name == "src/b"
+    assert bind_tree(mut snap,0,tree) == .Some(.Directory)
+}
+
+test "binary roots bind canonical bytes to their own grant, directory receipt and activation" {
+    let task = ci.Task { id:"test",label:"Test",trees:["vendor"],script:"true" }
+    let plan = ci.Plan { stages:[ci.Stage { label:"First",tasks:[task] }] }
+    let tree = Tree { root:"vendor",project:.Some(true),binary:.Some(true),paths:[] }
+    let template = Snapshot { scope:.Commit,plan,files:[],trees:[tree.clone()],image:ALPINE,module:"module",base:"head" }
+    let snap = template.clone()
+    tree.paths = ["vendor/a","vendor/b"]
+    assert bind_tree(mut snap,0,tree).is_none()
+    snap.files[0].base64 = .Some("AP8=")
+    snap.files[1].base64 = .Some("")
+    let a = flow.source_mark("vendor/a",[0,255])
+    let b = flow.source_mark("vendor/b","")
+    let workspace = flow.Workspace { trees:[flow.directory_mark("vendor",[a.clone(),b])] }
+    assert input_digest(snap.files[0]) == .Some(a.digest.clone())
+    assert matches_inventory(snap,workspace) && capture_issue(snap,template,[]).is_none()
+    assert std.json.decode<Snapshot>(std.json.encode(snap))? == snap
+    assert !matches_inventory(snap,flow.Workspace { argument:.Some(a.clone()) })
+    assert !matches_inventory(snap,flow.Workspace { files:[a] })
+    let changed = snap.clone()
+    changed.files[0].base64 = .Some("AP4=")
+    assert !matches_inventory(changed,workspace)
+    assert capture_issue(changed,snap,tree.paths).is_some()
+    changed.files[0].base64 = .Some("AP8")
+    assert !matches_inventory(changed,workspace)
+    changed = snap.clone()
+    changed.files[0].text = "also text"
+    assert !matches_inventory(changed,workspace)
+    changed = snap.clone()
+    changed.trees[0].binary = .None
+    assert !matches_inventory(changed,workspace) && capture_issue(changed,template,[]).is_some()
+    changed.trees[0].binary = .Some(false)
+    assert !tree_budget(changed.trees)
+    changed = snap.clone()
+    changed.trees[0].project = .None
+    assert !matches_inventory(changed,workspace)
+    let extra = snap.plan.clone()
+    extra.stages[0].tasks[0].trees = []
+    extra.stages[0].tasks[0].input = "vendor/a"
+    assert denied_pass(extra,snap) == .Some(.InputDenied)
+    extra.stages[0].tasks[0].input = ""
+    extra.stages[0].tasks[0].files = ["vendor/a"]
+    assert denied_pass(extra,snap) == .Some(.InputDenied)
+}
+
+/// A branch may vary file contents and deferred directory membership.
+/// The activation fixes all other grants, including frozen directory paths.
+pub fn capture_issue(actual: Snapshot, template: Snapshot, fixed: Vec<str>) -> Option<CaptureIssue> {
+    if actual.trees.len() != template.trees.len() || actual.files.len() < template.files.len() ||
+        actual.files.len() > PROJECT_FILES || !tree_budget(actual.trees) || template.scope != .Commit ||
+        template.checkout.is_some() || template.shard.is_some() || !template.candidate.is_empty() ||
+        fixed.len() > template.files.len() { return .Some(.Template) }
+    let expected = template.clone()
+    expected.checkout = actual.checkout.clone()
+    expected.base = actual.base.clone()
+    for i in 0..template.trees.len() {
+        let original = template.trees[i]
+        if !original.paths.is_empty() {
+            if original != actual.trees[i] || !original.untracked.is_empty() { return .Some(.Template) }
+            for path in original.paths { if !fixed.contains(path) { return .Some(.Template) } }
+        } else {
+            if bind_tree(mut expected,i,actual.trees[i]) is .Some(issue) { return .Some(issue) }
+        }
+    }
+    if expected.files.len() != actual.files.len() { return .Some(.Count) }
+    let frozen = 0u64
+    for i in 0..expected.files.len() {
+        if expected.files[i].name != actual.files[i].name { return .Some(.Input) }
+        if i < template.files.len() && fixed.contains(expected.files[i].name) { frozen += 1 }
+        else { expected.files[i] = actual.files[i].clone() }
+    }
+    if frozen != fixed.len() || expected != actual { return .Some(.Template) }
+    .None
+}
+
+pub fn matches_inventory(snap: Snapshot, w: flow.Workspace) -> bool {
+    inventory(snap,w,false)
+}
+
+priv fn inventory(snap: Snapshot, w: flow.Workspace, template: bool) -> bool {
+    if !flow.valid_workspace(w) || snap.files.len() > PROJECT_FILES || !tree_budget(snap.trees) ||
+        (snap.trees.is_empty() && snap.files.len() > 16) { return false }
+    let marks: Vec<flow.SourceMark> = []
+    let names: Vec<str> = []
+    let budget = CaptureBudget {}
+    for file in snap.files {
+        if file.base64.is_some() != binary_path(snap.trees,file.name) { return false }
+        let data = input_bytes(file) ?? return false
+        if !charge(mut budget,project_path(snap.trees,file.name),data.len()) ||
+            !flow.repository_path(file.name) || names.contains(file.name) { return false }
+        if template || snap.checkout.is_some() {
+            for other in names {
+                if file.name.starts_with("$other/") || other.starts_with("${file.name}/") { return false }
+            }
+        }
+        names.push(file.name.clone())
+        marks.push(flow.source_mark(file.name,data))
+    }
+    if w.argument is .Some(m) && !marks.contains(m) { return false }
+    for mark in w.files { if !marks.contains(mark) { return false } }
+    for i in 0..snap.files.len() {
+        if snap.files[i].base64.is_some() && (w.argument == .Some(marks[i].clone()) || w.files.contains(marks[i])) {
+            return false
+        }
+    }
+    let trees: Vec<flow.SourceMark> = []
+    let roots: Vec<str> = []
+    for tree in snap.trees {
+        if tree.project == .Some(false) || !flow.repository_path(tree.root) || (!template && tree.paths.is_empty()) || tree.paths.len() > names.len() ||
+            roots.contains(tree.root) { return false }
+        if template {
+            for root in roots {
+                if tree.root.starts_with("$root/") || root.starts_with("${tree.root}/") { return false }
+            }
+        }
+        roots.push(tree.root.clone())
+        if tree.paths.is_empty() { continue }
+        let members: Vec<flow.SourceMark> = []
+        let last = ""
+        for path in tree.paths {
+            if !path.starts_with("${tree.root}/") || path.cmp(last) != .Greater { return false }
+            let found = for i in 0..names.len() {
+                if names[i] == path { members.push(marks[i].clone()); break true }
+            } else { false }
+            if !found { return false }
+            last = path.clone()
+        }
+        trees.push(flow.directory_mark(tree.root,members))
+    }
+    for mark in w.trees { if !trees.contains(mark) { return false } }
+    for stage in snap.plan.stages {
+        for task in stage.tasks {
+            if template && (task.shard.is_some() || task.scratch.is_some() || task.guest_service.is_some()) { return false }
+            for path in ci.sources(task) { if !names.contains(path) || binary_path(snap.trees,path) { return false } }
+            let count = task.files.len() + mounted_files(task)
+            for root in task.trees {
+                if !roots.contains(root) { return false }
+                for tree in snap.trees { if tree.root == root { count += tree.paths.len() } }
+            }
+            let limit = workspace_limit(task,snap.trees)
+            if limit == 0 || count > limit { return false }
+            for file in snap.files {
+                if file.name == task.input && file.text.len() > 8192 { return false }
+            }
+        }
+    }
+    true
+}
+
+@tag("core")
+test "a captured source constrains the argument, file bytes and exact directory inventory" {
+    let snap = Snapshot { scope: .Commit, plan: ci.Plan { stages: [] }, files: [Input { name: "value", text: "ok" },
+        Input { name: "src/a", text: "A" }, Input { name: "src/b", text: "B" }],
+        trees: [Tree { root: "src", paths: ["src/a","src/b"] }],
+        worker: "host", image: "image", module: "module", base: "commit" }
+    let a = flow.source_mark("src/a","A")
+    let b = flow.source_mark("src/b","B")
+    let w = flow.Workspace { argument: .Some(flow.source_mark("value","ok")), files: [a.clone()],
+        trees: [flow.directory_mark("src",[a.clone(),b.clone()])] }
+    assert matches_inventory(snap,w)
+    let wrong = w.clone()
+    wrong.argument = .Some(flow.source_mark("value","ok\n"))
+    assert !matches_inventory(snap,wrong)
+    wrong = w.clone()
+    wrong.files[0] = flow.source_mark("src/a","B")
+    assert !matches_inventory(snap,wrong)
+    wrong = w.clone()
+    wrong.trees[0] = flow.directory_mark("src",[a.clone()])
+    assert !matches_inventory(snap,wrong)
+    let template = Snapshot { scope: .Commit, plan: ci.Plan { stages: [] }, files: [Input { name: "value", text: "ok" }],
+        trees: [Tree { root: "src", paths: [] }], worker: "host", image: "image", module: "module", base: "old" }
+    assert capture_issue(snap,template,["value"]).is_none()
+    template.files[0].text = "changed"
+    assert capture_issue(snap,template,["value"]) == .Some(.Template)
+    assert capture_issue(snap,template,[]).is_none()
+    let altered = snap.clone()
+    altered.definition = "replacement"
+    assert capture_issue(altered,template,[]).is_some()
+    altered = snap.clone()
+    altered.libraries = [Library { name: "unexpected", digest: "different", pinned: false }]
+    assert capture_issue(altered,template,[]).is_some()
+    altered = snap.clone()
+    altered.plan.waiting = .Some("different")
+    assert capture_issue(altered,template,[]).is_some()
+    altered = snap.clone()
+    altered.files[0].name = "replacement"
+    assert capture_issue(altered,template,[]) == .Some(.Input)
+    template.trees[0].paths = ["src/a"]
+    assert capture_issue(snap,template,[]).is_some()
+    snap.files[2].name = "src/a"
+    assert !matches_inventory(snap,w)
+}

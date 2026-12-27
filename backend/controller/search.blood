@@ -1,0 +1,158 @@
+namespace controller
+
+/// Search committed output only. Never fetch an attempt by an identifier
+/// from the caller or follow a reused report into its parent.
+@derive(std.Json)
+priv struct LogPart { job: str, attempt: str, stream: flow.LogStream, text: str }
+
+@derive(std.Json)
+priv struct SearchPin { job: str, attempt: str, part: PagePin }
+
+priv struct SearchScan {
+    offset: u64, count: u64 = 0, hits: Vec<flow.LogHit> = [],
+    original: Vec<LogPart> = [], pins: Vec<SearchPin> = [], sealed: bool = false, legacy: bool = true,
+}
+
+/// Keep one attempt's parsed lines at a time. Even after finding the next
+/// hit, verify every remaining selected stream before returning anything.
+priv fn add_output(mut scan: SearchScan, q: flow.LogQuery, job: str, attempt: str,
+    report: flow.Report) -> bool needs { std.sys.Fs } {
+    let scope = Diagnostic { run:q.run.clone(),job:job.clone(),attempt:attempt.clone() }
+    let parts = report_parts(scope,report,q.stream,true) ?? return false
+    for part in parts {
+        if !part.seal.is_empty() { scan.sealed = true }
+        // A v1 continuation cannot address a larger stream. Do not retain
+        // the text of every bulk attempt just to support that fallback.
+        if scan.legacy && (part_body(part).len() > flow.LOG_LIMIT || part.lines.len() > flow.BUILD_LOG_LINES) {
+            scan.legacy = false
+            scan.original.clear()
+        }
+        scan.pins.push(SearchPin { job:job.clone(),attempt:attempt.clone(),part:page_pin(part) })
+        if scan.legacy && (!scan.sealed || scan.offset > 0) {
+            scan.original.push(LogPart { job:job.clone(),attempt:attempt.clone(),stream:part.stream,text:part_body(part).to_owned() })
+        }
+        if scan.count > scan.offset+16 { continue }
+        for i in 0..part.lines.len() {
+            let line = record_text(part,i)
+            if !line.contains(q.text) { continue }
+            scan.count += 1
+            if scan.count <= scan.offset { continue }
+            if scan.count > scan.offset+16 { break }
+            scan.hits.push(flow.LogHit { job:job.clone(),attempt:attempt.clone(),stream:part.stream,
+                line:i+1,text:line.to_owned() })
+        }
+    }
+    true
+}
+
+/// Hash only the authorized inputs to this search. Unrelated progress,
+/// including new output from a sibling outside a grant, is invisible.
+priv fn log_cursor(q: flow.LogQuery, reader: str, scan: SearchScan, offset: u64, legacy: bool = false) -> str {
+    let query = q.clone()
+    query.after = ""
+    let data = if scan.sealed && !legacy {
+        "danube-log-search-v2:$reader:$offset:${std.json.encode(query)}:${std.json.encode(scan.pins)}"
+    } else {
+        "danube-log-search-v1:$reader:$offset:${std.json.encode(query)}:${std.json.encode(scan.original)}"
+    }
+    "$offset.${sha(std.bytes.of_str(data))}"
+}
+
+priv fn search_run(q: flow.LogQuery, graph: flow.Graph, reader: str) -> flow.Reply needs { std.sys.Fs } {
+    if !flow.valid_log_query(q) { return .Conflict }
+    let scan = SearchScan { offset:flow.search_offset(q.after) ?? 0u64 }
+    let found = false
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if !q.job.is_empty() && job.id != q.job { continue }
+            found = true
+            if job.failure is .Some(first) && !add_output(mut scan,q,job.id,first.attempt,first.report) {
+                return .Missing
+            }
+            if job.phase is .Finished { attempt, .. } && job.report is .Some(report) {
+                if !add_output(mut scan,q,job.id,attempt,report) { return .Missing }
+            }
+        }
+    }
+    if !found { return .Missing }
+    if scan.offset > 0 {
+        if scan.hits.is_empty() { return .Conflict }
+        if q.after != log_cursor(q,reader,scan,scan.offset) &&
+            (!scan.sealed || !scan.legacy || q.after != log_cursor(q,reader,scan,scan.offset,true)) { return .Conflict }
+    }
+    let after: Option<str> = .None
+    if scan.count > scan.offset+16 { after = .Some(log_cursor(q,reader,scan,scan.offset+16)) }
+    .Search(flow.LogPage { run:q.run.clone(),hits:scan.hits,after })
+}
+
+priv fn search(q: flow.LogQuery, reader: str) -> flow.Reply needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let .Some(run) = diagnostic_run(q.run)? else { return .Missing }
+    search_run(q, run.graph, reader)
+}
+
+priv fn search_request(req: http.Request, permission: Option<flow.Permission>) -> http.Response
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let q = req.json<flow.LogQuery>() ?? return http.Response.status(400)
+    let reader = "operator"
+    if permission is .Some(grant) {
+        if !grant.scope.logs || grant.scope.run != q.run || grant.scope.job != q.job { return http.Response.status(403) }
+        reader = grant.id.clone()
+    }
+    if !flow.valid_log_query(q) { return http.Response.status(400) }
+    search_response(search(q, reader)?)
+}
+
+priv fn search_response(reply: flow.Reply) -> http.Response {
+    match reply {
+        .Search(page) => http.Response.json(200, page),
+        .Missing => http.Response.status(404),
+        .Conflict => http.Response.status(409),
+        _ => http.Response.status(503),
+    }
+}
+
+test "search pages track the reader, query and selected streams only" {
+    provide { std.sys.Fs.Empty } { check_search_pages() }
+}
+
+priv fn check_search_pages() needs { std.sys.Fs } {
+    let report = flow.Report { image: std.text.repeat("d", 64), code: 0,
+        stdout: std.text.repeat("match\r\n\n", 32), stderr: "match error" }
+    let job = flow.Job { id: "job", label: "Job", dependencies: [], report: .Some(report.clone()),
+        phase: .Finished { outcome: .Succeeded, attempt: "one" } }
+    let sibling = job.clone()
+    sibling.id = "sibling"
+    sibling.phase = .Finished { outcome: .Succeeded, attempt: "two" }
+    let graph = flow.Graph { stages: [flow.Stage { label: "Work", jobs: [job, sibling] }] }
+    let q = flow.LogQuery { run: "r", job: "job", text: "match" }
+    let all = flow.LogQuery { run:"r",text:"match" }
+    graph.stages[0].jobs[1].report = .Some(flow.Report {
+        image:std.text.repeat("d",64),code:1,stdout:"",stderr:"match",stderr_log:std.text.repeat("e",64),
+    })
+    assert search_run(all,graph,"a") is .Missing
+    let .Search(first) = search_run(q, graph, "a") else { assert false; return }
+    assert flow.matches_search(q, first) && first.hits.len() == 16 && first.hits[15].line == 31
+    q.after = first.after ?? ""
+    assert search_run(q, graph, "b") is .Conflict
+    q.text = "mat"
+    assert search_run(q, graph, "a") is .Conflict
+    q.text = "match"
+    graph.stages[0].jobs[1].report = .None
+    let .Search(second) = search_run(q, graph, "a") else { assert false; return }
+    assert flow.matches_search(q, second) && second.hits[0].line == 33
+    q.after = second.after ?? ""
+    let .Search(last) = search_run(q, graph, "a") else { assert false; return }
+    assert flow.matches_search(q, last) && last.after.is_none() && last.hits.len() == 1
+    assert last.hits[0].stream == .Stderr && last.hits[0].text == "match error"
+    report.stderr = "changed"
+    graph.stages[0].jobs[0].report = .Some(report)
+    assert search_run(q, graph, "a") is .Conflict
+    graph.stages[0].jobs[0].report = .Some(flow.Report {
+        image: std.text.repeat("d",64),code:1,stdout:"match",stderr:"match",stderr_log:std.text.repeat("e",64),
+    })
+    q.after = ""
+    assert search_run(q,graph,"a") is .Missing
+    q.stream = .Some(.Stdout)
+    assert search_run(q,graph,"a") is .Search(_)
+}

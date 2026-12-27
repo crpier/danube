@@ -1,0 +1,234 @@
+namespace controller
+
+/// The workspace shares the signed HTTPS login, not the loopback viewer.
+/// Keep the same scope so sign-out and revocation also end inspection streams.
+priv const WEB_SESSION: u32 = 113
+priv const WEB_SIGN_OUT: u32 = 114
+priv const WEB_DIRECTORY: u32 = 115
+priv const WEB_CHECK: u32 = 116
+priv const WEB_EVIDENCE: u32 = 117
+priv const WEB_CHALLENGE: u32 = 118
+priv const WEB_SIGN_IN: u32 = 119
+priv const WEB_RETRY: u32 = 120
+
+priv fn workspace_route(route: u32) -> bool {
+    route >= WEB_SESSION && route <= WEB_SIGN_IN
+}
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+priv struct WebProblem { status:i64, code:str, title:str, @std.Json(rename:"type") category:str, request_id:str }
+
+priv fn workspace_headers(route:u32, req:http.Request, host:str, origin:str) -> bool {
+    if origin.is_empty() || req.header("host") != .Some(host.clone()) || req.header("sec-fetch-site") != .Some("same-origin") ||
+        req.header("danube-web") != .Some("web-1") || req.header("authorization").is_some() || req.header("content-encoding").is_some() ||
+        req.trailers.len != 0 || !req.query().is_empty() || !unique_headers(req,["host","origin","sec-fetch-site","content-type",
+            "danube-web","danube-client","danube-scope","cookie"]) { return false }
+    if route == WEB_SESSION {
+        // Browsers normally omit Origin on same-origin GET.
+        if (req.header("origin") ?? origin.clone()) != origin || req.header("danube-scope").is_some() || req.body_span.len != 0 {
+            return false
+        }
+    } else {
+        if req.header("origin") != .Some(origin.clone()) || req.header("danube-client") != .Some("browser") ||
+            req.header("content-type") != .Some("application/json") {
+            return false
+        }
+        if route == WEB_CHALLENGE || route == WEB_SIGN_IN { return req.header("danube-scope").is_none() }
+        if !flow.digest(req.header("danube-scope") ?? "") { return false }
+    }
+    true
+}
+
+priv fn workspace_request(state: std.sync.Mutex<CheckSessions>, route:u32, req:http.Request, host:str, origin:str, port:i64)
+    -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
+    if !workspace_headers(route,req,host,origin) { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(res) { return res }
+    if route != WEB_SESSION {
+        if (route == WEB_SIGN_OUT || route == WEB_CHECK) && req.body_bytes() != std.bytes.of_str("{}") { return http.Response.status(400) }
+    }
+    let browser = browser_cookies(origin,req.header("cookie") ?? "") ?? return http.Response.status(400)
+    browser.workspace = route
+    let action:u32 = if route == WEB_SIGN_OUT { 49 } else if route == WEB_CHALLENGE { 46 } else if route == WEB_SIGN_IN { 47 } else { 73 }
+    let res = check_request(state,action,req,port,browser)
+    if res.status == 401 {
+        return http.Response.json(401,WebProblem {status:401,code:"sign_in_required",title:"Sign in required",
+            category:"about:blank",request_id:std.text.show(std.sys.Clock.now())})
+    }
+    res.with_header("Danube-Web","web-1")
+}
+
+@derive(std.Json)
+priv struct WebOrg { id:str, name:str }
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+priv struct WebSession {
+    signed_view:str, installation_id:str, generation:str, actor_id:str, client_id:str, organizations:Vec<WebOrg>, requirements:Vec<str>, resources:Vec<str>,
+    @std.Json(omit_empty) follow:Vec<flow.BranchValidator> = [],
+    @std.Json(omit_empty) inspect_latest:Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebFilter { org:Option<str> = .None, project:Option<str> = .None, pipeline:Option<str> = .None, mine:bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebQuery { kind:str, scope:WebFilter }
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+priv struct WebPipeline {
+    org_id:str, project_id:str, pipeline_id:str, project:str, name:str,
+    active:Vec<str> = [], recent:Vec<str> = [], last:Option<str> = .None,
+}
+@derive(std.Json)
+priv struct WebDirectory { kind:str, registrations:Vec<WebPipeline>, attention:Vec<str> = [] }
+
+@derive(std.Json)
+priv struct WebCheck { verdict:flow.ValidationVerdict, status:Option<flow.JobObservation>, access:Option<flow.DiagnosticAccess>, @std.Json(omit_empty) invited_retry:Option<bool> = .None }
+
+/// The signed subject is the only selector. A directory grant cannot
+/// request a run, and the job needs its own current diagnostic grant.
+priv fn workspace_check(reader:SignedCheck, roster:flow.Roster, req:http.Request, evidence:bool) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, AttemptVerifier } {
+    let subject = reader.login.check ?? return http.Response.status(403)
+    let memo = BranchReplay {}
+    let loaded = ValidationRead {}
+    let result = project_verdict(subject,mut memo,mut loaded) ?? return http.Response.status(503)
+    let .Verdict(v) = result else { return http.Response.status(409) }
+    if !flow.valid_verdict(subject,v) { return http.Response.status(503) }
+    if evidence {
+        let query = req.json<flow.CheckRead>() ?? return http.Response.status(400)
+        if !(query is .Tests { .. }) && !(query is .Logs { .. }) { return http.Response.status(403) }
+        return diagnostic_read(reader,roster,v,query,loaded) ?? return http.Response.status(503)
+    }
+    let status:Option<flow.JobObservation> = .None
+    if reader.login.diagnostic.is_some() && v.run.is_some() {
+        status = diagnostic_status(reader,roster,v) ?? return http.Response.status(503)
+        if status.is_none() { return http.Response.status(403) }
+    }
+    let access:Option<flow.DiagnosticAccess> = match reader.login.diagnostic { .Some(d) => .Some(d.access), .None => .None }
+    http.Response.json(200,WebCheck {verdict:v.clone(),status,access,invited_retry:reader.login.invited_retry})
+}
+
+priv fn workspace_read(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, revision:str, req:http.Request, route:u32)
+    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier } {
+    let installation = reader.login.installation ?? return http.Response.status(403)
+    let org = reader.login.organization ?? return http.Response.status(403)
+    let branches = !reader.login.follow.is_empty()
+    if !reader.login.watch.is_empty() || reader.login.work.is_some() || reader.login.capacity.is_some() ||
+        (branches && (reader.login.check.is_some() || reader.login.directory.is_none())) { return http.Response.status(403) }
+    let listing = reader.login.directory.is_some()
+    if !branches && !listing && reader.login.check.is_none() { return http.Response.status(403) }
+    if route == WEB_SESSION {
+        let restored = recovery() ?? return http.Response.status(503)
+        let generation = match restored { .Some(r) => r.generation.clone(), .None => "initial" }
+        let signed_view = if branches { "branches" } else if listing { "directory" } else { "check" }
+        let session = WebSession { signed_view,installation_id:installation.id.clone(),generation,actor_id:reader.login.person.clone(),
+            client_id:session_id(reader.scope),organizations:[WebOrg {id:org.name.clone(),name:org.name.clone()}],requirements:[],resources:[],follow:reader.login.follow.clone(),inspect_latest:reader.login.inspect_latest }
+        return http.Response.json(200,session).with_header("Danube-Scope",reader.scope)
+    }
+    let response = if branches && route == WEB_CHECK {
+            // No client selector: only the signed, currently authorized follow list.
+            let cache = BranchBatch {}
+            branch_response(state,reader,roster,revision,BrowserCheck {},mut cache)
+        } else if branches && route == WEB_EVIDENCE && reader.login.inspect_latest == .Some(true) {
+            latest_evidence(state,reader,roster,req) ?? return http.Response.status(503)
+        } else if !branches && (route == WEB_CHECK || route == WEB_EVIDENCE) && !listing { workspace_check(reader,roster,req,route == WEB_EVIDENCE) }
+        else if route == WEB_DIRECTORY && listing { workspace_directory(reader,roster,org,req) }
+        else { http.Response.status(403) }
+    // A denied view with an otherwise valid login must not cause the
+    // adapter to discard and re-establish that same login in a loop.
+    if response.status == 400 || response.status == 403 || response.status == 404 || response.status == 409 {
+        return http.Response.json(response.status,WebProblem {status:response.status.to_i64(),code:"view_unavailable",
+            title:"View unavailable",category:"about:blank",request_id:std.text.show(std.sys.Clock.now())})
+            .with_header("Danube-Scope",reader.scope)
+    }
+    if response.status != 200 { return response }
+    if branches && route == WEB_CHECK { return response }
+    let at = std.sys.Clock.wall().ns
+    if !within_check(reader.window,revision,std.sys.Clock.now(),at) || !record_check_read(state,reader.scope,at) { return http.Response.status(401) }
+    response.with_header("Danube-Scope",reader.scope)
+}
+
+priv fn workspace_directory(reader:SignedCheck, roster:flow.Roster, org:flow.OrganizationId, req:http.Request)
+    -> http.Response needs { sql.Db, std.sys.Fs, AttemptVerifier } {
+    // Listing authority grants only the validator names, not repository
+    // paths, other activations, run history, or any command context.
+    let q = req.json<WebQuery>() ?? return http.Response.status(400)
+    if q.kind != "directory" || q.scope.mine || (q.scope.org ?? org.name.clone()) != org.name { return http.Response.status(400) }
+    let cache:Vec<CheckedValidator> = []
+    let snapshot = directory_snapshot(mut cache,roster,reader.login,.None,true) ?? return http.Response.status(409)
+    let page = WebDirectory { kind:"directory",registrations:[] }
+    for validator in snapshot.registrations {
+        let name = validator.registration
+        if (q.scope.pipeline ?? name.clone()) != name || (q.scope.project ?? name.clone()) != name { continue }
+        page.registrations.push(WebPipeline {org_id:org.name.clone(),project_id:name.clone(),project:name.clone(),pipeline_id:name.clone(),name:name.clone()})
+    }
+    http.Response.json(200,page)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.CheckRead }
+
+@derive(std.Json)
+priv struct LatestJob { status:flow.JobObservation, access:flow.DiagnosticAccess }
+@derive(std.Json)
+priv struct LatestJobs { run:str, jobs:Vec<LatestJob> = [] }
+
+/// Never resolve an arbitrary client-provided commit. Recompute the signed
+/// branch's current admission for every page, then compare both subject and
+/// run. The signed branch window and roster are rechecked by check_request.
+priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, req:http.Request)
+    -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let denied = http.Response.status(403)
+    let q = req.json<LatestEvidence>() ?? return http.Response.status(400)
+    let validator = flow.BranchValidator { registration:q.subject.registration.clone(),activation:q.subject.activation.clone() }
+    let position = for i in 0..reader.login.follow.len() {
+        if reader.login.follow[i] == validator { break i }
+    } else { return denied }
+    let subjects:Vec<CheckedSubject> = []
+    let modules:Vec<str> = []
+    let checked = check_branch(state,mut subjects,validator,current_horizon()?,.Latest,mut modules)
+    let row = checked.result ?? return http.Response.status(409)
+    let tip = row.latest ?? return http.Response.status(409)
+    if tip.subject != q.subject || !flow.valid_verdict(q.subject,tip) { return http.Response.status(409) }
+    let id = tip.run ?? return http.Response.status(409)
+    let run = read_run(id)? ?? return http.Response.status(409)
+    if run.revision != tip.revision || run.source != tip.source || !flow.matches_event(flow.validation_event(q.subject),run.graph) {
+        return http.Response.status(409)
+    }
+    if q.read is .Jobs { run:target } {
+        if target != id || !q.job.is_empty() { return denied }
+        let page = LatestJobs { run:id.clone() }
+        for stage in run.graph.stages {
+            for job in stage.jobs {
+                let .Validation { recipe,.. } = branch_resource(run,job.id) else { continue }
+                let .Some(access) = flow.latest_job_access(roster,reader.login,validator,job.id,recipe) else { continue }
+                let status = flow.observe_job(id,job.id,run.graph) ?? fail sql.Error.Decode
+                if !flow.matches_job_status(id,job.id,status) || page.jobs.len() >= 16 { fail sql.Error.Decode }
+                page.jobs.push(LatestJob { status,access })
+            }
+        }
+        page.jobs.sort_by(|a:LatestJob,b:LatestJob| -> std.Ordering { a.status.job.cmp(b.status.job) })
+        return http.Response.json(200,page)
+    }
+    let request = flow.DiagnosticRequest { job:q.job.clone(),access:.Inspection }
+    if !flow.matches_diagnostic(request,id,q.read) { return denied }
+    let .Validation { recipe,.. } = branch_resource(run,q.job) else { return denied }
+    if flow.latest_job_access(roster,reader.login,validator,q.job,recipe) != .Some(.Inspection) { return denied }
+    match q.read {
+        .Tests { attempt,.. } => {
+            let job = flow.producer(run.graph,q.job,run.graph.stages.len()) ?? return denied
+            let report = flow.observed_report(job,attempt) ?? return http.Response.status(404)
+            http.Response.json(200,report.tests ?? return http.Response.status(404))
+        },
+        .Logs { window } => {
+            if !flow.valid_log_window(window) { return http.Response.status(400) }
+            let period = reader.window.watched[position]
+            let cursor = "latest-v1:${reader.window.roster}:$period:$recipe:${reader.scope}"
+            output_response(graph_output(window,run.graph,cursor)?)
+        },
+        _ => denied,
+    }
+}

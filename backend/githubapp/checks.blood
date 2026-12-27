@@ -1,0 +1,75 @@
+namespace githubapp
+
+/// Only the owner of the durable journal can authorize the one POST.
+/// A lost or ambiguous decision must leave the provider untouched.
+pub service CheckGate {
+    fn begin(receipt: flow.CheckReceipt, reference: RemoteRefs) -> bool;
+}
+
+@derive(std.Json)
+priv struct CreateCheck { name: str, head_sha: str, external_id: str, status: str, conclusion: str }
+
+@derive(Copy, std.Json)
+priv struct CheckApp { id: i64 }
+
+@derive(std.Json)
+priv struct CheckRun {
+    id: i64, app: CheckApp, url: str, name: str, head_sha: str, external_id: str, status: str, conclusion: str,
+}
+
+@derive(std.Json)
+priv struct CheckPage { total_count: i64, check_runs: Vec<CheckRun> }
+
+priv fn matching_check(run: CheckRun, expected: CreateCheck, name: str, app: i64) -> Option<i64> {
+    if run.id < 1 || run.app.id != app || run.url != "https://api.github.com/repos/$name/check-runs/${run.id}" ||
+        run.name != expected.name || run.head_sha != expected.head_sha || run.external_id != expected.external_id ||
+        run.status != "completed" || run.conclusion != expected.conclusion { return .None }
+    .Some(run.id)
+}
+
+priv fn exchange(repo: snapshots.GitHubRepository, branch: str, receipt: flow.CheckReceipt, token: str)
+    -> Option<i64> needs { std.sys.Process, CheckGate } {
+    let .Some(c) = repo.connection else { return .None }
+    let subject = receipt.verdict.subject
+    let expected = CreateCheck { name:"Danube-${subject.activation}",head_sha:subject.commit.clone(),
+        external_id:receipt.external_id.clone(),status:"completed",
+        conclusion:flow.check_conclusion(receipt.verdict.state) ?? return .None }
+    let data = app_request(.Checks { name:repo.name.clone(),commit:subject.commit.clone(),
+        app:c.app,context:expected.name.clone() },token) ?? return .None
+    let page = std.json.decode<CheckPage>(data) ?? return .None
+    // A previous create may have reached GitHub. Even an empty complete
+    // listing cannot exclude a late write, so this path never creates.
+    if receipt.phase == .Unknown {
+        if page.total_count != 1 || page.check_runs.len() != 1 { return .None }
+        return matching_check(page.check_runs[0],expected,repo.name,c.app)
+    }
+    if receipt.phase != .Pending || page.total_count != 0 || !page.check_runs.is_empty() { return .None }
+    let reference = observe(repo,branch,subject.merge_group,token) ?? return .None
+    if !CheckGate.begin(receipt,reference) { return .None }
+    let raw = app_request(.Create { name:repo.name.clone(),body:std.json.encode(expected) },token) ?? return .None
+    matching_check(std.json.decode<CheckRun>(raw) ?? return .None,expected,repo.name,c.app)
+}
+
+pub fn report(state: str, reg: snapshots.Registration, receipt: flow.CheckReceipt) -> i64
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, CheckGate } fails { Error } {
+    let .Some(repo) = reg.github else { fail problem("Missing GitHub activation") }
+    let id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(reg))))
+    if !flow.valid_check_receipt(receipt) || id != receipt.verdict.subject.activation ||
+        reg.name != receipt.verdict.subject.registration || reg.definition != receipt.verdict.definition ||
+        snapshots.github_source(repo,reg.branch,receipt.verdict.subject.merge_group).is_none() {
+        fail problem("Unexpected GitHub check identity")
+    }
+    let scope: Scope = match receipt.phase {
+        .Pending => if repo.pull_request.is_some() { .CreatePull } else { .Create },
+        .Unknown => .Inspect, _ => fail problem("Unexpected GitHub reporting phase"),
+    }
+    let raw = issue(repo,"$state/github-check-$id.pem",scope)?
+    defer std.text.zeroize(mut raw)
+    let access = std.json.decode<AppAccess>(raw) ?? fail problem("Unconfirmed GitHub token; it may remain active until expiry")
+    defer std.text.zeroize(mut access.token)
+    let verified = app_scope(repo,raw,access.token,std.sys.Clock.wall().ns/1_000_000_000,scope)
+    let result: Option<i64> = if verified.is_none() { .None } else { exchange(repo,reg.branch,receipt,access.token) }
+    revoke(access.token)?
+    if verified.is_none() { fail problem("Cannot verify repository and check permissions; token revoked") }
+    result ?? fail problem("GitHub check could not be confirmed; token revoked")
+}

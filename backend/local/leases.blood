@@ -1,0 +1,201 @@
+namespace local
+
+/// Keep a monotonic upper bound anchored before spawning the child. Never
+/// accept a successor after the local deadline, even if the wall clock
+/// stalls. Allow 250 ms for the supervisor to stop Casket.
+priv struct Watchdog {
+    start: LaunchClock, grant: flow.Lease, last: LaunchClock, expired: bool = false,
+    budget: Option<flow.EnrollmentBudget> = .None,
+}
+
+priv fn within_grant(timer: Watchdog, now: LaunchClock) -> bool {
+    let grant = timer.grant
+    let issued = std.time.parse_rfc3339(grant.launch.issued) ?? return false
+    if now.tick < timer.last.tick || now.wall < timer.last.wall || timer.start.wall < issued.ns ||
+        grant.step > flow.lease_limit(timer.budget) || !flow.lease_live(grant,now.wall) { return false }
+    let limit = (grant.step.to_i64()+2)*flow.LEASE_STEP_NS-250_000_000
+    let elapsed = timer.start.wall-issued.ns
+    now.wall-issued.ns < limit && elapsed < limit && now.tick-timer.start.tick < (limit-elapsed).to_u64()
+}
+
+priv fn refresh(dir: str, mut timer: Watchdog) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let grant = read_lease(dir,timer.grant.launch) ?? return false
+    let now = launch_clock()
+    if !within_grant(timer,now) { return false }
+    if grant != timer.grant {
+        if grant.step > flow.lease_limit(timer.budget) || !flow.successor(timer.grant,grant,now.wall) { return false }
+        timer.grant = grant
+    }
+    timer.last = now
+    true
+}
+
+priv fn check_deadline(dir: str, mut timer: Option<Watchdog>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(current) = timer else { return true }
+    let next = current.clone()
+    if next.expired || !refresh(dir,mut next) {
+        next.expired = true
+        timer = .Some(next)
+        return false
+    }
+    timer = .Some(next)
+    true
+}
+
+test "a stalled or reversing clock cannot continue a linked process" {
+    let lease = flow.Launch { run: "r", attempt: "a", revision: 3, container: std.text.repeat("c",64), issued: "2026-12-01T00:00:00Z" }
+    let grant = flow.Lease { launch: lease.clone(), step: 0, signature: "-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n" }
+    let wall = std.time.parse_rfc3339(lease.issued)?.ns+1_000_000_000
+    let start = LaunchClock { wall, tick: 100 }
+    let timer = Watchdog { start, grant, last: start }
+    assert within_grant(timer,LaunchClock { wall, tick: 6_750_000_099 })
+    assert !within_grant(timer,LaunchClock { wall, tick: 6_750_000_100 })
+    assert !within_grant(timer,LaunchClock { wall: wall+6_750_000_000, tick: 101 })
+    assert !within_grant(timer,LaunchClock { wall: wall-1, tick: 101 })
+    assert !within_grant(timer,LaunchClock { wall, tick: 99 })
+    timer.grant.step = 7
+    let late = LaunchClock { wall:wall+28_000_000_000,tick:28_000_000_100 }
+    assert !within_grant(timer,late)
+    timer.budget = .Some(.Build)
+    assert within_grant(timer,late)
+}
+
+/// One private file is shared by the link process and the transient
+/// service. Only a verified successor can replace the current permit.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseFile { grant: flow.Lease, digest: str }
+
+priv fn write_lease(dir: str, grant: flow.Lease) needs { std.sys.Fs } fails { Problem } {
+    let file = LeaseFile { grant: grant.clone(), digest: hash(std.json.encode(grant)) }
+    std.sys.Fs.write_durable("$dir/lease",std.json.encode(file),.Stable) ?? fail problem("Cannot persist execution lease")
+}
+
+priv fn read_lease(dir: str, launch: flow.Launch) -> flow.Lease needs { std.sys.Fs } fails { Problem } {
+    let raw = read_file("$dir/lease",2048)?
+    let file = std.json.decode<LeaseFile>(raw) ?? fail problem("Invalid execution lease")
+    if std.json.encode(file) != raw || file.grant.launch != launch || !flow.valid_lease(file.grant) ||
+        hash(std.json.encode(file.grant)) != file.digest { fail problem("Execution lease changed") }
+    file.grant
+}
+
+priv fn verify_controller(dir: str, key: str, grant: flow.Lease, prepared: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let signer = signatures.Signer { id: "controller", key: key.clone() }
+    let nonce = std.text.trim(kernel_text("/proc/sys/kernel/random/uuid")?)
+    if !flow.token(nonce) { fail problem("Cannot allocate launch verifier") }
+    let temp = "$dir/verify-launch-$nonce"
+    std.sys.Fs.create_dir_mode(temp,0o700) ?? fail problem("Cannot create launch verifier")
+    defer { std.sys.Fs.remove_tree(temp) ?? () }
+    let purpose: signatures.Purpose = if grant.step == 0 { .Launch } else { .Renewal }
+    if !signatures.verify(temp,purpose,signer,flow.lease_packet(grant,prepared),grant.signature) {
+        fail problem("Invalid controller permit")
+    }
+}
+
+priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<flow.Lease>) -> Answer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let lock = worker_lock(host.dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,_) = authorize_worker(host.dir,host.root,req)?
+    let r = bound_attempt(host.dir,current,bound)?
+    let .Some(launch) = r.launch else { fail problem("Missing linked launch") }
+    if current.launch_key != host.route.launch_key || current.launch_key.is_empty() || r.phase != .StartIssued ||
+        current.budget != host.route.budget ||
+        req.version != WORKER_VERSION { fail problem("Inactive linked launch") }
+    let dir = "${host.root}/attempts/${bound.container}"
+    let state = inspect_container(host.root,bound,current.id,current.image)?
+    if state == "exited" { return .Exited }
+    if state != "running" { fail problem("Expected running sandbox") }
+    let prior = read_lease(dir,launch)?
+    if next is .Some(grant) {
+        if grant.step > flow.lease_limit(host.route.budget) || !flow.successor(prior,grant,std.sys.Clock.wall().ns) {
+            fail problem("Invalid lease successor")
+        }
+        verify_controller(host.dir,current.launch_key,grant,prepared_packet(host.route,r)?)?
+        if present("$dir/result")? { return .Exited }
+        if !flow.renewable(prior,std.sys.Clock.wall().ns) || present("$dir/stop")? {
+            fail problem("Execution lease closed")
+        }
+        write_lease(dir,grant)?
+        return .Ok
+    }
+    .Lease(prior)
+}
+
+/// At most one ordinary polling sleep after an acknowledged extension.
+/// Leave at least two seconds before the next renewal is due at entry.
+/// A slow inventory can still cost the attempt its lease. The worker's
+/// independent watchdog and all renewal deadlines continue unchanged.
+priv fn early_extension(grant: flow.Lease, sent: LaunchClock, now: LaunchClock) -> bool {
+    if grant.step == 0 || !flow.lease_live(grant,sent.wall) ||
+        now.wall < sent.wall || now.tick < sent.tick { return false }
+    let issued = std.time.parse_rfc3339(grant.launch.issued) ?? return false
+    let limit = grant.step.to_i64()*flow.LEASE_STEP_NS + flow.LEASE_STEP_NS/2
+    now.wall-issued.ns < limit && now.tick-sent.tick < (limit-(sent.wall-issued.ns)).to_u64()
+}
+
+/// Only a fresh supervisor with the lifetime, worker, turn and run locks
+/// can enter. Hold the attempt journal across the entire unlocked sleep.
+/// Reacquire shared ownership before any communication or state access.
+priv fn lease_pause(maintenance: std.os.Fd, bound: Binding, grant: flow.Lease, sent: LaunchClock) -> bool
+    needs { std.sys.Clock, std.sys.Fs, Channel } fails { Problem } {
+    let journal = lock_journal(intent_path(bound.attempt)?)?
+    defer std.sys.Fs.close_quiet(move journal)
+    if !early_extension(grant,sent,launch_clock()) { return false }
+    std.sys.Fs.lock(maintenance,.Unlock) ?? fail problem("Cannot yield driver lock")
+    std.sys.Clock.sleep(std.time.millis(250))
+    std.sys.Fs.lock(maintenance,.Shared) ?? fail problem("Cannot resume driver")
+    true
+}
+
+/// One linked slot, so the driver can service its renewals before sending
+/// the blocking witness request. A lost reply is recovered from the host.
+/// Only an observed exit permits yielding during result transfer.
+priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, inventory: bool) -> bool
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, Channel } fails { Problem } {
+    let .Linked { budget, .. } = target else { fail problem("Expected signed worker link") }
+    let limit = flow.lease_limit(budget)
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now()-started < (limit+2)*flow.LEASE_STEP_NS.to_u64()+3_000_000_000 {
+        let reply = exchange(target,.Watch(bound.clone()))?
+        if reply is .Exited { return true }
+        let .Lease(prior) = reply else { fail problem("Missing linked lease") }
+        let l = prior.launch
+        if l.run != bound.run || l.attempt != bound.attempt || l.container != bound.container ||
+            prior.step > limit || !flow.valid_lease(prior) { fail problem("Unexpected execution lease") }
+        let now = std.sys.Clock.wall().ns
+        if !flow.lease_live(prior,now) { return false }
+        if prior.step < limit && flow.renewable(prior,now) {
+            let response = Channel.call(.Renew(prior.clone()))?
+            if response is .Conflict { return false }
+            let .Renewed(grant) = response else { fail problem("Missing lease renewal") }
+            let sent = launch_clock()
+            if !flow.successor(prior,grant,sent.wall) { fail problem("Unexpected renewal") }
+            let applied = exchange(target,.Extend { bound: bound.clone(), grant: grant.clone() })?
+            if applied is .Exited { return true }
+            if !(applied is .Ok) { fail problem("Worker did not confirm renewal") }
+            if inventory && lease_pause(maintenance,bound,grant,sent)? { continue }
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    fail problem("Linked lease wait exceeded worker deadline")
+}
+
+test "inventory after renewal requires an early successor on both clocks" {
+    let launch = flow.Launch { run:"r",attempt:"a",revision:3,container:std.text.repeat("c",64),issued:"2026-12-01T00:00:00Z" }
+    let start = std.time.parse_rfc3339(launch.issued)?.ns
+    let grant = flow.Lease { launch,step:0,signature:"-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n" }
+    let sent = LaunchClock { wall:start,tick:100 }
+    assert !early_extension(grant,sent,sent)
+    grant.step = 1
+    assert !early_extension(grant,sent,sent)
+    sent.wall += 4_500_000_000
+    assert early_extension(grant,sent,LaunchClock { wall:start+5_999_999_999,tick:1_500_000_099 })
+    assert !early_extension(grant,sent,LaunchClock { wall:start+6_000_000_000,tick:101 })
+    assert !early_extension(grant,sent,LaunchClock { wall:sent.wall,tick:1_500_000_100 })
+    assert !early_extension(grant,sent,LaunchClock { wall:sent.wall-1,tick:101 })
+    assert !early_extension(grant,sent,LaunchClock { wall:sent.wall,tick:99 })
+    sent.wall = start+7_000_000_000
+    assert !early_extension(grant,sent,sent)
+}

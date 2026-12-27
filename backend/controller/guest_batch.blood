@@ -1,0 +1,59 @@
+namespace controller
+
+@derive(Copy)
+priv enum BatchPoint { Live, Archived { before: i64, through: i64 } }
+
+/// Check the prefix as it stood at reservation. Earlier domains can be
+/// spent by a retired preparation, including a failed boot. Otherwise the
+/// named run must already have reached its terminal revision.
+priv fn batch_turn(tx: sql.Tx, earlier: [flow.ProbeId], point: BatchPoint)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    for id in earlier {
+        let domain = id.domain
+        let row = match point {
+            .Live => tx.query_opt<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE domain=$domain")?,
+            .Archived { before, .. } => tx.query_opt<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE domain=$domain AND seq<$before")?,
+        }
+        if row is .Some(r) {
+            let offer = decode_probe(r)?.offer
+            if offer.id != id || offer.retired.is_empty() { return false }
+        } else {
+            let .Some(w) = id.work else { return false }
+            let .Some(run) = load(tx,w.run)? else { return false }
+            let .Some(route) = run.graph.guest else { return false }
+            let .Some(target) = flow.guest_placement(route) else { return false }
+            if !matches_guest_job(target,id,run,id.generation) || flow.conclusion(run.graph).is_none() { return false }
+            let name = w.run
+            let revision = run.revision
+            if point is .Archived { through, .. } &&
+                tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$name AND revision=$revision")? > through {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The observer signs the list digest and the transition boundary in
+/// the offer. Reconstruct the order without reopening a live grant file.
+priv fn audit_batch(tx: sql.Tx, record: ProbeRecord) needs { sql.Db } fails { sql.Error } {
+    let o = record.offer
+    let .Some(batch) = record.batch else { fail sql.Error.Decode }
+    let .Some(through) = o.batch_through else { fail sql.Error.Decode }
+    let .Some(work) = o.id.work else { fail sql.Error.Decode }
+    let name = work.run
+    if tx.scalar<i64>(sql"SELECT count(*) FROM transitions WHERE run=$name AND rowid<=$through")? != 1 ||
+        tx.scalar<i64>(sql"SELECT count(*) FROM transitions WHERE rowid=$through")? != 1 { fail sql.Error.Decode }
+    let ids = flow.batch_members(batch) ?? fail sql.Error.Decode
+    let domain = o.id.domain
+    let before = tx.scalar<i64>(sql"SELECT seq FROM guest_probes WHERE domain=$domain")?
+    let earlier: Vec<flow.ProbeId> = []
+    for id in ids {
+        if id == o.id {
+            if !batch_turn(tx,earlier,.Archived { before,through })? { fail sql.Error.Decode }
+            return
+        }
+        earlier.push(id.clone())
+    }
+    fail sql.Error.Decode
+}

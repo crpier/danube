@@ -1,0 +1,80 @@
+namespace flow
+
+/// A claim records successful use of the signing credential. Later
+/// disclosures use the short-lived grant and are counted separately.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceCredential {
+    pub id: str, pub installed: str, pub expires: str,
+    pub invitations: u64 = 0, pub claims: u64 = 0, pub reads: u64 = 0,
+    @std.Json(omit_empty) pub retired: str = "",
+    @std.Json(omit_empty) pub last_claim: str = "",
+    @std.Json(omit_empty) pub last_read: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum JobServiceState { Active, Disabled, Expired, DirectoryClosed }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceUsage {
+    pub member: str, pub organization: OrganizationId, pub owner: TeamId, pub client: str,
+    pub roster: str, pub observed: str, pub state: JobServiceState, pub credentials: Vec<ServiceCredential>,
+}
+
+pub fn service_key_id(key: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-job-service-key-v1:$key")))
+}
+
+pub fn valid_service_usage(name: str, report: ServiceUsage) -> bool {
+    if report.member != name || !token(name) || !token(report.organization.name) ||
+        !token(report.owner.name) || !token(report.client) || !digest(report.roster) ||
+        report.credentials.is_empty() || report.credentials.len() > 1024 { return false }
+    let now = std.time.parse_rfc3339(report.observed) ?? return false
+    let seen: std.Set<str> = std.Set.new()
+    for i in 0..report.credentials.len() {
+        let c = report.credentials[i]
+        if !digest(c.id) || c.claims > c.invitations || (c.last_claim.is_empty() != (c.claims == 0)) ||
+            (c.last_read.is_empty() != (c.reads == 0)) || (c.reads > 0 && c.claims == 0) { return false }
+        if !seen.insert_str_view(c.id) { return false }
+        let start = std.time.parse_rfc3339(c.installed) ?? return false
+        let end = std.time.parse_rfc3339(c.expires) ?? return false
+        let limit = end.ns
+        if i+1 < report.credentials.len() {
+            if c.retired != report.credentials[i+1].installed { return false }
+            let retired = std.time.parse_rfc3339(c.retired) ?? return false
+            if retired.ns < start.ns { return false }
+            if retired.ns < limit { limit = retired.ns }
+        } else {
+            if !c.retired.is_empty() || (report.state == .Expired && now.ns < end.ns) ||
+                (report.state == .Active && (now.ns < start.ns || now.ns >= end.ns)) { return false }
+        }
+        for value in [c.last_claim.clone(),c.last_read.clone()] {
+            if value.is_empty() { continue }
+            let at = std.time.parse_rfc3339(value) ?? return false
+            if at.ns < start.ns || at.ns >= end.ns || at.ns > limit { return false }
+        }
+    }
+    true
+}
+
+test "a service key expires at its deadline and reads require a prior claim" {
+    let start = "2026-12-01T00:00:00Z"
+    let end = "2026-12-02T00:00:00Z"
+    let usage = ServiceUsage { member:"ci",organization:OrganizationId { name:"north" },owner:TeamId { name:"qa" },
+        client:"bot",roster:std.text.repeat("c",64),observed:end.clone(),state:.Active,
+        credentials:[ServiceCredential { id:service_key_id("first"),installed:start.clone(),expires:end.clone() }] }
+    assert !valid_service_usage("ci",usage)
+    usage.state = .Expired
+    assert valid_service_usage("ci",usage)
+    usage.credentials[0].reads = 1
+    usage.credentials[0].last_read = start.clone()
+    assert !valid_service_usage("ci",usage)
+    usage.credentials[0].invitations = 1
+    usage.credentials[0].claims = 1
+    usage.credentials[0].last_claim = start.clone()
+    assert valid_service_usage("ci",usage)
+    usage.credentials[0].last_read = end
+    assert !valid_service_usage("ci",usage)
+}

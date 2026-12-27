@@ -1,0 +1,33 @@
+namespace bridge
+
+priv fn pass(move answers: Vec<ci.Answer>, parameters: str, mut output: [u8]) -> i32 {
+    let plan = ci.Plan { stages: [] }
+    provide { ci.Playback(move answers), ci.Capture, ci.Supplied(parameters.clone()) } {
+        try { pipeline.run(mut plan)? } catch {
+            ci.ReadError.Pending => { if plan.waiting.is_none() { return -1 } },
+            ci.ReadError.Diverged => return -1,
+            ci.ReadError.InvalidOutput => return -2,
+            ci.ReadError.InvalidInput => return -3,
+        }
+    }
+    if plan.parameters != parameters { return -3 }
+    let data = std.json.encode(plan)
+    if data.len() > output.len { return -1 }
+    for i in 0..data.len() { output[i] = data.byte(i) }
+    data.len().to_i32()
+}
+
+@export("danube_plan")
+pub fn plan(mut output: [u8]) -> i32 { pass([], "", mut output) }
+
+@export("danube_replay")
+pub fn replay(input: [u8], mut output: [u8]) -> i32 {
+    let text = std.bytes.to_str(input) ?? return -1
+    if text.starts_with("{") {
+        let request = std.json.decode<ci.Invocation>(text) ?? return -3
+        if !ci.bounded_parameters(request.parameters) { return -3 }
+        return pass(request.answers,request.parameters,mut output)
+    }
+    let answers = std.json.decode<Vec<ci.Answer>>(text) ?? return -1
+    pass(move answers,"",mut output)
+}

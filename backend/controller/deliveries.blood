@@ -1,0 +1,393 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct StoredDelivery { sequence: i64, registration: str, delivery: str, event: str, observed: str, run: Option<str> }
+
+priv fn delivery_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE deliveries (registration TEXT NOT NULL, delivery TEXT NOT NULL, event TEXT NOT NULL, observed TEXT NOT NULL, run TEXT REFERENCES runs(id), PRIMARY KEY(registration, delivery))")?
+}
+
+priv fn recorded_share(tx: sql.Tx, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM share_grants WHERE run=$id AND revision=1")? == 1
+}
+
+priv fn verify_check_request(key: str, proof: flow.ExternalCheck) -> bool needs { AttemptVerifier } {
+    flow.reviewer_key(key) && AttemptVerifier.accepts(HostProof {
+        purpose:.ExternalCheck,key:key.clone(),packet:flow.external_packet(proof.request),signature:proof.signature.clone(),
+    })
+}
+
+priv fn delivery_body(row: StoredDelivery) -> flow.Delivery fails { sql.Error } {
+    let event = std.json.decode<flow.SourceEvent>(row.event) ?? fail sql.Error.Decode
+    let d = flow.Delivery { event:event.clone(), observed:row.observed.clone(), run:row.run.clone() }
+    if event.id.registration != row.registration || event.id.delivery != row.delivery ||
+        flow.delivery_reason(d).is_none() { fail sql.Error.Decode }
+    d
+}
+
+priv fn checked_delivery(tx: sql.Tx, row: StoredDelivery) -> flow.Delivery needs { sql.Db } fails { sql.Error } {
+    let d = delivery_body(row)?
+    let event = d.event
+    if event.tip.is_some() && (row.sequence <= 0 || !check_tip_link(tx,event,row.sequence)?) { fail sql.Error.Decode }
+    if row.run is .Some(id) {
+        let .Some(run) = load(tx, id)? else { fail sql.Error.Decode }
+        let key = tx.scalar<str>(sql"SELECT request_key FROM transitions WHERE run = $id AND revision = 1")?
+        if !flow.matches_event(event, run.graph) || key != flow.check_key(event) { fail sql.Error.Decode }
+        if event.tip.is_some() || event.import_decision.is_some() {
+            let fleet = policy_for_run(tx,run.number)?
+            let generation = if fleet.recovery.is_empty() { "" } else { fleet.generation.clone() }
+            if event.import_decision is .Some(grant) && generation != grant.generation { fail sql.Error.Decode }
+            if event.tip is .Some(t) && generation != t.generation { fail sql.Error.Decode }
+        }
+    }
+    d
+}
+
+priv fn lookup_delivery(tx: sql.Tx, id: flow.DeliveryId) -> Option<flow.Delivery> needs { sql.Db } fails { sql.Error } {
+    let name = id.registration
+    let token = id.delivery
+    let .Some(row) = tx.query_opt<StoredDelivery>(sql"SELECT rowid AS sequence, registration, delivery, event, observed, run FROM deliveries WHERE registration = $name AND delivery = $token")?
+        else { return .None }
+    .Some(checked_delivery(tx, row)?)
+}
+
+priv fn read_delivery(id: flow.DeliveryId) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        match lookup_delivery(tx, id)? {
+            .Some(value) => flow.Reply.Delivery(value),
+            .None => flow.Reply.Missing,
+        }
+    }?
+}
+
+/// Derive siblings from the admission, never from a second caller-supplied
+/// list. Already committed rows must describe this same consumer run.
+priv fn pending_imports(tx: sql.Tx, route: flow.Routing, run: Option<str>) -> Option<Vec<flow.SourceEvent>>
+    needs { sql.Db } fails { sql.Error } {
+    let event = route.event
+    let .Some(.Submit { graph, .. }) = route.admission else { return .None }
+    let events = flow.import_events(event.id.registration,event.activation,event.subject,graph.imports) ?? return .None
+    let missing: Vec<flow.SourceEvent> = []
+    for next in events {
+        if lookup_delivery(tx,next.id)? is .Some(prior) {
+            if !flow.same_delivery(prior,next) || prior.run != run { return .None }
+        } else { missing.push(next.clone()) }
+    }
+    .Some(missing)
+}
+
+/// A single older receipt cannot acknowledge a complete batch. Verify the
+/// original command as well, so a retry cannot shrink the set of grants.
+priv fn replay_delivery(tx: sql.Tx, route: flow.Routing) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    let .Some(old) = lookup_delivery(tx,route.event.id)? else { return .Missing }
+    if !flow.same_delivery(old,route.event) { return .Conflict }
+    if route.all_imports.is_some() {
+        let .Some(run) = old.run else { return .Conflict }
+        let .Some(cmd) = route.admission else { return .Conflict }
+        let raw = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run=$run AND revision=1")?
+        let original = std.json.decode<flow.Command>(raw) ?? fail sql.Error.Decode
+        if std.json.encode(cmd) != std.json.encode(original) || !recorded_share(tx,run)? { return .Conflict }
+        let .Some(missing) = pending_imports(tx,route,old.run)? else { return .Conflict }
+        if !missing.is_empty() { return .Conflict }
+    }
+    .Delivery(old)
+}
+
+priv fn save_delivery(tx: sql.Tx, event: flow.SourceEvent, observed: str, run: Option<str>)
+    needs { sql.Db } fails { sql.Error } {
+    let name = event.id.registration
+    let token = event.id.delivery
+    let encoded = std.json.encode(event)
+    if tx.exec(sql"INSERT INTO deliveries(registration, delivery, event, observed, run) VALUES ($name, $token, $encoded, $observed, $run)")? != 1 {
+        fail sql.Error.Decode
+    }
+}
+
+/// Reconstruct the accepted producer outcome even after expiry or
+/// replacement. This historical read never grants access to the bytes.
+priv fn delivery_producer(consumer: str, entry: flow.Import) -> Option<flow.ComponentSource>
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let .Some(run) = read_run(entry.run)? else { return .None }
+    let work = flow.Work { id:run.id.clone(),source:run.source.clone(),revision:run.revision,graph:run.graph.clone() }
+    let .Some(pin) = flow.upstream_source(consumer,entry,work) else { return .None }
+    let subject = pin.validation.subject
+    let head = published_head(subject.registration) ?? return .None
+    let (reg,_,_) = historical_validator(subject.registration,subject.activation,head) ?? return .None
+    let history = sql.tx { mut tx: sql.Tx => replay_run(tx,run,false)? }?
+    if !verified_branch_history(reg,run,history)? { return .None }
+    .Some(pin.clone())
+}
+
+priv fn verified_branch_history(reg: snapshots.Registration, run: Run, history: Reconstruction) -> bool
+    needs { std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let .Some(c) = run.graph.checkout else { return false }
+    let subject = flow.ValidationSubject { registration:c.registration.clone(),activation:c.activation.clone(),commit:c.subject.clone() }
+    let .Submit { graph, .. } = history.admission else { return false }
+    if !matches_validator(reg,graph) || !flow.matches_event(flow.validation_event(subject),graph) ||
+        !audit_source(run,history.admission) { return false }
+    verify_attempts(history.proofs)?
+    true
+}
+
+/// An observation cannot come from a later resume than the published
+/// head or the last period recorded by its immediate successor.
+priv fn within_delivery_period(event: flow.SourceEvent, period: Option<u64>) -> bool {
+    let .Some(end) = period else { return true }
+    if event.tip is .Some(t) && t.resumes > end/2 { return false }
+    if event.external is .Some(p) && p.request.resumes > end/2 { return false }
+    if event.import_decision is .Some(g) && g.resumes > end/2 { return false }
+    true
+}
+
+/// Explain the original routing decision without fetching a mutable ref,
+/// resolving a current verdict or inferring which client started a run.
+priv fn explain_delivery(id: flow.DeliveryId) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let .Delivery(d) = read_delivery(id)? else { return .Missing }
+    let head = published_head(id.registration) ?? return .Conflict
+    let event = d.event
+    let (reg,_,period) = historical_validator(id.registration,event.activation,head) ?? return .Conflict
+    if !within_delivery_period(event,period) { return .Conflict }
+    if event.external is .Some(proof) && (reg.connection.is_none() || reg.connection_generation != proof.request.generation ||
+        !verify_check_request(reg.event_key,proof)) { return .Conflict }
+    if reg.tag.is_some() || !flow.subscription_matches(event,snapshots.connected_branch(reg)) { return .Conflict }
+    if event.upstream.is_some() && (reg.github.is_some() || reg.remote.is_some()) { return .Conflict }
+    if event.tip is .Some(t) && (snapshots.tracking_format(reg).is_none() || !flow.matches_tip_paths(t,reg.tracked_paths) ||
+        t.intake.is_some() != reg.github.is_some() ||
+        (reg.connection.is_some() && reg.connection_generation != t.generation)) { return .Conflict }
+    if snapshots.delivery_format(reg) is .Some(format) &&
+        (!snapshots.direct_delivery(format,event) || d.observed == std.text.repeat("0",d.observed.len())) { return .Conflict }
+    if reg.github.is_some() {
+        if !flow.github_sha(event.subject) || !flow.github_sha(d.observed) { return .Conflict }
+        let push = sql.tx { mut tx: sql.Tx => lookup_push(tx,id)? }?
+        if push is .Some(p) {
+            if p.event != event || p.tag.is_some() || p.pull_action.is_some() != snapshots.pull_request(reg).is_some() {
+                return .Conflict
+            }
+        } else if !snapshots.queue_base(reg).is_empty() { return .Conflict }
+    }
+    let reference = if reg.github.is_some() { snapshots.transfer_ref(reg,event.merge_group) }
+        else if reg.remote.is_some() { snapshots.remote_ref(reg) }
+        else { snapshots.git_reference(reg,event.merge_group) }
+    let .Some(reason) = flow.delivery_reason(d) else { return .Conflict }
+    let result = flow.DeliveryExplanation { receipt:d.clone(),reason,reference:reference ?? return .Conflict,
+        definition:reg.definition.clone(),pipeline:reg.pipeline.clone(),current:head.clone() }
+    if reg.connection is .Some(c) { result.connection = snapshots.connection_id(c) }
+    if event.tip is .Some(t) && t.intake.is_some() {
+        result.github_match = .Some(sql.tx { mut tx: sql.Tx =>
+            tip_match(tx,event,snapshots.pull_request(reg).is_some())?
+        }?)
+    }
+    if d.run is .Some(key) {
+        let (run,history,archived) = sql.tx { mut tx: sql.Tx =>
+            let .Some(run) = load(tx,key)? else { fail sql.Error.Decode }
+            let history = replay_run(tx,run,false)?
+            let archived = archived_run(read_recovery(tx)?,run.number)?.is_some()
+            (run,history,archived)
+        }?
+        let .Submit { graph, .. } = history.admission else { return .Conflict }
+        if !flow.matches_event(event,graph) || !matches_validator(reg,graph) ||
+            !audit_source(run,history.admission) { return .Conflict }
+        verify_attempts(history.proofs)?
+        if event.upstream is .Some(entry) {
+            let .Some(producer) = delivery_producer(id.registration,entry)? else { return .Conflict }
+            let grants = source_reader("roster") ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move grants)
+            let shares = history.shares
+            if shares.decisions.is_empty() || shares.decisions[0].legacy { return .Conflict }
+            if !verified_transfers(mut shares,event.import_decision)? { return .Conflict }
+            result.producer = .Some(producer.clone())
+            result.product = flow.product_id(producer.validation,entry)
+        }
+        result.result = .Some(flow.DeliveryRun { revision:run.revision,source:run.source.clone(),
+            conclusion:flow.conclusion(run.graph),archived })
+    }
+    .ExplainedDelivery(result)
+}
+
+/// One transaction covers transport deduplication, convergence with a poll
+/// or another delivery, and the original run admission. A displaced tip
+/// never starts new work. It may still identify a previously accepted run.
+priv fn route_with(route: flow.Routing, fresh: str, permit: Option<SharePermit>)
+    -> flow.Reply needs { sql.Db, DecisionTime } fails { sql.Error } {
+    route_checked(route,fresh,permit,false)?
+}
+
+/// A temporary Git ref by itself cannot establish a GitHub merge group.
+/// Require the signed event in the current recovery generation.
+priv fn authorized_delivery(tx: sql.Tx, event: flow.SourceEvent, queue: bool, github: bool = false)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(push) = lookup_push(tx,event.id)? else { return !queue && !(github && flow.push_id(event.id.delivery)) }
+    push.tag.is_none() && push.event == event && push.generation == recovery_generation(tx)? &&
+        queue == !event.merge_group.is_empty()
+}
+
+priv fn route_checked(route: flow.Routing, fresh: str, permit: Option<SharePermit>, queue: bool,
+    verified: Option<flow.ExternalCheck> = .None, github: bool = false, resumes: u64 = 0)
+    -> flow.Reply needs { sql.Db, DecisionTime } fails { sql.Error } {
+    if !flow.valid_routing(route) { return .Conflict }
+    if route.admission is .Some(.Submit { graph, .. }) && graph.checkout is .Some(c) &&
+        queue != !c.queue_base.is_empty() { return .Conflict }
+    let event = route.event
+    let observed = route.observed
+    let key = flow.check_key(event)
+    sql.tx_write { mut tx: sql.Tx =>
+        let replay = replay_delivery(tx,route)?
+        if !(replay is .Missing) { return replay }
+        if !authorized_delivery(tx,event,queue,github)? || verified != event.external { return flow.Reply.Conflict }
+        let accepted = event.clone()
+        // A different branch can point at precisely the same commit as
+        // an admitted check. It cannot inherit that check's run.
+        let run: Option<str> = if flow.branch_filtered(event) || flow.path_filtered(event) { .None } else {
+            tx.scalar_opt<str>(sql"SELECT run FROM transitions WHERE request_key = $key AND revision = 1")?
+        }
+        let batch: Vec<flow.SourceEvent> = []
+        if route.all_imports.is_some() {
+            let .Some(missing) = pending_imports(tx,route,run)? else { return flow.Reply.Conflict }
+            if !missing.contains(event) { return flow.Reply.Conflict }
+            batch = missing
+        }
+        let count = if batch.is_empty() { 1i64 } else { batch.len().to_i64() }
+        if tx.scalar<i64>(sql"SELECT count(*) FROM deliveries")? > SOURCE_DECISIONS-count {
+            return flow.Reply.SourceHistoryFull
+        }
+        if run is .Some(id) {
+            let .Some(original) = load(tx, id)? else { fail sql.Error.Decode }
+            if !flow.matches_event(event, original.graph) { return flow.Reply.Conflict }
+            if (event.tip.is_some() || event.upstream.is_some()) && archived_run(read_recovery(tx)?,original.number)?.is_some() {
+                return flow.Reply.Conflict
+            }
+            if event.upstream.is_some() && !recorded_share(tx,id)? { return flow.Reply.Conflict }
+            if route.admission is .Some(cmd) {
+                let raw = tx.scalar<str>(sql"SELECT command FROM transitions WHERE request_key = $key")?
+                let prior = std.json.decode<flow.Command>(raw) ?? fail sql.Error.Decode
+                if std.json.encode(cmd) != std.json.encode(prior) { return flow.Reply.Conflict }
+            }
+        }
+        // Even when a poll already admitted this check, a fresh matched
+        // cause must still be authorized at its own decision time.
+        let decided = DecisionTime.timestamp()
+        if run.is_some() && route.admission is .Some(.Submit { graph, .. }) &&
+            !share_authorized(graph,permit,decided) { return flow.Reply.Conflict }
+        if event.upstream.is_some() {
+            let .Some(grant) = permit else { return flow.Reply.Conflict }
+            let generation = recovery_generation(tx)?
+            if !route.import_expect.is_empty() && route.import_expect !=
+                flow.import_expect(event.id.registration,event.activation,event.subject,resumes,generation) {
+                return flow.Reply.Conflict
+            }
+            accepted.import_decision = .Some(flow.ImportDecision { roster:grant.roster.clone(),
+                decided:decided.clone(),resumes,generation })
+            if !flow.valid_event(accepted) { return flow.Reply.Conflict }
+        }
+        if event.tip is .Some(t) {
+            if flow.hold_time(decided) <= 0 { return flow.Reply.Conflict }
+            let record = t.clone()
+            record.decided = decided.clone()
+            if github { record.intake = .Some(intake_cursor(tx,event)?) }
+            accepted.tip = .Some(record.clone())
+            if t.paths is .Some(paths) {
+                let evidence = paths.clone()
+                evidence.checksum = flow.path_checksum(accepted)
+                record.paths = .Some(evidence)
+                accepted.tip = .Some(record)
+            }
+            if !next_tip(tx,accepted)? { return flow.Reply.Conflict }
+        }
+        if verified is .Some(proof) {
+            if proof.request.generation != recovery_generation(tx)? ||
+                !flow.check_window(proof.request,flow.hold_time(decided)) { return flow.Reply.Conflict }
+            let record = proof.clone()
+            record.decided = decided.clone()
+            accepted.external = .Some(record)
+        }
+        if run.is_none() && route.admission is .Some(cmd) {
+            let .Submit { graph, source, .. } = cmd else { return flow.Reply.Conflict }
+            let result = admit(tx, graph, cmd, fresh, source, decided, permit)?
+            if !(result is .Accepted { .. }) { return flow.Reply.Conflict }
+            run = .Some(fresh.clone())
+        }
+        if batch.is_empty() { save_delivery(tx,accepted,observed,run)? }
+        else {
+            for next in batch {
+                let sibling = next.clone()
+                sibling.import_decision = accepted.import_decision.clone()
+                save_delivery(tx,sibling,observed,run)?
+            }
+        }
+        flow.Reply.Delivery(flow.Delivery { event: accepted, observed: observed.clone(), run })
+    }?
+}
+
+priv fn group_receipt(tx: sql.Tx, run: Run) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = run.graph.checkout else { return true }
+    if c.queue_base.is_empty() || !run.graph.parent.is_empty() { return true }
+    let id = run.id
+    let subject = c.subject
+    let .Some(row) = tx.query_opt<StoredDelivery>(sql"SELECT rowid AS sequence,registration,delivery,event,observed,run FROM deliveries WHERE run=$id AND observed=$subject LIMIT 1")?
+        else { return false }
+    let delivery = checked_delivery(tx,row)?
+    let .Some(push) = lookup_push(tx,delivery.event.id)? else { return false }
+    push.event == delivery.event
+}
+
+priv fn delivery_rows(tx: sql.Tx, after: i64) -> Vec<StoredDelivery> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<StoredDelivery>(sql"SELECT rowid AS sequence,registration,delivery,event,observed,run FROM deliveries WHERE rowid>$after ORDER BY rowid LIMIT 32")?
+}
+
+priv struct DeliveryPage { after: i64, count: i64, proofs: Vec<HostProof> = [] }
+
+/// Audit runs under exclusive installation ownership. Verify signatures
+/// after releasing each reader and keep only one page of proofs in memory.
+priv fn delivery_page(tx: sql.Tx, history: Activations, after: i64) -> DeliveryPage needs { sql.Db } fails { sql.Error } {
+    let rows = delivery_rows(tx,after)?
+    let page = DeliveryPage { after,count:rows.len().to_i64() }
+    for row in rows {
+        if row.sequence <= page.after { fail sql.Error.Decode }
+        page.after = row.sequence
+        let receipt = checked_delivery(tx,row)?
+        let info = history.records.get(receipt.event.activation) ?? fail sql.Error.Decode
+        if info.name != row.registration || info.tag.is_some() { fail sql.Error.Decode }
+        if !flow.subscription_matches(receipt.event,info.connected_branch) { fail sql.Error.Decode }
+        if !within_delivery_period(receipt.event,info.period) { fail sql.Error.Decode }
+        if receipt.event.tip is .Some(t) && (info.queue || (info.delivery_format.is_none() && !info.github) ||
+            info.github != t.intake.is_some() || !flow.matches_tip_paths(t,info.tracked_paths) ||
+            (!info.connected_branch.is_empty() && info.connection_generation != t.generation)) { fail sql.Error.Decode }
+        if receipt.event.external is .Some(proof) {
+            if info.connected_branch.is_empty() || !flow.reviewer_key(info.event_key) ||
+                info.connection_generation != proof.request.generation { fail sql.Error.Decode }
+            page.proofs.push(HostProof { purpose:.ExternalCheck,key:info.event_key.clone(),
+                packet:flow.external_packet(proof.request),signature:proof.signature.clone() })
+        }
+        if receipt.event.upstream.is_some() {
+            let .Some(id) = receipt.run else { fail sql.Error.Decode }
+            if info.github || (info.delivery_format.is_some() && info.connected_branch.is_empty()) || !recorded_share(tx,id)? {
+                fail sql.Error.Decode
+            }
+        }
+        if info.delivery_format is .Some(format) &&
+            (!snapshots.direct_delivery(format,receipt.event) || row.observed == std.text.repeat("0",row.observed.len())) {
+            fail sql.Error.Decode
+        }
+        if info.queue && lookup_push(tx,receipt.event.id)?.is_none() { fail sql.Error.Decode }
+    }
+    page
+}
+
+priv fn audit_deliveries(history: Activations) needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let total = sql.tx { mut tx: sql.Tx =>
+        audit_pushes(tx,history)?
+        let _ = audit_checks(tx,history)?
+        tx.scalar<i64>(sql"SELECT count(*) FROM deliveries")?
+    }?
+    if total > SOURCE_DECISIONS { fail sql.Error.Usage }
+    let after = 0i64
+    let seen = 0i64
+    while seen < total {
+        let page = sql.tx { mut tx: sql.Tx => delivery_page(tx,history,after)? }?
+        seen += page.count
+        if page.count == 0 || seen > total { fail sql.Error.Decode }
+        verify_attempts(page.proofs)?
+        after = page.after
+    }
+}

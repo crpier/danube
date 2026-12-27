@@ -1,0 +1,42 @@
+namespace local
+
+/// The driver always parses; a linked worker independently parses before
+/// signing. A parser outage leaves the original container recoverable.
+priv fn parse_tests(testing: Option<flow.Testing>, raw: str, backend: str) -> Option<flow.Tests>
+    needs { std.sys.Process } fails { Problem } {
+    let .Some(policy) = testing else { return .None }
+    if raw == "missing" { return .Some(flow.Tests { policy: policy.clone(), coverage: .Missing, cases: [] }) }
+    let invalid = flow.Tests { policy: policy.clone(), coverage: .Invalid, cases: [] }
+    if raw == "invalid" { return .Some(invalid) }
+    let encoded = std.text.strip_prefix(raw, "data:") ?? fail problem("Missing report header")
+    let data = std.enc.base64_decode_vec(encoded, .Standard) ?? fail problem("Invalid worker report encoding")
+    if data.len() > 16384 || std.enc.base64_str(data, .Standard) != encoded { fail problem("Report transfer mismatch") }
+    if !backend.starts_with("/") { fail problem("Set DANUBE_BACKEND to parse test reports") }
+    let cmd = std.sys.command("/usr/bin/prlimit")
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5_000_000_000
+    cmd.args = [
+        "--as=268435456", "--cpu=2", "--fsize=0", "--nofile=64", "--core=0", "--",
+        "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session",
+        "--cap-drop", "ALL", "--disable-userns", "--assert-userns-disabled", "--clearenv",
+        "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+        "--ro-bind", "$backend/danube-report", "/report", "--chdir", "/", "--", "/report",
+    ]
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem("Cannot start isolated report parser")
+    let header = if policy.format == .Junit { "junit\n" } else { "json\n" }
+    if (try child.write_all(header)) is .Err(_) || (try child.write_all(data)) is .Err(_) {
+        child.abort()
+        fail problem("Cannot send test report")
+    }
+    let out = child.close() ?? fail problem("Cannot read test report")
+    if out.status is .Code { code: 3 } && !out.timed_out && out.stderr.is_empty() && out.stdout.is_empty() {
+        return .Some(invalid)
+    }
+    if out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout.len() > 6144 {
+        fail problem("Isolated report parser failed; check DANUBE_BACKEND/danube-report and Bubblewrap")
+    }
+    let cases = std.json.decode<Vec<flow.Case>>(out.stdout) ?? fail problem("Invalid parser response")
+    if !flow.valid_cases(cases) { fail problem("Invalid normalized test report") }
+    .Some(flow.Tests { policy: policy.clone(), coverage: flow.coverage_for(policy, cases), cases })
+}

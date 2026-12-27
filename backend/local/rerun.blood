@@ -1,0 +1,99 @@
+namespace local
+
+@derive(std.Json)
+priv struct RerunPlan {
+    parent: str, revision: i64, source: str, selected: str, image: str,
+    execute: Vec<str>, reuse: Vec<Reference>, waiting: Option<str>,
+    @std.Json(omit_empty) imports: Vec<flow.Import> = [],
+    @std.Json(omit_empty) candidate: str = "",
+    @std.Json(omit_empty) queue_seconds: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct Reference { job: str, attempt: str }
+
+/// Reuse is opt-in at both ends: the retained task permits it and the
+/// operator requests a selective rerun. Full reruns always execute afresh.
+priv fn rerun(args: [str]) -> u8
+    needs { ImageExport, Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Clock }
+    fails { Problem } {
+    if args.len() < 2 { fail problem("Usage: danube rerun RUN [--job JOB] [--plan | --enqueue [--key TOKEN]]") }
+    let selected = ""
+    let explain = false
+    let enqueue = false
+    let key = ""
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--plan" && !explain && !enqueue { explain = true }
+        else if flag == "--enqueue" && !enqueue && !explain { enqueue = true }
+        else if flag == "--job" && selected.is_empty() && i < args.len() && flow.token(args[i]) {
+            selected = args[i].clone()
+            i += 1
+        } else if flag == "--key" && key.is_empty() && i < args.len() && flow.token(args[i]) && args[i].len() <= 90 {
+            key = "queue-${args[i]}"
+            i += 1
+        } else { fail problem("Invalid rerun options") }
+    }
+    if !key.is_empty() && !enqueue { fail problem("--key requires --enqueue") }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let work = read_evidence(args[1])?
+    if work.graph.trial.is_some() { fail problem("Cannot rerun a trial; submit the proposal again with a fresh --key") }
+    if flow.conclusion(work.graph).is_none() { fail problem("Rerun requires a finished run") }
+    if !flow.needs_snapshot(work.graph) { fail problem("Rerun requires a retained run") }
+    if !selected.is_empty() && !work.graph.passes.is_empty() {
+        fail problem("Dynamic reruns must repeat discovery; omit --job")
+    }
+    let snap = retained(work)?
+    if snap.shard.is_some() { fail problem("Open a new suite to repeat a shard") }
+    if snap.queue_seconds.is_some() && !enqueue && !explain {
+        fail problem("A run with a queue deadline requires rerun --enqueue")
+    }
+    if snap.checkout.is_some() && !snap.imports.is_empty() { fail problem("Registered imports require an original branch check") }
+    for entry in snap.imports { let _ = imported_bytes(snap.imports, entry.alias)? }
+    let target = destination()?
+    if target_image(target) != snap.image { fail problem("Image changed since admission") }
+    if identity(target) != snap.worker || snap.worker != work.graph.worker { fail problem("Worker identity changed since admission") }
+    let .Some(initial) = flow.rerun(work.id, work.graph, selected, enqueue || explain) else { fail problem("Invalid rerun target") }
+    let .Some(plan) = ci.graph(snap.plan) else { fail problem("Invalid retained plan") }
+    if plan.stages.len() != initial.stages.len() || plan.messages != initial.messages ||
+        !flow.prefix(plan, initial) || snap.plan.waiting != flow.waiting(initial) {
+        fail problem("Parent differs from retained plan")
+    }
+    let preview = RerunPlan {
+        parent: work.id.clone(), revision: work.revision, source: work.source.clone(), selected: selected.clone(), image: snap.image.clone(),
+        execute: [], reuse: [], waiting: flow.waiting(initial), imports: snap.imports.clone(), candidate: snap.candidate.clone(),
+        queue_seconds: initial.queue_seconds,
+    }
+    for stage in initial.stages {
+        for job in stage.jobs {
+            if job.phase is .Reused { attempt } {
+                let .Some(report) = job.report else { fail problem("Missing reuse evidence") }
+                if report.image != snap.image { fail problem("Reused image differs from the original plan") }
+                if !job.artifact.is_empty() { let _ = product(work, job.id, job.artifact)? }
+                preview.reuse.push(Reference { job: job.id.clone(), attempt: attempt.clone() })
+            } else { preview.execute.push(job.id.clone()) }
+        }
+    }
+    if explain {
+        std.sys.Stdio.write_out("${std.json.encode(preview)}\n") ?? fail problem("Cannot print rerun plan")
+        return 0
+    }
+    if !enqueue { probe(target,false,snap.trees)? }
+    if key.is_empty() {
+        let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate command key")
+        key = uuid.text()
+    }
+    let receipt = send(.Rerun {
+        key, parent: work.id.clone(), revision: work.revision, source: work.source.clone(), selected, supervised: enqueue,
+    })?
+    if !flow.token(receipt.run) || receipt.run == work.id || receipt.revision != 1 { fail problem("Invalid rerun receipt") }
+    if enqueue {
+        std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? fail problem("Cannot print queue receipt")
+        return 0
+    }
+    let session = Session { target, run: receipt.run, source: work.source.clone(), pipeline: "${objects(false)?}/${snap.module}" }
+    drive(session, move snap, false, maintenance)?
+}

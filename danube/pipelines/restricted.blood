@@ -1,0 +1,25 @@
+namespace pipeline
+
+/// Trusted development tests in private Linux namespaces, without a guest kernel.
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    plan.stages.push(ci.Stage { label:"Backend", tasks:[ci.Task {
+        id:"native", label:"Native backend tests", runtime:.Some(.Blood0023Restricted),
+        files:["backend/workspace.blood","backend/package.lock"],
+        trees:["backend/flow","backend/controller","backend/sdk","backend/snapshots","backend/planning",
+            "backend/local","backend/example/danube","backend/guest","backend/fanout","backend/compiler/bridge",
+            "backend/evaluator","backend/checks/slow","backend/checks/observer","backend/checks/qaowner",
+            "backend/vmprobe","backend/guestdb","backend/report","backend/signatures","backend/githubapp",
+            "backend/gittransport","backend/statefiles"],
+        stdout:ci.log_only(),
+        testing:ci.inventory(.Json,["native"]), retry:ci.manual_retry(300),
+        script:r#"cd backend
+            mkdir -p "$HOME/.cache/blood"
+            ln -s /usr/blood/std-store/k2-std "$HOME/.cache/blood/k2-std"
+            status=0
+            blood test --engine native --dev || status=$?
+            result=failed
+            if [ "$status" = 0 ]; then result=passed; fi
+            printf '[{"name":"native","result":"%s"}]\n' "$result" > "$DANUBE_REPORT"
+            exit "$status""#,
+    }] })
+}

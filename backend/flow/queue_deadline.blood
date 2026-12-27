@@ -1,0 +1,57 @@
+namespace flow
+
+pub fn valid_queue_seconds(seconds: u64) -> bool { seconds >= 1 && seconds <= 86400 }
+
+pub fn queue_deadline(started: str, seconds: u64) -> Option<str> {
+    if !valid_queue_seconds(seconds) { return .None }
+    let start = probe_time(started)
+    let delta = seconds.to_i64()*1_000_000_000
+    if start <= 0 || start > 9223372036854775807-delta { return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns:start+delta }))
+}
+
+/// Cancellation at or beyond the queue limit has the same durable reason
+/// whether the ticker or an operator reaches the writer first. The first
+/// assignment ends the queue wait for all jobs in this run.
+pub fn cancel_at(graph: Graph, revision: i64, started: str, now: str) -> Option<Graph> {
+    let next = cancel(graph,revision,now) ?? return .None
+    if revision == 1 && graph.queue_seconds is .Some(n) {
+        let end = queue_deadline(started,n) ?? return .None
+        let at = probe_time(now)
+        if at < probe_time(started) { return .None }
+        if at >= probe_time(end) { next.queue_expired = now.clone() }
+    }
+    .Some(next)
+}
+
+pub fn preparing_allowed(id: ProbeId, now: i64) -> bool {
+    if id.work is .Some(w) && !w.queue_deadline.is_empty() && now >= probe_time(w.queue_deadline) {
+        return false
+    }
+    batch_live(id,now)
+}
+
+/// Keep the signed eight-second boot budget separate from both earlier
+/// cutoffs. The worker and controller display the earliest applicable one.
+pub fn probe_deadline(o: ProbeOffer) -> str {
+    let end = o.deadline.clone()
+    if o.id.batch is .Some(b) && probe_time(b.expires) < probe_time(end) { end = b.expires.clone() }
+    if o.id.work is .Some(w) && !w.queue_deadline.is_empty() &&
+        probe_time(w.queue_deadline) < probe_time(end) { return w.queue_deadline.clone() }
+    end
+}
+
+test "queue limits preserve admission precision and are exclusive at handoff" {
+    let start = "2026-01-01T23:59:59.125Z"
+    let end = "2026-01-02T00:00:00.125Z"
+    assert queue_deadline(start,1) == .Some(end.clone())
+    assert queue_deadline(start,86400).is_some()
+    assert queue_deadline(start,0).is_none() && queue_deadline(start,86401).is_none()
+    assert queue_deadline("2262-04-11T23:47:16Z",1).is_none()
+    let w = GuestJob { run:"run",source:"source",job:"smoke",recipe:"recipe",queue_deadline:end.clone() }
+    let id = ProbeId { domain:"",generation:"",profile:"",work:.Some(w) }
+    assert preparing_allowed(id,probe_time(end)-1) && !preparing_allowed(id,probe_time(end))
+    let graph = example()
+    graph.queue_seconds = .Some(1)
+    assert !valid(graph,1)
+}

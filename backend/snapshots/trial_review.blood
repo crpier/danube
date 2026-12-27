@@ -1,0 +1,119 @@
+namespace snapshots
+
+pub fn requires_trial_review(reg: Registration) -> bool {
+    reg.trial_review_team.is_some() || !reg.trial_review_key.is_empty()
+}
+
+pub fn same_trial_policy(prior: Registration, next: Registration) -> bool {
+    prior.trial_review_key == next.trial_review_key && prior.trial_review_team == next.trial_review_team
+}
+
+pub fn trial_signing_key(reg: Registration) -> Option<str> {
+    if reg.trial_review_team is .Some(team) {
+        let who = reg.trial_reviewer ?? return .None
+        if !reg.trial_review_key.is_empty() || !flow.valid_trial_reviewer(team,who) { return .None }
+        return .Some(who.signer.key.clone())
+    }
+    if reg.trial_reviewer.is_some() || !flow.reviewer_key(reg.trial_review_key) { return .None }
+    .Some(reg.trial_review_key.clone())
+}
+
+/// The policy belongs to the registration. The signer belongs to a
+/// particular replacement, and is omitted for a fixed key.
+priv fn valid_trial_review(reg: Registration) -> bool {
+    if !valid_trial_delegation(reg) { return false }
+    if !requires_trial_review(reg) { return reg.trial_review.is_empty() && reg.trial_reviewer.is_none() }
+    if reg.trial_review_team is .Some(team) {
+        if !flow.valid_trial_team(team) || !reg.trial_review_key.is_empty() { return false }
+    } else if !flow.reviewer_key(reg.trial_review_key) { return false }
+    if reg.connection.is_none() ||
+        !reg.event_key.is_empty() || !reg.fixed.is_empty() || !reg.cron.is_empty() { return false }
+    if reg.from_trial.is_none() { return reg.trial_review.is_empty() && reg.trial_reviewer.is_none() }
+    !reg.previous.is_empty() && trial_signing_key(reg).is_some() && reg.trial_review.len() <= 1024 &&
+        reg.trial_review.starts_with("-----BEGIN SSH SIGNATURE-----\n") &&
+        reg.trial_review.ends_with("-----END SSH SIGNATURE-----\n")
+}
+
+/// Include the resolved review inputs and a digest over *all* proposal
+/// fields. The final activation also binds the returned OpenSSH signature.
+/// Only repository-relative paths and content digests leave the installation.
+@derive(std.Json)
+priv struct TrialReview {
+    registration: str, previous: str, prior_period: str, connection: str,
+    branch: str, pipeline: str, definition: str, snapshot: str, validator: str,
+    entry_digest: str, libraries: Vec<Library>, inputs: Vec<flow.SourceMark>,
+    module: str, evaluator: Evaluator, worker: str, image: str, initial_plan: str,
+    from_trial: TrialLink, reviewer: str, proposal: str,
+    @std.Json(omit_empty) trial_review_team: Option<flow.TrialTeam> = .None,
+    @std.Json(omit_empty) trial_reviewer: Option<flow.TrialReviewer> = .None,
+    @std.Json(omit_empty) trial_delegation: str = "",
+}
+
+pub fn trial_review_packet(reg: Registration, snap: Snapshot) -> Option<str> {
+    let .Some(link) = reg.from_trial else { return .None }
+    let .Some(c) = reg.connection else { return .None }
+    let .Some(evaluator) = snap.evaluator else { return .None }
+    let reviewer = trial_signing_key(reg) ?? return .None
+    if !flow.digest(reg.previous) || !valid_trial_delegation(reg) ||
+        !linked_registration(reg,link) || snap.base != reg.definition ||
+        hash(std.json.encode(snap)) != reg.snapshot || !same_trial_source(link,snap) { return .None }
+    let inputs: Vec<flow.SourceMark> = []
+    for file in snap.files {
+        if !flow.repository_path(file.name) { return .None }
+        inputs.push(flow.SourceMark { path:file.name.clone(),digest:input_digest(file) ?? return .None })
+    }
+    let unsigned = reg.clone()
+    unsigned.trial_review = ""
+    let packet = TrialReview { registration:reg.name.clone(),previous:reg.previous.clone(),
+        prior_period:reg.prior_period.clone(),connection:connection_id(c),branch:c.branch.clone(),
+        pipeline:reg.pipeline.clone(),definition:reg.definition.clone(),snapshot:reg.snapshot.clone(),
+        entry_digest:snap.definition.clone(),libraries:snap.libraries.clone(),inputs,
+        module:snap.module.clone(),evaluator:evaluator.clone(),worker:snap.worker.clone(),image:snap.image.clone(),
+        initial_plan:hash(std.json.encode(snap.plan)),
+        validator:reg.validator.clone(),from_trial:link.clone(),reviewer,
+        trial_review_team:reg.trial_review_team.clone(),trial_reviewer:reg.trial_reviewer.clone(),
+        trial_delegation:reg.trial_delegation.clone(),
+        proposal:hash(std.json.encode(unsigned)) }
+    let raw = "${std.json.encode(packet)}\n"
+    if raw.len() > 16384 { return .None }
+    .Some(raw)
+}
+
+test "a trial review covers the predecessor, period and exact proposal without signing itself" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",40)
+    let c = RepositoryConnection { project:"demo",repository:"/private/.git",branch:"main",
+        initial:b.clone(),worker:"",image:ALPINE }
+    let trial = flow.Trial { project:"demo",connection:connection_id(c),pipeline:"check",branch:"topic",commit:b.clone() }
+    let snap = Snapshot { scope:.Commit,base:b.clone(),module:a.clone(),definition:a.clone(),image:ALPINE,
+        plan:ci.Plan { stages:[] },files:[Input { name:"version",text:"sample value" }],trial:.Some(trial.clone()),
+        evaluator:.Some(Evaluator { executable:a.clone(),wasmtime:a.clone() }) }
+    let link = TrialLink { run:"reviewed",revision:4,source:hash(std.json.encode(snap)),trial }
+    snap.trial = .None
+    let reg = Registration { name:"check",repository:c.repository.clone(),branch:"main",pipeline:"check",
+        definition:b,snapshot:hash(std.json.encode(snap)),fixed:[],previous:a.clone(),connection:.Some(c),validator:a.clone(),
+        from_trial:.Some(link),prior_period:"2",
+        trial_review_key:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq" }
+    let .Some(raw) = trial_review_packet(reg,snap) else { assert false; return }
+    assert raw.ends_with("\n") && !raw.contains("/private") && raw.contains(hash(std.json.encode(reg)))
+    assert !raw.contains("sample value") && raw.contains(hash("sample value")) && raw.contains("version")
+    assert registration(reg.name,std.json.encode(reg)).is_none()
+    reg.trial_review = "-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n"
+    assert registration(reg.name,std.json.encode(reg)).is_some()
+    assert trial_review_packet(reg,snap) == .Some(raw.clone())
+    reg.prior_period = "4"
+    assert trial_review_packet(reg,snap) != .Some(raw.clone())
+    reg.prior_period = "3"
+    assert trial_review_packet(reg,snap).is_none()
+    reg.prior_period = "2"
+    reg.previous = std.text.repeat("e",64)
+    assert trial_review_packet(reg,snap) != .Some(raw.clone())
+    reg.previous = a.clone()
+    reg.snapshot = std.text.repeat("d",64)
+    assert trial_review_packet(reg,snap).is_none()
+    snap.files[0].text = "another value"
+    reg.snapshot = hash(std.json.encode(snap))
+    assert trial_review_packet(reg,snap).is_none()
+    reg.trial_review_key = ""
+    assert registration(reg.name,std.json.encode(reg)).is_none()
+}

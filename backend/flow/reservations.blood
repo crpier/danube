@@ -1,0 +1,281 @@
+namespace flow
+
+/// A restricted enrollment has a controller-side slot count as well as a
+/// worker inventory. Either one can prevent a new assignment.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Budget {
+    pub generation: str, pub slots: u64, pub free: u64,
+    pub held: Vec<Reservation> = [],
+    @std.Json(omit_empty) pub preparing: Option<GuestPreparation> = .None,
+    @std.Json(omit_empty) pub preparations: Option<PreparationUsage> = .None,
+    @std.Json(omit_empty) pub project_preparations: Option<PreparationUsage> = .None,
+    @std.Json(omit_empty) pub boot_failures: Option<BootFailures> = .None,
+    @std.Json(omit_empty) pub boot_blocked: Option<bool> = .None,
+    @std.Json(omit_empty) pub enrollment: str = "",
+    @std.Json(omit_empty) pub daemon: str = "",
+    @std.Json(omit_empty) pub validation: Option<BranchValidator> = .None,
+    @std.Json(omit_empty) pub validators: Vec<ValidatorStatus> = [],
+    @std.Json(omit_empty) pub per_validation: Option<u64> = .None,
+    @std.Json(omit_empty) pub active: Option<bool> = .None,
+    @std.Json(omit_empty) pub linked: Option<bool> = .None,
+    @std.Json(omit_empty) pub pool: Option<PoolUsage> = .None,
+    @std.Json(omit_empty) pub turn: Option<ProjectTurn> = .None,
+    @std.Json(omit_empty) pub guest: Option<GuestCapacity> = .None,
+}
+
+/// The controller has a bounded, append-only observation history. The
+/// remaining reservation count is independent of the physical slot.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestCapacity {
+    pub remaining: u64,
+    @std.Json(omit_empty) pub issue: Option<GuestIssue> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum GuestIssue { Profile, Observer, Validity, HistoryFull, Snapshot }
+
+/// Pre-handoff occupancy has no attempt ID. Once fenced it continues
+/// to charge the same slot until the observer confirms disposal.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestPreparation {
+    pub run: str, pub domain: str, pub reserved: str, pub deadline: str, pub fenced: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FleetProjectUsage { pub limit: u64, pub reserved: u64 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoolUsage {
+    pub name: str, pub limit: u64, pub reserved: u64,
+    @std.Json(omit_empty) pub weight: Option<u64> = .None,
+    @std.Json(omit_empty) pub per_registration: Option<u64> = .None,
+    @std.Json(omit_empty) pub registrations: Vec<RegistrationUsage> = [],
+    @std.Json(omit_empty) pub per_project: Option<u64> = .None,
+    @std.Json(omit_empty) pub project: str = "",
+    @std.Json(omit_empty) pub projects: Vec<ProjectUsage> = [],
+    @std.Json(omit_empty) pub fleet_project: Option<FleetProjectUsage> = .None,
+    @std.Json(omit_empty) pub protect_after: Option<u64> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum PoolScope { Pool, Project, FleetProject, Registration }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoolIssue {
+    pub pool: str, pub scope: PoolScope, pub limit: u64, pub reserved: u64, pub units: u64,
+    @std.Json(omit_empty) pub project: str = "",
+}
+
+@derive(Copy)
+priv struct Balance { scope: PoolScope, limit: u64, reserved: u64 }
+
+/// Keep the smallest remaining allowance, breaking ties in check order.
+/// One calculation drives assignment, worker availability and diagnostics.
+priv fn tighter(a: Balance, b: Balance) -> Balance {
+    if b.limit-b.reserved < a.limit-a.reserved { b } else { a }
+}
+
+priv fn balance(p: PoolUsage, registration: Option<str>) -> Option<Balance> {
+    if (p.weight ?? 1u64) == 0 || p.reserved > p.limit { return .None }
+    let remaining = Balance { scope:.Pool,limit:p.limit,reserved:p.reserved }
+    if p.per_project is .Some(cap) {
+        if cap >= p.limit || !pool_name(p.project) { return .None }
+        let used = for row in p.projects {
+            if row.project == p.project { break row.reserved }
+        } else { 0u64 }
+        if used > cap { return .None }
+        remaining = tighter(remaining,Balance { scope:.Project,limit:cap,reserved:used })
+        if p.fleet_project is .Some(total) {
+            if total.limit < cap || total.limit > 128 || total.reserved < used || total.reserved > total.limit { return .None }
+            remaining = tighter(remaining,Balance { scope:.FleetProject,limit:total.limit,reserved:total.reserved })
+        }
+    } else if !p.project.is_empty() || !p.projects.is_empty() || p.fleet_project.is_some() { return .None }
+    if registration is .Some(name) && p.per_registration is .Some(cap) {
+        if name.is_empty() || cap >= p.limit { return .None }
+        let used = for row in p.registrations {
+            if row.registration == name { break row.reserved }
+        } else { 0u64 }
+        if used > cap { return .None }
+        remaining = tighter(remaining,Balance { scope:.Registration,limit:cap,reserved:used })
+    }
+    .Some(remaining)
+}
+
+pub fn pool_issue(work: Work) -> Option<PoolIssue> {
+    let .Some(b) = work.budget else { return .None }
+    pool_constraint(b,work.graph)
+}
+
+pub fn pool_constraint(b: Budget, graph: Graph) -> Option<PoolIssue> {
+    let .Some(p) = b.pool else { return .None }
+    let .Some(v) = branch_validator(graph) else { return .None }
+    let .Some(row) = balance(p,.Some(v.registration.clone())) else { return .None }
+    let units = p.weight ?? 1u64
+    if row.limit-row.reserved >= units { return .None }
+    let project = if row.scope == .Project || row.scope == .FleetProject { p.project.clone() } else { "" }
+    .Some(PoolIssue { scope:row.scope,pool:p.name.clone(),project,units,limit:row.limit,reserved:row.reserved })
+}
+
+priv fn pool_slots(p: PoolUsage) -> u64 {
+    let .Some(row) = balance(p,.None) else { return 0 }
+    (row.limit-row.reserved)/(p.weight ?? 1u64)
+}
+
+pub fn pool_full(b: Budget) -> bool {
+    b.pool is .Some(p) && pool_slots(p) == 0
+}
+
+priv fn registration_slots(p: PoolUsage, name: str) -> u64 {
+    let .Some(row) = balance(p,.Some(name.clone())) else { return 0 }
+    (row.limit-row.reserved)/(p.weight ?? 1u64)
+}
+
+priv fn pool_for(p: PoolUsage, graph: Graph) -> u64 {
+    if p.per_registration.is_none() { return pool_slots(p) }
+    let .Some(v) = branch_validator(graph) else { return 0 }
+    registration_slots(p,v.registration)
+}
+
+pub fn pool_full_for(b: Budget, graph: Graph) -> bool {
+    b.pool is .Some(p) && pool_for(p,graph) == 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ValidatorStatus {
+    pub validation: BranchValidator, pub active: bool,
+    @std.Json(omit_empty) pub reserved: Option<u64> = .None,
+}
+
+/// This checks only remaining capacity. Eligibility and ownership of an
+/// already reserved attempt are independent of new-assignment headroom.
+pub fn free_for(b: Budget, graph: Graph) -> u64 {
+    let free = worker_slots(b,graph)
+    if b.pool is .Some(p) {
+        let slots = pool_for(p,graph)
+        if slots < free { free = slots }
+    }
+    free
+}
+
+/// Check worker and validator capacity independently of shared limits.
+pub fn worker_slots(b: Budget, graph: Graph) -> u64 {
+    let free = b.free
+    let .Some(limit) = b.per_validation else { return free }
+    let .Some(v) = branch_validator(graph) else { return 0 }
+    for entry in b.validators {
+        if entry.validation != v { continue }
+        let .Some(used) = entry.reserved else { return 0 }
+        if used >= limit { return 0 }
+        return if free < limit-used { free } else { limit-used }
+    }
+    0
+}
+
+pub fn has_available_scope(b: Budget) -> bool {
+    if b.free == 0 || pool_full(b) { return false }
+    if b.validation is .Some(v) {
+        return b.active == .Some(true) && !(b.pool is .Some(p) && registration_slots(p,v.registration) == 0)
+    }
+    if b.validators.is_empty() {
+        return b.per_validation.is_none() && !(b.pool is .Some(p) && p.per_registration.is_some())
+    }
+    for entry in b.validators {
+        if !entry.active { continue }
+        if b.per_validation is .Some(limit) && (entry.reserved ?? limit) >= limit { continue }
+        if b.pool is .Some(p) && registration_slots(p,entry.validation.registration) == 0 { continue }
+        return true
+    }
+    false
+}
+
+/// The aggregate can be true while this run's validator is paused.
+pub fn active_for(b: Budget, graph: Graph) -> bool {
+    if b.validators.is_empty() && b.validation.is_none() { return true }
+    if b.active != .Some(true) { return false }
+    let .Some(v) = branch_validator(graph) else { return false }
+    if b.validation is .Some(single) { return b.validators.is_empty() && single == v }
+    for entry in b.validators { if entry.validation == v { return entry.active } }
+    false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Reservation { pub run: str, pub attempt: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Cleanup {
+    pub generation: str, pub pin: str, pub run: str, pub attempt: str, pub container: str,
+    @std.Json(omit_empty) pub signature: str = "",
+}
+
+pub fn valid_cleanup(q: Cleanup) -> bool {
+    digest(q.generation) && digest(q.pin) && token(q.run) && token(q.attempt) &&
+        (q.container.is_empty() || digest(q.container)) && (q.signature.is_empty() ||
+            (q.signature.len() <= 1024 && q.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") &&
+                q.signature.ends_with("-----END SSH SIGNATURE-----\n")))
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RetirementReason { Reported, Interrupted, Cancelled }
+
+/// Reconstruct this message from controller state. Only the detached
+/// signature travels with a cleanup request to the controller.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Retirement {
+    pub cleanup: Cleanup, pub source: str, pub image: str, pub reason: RetirementReason,
+}
+
+pub fn retirement_packet(record: Retirement) -> str { "${std.json.encode(record)}\n" }
+
+pub fn retirement(q: Cleanup, source: str, graph: Graph) -> Option<Retirement> {
+    if !valid_cleanup(q) || !digest(source) || graph.worker != q.pin || !digest(graph.image) ||
+        retired_container(graph,q.attempt) != .Some(q.container.clone()) { return .None }
+    let clean = q.clone()
+    clean.signature = ""
+    let record = Retirement { cleanup: clean, source: source.clone(), image: graph.image.clone(), reason: .Reported }
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.interrupted is .Some(i) && i.attempt == q.attempt { record.reason = .Interrupted }
+            if job.phase is .Finished { attempt, outcome: .Cancelled } && attempt == q.attempt &&
+                job.report.is_none() { record.reason = .Cancelled }
+        }
+    }
+    .Some(record)
+}
+
+/// A withdrawal does not erase the signing key for a prior assignment.
+pub fn worker_key(fleet: Fleet, target: Placement) -> Option<str> {
+    if target.signature.is_empty() { return .None }
+    for event in fleet.history {
+        if event.change is .Invite { invitation } && invitation.target.pin == target.pin &&
+            linked_pin(worker_pin(target.enrollment,target.daemon,invitation.key),target.launch_key,target.link_budget) == target.pin {
+            return .Some(invitation.key.clone())
+        }
+    }
+    .None
+}
+
+/// An empty container is valid only for a cancelled, never-bound attempt.
+pub fn retired_container(graph: Graph, attempt: str) -> Option<str> {
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.failure is .Some(f) && f.attempt == attempt { return .Some(f.container.clone()) }
+            if job.interrupted is .Some(i) && i.attempt == attempt { return .Some(i.container.clone()) }
+            if job.phase is .Finished { attempt: id, outcome } && id == attempt &&
+                (!job.container.is_empty() || outcome == .Cancelled) { return .Some(job.container.clone()) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,138 @@
+namespace flow
+
+/// A trial describes a proposed entry on one exact commit. No registration,
+/// activation, approval, validation event or source-host status is implied.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Trial {
+    pub project: str, pub connection: str, pub pipeline: str, pub branch: str, pub commit: str,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub parameters: str = "",
+}
+
+pub fn valid_trial(t: Trial) -> bool {
+    token(t.project) && digest(t.connection) && token(t.pipeline) && branch(t.branch) &&
+        git_object_id(t.commit) && t.commit != std.text.repeat("0",t.commit.len()) &&
+        (t.generation.is_empty() || digest(t.generation)) && (t.parameters.is_empty() || digest(t.parameters))
+}
+
+/// Compare against the generation in force at admission, including on
+/// offline replay. Restricting the initial fleet alone is not a restore.
+pub fn trial_period(fleet: Fleet, graph: Graph) -> bool {
+    let .Some(t) = graph.trial else { return true }
+    if fleet.recovery.is_empty() { t.generation.is_empty() } else { t.generation == fleet.generation }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrialQuery {
+    pub project: str, pub pipeline: str, pub before: i64 = 0,
+    @std.Json(omit_empty) pub compare: Option<BranchValidator> = .None,
+    @std.Json(omit_empty) pub run: str = "",
+    @std.Json(omit_empty) pub key: Option<str> = .None,
+}
+
+pub fn trial_request_key(token: str) -> str { "trial-$token" }
+
+pub fn valid_trial_query(q: TrialQuery) -> bool {
+    if q.compare is .Some(v) && (!token(v.registration) || !digest(v.activation)) { return false }
+    if !q.run.is_empty() && (!token(q.run) || q.before != 0) { return false }
+    if q.key is .Some(k) && (!token(k) || k.len() > 90 || !q.run.is_empty() || q.before != 0) { return false }
+    token(q.project) && token(q.pipeline) && q.before >= 0
+}
+
+test "a trial request token is an exact selector independent of pagination" {
+    let k = std.text.repeat("x",90)
+    let q = TrialQuery { project:"app",pipeline:"check",key:.Some(k.clone()) }
+    assert valid_trial_query(q) && token(trial_request_key(k))
+    q.run = "other"
+    assert !valid_trial_query(q)
+    q.run = ""
+    q.before = 1
+    assert !valid_trial_query(q)
+    q.before = 0
+    q.key = .Some(std.text.repeat("x",91))
+    assert !valid_trial_query(q)
+    q.key = .Some("a/b")
+    assert !valid_trial_query(q)
+    q.key = .Some("")
+    assert !valid_trial_query(q)
+}
+
+/// Feedback about the retained first pass only. A matching program says
+/// nothing about a grant, a later dynamic stage or a required verdict.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum TrialInputs { Same, Different, Deferred }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TrialComparison {
+    pub same_commit: bool, pub same_entry: bool, pub same_libraries: bool,
+    pub same_module: bool, pub same_evaluator: bool, pub same_initial_plan: bool,
+    pub inputs: TrialInputs,
+}
+
+@derive(std.Json)
+pub struct TrialBaseline { pub validator: BranchValidator, pub definition: str }
+
+@derive(std.Json)
+pub struct TrialRun {
+    pub trial: Trial, pub run: str, pub revision: i64, pub source: str, pub started: str,
+    pub conclusion: Option<Outcome>, pub archived: bool,
+    @std.Json(omit_empty) pub comparison: Option<TrialComparison> = .None,
+}
+
+@derive(std.Json)
+pub struct TrialPage {
+    pub connection: str, pub items: Vec<TrialRun> = [], pub before: Option<i64> = .None,
+    @std.Json(omit_empty) pub baseline: Option<TrialBaseline> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum PreviewResult { Planned, CompileFailed, EvaluationFailed, CaptureFailed }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum PreviewState { Open, Closed, Expired }
+
+@derive(std.Json)
+pub struct PreviewItem {
+    pub id: str, pub sequence: u64, pub at: str, pub expires: str,
+    pub trial: Trial, pub request: str, pub result: PreviewResult,
+    @std.Json(omit_empty) pub source: str = "",
+    pub state: PreviewState, pub archived: bool,
+    @std.Json(omit_empty) pub closed: str = "",
+    @std.Json(omit_empty) pub comparison: Option<TrialComparison> = .None,
+}
+
+@derive(std.Json)
+pub struct PreviewPage {
+    pub connection: str, pub items: Vec<PreviewItem> = [], pub before: Option<u64> = .None,
+    @std.Json(omit_empty) pub baseline: Option<TrialBaseline> = .None,
+}
+
+test "a trial is supervised, separate from validations and scoped to one recovery generation" {
+    let digest = std.text.repeat("a",64)
+    let t = Trial { project:"catalog",connection:digest.clone(),pipeline:"check",branch:"feature/new",commit:std.text.repeat("b",40) }
+    let graph = Graph { stages:[Stage { label:"Build",jobs:[
+        Job { id:"x",label:"X",recipe:digest.clone(),phase:.Queued,dependencies:[] }
+    ] }],image:digest.clone(),trial:.Some(t.clone()),supervised:true }
+    assert admissible(graph) && branch_validator(graph).is_none()
+    let fleet = Fleet { generation:digest.clone() }
+    assert trial_period(fleet,graph)
+    fleet.recovery = digest.clone()
+    assert !trial_period(fleet,graph)
+    t.generation = digest.clone()
+    graph.trial = .Some(t.clone())
+    assert trial_period(fleet,graph)
+    graph.supervised = false
+    assert !valid(graph,1)
+    graph.supervised = true
+    graph.checkout = .Some(Checkout { registration:"check",activation:digest.clone(),branch:"main",
+        definition:t.commit.clone(),subject:t.commit.clone() })
+    assert !valid(graph,1)
+    graph.checkout = .None
+    t.commit = std.text.repeat("0",40)
+    assert !valid_trial(t)
+}

@@ -1,0 +1,111 @@
+namespace ci
+
+pub fn valid_scratch_task(task: Task) -> bool {
+    let .Some(image) = task.scratch else { return false }
+    flow.valid_scratch(image) && task.guest_service.is_none() && task.script.is_empty() && task.input.is_empty() && task.files.is_empty() &&
+        task.trees.is_empty() && task.dependencies.is_empty() && task.runtime.is_none() && task.artifact.is_empty() &&
+        task.service.is_none() && task.shard.is_none() && task.testing.is_none() && task.reuse.is_none() && task.stdout.is_none() &&
+        task.mounts.len() == 1 && task.mounts[0].producer.is_empty() && task.mounts[0].path == "app" &&
+        task.artifact_files.is_empty() && task.mounts[0].members.is_empty() && flow.token(task.mounts[0].name)
+}
+
+test "a scratch check fixes the full image and accepts only its imported executable" {
+    let m = "sha256:${std.text.repeat("c",64)}"
+    let i = "sha256:${std.text.repeat("d",64)}"
+    let t = scratch_check("probe","Probe",imported("binary"),m,i)
+    assert valid_scratch_task(t)
+    let plan = Plan { stages: [Stage { label: "Smoke", tasks: [t.clone()] }] }
+    let .Some(g) = graph(plan) else { assert false; return }
+    assert g.stages[0].jobs[0].scratch == t.scratch && g.stages[0].jobs[0].imports == ["binary"]
+    t.script = "true"
+    assert !valid_scratch_task(t)
+    t.script = ""
+    t.files = ["other"]
+    assert !valid_scratch_task(t)
+    assert !valid_scratch_task(scratch_check("probe","Probe",imported("binary"),"latest",i))
+}
+
+priv fn prerequisites(task: Task) -> Vec<str> {
+    let deps = task.dependencies.clone()
+    for file in task.mounts {
+        if !file.producer.is_empty() && !contains(deps, file.producer) { deps.push(file.producer.clone()) }
+    }
+    deps
+}
+
+priv fn imports(task: Task) -> Vec<str> {
+    let names: Vec<str> = []
+    for file in task.mounts {
+        if file.producer.is_empty() && !contains(names, file.name) { names.push(file.name.clone()) }
+    }
+    names
+}
+
+priv fn resolve(earlier: [flow.Stage], task: Task) -> Option<Vec<str>> {
+    if task.mounts.len() > 8 || task.files.len() + task.mounts.len() > 16 ||
+        task.trees.len() > flow.WORKSPACE_DESTINATIONS { return .None }
+    for stage in earlier {
+        for job in stage.jobs {
+            if job.stdout.is_some() && task.dependencies.contains(job.id) { return .None }
+        }
+    }
+    let paths = task.files.clone()
+    for root in task.trees {
+        if root == task.input { return .None }
+        paths.push(root.clone())
+    }
+    for file in task.mounts {
+        if !flow.token(file.name) || (!file.members.is_empty() && !flow.valid_members(file.members)) { return .None }
+        let found = file.producer.is_empty()
+        for stage in earlier {
+            for job in stage.jobs {
+                if job.id == file.producer && job.artifact == file.name && job.artifact_files == file.members { found = true }
+            }
+        }
+        if !found { return .None }
+        paths.push(file.path.clone())
+    }
+    if !compatible(paths) { return .None }
+    .Some(prerequisites(task))
+}
+
+test "file set mounts require the producer's exact declaration and a clean directory" {
+    let build = Task { id:"build",label:"Build",script:"true",artifact:"dist",artifact_files:["app.bin","version"] }
+    let check = Task { id:"check",label:"Check",script:"true",mounts:[materialize_files(file_set(build),"dist")] }
+    let plan = Plan { stages:[Stage { label:"Build",tasks:[build.clone()] }, Stage { label:"Test",tasks:[check] }] }
+    let .Some(g) = graph(plan) else { assert false; return }
+    assert g.stages[1].jobs[0].dependencies == ["build"]
+    plan.stages[1].tasks[0].files = ["dist/other"]
+    assert graph(plan).is_none()
+    plan.stages[1].tasks[0].files = []
+    plan.stages[1].tasks[0].mounts[0].members = ["version"]
+    assert graph(plan).is_none()
+    plan.stages[1].tasks[0].mounts = [materialize(artifact(build),"dist")]
+    assert graph(plan).is_none()
+    plan.stages[1].tasks[0].mounts = [materialize_files(imported_files("published",[]),"dist")]
+    assert graph(plan).is_none()
+}
+
+test "artifact consumers imply edges, preserve selection and cannot substitute slots or collide with inputs" {
+    let build = Task { id: "build", label: "Build", script: "true", files: ["src/main.rs"], artifact: "bundle" }
+    let test_job = Task {
+        id: "verify", label: "Verify", script: "true",
+        mounts: [materialize(artifact(build), "dist/app")],
+    }
+    let plan = Plan { stages: [
+        Stage { label: "Build", tasks: [build.clone()] },
+        Stage { label: "Tests", tasks: [test_job.clone()] },
+    ] }
+    let .Some(g) = graph(plan) else { assert false; return }
+    assert g.stages[1].jobs[0].dependencies == ["build"]
+    assert select(plan, "verify") == .Some(plan.clone())
+    let .Some(changed) = choose(plan, "", .Some(["src/main.rs"])) else { assert false; return }
+    assert changed.choices[1].reason == .Downstream
+    plan.stages[1].tasks[0].dependencies = ["build"]
+    assert graph(plan).is_some()
+    plan.stages[1].tasks[0].files = ["dist"]
+    assert graph(plan).is_none()
+    plan.stages[1].tasks[0].files = []
+    plan.stages[0].tasks[0].artifact = "other"
+    assert graph(plan).is_none()
+}

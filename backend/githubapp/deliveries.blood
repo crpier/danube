@@ -1,0 +1,197 @@
+namespace githubapp
+
+/// The listing is App-wide. Only matching metadata may leave this module.
+/// A delivery ID identifies one attempt; redeliveries can share a GUID.
+@derive(std.Json)
+priv struct HookAttempt {
+    id: i64, guid: str, delivered_at: str, redelivery: bool, status_code: i64,
+    event: str, action: Option<str>, installation_id: Option<i64>, repository_id: Option<i64>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DeliveryAttempt {
+    pub id: i64, pub delivery: str, pub delivered_at: str, pub redelivery: bool, pub status_code: i64,
+    pub event: str, pub action: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DeliveryPage { pub attempts: Vec<DeliveryAttempt>, pub next: str }
+
+priv fn hex_digit(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')
+}
+
+/// Keep the cursor URL-encoded and construct the next URL from constants.
+pub fn valid_delivery_cursor(value: str) -> bool {
+    if value.is_empty() || value.len() > 512 { return false }
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == '%' {
+            if i+2 >= value.len() || !hex_digit(value.byte(i+1)) || !hex_digit(value.byte(i+2)) { return false }
+            i += 3
+            continue
+        }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn next_delivery(link: str, current: str) -> Option<str> {
+    if link.is_empty() { return .Some("") }
+    if link.len() > 4096 { return .None }
+    let next = ""
+    for part in std.text.split(link,",") {
+        let href = std.text.strip_prefix(std.text.trim(part),"<https://api.github.com/app/hook/deliveries?") ?? return .None
+        let pair = std.text.split_once(href,">; rel=") ?? return .None
+        if pair.after == "\"prev\"" || pair.after == "\"first\"" || pair.after == "\"last\"" { continue }
+        if pair.after != "\"next\"" || !next.is_empty() { return .None }
+        let size = false
+        for field in std.text.split(pair.before,"&") {
+            if field == "per_page=16" && !size { size = true; continue }
+            let value = std.text.strip_prefix(field,"cursor=") ?? return .None
+            if !next.is_empty() || !valid_delivery_cursor(value) || value == current { return .None }
+            next = value.clone()
+        }
+        if next.is_empty() { return .None }
+    }
+    .Some(next)
+}
+
+pub fn pull_action(value: str) -> Option<flow.PullAction> {
+    match value {
+        "opened" => .Some(.Opened),
+        "reopened" => .Some(.Reopened),
+        "synchronize" => .Some(.Synchronize),
+        "ready_for_review" => .Some(.ReadyForReview),
+        _ => .None,
+    }
+}
+
+priv fn subscribed(repo: snapshots.GitHubRepository, event: str, action: Option<str>) -> bool {
+    if repo.pull_request.is_some() {
+        return event == "pull_request" && pull_action(action ?? "").is_some()
+    }
+    if !repo.queue_base.is_empty() { return event == "merge_group" && action == .Some("checks_requested") }
+    event == "push" && action.is_none()
+}
+
+/// Recheck the normalized fields on recovery as well as on provider reads.
+pub fn valid_delivery_page(repo: snapshots.GitHubRepository, page: DeliveryPage) -> bool {
+    (page.next.is_empty() || valid_delivery_cursor(page.next)) && valid_delivery_attempts(repo,page.attempts)
+}
+
+pub fn valid_delivery_attempts(repo: snapshots.GitHubRepository, attempts: [DeliveryAttempt]) -> bool {
+    if repo.connection.is_none() || attempts.len() > 16 { return false }
+    for i in 0..attempts.len() {
+        let item = attempts[i]
+        let guid = std.text.strip_prefix(item.delivery,"github-") ?? return false
+        if !subscribed(repo,item.event,item.action) || item.id <= 0 || !flow.github_delivery(guid) ||
+            (item.status_code != 0 && (item.status_code < 100 || item.status_code > 599)) { return false }
+        let at = std.time.parse_rfc3339(item.delivered_at) ?? return false
+        if at.ns <= 0 || std.time.format_rfc3339(at) != item.delivered_at { return false }
+        for j in 0..i {
+            let prior = attempts[j]
+            if prior.id == item.id || (prior.delivery == item.delivery && prior.action != item.action) { return false }
+        }
+    }
+    true
+}
+
+priv fn delivery_page(repo: snapshots.GitHubRepository, cursor: str, raw: str) -> Option<DeliveryPage> {
+    let .Some(c) = repo.connection else { return .None }
+    let pair = std.text.split_once(raw,"\nLink: ") ?? return .None
+    let next = next_delivery(pair.after,cursor) ?? return .None
+    let rows = std.json.decode<Vec<HookAttempt>>(pair.before) ?? return .None
+    if rows.len() > 16 { return .None }
+    let attempts: Vec<DeliveryAttempt> = []
+    for i in 0..rows.len() {
+        let item = rows[i]
+        if item.installation_id != .Some(c.installation) || item.repository_id != .Some(repo.id) { continue }
+        if !subscribed(repo,item.event,item.action) { continue }
+        let at = std.time.parse_rfc3339(item.delivered_at) ?? return .None
+        let delivery = "github-${item.guid}"
+        attempts.push(DeliveryAttempt { id:item.id,delivery,delivered_at:std.time.format_rfc3339(at),
+            redelivery:item.redelivery,status_code:item.status_code,event:item.event.clone(),action:item.action.clone() })
+    }
+    let page = DeliveryPage { attempts,next }
+    if !valid_delivery_page(repo,page) { return .None }
+    .Some(page)
+}
+
+priv const INSPECTION_SCOPE: str = "GitHub App delivery inspection"
+
+/// The link field can include a private cursor. Discard the whole line
+/// before interpreting the error trailer, and never persist the response.
+priv fn inspection_delay(listing: bool, raw: str, now: i64) -> Option<RateLimit> {
+    if !listing { return limited(raw,now) }
+    let link = std.text.strip_prefix(raw,"\nLink: ") ?? return .None
+    let end = link.find("\n") ?? return .None
+    limited(link[end..link.len()],now)
+}
+
+priv fn inspection_get(request: AppRequest, jwt: str, path: str, unavailable: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let listing = request is .Deliveries(_)
+    if (!listing && !(request is .Installation(_))) || !valid_bearer(jwt) { fail problem(unavailable) }
+    let cmd = app_command(request,65536,true) ?? fail problem(unavailable)
+    let header = "Authorization: Bearer $jwt\n"
+    defer std.text.zeroize(mut header)
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem(unavailable)
+    if (try child.write_all(header)).is_err() { child.abort(); fail problem(unavailable) }
+    let out = child.close() ?? fail problem(unavailable)
+    defer std.text.zeroize(mut out.stdout)
+    if out.timed_out || out.stdout.len() > 65540 { fail problem(unavailable) }
+    if out.status is .Code { code:22 } {
+        let now = std.sys.Clock.wall().ns/1_000_000_000
+        let delay = inspection_delay(listing,out.stdout,now) ?? fail problem(unavailable)
+        std.sys.Fs.write_durable(path,std.json.encode(delay),.Stable)
+            ?? fail problem("Cannot persist GitHub App delivery rate limit")
+        fail limit_error(delay,INSPECTION_SCOPE)
+    }
+    if !(out.status is .Code { code:0 }) { fail problem(unavailable) }
+    let body = std.text.strip_suffix(out.stdout,"\n200") ?? fail problem(unavailable)
+    body.clone()
+}
+
+/// Caller holds the App-wide inspection lock through both GETs and any
+/// deadline write. No installation token, webhook payload or provider write.
+pub fn deliveries(state: str, repo: snapshots.GitHubRepository, key: str, cursor: str) -> DeliveryPage
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !cursor.is_empty() && !valid_delivery_cursor(cursor) { fail problem("Invalid GitHub delivery cursor") }
+    let .Some(c) = repo.connection else { fail problem("Missing GitHub App binding") }
+    let path = "$state/locks/github-delivery-limit-${c.app}"
+    if read_limit(path,INSPECTION_SCOPE,problem("Invalid GitHub App delivery rate limit")) is .Some(err) { fail err }
+    let jwt = installation_jwt(repo,key,path)?
+    defer std.text.zeroize(mut jwt)
+    let raw = inspection_get(.Deliveries(cursor.clone()),jwt,path,"GitHub App delivery listing unavailable")?
+    defer std.text.zeroize(mut raw)
+    delivery_page(repo,cursor,raw) ?? fail problem("Invalid GitHub App delivery listing")
+}
+
+test "delivery inspection uses only curl failure metadata from the expected route" {
+    let raw = "\nLink: <https://api.github.com/app/hook/deliveries?cursor=abc>; rel=\"next\"\n429\n3\n\n90"
+    assert inspection_delay(true,raw,1000) is .Some(delay) && delay.until == 1091
+    assert inspection_delay(false,raw,1000).is_none()
+    assert inspection_delay(true,"\n429\n3\n\n90",1000).is_none()
+    assert inspection_delay(false,"\n403\n0\n1200\n20",1000) is .Some(delay) && delay.until == 1201
+    assert inspection_delay(true,"\nLink: \n403\n2\n1200\n",1000).is_none()
+    assert inspection_delay(true,"[]\nLink: \n429\n0\n1200\n",1000).is_none()
+    assert inspection_delay(true,"\nLink: \n429\n0\n1200\n1\nextra",1000).is_none()
+}
+
+test "delivery continuation accepts a bounded cursor only on the fixed App route" {
+    let base = "<https://api.github.com/app/hook/deliveries?"
+    let end = ">; rel=\"next\""
+    assert next_delivery("${base}cursor=abc%3D&per_page=16$end","") == .Some("abc%3D")
+    assert next_delivery("${base}cursor=again$end","again").is_none()
+    assert next_delivery("${base}cursor=x&cursor=y$end","").is_none()
+    assert next_delivery("${base}cursor=x&status=failure$end","").is_none()
+    assert next_delivery("<https://example.test/?cursor=x$end","").is_none()
+    assert !valid_delivery_cursor("") && !valid_delivery_cursor("x&per_page=99") && !valid_delivery_cursor("x%a")
+    assert !valid_delivery_cursor("x#y") && !valid_delivery_cursor(std.text.repeat("x",513))
+}

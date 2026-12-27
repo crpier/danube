@@ -1,0 +1,50 @@
+namespace flow
+
+pub fn closed(stage: Stage) -> bool {
+    if (stage.on_failure ?? .Collect) == .Collect { return false }
+    for job in stage.jobs {
+        if job.phase == .Exhausted || job.phase is .Finished { outcome: .Failed, .. } { return true }
+    }
+    false
+}
+
+pub fn draining(stage: Stage) -> bool {
+    stage.on_failure == .Some(.CancelRemaining) && closed(stage)
+}
+
+pub fn closed_for(graph: Graph, id: str) -> bool {
+    if graph.cancelled { return true }
+    for stage in graph.stages {
+        for job in stage.jobs { if job.id == id { return closed(stage) } }
+    }
+    true
+}
+
+/// Propagate final failures and revoked starts in the same revision as
+/// the result or decision. A queued retry is also a new start. Independent
+/// stages still follow their own dependency edges.
+priv fn settle(mut graph: Graph, now: str) -> bool {
+    if graph.cancelled { return true }
+    for s in 0..graph.stages.len() {
+        let stop = closed(graph.stages[s])
+        for j in 0..graph.stages[s].jobs.len() {
+            let job = graph.stages[s].jobs[j]
+            if stop {
+                match job.phase {
+                    .Waiting | .Queued | .AwaitingRetry => graph.stages[s].jobs[j].phase = .Cancelled,
+                    .Running { attempt } => {
+                        if job.container.is_empty() {
+                            graph.stages[s].jobs[j].phase = .Finished { attempt: attempt.clone(), outcome: .Cancelled }
+                            graph.stages[s].jobs[j].finished = now.clone()
+                        }
+                    },
+                    _ => (),
+                }
+            } else if job.phase == .Waiting {
+                let .Some(phase) = readiness(graph, s, job.dependencies) else { return false }
+                graph.stages[s].jobs[j].phase = phase
+            }
+        }
+    }
+    true
+}

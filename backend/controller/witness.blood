@@ -1,0 +1,124 @@
+namespace controller
+
+/// A separate custodian runs a real restore and keeps the receipt. Each
+/// append is one durable file; no separate cursor can lag the append.
+priv const MAX_WITNESSES: u64 = 4096
+
+@derive(std.Json)
+priv struct WitnessHead {
+    sequence: u64, receipt: str, parent: str, manifest: str, history: str,
+}
+
+priv fn witness_lock(dir: str, writing: bool) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
+    if writing {
+        let _ = archive_parent(dir)?
+    } else {
+        let target = std.sys.Fs.resolve(dir) ?? fail refuse("Cannot resolve witness directory")
+        let _ = canonical_parent(dir,target)?
+    }
+    folder(dir)?
+    let fd = std.sys.Fs.open(dir,.ReadNonBlockNoFollow) ?? fail refuse("Cannot open witness directory")
+    if (try std.sys.Fs.lock(fd,if writing { .ExclusiveNonBlocking } else { .SharedNonBlocking })).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        fail refuse("Witness directory in use")
+    }
+    move fd
+}
+
+/// Check the complete sequence of names. The caller supplies the
+/// expected previous digest independently.
+priv fn witness_index(dir: str) -> Vec<str> needs { std.sys.Fs } fails { BackupError } {
+    let entries = listing(dir)?
+    if entries.len() > MAX_WITNESSES { fail refuse("Witness history too long") }
+    let ids: Vec<str> = []
+    for _ in 0..entries.len() { ids.push("") }
+    for entry in entries {
+        let pair = std.text.split_once(entry.name,"-") ?? fail refuse("Unexpected witness file")
+        let seq = std.num.parse_u64(pair.before) ?? fail refuse("Invalid witness sequence")
+        if seq == 0 || seq > entries.len() || pair.before != "$seq" || !ids[seq-1].is_empty() ||
+            !flow.digest(pair.after) { fail refuse("Invalid witness sequence") }
+        let stat = std.sys.Fs.lstat("$dir/${entry.name}") ?? fail refuse("Missing witness file")
+        if !statefiles.single(stat) { fail refuse("Unsafe witness file") }
+        ids[seq-1] = pair.after.clone()
+    }
+    ids
+}
+
+priv fn witness_record(dir: str, ids: [str], n: u64) -> BackupEvidence needs { std.sys.Fs } fails { BackupError } {
+    if n == 0 || n > ids.len() { fail refuse("Missing witness record") }
+    let id = ids[n-1]
+    let saved = read_receipt("$dir/$n-$id",id)?
+    if (n == 1 && (!saved.parent.is_empty() || !saved.previous.is_empty())) ||
+        (n > 1 && saved.parent != ids[n-2]) { fail refuse("Witness predecessor mismatch") }
+    saved
+}
+
+priv fn close_witness(move reader: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move reader {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// A matching latest receipt alone cannot establish that the earlier
+/// files still exist with their recorded contents. Keep only the last
+/// verified observation while walking the locked directory.
+priv fn witness_prefix(dir: str, ids: [str]) -> BackupEvidence needs { std.sys.Fs } fails { BackupError } {
+    let tip = BackupEvidence {}
+    if ids.is_empty() { fail refuse("Missing witness record") }
+    for i in 0..ids.len() {
+        let next = witness_record(dir,ids,i+1)?
+        if next.previous != tip.history { fail refuse("Witness history digest mismatch") }
+        if has_suite_pins(tip) && !has_suite_pins(next) { fail refuse("Witness lost acceptance history") }
+        tip = next
+    }
+    tip
+}
+
+/// Caller holds a shared directory lock. Return the checked bytes from
+/// the same traversal that established the sequence and predecessor links.
+priv fn witness_tip(dir: str) -> (WitnessHead,BackupEvidence) needs { std.sys.Fs } fails { BackupError } {
+    let ids = witness_index(dir)?
+    let tip = witness_prefix(dir,ids.view_of())?
+    let head = WitnessHead { sequence:ids.len(),receipt:ids[ids.len()-1].clone(),parent:tip.parent.clone(),
+        manifest:tip.manifest.clone(),history:tip.history.clone() }
+    (head,tip)
+}
+
+/// Release the lock during copying. Recheck after isolated recovery, so
+/// concurrent restores can verify in parallel but only one can advance.
+priv fn witness_prior(input: ArchiveRead, current: BackupEvidence, publish: bool)
+    -> Option<HistoryPin> needs { std.sys.Fs } fails { BackupError } {
+    let dir = input.witness
+    let lock = witness_lock(dir,true)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let ids = witness_index(dir)?
+    let n = ids.len()
+    let replay = n > 0 && ids[n-1] == input.digest
+    if replay {
+        let _ = witness_record(dir,ids.view_of(),n)?
+        n -= 1
+    } else if n >= MAX_WITNESSES { fail refuse("Witness history full") }
+    let prior = if n == 0 {
+        if input.expected != "new" || !current.previous.is_empty() || !current.parent.is_empty() {
+            fail refuse("Expected initial witness receipt")
+        }
+        current.pin.clone()
+    } else {
+        if ids[n-1] != input.expected || current.parent != input.expected {
+            fail refuse("Stale witness predecessor")
+        }
+        let old = witness_prefix(dir,ids.view_of()[0..n])?
+        if old.history != current.previous { fail refuse("Witness history digest mismatch") }
+        if has_suite_pins(old) && !has_suite_pins(current) { fail refuse("Witness lost acceptance history") }
+        old.pin
+    }
+    if publish && !replay {
+        let path = "$dir/${n+1}-${input.digest}"
+        let text = receipt_text(input.receipt,input.digest)?
+        std.sys.Fs.write_durable(path,text,.Stable) ?? fail refuse("Cannot retain witness receipt")
+        let _ = receipt_text(path,input.digest)?
+    }
+    if publish { std.sys.Fs.sync(lock,.Stable) ?? fail refuse("Cannot sync witness directory") }
+    prior
+}

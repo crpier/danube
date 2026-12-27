@@ -1,0 +1,10 @@
+Package {
+    name: "vmprobe"
+    entry: "vmprobe.main"
+    ffi: Ffi { symbols: ["getsockopt","geteuid","getegid"] }
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name:"flow",caps:[] }
+        Dep { name:"signatures",caps:[.Fs,.Process] }
+    ]
+}

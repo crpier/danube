@@ -1,0 +1,173 @@
+namespace local
+
+priv fn file_mark(a: Assignment, index: u64) -> flow.SourceMark fails { Problem } {
+    if index+1 >= a.files.len() { fail problem("Missing worker file") }
+    let data = std.enc.base64_decode_vec(a.files[index+1],.Standard) ?? fail problem("Invalid worker file")
+    if data.len() > snapshots.PROJECT_FILE_BYTES { fail problem("Oversized worker source file") }
+    flow.source_mark(a.files[index],data)
+}
+
+priv fn observed_workspace(a: Assignment, task: ci.Task) -> flow.Workspace fails { Problem } {
+    let result = flow.Workspace {}
+    if !task.input.is_empty() {
+        if a.args.is_empty() { fail problem("Missing worker input") }
+        result.argument = .Some(flow.source_mark(task.input,a.args[0]))
+    }
+    let index = 0u64
+    for path in task.files {
+        if index >= a.files.len() || a.files[index] != path { fail problem("Worker file mismatch") }
+        result.files.push(file_mark(a,index)?)
+        index += 2
+    }
+    for root in task.trees {
+        let members: Vec<flow.SourceMark> = []
+        let last = ""
+        while index < a.files.len() && a.files[index].starts_with("$root/") {
+            if a.files[index].cmp(last) != .Greater { fail problem("Worker tree order mismatch") }
+            last = a.files[index].clone()
+            members.push(file_mark(a,index)?)
+            index += 2
+        }
+        if members.is_empty() { fail problem("Missing worker directory") }
+        result.trees.push(flow.directory_mark(root,members))
+    }
+    for mount in task.mounts {
+        if index >= a.files.len() || a.files[index] != mount.path { fail problem("Worker mount mismatch") }
+        index += 2
+    }
+    if index != a.files.len() || !flow.valid_workspace(result) { fail problem("Unexpected worker files") }
+    result
+}
+
+priv fn mount_start(a: Assignment, task: ci.Task) -> u64 fails { Problem } {
+    if task.dependencies.len()+1 > a.args.len() || task.mounts.len()*2 > a.files.len() {
+        fail problem("Incomplete worker inputs")
+    }
+    a.files.len()-task.mounts.len()*2
+}
+
+priv fn measured_file(data: [u8], members: [str]) -> flow.Artifact fails { Problem } {
+    if !members.is_empty() && flow.file_members(members,data).is_none() { fail problem("Invalid worker file set") }
+    flow.Artifact { digest:hash(data),bytes:data.len() }
+}
+
+priv fn buffered_mounts(a: Assignment, task: ci.Task, delivered: [Vec<u8>]) -> Vec<VerifiedMount> fails { Problem } {
+    let files: Vec<VerifiedMount> = []
+    let base = mount_start(a,task)?
+    for i in 0..task.mounts.len() {
+        if !a.files[base+i*2+1].starts_with("@") { continue }
+        if files.len() >= delivered.len() { fail problem("Missing worker product") }
+        let members = task.mounts[i].members
+        let file = measured_file(delivered[files.len()],members)?
+        files.push(VerifiedMount { file,members:members.clone() })
+    }
+    if files.len() != delivered.len() { fail problem("Unexpected worker product") }
+    files
+}
+
+/// The controller checks each value against the committed producer
+/// independently of the worker and driver's separate measurements.
+priv fn observed_inputs(a: Assignment, task: ci.Task, delivered: [VerifiedMount]) -> Vec<flow.PreparedInput> fails { Problem } {
+    let inputs: Vec<flow.PreparedInput> = [.Workspace { observed: observed_workspace(a,task)? }]
+    let index = mount_start(a,task)?
+    for i in 0..task.dependencies.len() {
+        inputs.push(.Output { job: task.dependencies[i].clone(), digest: hash(a.args[i+1]) })
+    }
+    let large = 0u64
+    for mount in task.mounts {
+        let value = a.files[index+1]
+        let artifact = if value.starts_with("@") {
+            if large >= delivered.len() || value != "@${delivered[large].file.digest}" ||
+                delivered[large].members != mount.members { fail problem("Invalid worker product") }
+            large += 1
+            delivered[large-1].file.clone()
+        } else {
+            let data = std.enc.base64_decode_vec(value,.Standard) ?? fail problem("Invalid worker artifact")
+            measured_file(data,mount.members)?
+        }
+        if mount.producer.is_empty() { inputs.push(.Import { alias: mount.name.clone(), artifact }) }
+        else { inputs.push(.Product { job: mount.producer.clone(), slot: mount.name.clone(), artifact }) }
+        index += 2
+    }
+    if large != delivered.len() { fail problem("Unexpected worker product") }
+    inputs
+}
+
+/// Verify the command and materialization layout against the typed recipe.
+/// The request digest additionally records the exact supplied input values.
+priv fn checked_recipe(a: Assignment, task: ci.Task, image: str, delivered: [VerifiedMount]) -> str fails { Problem } {
+    if task.guest_service.is_some() || task.id != a.job || task.script != a.script || task.service != a.service ||
+        task.artifact.is_empty() == a.exporting || task.shard.is_some() != a.shard.is_some() {
+        fail problem("Worker recipe mismatch")
+    }
+    if task.runtime is .Some(runtime) && image != snapshots.runtime_image(runtime) {
+        fail problem("Worker runtime mismatch")
+    }
+    let policy = task.testing.clone()
+    if a.shard is .Some(s) {
+        if s.ordinal < 1 || s.ordinal > s.count || s.count > 80 || !flow.token(s.generation) ||
+            !task.dependencies.is_empty() || !task.input.is_empty() ||
+            a.args != ["${s.ordinal}", "${s.count}", s.generation.clone()] { fail problem("Worker shard mismatch") }
+        if policy is .Some(t) && t.inventory is .Some(names) {
+            let list = names.clone()
+            list.push("shard-${s.ordinal}")
+            policy = .Some(flow.Testing { role: .Required, format: t.format, inventory: .Some(list) })
+        }
+    } else if a.args.len() != task.dependencies.len()+1 || (task.input.is_empty() && !a.args[0].is_empty()) {
+        fail problem("Worker argument mismatch")
+    }
+    if policy != a.testing { fail problem("Worker test policy mismatch") }
+    flow.prepared_scope(a.job,hash(std.json.encode(task)),a.testing,a.shard,observed_inputs(a,task,delivered)?)
+}
+
+/// A lost proof reply is recoverable while this exact preparation remains
+/// unstarted. Never sign a submitted digest or a driver-provided packet.
+priv fn prove_preparation(host: LinkHost, req: Request, bound: Binding) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if req.version != WORKER_VERSION { fail problem("Unsupported worker protocol") }
+    let lock = worker_lock(host.dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,daemon) = authorize_worker(host.dir,host.root,req)?
+    let r = bound_attempt(host.dir,current,bound)?
+    if current.id != host.route.worker || daemon != host.route.daemon || r.phase != .Prepared ||
+        !flow.digest(r.scope) || preparation_label(host.root,bound.container)? != r.request ||
+        inspect_container(host.root,bound,current.id,current.image)? != "created" {
+        fail problem("Worker preparation no longer available")
+    }
+    require_isolation(host.root,bound.container)?
+    clear_attempt_inputs(host.dir,current,bound)?
+    link_signature(host,.Preparation,prepared_packet(host.route,r)?)?
+}
+
+priv fn prepared_packet(route: LinkRoute, r: WorkerAttempt) -> str fails { Problem } {
+    let bound = r.bound
+    flow.preparation_packet(flow.Preparation { pin: link_pin(route)?,
+        run: bound.run.clone(), attempt: bound.attempt.clone(), source: bound.source.clone(),
+        image: r.image.clone(), container: bound.container.clone(), scope: r.scope.clone(), request: r.request.clone() })
+}
+
+test "a prepared recipe fixes command, parameter count, runtime and workspace layout" {
+    let task = ci.Task { id: "read", label: "Read", script: "cat file", files: ["file"], trees: ["src"],
+        dependencies: ["previous"], runtime: .Some(.Alpine322) }
+    let a = Assignment { name: "danube-r-a", attempt: "a", job: "read", source: IMAGE, script: task.script.clone(),
+        args: ["","prior"], files: ["file","AA==","src/a","AA==","src/b","AA=="], container: "", recover: false, exporting: false }
+    let scope_id = checked_recipe(a,task,IMAGE,[])?
+    let observed = flow.Workspace { files: [flow.source_mark("file","\0")],
+        trees: [flow.directory_mark("src",[flow.source_mark("src/a","\0"),flow.source_mark("src/b","\0")])] }
+    assert scope_id == flow.prepared_scope("read",hash(std.json.encode(task)),.None,.None,
+        [flow.PreparedInput.Workspace { observed }, flow.PreparedInput.Output { job: "previous", digest: hash("prior") }])
+    a.args[1] = "changed"
+    assert scope_id != checked_recipe(a,task,IMAGE,[])?
+    a.args[1] = "prior"
+    assert (try checked_recipe(a,task,PYTHON,[])).is_err()
+    a.script = "true"
+    assert (try checked_recipe(a,task,IMAGE,[])).is_err()
+    a.script = task.script.clone()
+    a.files[2] = "other"
+    assert (try checked_recipe(a,task,IMAGE,[])).is_err()
+    a.files[2] = "src/c"
+    assert (try checked_recipe(a,task,IMAGE,[])).is_err()
+    a.files[2] = "src/a"
+    a.args = [""]
+    assert (try checked_recipe(a,task,IMAGE,[])).is_err()
+}

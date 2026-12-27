@@ -1,0 +1,15 @@
+{
+  "name": "Commerce",
+  "registry": "registry.example/commerce",
+  "components": ["Orders", "Billing"],
+  "publish": [
+    { "id": "copy", "kind": "copy", "name": "Registry copy", "subject": "I", "receipt": "copy-I" },
+    { "id": "version", "kind": "version", "name": "Version tag", "subject": "I", "receipt": "version-I" },
+    { "id": "channel", "kind": "channel", "name": "Channel tag", "subject": "I", "receipt": "channel-I" }
+  ],
+  "history": [
+    { "at": "2026-12-20T14:00:00Z", "message": "Ana and Ben approved · waiting for capacity" },
+    { "at": "2026-12-20T14:03:00Z", "message": "Ben lost Billing access · vote invalidated" },
+    { "at": "2026-12-20T14:05:00Z", "message": "Cam approved for Billing" }
+  ]
+}

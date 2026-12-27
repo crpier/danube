@@ -1,0 +1,146 @@
+namespace controller
+
+@derive(Eq)
+priv struct StopEvidence { login: LoginRecord, statement: flow.StopStatement, recorded: str = "" }
+
+priv fn stop_target(graph: flow.Graph, q: flow.StopStatement) -> bool {
+    let subject = q.login.check ?? return false
+    let checkout = graph.checkout ?? return false
+    flow.valid_stop(q) && flow.matches_event(flow.validation_event(subject),graph) &&
+        checkout.pull_request.is_none() && checkout.tag.is_none() && checkout.queue_base.is_empty() &&
+        graph.guest.is_none() && graph.trial.is_none() && graph.shard.is_none() && graph.imports.is_empty()
+}
+
+/// Reconstruct the signed coordinates from the transition prefix and the
+/// separately journaled login. Never trust a signer supplied by a caller.
+priv fn stop_proof(tx: sql.Tx, current: Run, row: Recorded, seal: flow.StopSeal)
+    -> HostProof needs { sql.Db } fails { sql.Error } {
+    let record = decision_login(tx,seal.session,instant(row.recorded)?)?
+    let q = flow.StopStatement { login:record.session.login.clone(),session:seal.session.clone(),
+        run:current.id.clone(),revision:current.revision }
+    if !stop_target(current.graph,q) || std.json.encode(flow.stop_command(q,seal.signature)) != row.command {
+        fail sql.Error.Decode
+    }
+    let evidence = StopEvidence { login:record,statement:q,recorded:row.recorded.clone() }
+    HostProof { purpose:.BrowserStop,key:"",packet:"",signature:seal.signature.clone(),stop:.Some(evidence) }
+}
+
+priv fn verified_stop(evidence: StopEvidence, signature: str) -> bool needs { std.sys.Fs, AttemptVerifier } {
+    let info = evidence.login.session
+    let q = evidence.statement
+    if info.login != q.login || info.id != q.session { return false }
+    let record = login_roster(info.roster) ?? return false
+    let key = flow.stop_signer(record.roster,q) ?? return false
+    let checked: Option<()> = try verify_login(evidence.login)
+    checked.is_some() && AttemptVerifier.accepts(HostProof {
+        purpose:.BrowserStop,key,packet:flow.stop_packet(q),signature:signature.clone() })
+}
+
+/// Compare the verified projection and login again inside the writer.
+/// A prior receipt survives later worker reports, but only in the same
+/// live session. Stopping a bound attempt still requires exit evidence.
+priv fn apply_stop(tx: sql.Tx, checked: Run, evidence: StopEvidence, signature: str, window: CheckWindow, observed: i64)
+    -> Decision needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let q = evidence.statement
+    let cmd = flow.stop_command(q,signature)
+    if !flow.valid_command(cmd) || !stop_target(checked.graph,q) { return .Conflict }
+    let key = flow.request_key(cmd)
+    let command = std.json.encode(cmd)
+    let current = load(tx,q.run)? ?? return .Conflict
+    if current.id != checked.id || current.number != checked.number || current.started != checked.started ||
+        current.source != checked.source || current.revision != checked.revision || current.graph != checked.graph {
+        return .Conflict
+    }
+    let prior = prior_decision(tx,key,command)?
+    let id = q.session
+    if tx.scalar<i64>(sql"SELECT count(*) FROM session_ends WHERE id=$id")? != 0 { return .Conflict }
+    let wall = std.sys.Clock.wall().ns
+    if wall < observed || !within_check(window,evidence.login.session.roster,std.sys.Clock.now(),wall) ||
+        decision_login(tx,id,wall)? != evidence.login { return .Conflict }
+    if prior is .Some(result) {
+        let .Replayed(receipt) = result else { return .Conflict }
+        if receipt.run != q.run || receipt.revision != q.revision+1 || receipt.attempt.is_some() ||
+            current.revision < receipt.revision || !current.graph.cancelled { return .Conflict }
+        return result.clone()
+    }
+    if current.revision != q.revision || wall < instant(current.started)? { return .Conflict }
+    let now = utc(wall)
+    let next = transition(current,cmd,true,"",now) ?? return .Conflict
+    replace(tx,current,next,key,command,.None,now)?
+}
+
+priv fn browser_stop_request(req: http.Request, host: str, origin: str, port: i64)
+    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier, CheckReaders, InboxFeed } fails { sql.Error } {
+    if !browser_headers(req,host,origin) { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(res) { return res }
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let bad = http.Response.status(400)
+    if req.header("danube-grant").is_some() { return bad }
+    let browser = browser_cookies(origin,req.header("cookie") ?? "") ?? return bad
+    let body = req.json<flow.SignedBrowserStop>() ?? return bad
+    let scope = body.request.scope
+    let q = flow.stop_statement(body.request) ?? return bad
+    if q.login.browser != origin || !flow.valid_command(flow.stop_command(q,body.signature)) { return bad }
+    if req.header("danube-scope") != .Some(scope.clone()) { return http.Response.status(412) }
+    let denied = http.Response.status(401)
+    let reader = CheckReaders.decision_reader(browser.session,scope) ?? return denied
+    if reader.login != q.login { return denied }
+    let conflict = http.Response.status(409)
+    let sources = source_reader("source-policy") ?? return conflict
+    defer std.sys.Fs.close_quiet(move sources)
+    let guard = source_reader("roster") ?? return conflict
+    defer std.sys.Fs.close_quiet(move guard)
+    let now = std.sys.Clock.wall().ns
+    let .Active { revision,roster,.. } = access_directory(now) ?? return http.Response.status(503) else { return denied }
+    let subject = q.login.check ?? return denied
+    if !within_check(reader.window,revision,std.sys.Clock.now(),now) || reader.window.period.is_none() ||
+        active_period(subject.registration,subject.activation) != reader.window.period { return denied }
+    if flow.stop_signer(roster,q).is_none() { return http.Response.status(403) }
+    let login = sql.tx { mut tx: sql.Tx => decision_login(tx,q.session,now)? }?
+    if login.port != port || login.session.roster != revision { return denied }
+    let evidence = StopEvidence { login,statement:q.clone() }
+    if !verified_stop(evidence,body.signature) { return denied }
+    let memo = BranchReplay {}
+    let loaded = ValidationRead { branch_only:true }
+    let .Verdict(view) = project_verdict(subject,mut memo,mut loaded)? else { return conflict }
+    let run = loaded.run ?? return conflict
+    if !flow.valid_verdict(subject,view) || run.id != q.run { return conflict }
+    let outcome = sql.tx_write { mut tx: sql.Tx =>
+        apply_stop(tx,run,evidence,body.signature,reader.window,now)?
+    }?
+    let response = match outcome {
+        .Accepted { receipt,payload,.. } => {
+            let _ = http.SseHub.publish(receipt.run,frame(receipt.run,receipt.revision,payload))
+            publish_activity()
+            http.Response.json(201,receipt)
+        },
+        .Replayed(receipt) => http.Response.json(200,receipt),
+        _ => return conflict,
+    }
+    response.with_header("Danube-Scope",scope).with_header("Danube-Stop",flow.stop_digest(q))
+}
+
+test "browser stop only targets original ordinary branch validations" {
+    let subject = flow.ValidationSubject { registration:"verify",activation:std.text.repeat("d",64),
+        commit:std.text.repeat("b",40) }
+    let login = flow.CheckLogin { person:"ada",browser:"https://ci.example",
+        installation:.Some(flow.InstallationId { id:std.text.repeat("1",64) }),
+        organization:.Some(flow.OrganizationId { name:"north" }),check:.Some(subject.clone()) }
+    let q = flow.StopStatement { login,session:std.text.repeat("a",64),run:"run",revision:1 }
+    let c = flow.Checkout { registration:"verify",activation:subject.activation.clone(),branch:"main",
+        definition:subject.commit.clone(),subject:subject.commit.clone() }
+    let graph = flow.example()
+    graph.supervised = true
+    graph.checkout = .Some(c.clone())
+    assert stop_target(graph,q)
+    graph.parent = "prior"
+    assert !stop_target(graph,q)
+    graph.parent = ""
+    c.intended = "2026-12-01T00:00:00Z"
+    graph.checkout = .Some(c.clone())
+    assert !stop_target(graph,q)
+    c.intended = ""
+    c.subject = std.text.repeat("a",40)
+    graph.checkout = .Some(c)
+    assert !stop_target(graph,q)
+}

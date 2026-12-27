@@ -1,0 +1,68 @@
+#!/bin/bash
+# PID 1 on an isolated test host. The host cuts power on the result
+# marker. Never sync or unmount the recovered filesystem after restore.
+set -euo pipefail
+[[ $$ = 1 && -d /disk && -x /usr/bin/danube-controller ]] || exit 1
+export PATH=/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmpfs /tmp
+trap 'echo "Failed at line $LINENO"' ERR
+mount -t ext4 -o nodev,nosuid,noexec /dev/vda /disk
+run=(setpriv --reuid=1730 --regid=1730 --clear-groups env -i HOME=/tmp PATH=/usr/bin)
+echo "Boot: $(cat /proc/sys/kernel/random/boot_id) $("${run[@]}" id -u)"
+read -r utc action digest pin
+[[ $utc =~ ^[0-9]{10}\.[0-9]{3}$ && $digest =~ ^[0-9a-f]{64}$ ]]
+date -u -s "@$utc" >/dev/null
+if [[ $action = restore || $action = reject ]]; then
+    [[ -d /inputs/archive && ! -e /disk/state && $pin =~ ^[0-9a-f]{64}$ ]]
+    mkdir -m 0700 /disk/state
+    chown -R restore:restore /disk/state /inputs
+    sync /disk
+else
+    [[ ! -e /inputs && -d /disk/state && -z $pin ]]
+fi
+cd /disk/state
+controller() { "${run[@]}" danube-controller "$@"; }
+refuse() {
+    local reason=$1 status=0
+    shift
+    controller "$@" > /tmp/out 2> /tmp/err || status=$?
+    [[ $status = 1 && ! -s /tmp/out && $(</tmp/err) = *"$reason"* ]]
+}
+[[ ! -e .connection.json ]]
+echo 'Ready'
+case "$action" in
+    restore|reject)
+        controller inspect-backup /inputs/archive "$digest" --max-age 600
+        args=(restore /inputs/archive "$digest" --max-age 600 --history /inputs/history "$pin")
+        if [[ $action = reject ]]; then
+            refuse 'History divergence:' "${args[@]}"
+            cat /tmp/err
+            [[ $(<.restoring) = "$digest" ]]
+        else
+            controller "${args[@]}"
+        fi
+        ;;
+    audit)
+        [[ ! -e .restoring ]]
+        controller audit --recovery "$digest"
+        controller audit --history
+        if [[ -e roster.json ]]; then
+            cat roster.json
+            echo
+            cat registrations/check
+            echo
+        fi
+        ;;
+    fenced)
+        [[ $(<.restoring) = "$digest" ]]
+        refuse 'incomplete restore' serve
+        refuse 'incomplete restore' bootstrap
+        [[ ! -e .connection.json ]]
+        ;;
+    *) exit 1 ;;
+esac
+echo "Completed: $action"
+read -r _

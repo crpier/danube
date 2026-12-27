@@ -1,0 +1,31 @@
+namespace controller
+
+/// A generation boundary is itself a decision, even if the new fleet has
+/// no approvals. Never hash the mutable allowed list or successor pointer:
+/// audit_fleet has already reconstructed both from the ordered history.
+priv fn fleet_prefix(tx: sql.Tx, expected: Option<JournalHead>) -> Option<JournalHead>
+    needs { sql.Db } fails { sql.Error } {
+    let head = JournalHead { seq:0,checksum:sha("danube-report-boundary-v1:${report_boundary(tx)?}") }
+    let rows = tx.query_as<FleetRow>(sql"SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet ORDER BY seq LIMIT 1025")?
+    if rows.is_empty() || rows.len() > 1024 { fail sql.Error.Decode }
+    for row in rows {
+        let generation = row.generation
+        let boundary = row.unsigned_through
+        let fleet = decode_fleet(row)?
+        head.seq += 1
+        head.checksum = sha("danube-fleet-v1:${head.checksum}:$generation:${row.through_run}:$boundary")
+        // Older boundaries retain their original checksum. The receipt
+        // belongs to the boundary even when another restore supersedes it.
+        if !fleet.recovery.is_empty() {
+            head.checksum = sha("danube-fleet-recovery-v1:${head.checksum}:${fleet.recovery}")
+        }
+        if expected is .Some(old) && head.seq == old.seq && head.checksum != old.checksum { return .None }
+        for event in fleet.history {
+            head.seq += 1
+            head.checksum = sha("danube-worker-decision-v1:${head.checksum}:${std.json.encode(event)}")
+            if expected is .Some(old) && head.seq == old.seq && head.checksum != old.checksum { return .None }
+        }
+    }
+    if expected is .Some(old) && head.seq < old.seq { return .None }
+    .Some(head)
+}

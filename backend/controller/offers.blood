@@ -1,0 +1,477 @@
+namespace controller
+
+/// One controller-wide slot shared by qualification and operator-granted
+/// jobs. Only an assigned job also has a run reservation.
+priv const MAX_PROBES: i64 = 4096
+priv const PROBE_PAGE: i64 = 32
+
+priv fn probe_page_end(after: i64, total: i64) -> i64 {
+    if total-after > PROBE_PAGE { after+PROBE_PAGE } else { total }
+}
+
+priv fn remaining_probes(tx: sql.Tx) -> u64 needs { sql.Db } fails { sql.Error } {
+    let used = tx.scalar<i64>(sql"SELECT count(*) FROM guest_probes")?
+    if used < 0 || used > MAX_PROBES || tx.scalar<i64>(sql"SELECT COALESCE(min(seq),1) FROM guest_probes")? != 1 ||
+        used != tx.scalar<i64>(sql"SELECT COALESCE(max(seq),0) FROM guest_probes")? { fail sql.Error.Decode }
+    (MAX_PROBES-used).to_u64()
+}
+
+priv fn probe_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE guest_probes (seq INTEGER PRIMARY KEY, domain TEXT UNIQUE NOT NULL, generation TEXT NOT NULL REFERENCES fleet(generation), boot TEXT UNIQUE, held INTEGER NOT NULL CHECK(held IN (0,1)), body TEXT NOT NULL, checksum TEXT NOT NULL, observer TEXT NOT NULL)")?
+    let _ = tx.exec(sql"CREATE INDEX guest_held ON guest_probes(held)")?
+}
+
+@derive(Eq, std.Json)
+priv struct ProbeProfile { bundle: flow.GuestBundle, key: str, signature: str }
+
+@derive(std.Json)
+priv struct ProbeRecord {
+    offer: flow.ProbeOffer, profile: ProbeProfile,
+    @std.Json(omit_empty) retirement: str = "",
+    @std.Json(omit_empty) readiness: str = "",
+    @std.Json(omit_empty) result: str = "",
+    @std.Json(omit_empty) batch: Option<flow.GuestBatch> = .None,
+}
+
+@derive(sql.Row)
+priv struct ProbeRow { domain: str, generation: str, boot: Option<str>, held: i64, body: str, checksum: str, observer: str }
+
+priv fn decode_probe(row: ProbeRow) -> ProbeRecord fails { sql.Error } {
+    if row.body.len() > 24576 || sha(row.body) != row.checksum { fail sql.Error.Decode }
+    let record = std.json.decode<ProbeRecord>(row.body) ?? fail sql.Error.Decode
+    let o = record.offer
+    let p = record.profile
+    if record.batch.is_some() != o.batch_through.is_some() { fail sql.Error.Decode }
+    if record.batch is .Some(batch) {
+        let ids = flow.batch_members(batch) ?? fail sql.Error.Decode
+        if !ids.contains(o.id) { fail sql.Error.Decode }
+    } else if row.body.len() > 8192 { fail sql.Error.Decode }
+    let revised = o.id.scope is .Some(s) && s.revision.is_some()
+    if record.readiness.len() > 1024 || !record.readiness.is_empty() != (revised && !o.assigned.is_empty()) ||
+        record.result.len() > 1024 || !record.result.is_empty() != (revised && !o.accepted.is_empty()) {
+        fail sql.Error.Decode
+    }
+    // Only completed rows migrated from dev-14 have no observer.
+    if row.observer != o.observer || o.observer == p.key || record.retirement.len() > 1024 ||
+        (o.observer.is_empty() && row.held != 0) ||
+        record.retirement.is_empty() != (row.held != 0 || o.observer.is_empty()) { fail sql.Error.Decode }
+    if !flow.valid_offer(o) || std.json.encode(record) != row.body || row.domain != o.id.domain ||
+        row.generation != o.id.generation || (row.held == 1) != o.retired.is_empty() ||
+        row.boot.is_none() != o.boot.is_empty() || (row.boot ?? "") != o.boot ||
+        !flow.reviewer_key(p.key) || !flow.guest_permits(p.bundle,o.id) ||
+        !flow.guest_live(p.bundle,instant(o.reserved)?) ||
+        (!o.assigned.is_empty() && !flow.guest_live(p.bundle,instant(o.assigned)?)) { fail sql.Error.Decode }
+    record
+}
+
+priv fn held_probe(tx: sql.Tx) -> Option<ProbeRecord> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE held=1 LIMIT 2")?
+    if rows.len() > 1 { fail sql.Error.Decode }
+    // The only open reservation must be the newest one. Check its body
+    // even if the indexed occupancy flag was accidentally cleared.
+    let tail = probe_tail(tx)?
+    let .Some(last) = tail else { return .None }
+    let record = decode_probe(last)?
+    if rows.is_empty() && last.held == 0 { return .None }
+    if rows.is_empty() || rows[0].domain != last.domain { fail sql.Error.Decode }
+    let fleet = current_fleet(tx)?
+    if record.offer.id.generation != fleet.generation || record.offer.policy > fleet.revision.to_i64() {
+        fail sql.Error.Decode
+    }
+    .Some(record)
+}
+
+priv fn probe_tail(tx: sql.Tx) -> Option<ProbeRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes ORDER BY seq DESC LIMIT 1")?
+}
+
+priv fn guest_cleanup(o: flow.ProbeOffer, signature: str) -> HostProof {
+    HostProof { purpose:.GuestRetirement, key:o.observer.clone(), packet:flow.guest_retirement(o), signature:signature.clone() }
+}
+
+priv fn ready_proof(o: flow.ProbeOffer, boot: str, signature: str) -> HostProof {
+    HostProof { purpose:.GuestReady,key:o.observer.clone(),packet:flow.guest_readiness(o,boot),signature:signature.clone() }
+}
+
+priv fn result_proof(o: flow.ProbeOffer, output: str, usage: flow.GuestUsage, signature: str) -> HostProof {
+    HostProof { purpose:.GuestResult,key:o.observer.clone(),packet:flow.guest_result(o,output,usage),signature:signature.clone() }
+}
+
+priv fn check_observations(record: ProbeRecord) needs { AttemptVerifier } fails { sql.Error } {
+    if !record.readiness.is_empty() &&
+        !AttemptVerifier.accepts(ready_proof(record.offer,record.offer.boot,record.readiness)) {
+        fail sql.Error.Decode
+    }
+    if !record.result.is_empty() {
+        let .Some(u) = record.offer.usage else { fail sql.Error.Decode }
+        if !AttemptVerifier.accepts(result_proof(record.offer,record.offer.digest,u,record.result)) { fail sql.Error.Decode }
+    }
+}
+
+/// Verify outside SQLite. The writer compares this checksum before
+/// admitting another offer in the same slot.
+priv fn verified_tail(expected: Option<ProbeProfile>) -> str needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let tail = sql.tx { mut tx: sql.Tx => probe_tail(tx)? }?
+    let .Some(last) = tail else { return "" }
+    let record = decode_probe(last)?
+    if expected is .Some(p) && record.profile != p { return "" }
+    if !AttemptVerifier.accepts(probe_proof(record.profile)) { fail sql.Error.Decode }
+    check_observations(record)?
+    if !record.retirement.is_empty() && !AttemptVerifier.accepts(guest_cleanup(record.offer,record.retirement)) {
+        fail sql.Error.Decode
+    }
+    last.checksum.clone()
+}
+
+priv fn probe_proof(p: ProbeProfile) -> HostProof {
+    HostProof { purpose:.Guest, key:p.key.clone(), packet:flow.guest_packet(p.bundle), signature:p.signature.clone() }
+}
+
+/// These operator-supplied files are excluded from backup. The request
+/// can name only the exact manifest already installed by the controller.
+priv fn probe_profile() -> Option<ProbeProfile> needs { std.sys.Fs, AttemptVerifier } {
+    let key = signatures.public_key("guest-publisher.pub") ?? return .None
+    let data = std.sys.Fs.read_regular_bounded_nofollow("guest-profile.json",1024) ?? return .None
+    let packet = data.into_str() ?? return .None
+    let bundle = std.json.decode<flow.GuestBundle>(packet) ?? return .None
+    if !flow.valid_guest(bundle) || packet != flow.guest_packet(bundle) { return .None }
+    let signed = std.sys.Fs.read_regular_bounded_nofollow("guest-profile.json.sig",1024) ?? return .None
+    let p = ProbeProfile { bundle,key,signature:signed.into_str() ?? return .None }
+    if !AttemptVerifier.accepts(probe_proof(p)) { return .None }
+    .Some(p)
+}
+
+/// Only an explicit operator pin can release a test artifact. Stage
+/// bounded, verified bytes outside the writer. They stay private until a
+/// fresh ready transition checks the producer and custody under the lock.
+priv fn probe_bytes(id: flow.ProbeId, mut checks: ProbeChecks) -> str needs { std.sys.Fs } {
+    let .Some(entry) = id.input else { return "" }
+    if id.batch.is_some() {
+        let grant = std.sys.Fs.read_regular_bounded_nofollow("guest-batch.json",16384) ?? return ""
+        let raw = grant.into_str() ?? return ""
+        let batch = std.json.decode<flow.GuestBatch>(raw) ?? return ""
+        if "${std.json.encode(batch)}\n" != raw { return "" }
+        let ids = flow.batch_members(batch) ?? return ""
+        if !ids.contains(id) { return "" }
+        checks.batch = .Some(batch)
+        for item in ids {
+            if item == id { break }
+            checks.earlier.push(item.clone())
+        }
+    } else {
+        let path = if id.work.is_some() { "guest-job.json" }
+            else if id.scratch.is_some() { "guest-scratch.json" }
+            else if id.service == .Some(.Wheel) { "guest-wheel.json" }
+            else if id.service == .Some(.WheelFiles) { "guest-wheel-files.json" }
+            else if id.service.is_some() { "guest-sqlite.json" }
+            else { "guest-input.json" }
+        let grant = std.sys.Fs.read_regular_bounded_nofollow(path,2048) ?? return ""
+        let raw = grant.into_str() ?? return ""
+        if flow.probe_packet(id) != raw { return "" }
+    }
+    let .Some(data) = download_bytes(entry.artifact) else { return "" }
+    if !entry.members.is_empty() && flow.file_members(entry.members,data.view_of()).is_none() { return "" }
+    std.enc.base64_str(data.view_of(),.Standard)
+}
+
+priv fn probe_granted(tx: sql.Tx, id: flow.ProbeId, checks: ProbeChecks) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(entry) = id.input else { return checks.data.is_empty() }
+    if checks.data.is_empty() || checks.batch.is_some() != id.batch.is_some() ||
+        !batch_turn(tx,checks.earlier,.Live)? { return false }
+    if checks.origin.is_none() || probe_origin(tx,entry,id.linked_source,.Live)? != checks.origin { return false }
+    !custody(tx,entry.run,entry.job,entry.attempt,entry.artifact)?.expired
+}
+
+/// The caller excludes writers throughout the audit. Retain one page of
+/// bodies and carry the scheduling, identity and time checks across pages.
+/// Verify every observer packet outside SQLite. Only the exact publisher
+/// packet, key and signature may repeat across adjacent offers.
+priv fn audit_probes(history: Activations) needs { sql.Db, AttemptVerifier } fails { sql.Error, BackupError } {
+    let remaining = sql.tx { mut tx: sql.Tx => remaining_probes(tx)? }?
+    let total = MAX_PROBES-remaining.to_i64()
+    let rows: Vec<ProbeRow> = []
+    let prior_profile: Option<ProbeProfile> = .None
+    let last = 0i64
+    let generation = ""
+    let revision = 0i64
+    let policy = 0i64
+    let attempts: std.Set<str> = std.Set.new()
+    let witnessed = false
+    let qualification_id = ""
+    let starts: Vec<flow.PreparationCharge> = []
+    let fleet_starts: Vec<flow.PreparationCharge> = []
+    let streaks: std.Map<str,flow.BootFailures> = std.Map.new()
+    let metered = false
+    for i in 0..total.to_u64() {
+        let index = i%PROBE_PAGE.to_u64()
+        if index == 0 {
+            let after = i.to_i64()
+            let end = probe_page_end(after,total)
+            rows = sql.tx { mut tx: sql.Tx =>
+                tx.query_as<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE seq>$after AND seq<=$end ORDER BY seq")?
+            }?
+            if rows.len().to_i64() != end-after { fail sql.Error.Decode }
+        }
+        let row = rows[index]
+        let record = decode_probe(row)?
+        if !guest_validation_known(history,record.offer.id.linked_source) { fail sql.Error.Decode }
+        if row.held != 0 { fail refuse("Reconcile pending guest probe first") }
+        if record.batch.is_some() { sql.tx { mut tx: sql.Tx => audit_batch(tx,record)? }? }
+        check_observations(record)?
+        if !record.retirement.is_empty() {
+            if !AttemptVerifier.accepts(guest_cleanup(record.offer,record.retirement)) { fail sql.Error.Decode }
+            witnessed = true
+        } else if witnessed { fail sql.Error.Decode }
+        if generation != row.generation {
+            generation = row.generation.clone()
+            fleet_starts = []
+            streaks = std.Map.new()
+            let fleet = sql.tx { mut tx: sql.Tx =>
+                decode_fleet(tx.query_one<FleetRow>(sql"SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet WHERE generation=$generation")?)?
+            }?
+            revision = fleet.revision.to_i64()
+            policy = 0
+        }
+        if record.offer.policy < policy || record.offer.policy > revision ||
+            (!record.offer.attempt.is_empty() && !attempts.insert_str_view(record.offer.attempt)) { fail sql.Error.Decode }
+        policy = record.offer.policy
+        if record.offer.id.input is .Some(entry) {
+            let origin = sql.tx { mut tx: sql.Tx =>
+                probe_origin(tx,entry,record.offer.id.linked_source,.Historical {
+                    generation:generation.clone(), revision:record.offer.policy.to_u64() })?
+            }?
+            if origin.is_none() { fail sql.Error.Decode }
+        }
+        if record.offer.id.work is .Some(w) {
+            let o = record.offer
+            let .Some(run) = read_run(w.run)? else { fail sql.Error.Decode }
+            let fleet = sql.tx { mut tx: sql.Tx => policy_for_run(tx,run.number)? }?
+            if fleet.generation != generation || o.policy < 1 { fail sql.Error.Decode }
+            let target = for offset in 0..o.policy.to_u64() {
+                let event = fleet.history[o.policy.to_u64()-1-offset]
+                if event.change is .Withdraw { pin, .. } && pin == run.graph.worker { fail sql.Error.Decode }
+                if event.change is .Allow { target:t, .. } && t.pin == run.graph.worker { break t.clone() }
+            } else { fail sql.Error.Decode }
+            let approved = sql.tx { mut tx: sql.Tx => qualification(tx,target)? }?
+            if !matches_guest_job(target,o.id,run,generation) || approved.profile != record.profile ||
+                (!o.attempt.is_empty() && run.graph.stages[0].jobs[0].container != flow.guest_container(o)) { fail sql.Error.Decode }
+            let .Some(route) = target.guest else { fail sql.Error.Decode }
+            if o.boot_policy is .Some(stamp) {
+                metered = true
+                let failures = streaks.remove(route.qualification)
+                if route.qualification != qualification_id {
+                    qualification_id = route.qualification.clone()
+                    starts = []
+                }
+                let reserved = instant(o.reserved)?
+                if route.preparations is .Some(limit) && limit.scope == .Some(.Fleet) {
+                    if flow.authorize_boot(route,failures,fleet_starts,reserved) != .Some(stamp.clone()) {
+                        fail sql.Error.Decode
+                    }
+                    fleet_starts.push(flow.preparation_charge(route,reserved))
+                } else {
+                    if flow.authorize_boot(route,failures,starts,reserved) != .Some(stamp.clone()) {
+                        fail sql.Error.Decode
+                    }
+                    if route.preparations.is_some() { starts.push(flow.preparation_charge(route,reserved)) }
+                }
+                if o.cancelled.is_empty() { failures = flow.boot_failures(o) }
+                if failures is .Some(streak) { streaks.insert_str_view(route.qualification,streak.clone()) }
+            } else if metered || route.preparations.is_some() { fail sql.Error.Decode }
+        }
+        if instant(record.offer.reserved)? < last { fail sql.Error.Decode }
+        if prior_profile != .Some(record.profile.clone()) {
+            if !AttemptVerifier.accepts(probe_proof(record.profile)) { fail sql.Error.Decode }
+            prior_profile = .Some(record.profile.clone())
+        }
+        last = instant(record.offer.retired)?
+    }
+}
+
+priv struct ProbeChecks {
+    profile: Option<ProbeProfile> = .None, observer: str = "", data: str = "",
+    earlier: Vec<flow.ProbeId> = [],
+    batch: Option<flow.GuestBatch> = .None,
+    snapshot: Option<flow.Graph> = .None,
+    origin: Option<ImportOrigin> = .None,
+    observation: Option<HostProof> = .None, tail: str = "", boot_history: str = "",
+}
+
+/// Return notices only after commit. A readiness decision writes two
+/// revisions, and both must reach live subscribers in replay order.
+priv fn probe_request(q: flow.Probe) -> (flow.Reply,Vec<Notice>)
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let notices: Vec<Notice> = []
+    let reply = checked_probe(q,mut notices)?
+    (reply,notices)
+}
+
+priv fn checked_probe(q: flow.Probe, mut notices: Vec<Notice>) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    if !flow.valid_probe_request(q) { return .Conflict }
+    let fresh = if q is .Ready { .. } { (std.Uuid.v4() ?? fail sql.Error.Internal).text() } else { "" }
+    let checks = ProbeChecks {}
+    match q {
+        .Reserve { id } | .Ready { id, .. } => {
+            // A domain is never reused. Once this step has committed, the
+            // writer can recover a matching receipt without a live grant,
+            // retained producer or payload. Empty checks cannot dispatch.
+            if id.input.is_some() {
+                let domain = id.domain
+                let reserve = if q is .Reserve { .. } { 1i64 } else { 0i64 }
+                let stored = sql.tx { mut tx: sql.Tx =>
+                    tx.scalar<i64>(sql"SELECT count(*) FROM guest_probes WHERE domain=$domain AND ($reserve=1 OR boot IS NOT NULL OR held=0)")?
+                }?
+                if stored != 0 { return apply_probe(q,checks,fresh,mut notices)? }
+            }
+            if q is .Ready { boot, signature, .. } && id.scope.is_some() {
+                let held = sql.tx { mut tx: sql.Tx => held_probe(tx)? }?
+                if held is .Some(r) && r.offer.id == id && r.offer.attempt.is_empty() {
+                    let proof = ready_proof(r.offer,boot,signature)
+                    if !AttemptVerifier.accepts(proof) { return .Conflict }
+                    checks.observation = .Some(proof)
+                }
+            }
+            if q is .Reserve { .. } {
+                checks.tail = verified_tail(.None)?
+                if id.work is .Some(w) { checks.boot_history = verified_boot(w)? }
+            }
+            checks.profile = probe_profile()
+            checks.observer = signatures.public_key("guest-observer.pub") ?? ""
+            if checks.profile.is_some() {
+                let data = probe_bytes(id,mut checks)
+                checks.data = data
+            }
+            if id.input is .Some(entry) && !checks.data.is_empty() {
+                let evidence = sql.tx { mut tx: sql.Tx => probe_origin(tx,entry,id.linked_source,.Live)? }?
+                if evidence is .Some(origin) && check_origin(origin) { checks.origin = .Some(origin.clone()) }
+            }
+            if id.work is .Some(w) && !checks.data.is_empty() { checks.snapshot = guest_snapshot(w.source,checks.data) }
+            if flow.guest_validation(id.linked_source) is .Some(v) {
+                let guard = guest_validation_guard(v) ?? return .Conflict
+                defer std.sys.Fs.close_quiet(move guard)
+                return apply_probe(q,checks,fresh,mut notices)?
+            }
+        },
+        .Result { id, boot, attempt, digest, usage, signature, product } => {
+            if usage is .Some(u) {
+                let held = sql.tx { mut tx: sql.Tx => held_probe(tx)? }?
+                if held is .Some(r) && r.offer.id == id && r.offer.boot == boot && r.offer.attempt == attempt &&
+                    r.offer.accepted.is_empty() {
+                    let signed = r.offer.clone()
+                    signed.product = product.clone()
+                    let proof = result_proof(signed,digest,u,signature)
+                    if !AttemptVerifier.accepts(proof) { return .Conflict }
+                    // Administrative qualification never publishes bytes.
+                    // For a fresh job, compare staged bytes before the
+                    // writer rechecks this exact signed receipt.
+                    if id.work.is_some() && product is .Some(file) && !valid_product(file,[]) { return .Conflict }
+                    checks.observation = .Some(proof)
+                }
+            }
+        },
+        .Retire { id, attempt, signature } => {
+            let held = sql.tx { mut tx: sql.Tx => held_probe(tx)? }?
+            if held is .Some(r) && r.offer.id == id && r.offer.attempt == attempt {
+                let proof = guest_cleanup(r.offer,signature)
+                if !AttemptVerifier.accepts(proof) { return .Conflict }
+                checks.observation = .Some(proof)
+            }
+        },
+        _ => (),
+    }
+    apply_probe(q,checks,fresh,mut notices)?
+}
+
+priv fn apply_probe(q: flow.Probe, checks: ProbeChecks, fresh: str, mut notices: Vec<Notice>)
+    -> flow.Reply needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let domain = flow.probe_domain(q)
+    sql.tx_write { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        let generation = fleet.generation
+        let current = held_probe(tx)?
+        if domain.is_empty() {
+            let .Some(active) = current else { return flow.Reply.Missing }
+            return flow.Reply.Probe(flow.ProbeReceipt { offer:active.offer.clone(),fresh:false })
+        }
+        let row = tx.query_opt<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE domain=$domain")?
+        let now = std.sys.Clock.wall().ns
+        if now <= 0 || now > 9223372028854775807 { return flow.Reply.Conflict }
+        if row is .Some(old) {
+            let record = decode_probe(old)?
+            let prior = record.offer.clone()
+            if q is .Inspect { .. } { return flow.Reply.Probe(flow.ProbeReceipt { offer:prior,fresh:false }) }
+            if generation != prior.id.generation { return flow.Reply.Conflict }
+            let .Some(next) = flow.change_offer(prior,q,utc(now),fleet.revision.to_i64(),fresh) else { return flow.Reply.Conflict }
+            if q is .Retire { signature, .. } {
+                if next == prior {
+                    if record.retirement != signature { return flow.Reply.Conflict }
+                } else {
+                    if checks.observation != .Some(guest_cleanup(prior,signature)) { return flow.Reply.Conflict }
+                    record.retirement = signature.clone()
+                }
+            }
+            if next == prior {
+                if q is .Ready { signature, .. } && record.readiness != signature { return flow.Reply.Conflict }
+                if q is .Result { signature, .. } && record.result != signature { return flow.Reply.Conflict }
+                return flow.Reply.Probe(flow.ProbeReceipt { offer:prior,fresh:false })
+            }
+            if q is .Result { digest, usage, signature, .. } && usage is .Some(u) {
+                if record.readiness.is_empty() || checks.observation != .Some(result_proof(next,digest,u,signature)) {
+                    return flow.Reply.Conflict
+                }
+                record.result = signature.clone()
+            }
+            if q is .Ready { boot, signature, .. } {
+                if prior.id.scope is .Some(s) {
+                    if s.revision.is_none() || checks.observation != .Some(ready_proof(prior,boot,signature)) {
+                        return flow.Reply.Conflict
+                    }
+                    record.readiness = signature.clone()
+                }
+                if checks.profile != .Some(record.profile.clone()) || prior.observer != checks.observer ||
+                    !flow.guest_live(record.profile.bundle,now) || !probe_granted(tx,prior.id,checks)? ||
+                    !guest_eligible(tx,fleet,prior.id,checks.snapshot,record.profile)? ||
+                    tx.scalar<i64>(sql"SELECT count(*) FROM guest_probes WHERE boot=$boot")? != 0 { return flow.Reply.Conflict }
+                if tx.exec(sql"UPDATE guest_probes SET boot=$boot WHERE domain=$domain AND boot IS NULL")? != 1 { fail sql.Error.Decode }
+            }
+            record.offer = next.clone()
+            let body = std.json.encode(record)
+            let checksum = sha(body)
+            let held = if next.retired.is_empty() { 1i64 } else { 0i64 }
+            if tx.exec(sql"UPDATE guest_probes SET body=$body,checksum=$checksum,held=$held WHERE domain=$domain AND held=1")? != 1 {
+                fail sql.Error.Decode
+            }
+            advance_guest_job(tx,next,q,mut notices)?
+            let payload = if q is .Ready { .. } { checks.data.clone() } else { "" }
+            return flow.Reply.Probe(flow.ProbeReceipt { offer:next,fresh:true,payload })
+        }
+        if q is .Inspect { .. } { return flow.Reply.Missing }
+        let .Reserve { id } = q else { return flow.Reply.Conflict }
+        if id.scope is .Some(s) && s.revision.is_none() { return flow.Reply.Conflict }
+        let .Some(profile) = checks.profile else { return flow.Reply.Conflict }
+        let observer = checks.observer
+        if !flow.reviewer_key(observer) || observer == profile.key || current.is_some() ||
+            id.generation != generation || !flow.guest_permits(profile.bundle,id) ||
+            !flow.guest_live(profile.bundle,now) || !probe_granted(tx,id,checks)? ||
+            !guest_eligible(tx,fleet,id,checks.snapshot,profile)? ||
+            remaining_probes(tx)? == 0 {
+            return flow.Reply.Conflict
+        }
+        if probe_tail(tx)? is .Some(last) {
+            if last.checksum != checks.tail || instant(decode_probe(last)?.offer.retired)? > now { return flow.Reply.Conflict }
+        } else if !checks.tail.is_empty() { return flow.Reply.Conflict }
+        let offer = flow.ProbeOffer { id:id.clone(), policy:fleet.revision.to_i64(), reserved:utc(now),
+            deadline:utc(now+flow.GUEST_READY_NS),observer:observer.clone() }
+        if id.work is .Some(w) {
+            offer.boot_policy = boot_policy(tx,fleet,w,checks.boot_history,now)?
+            if offer.boot_policy.is_none() { return flow.Reply.Conflict }
+            if id.batch.is_some() { offer.batch_through = .Some(tx.scalar<i64>(sql"SELECT max(rowid) FROM transitions")?) }
+        }
+        if !flow.valid_offer(offer) { return flow.Reply.Conflict }
+        let body = std.json.encode(ProbeRecord { offer:offer.clone(),profile:profile.clone(),batch:checks.batch.clone() })
+        let checksum = sha(body)
+        let _ = tx.exec(sql"INSERT INTO guest_probes(domain,generation,held,body,checksum,observer) VALUES($domain,$generation,1,$body,$checksum,$observer)")?
+        flow.Reply.Probe(flow.ProbeReceipt { offer,fresh:true })
+    }?
+}

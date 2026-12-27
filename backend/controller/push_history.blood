@@ -1,0 +1,270 @@
+namespace controller
+
+/// A superseded registration can still explain an old delivery. Follow
+/// the same immutable links as registration history. A staged replacement
+/// that never became current cannot be inspected as a historical binding.
+priv struct PushOrigin { repo: snapshots.GitHubRepository, tag: Option<flow.GitTag> }
+
+priv fn push_origin(q: flow.PushHistoryQuery, head: flow.RegistrationHead) -> PushOrigin
+    needs { std.sys.Fs } fails { BackupError } {
+    let (reg,_) = historical_activation(q.registration,q.activation,head)?
+    let repo = reg.github ?? fail refuse("Expected GitHub activation")
+    PushOrigin { repo,tag:reg.tag.clone() }
+}
+
+/// A moved tip may still have an earlier run. Preserve both facts and
+/// never infer that this particular delivery started the matching run.
+priv fn push_outcome(tx: sql.Tx, push: flow.Push, generation: str, head: flow.RegistrationHead) -> flow.PushOutcome
+    needs { sql.Db } fails { sql.Error } {
+    if lookup_delivery(tx,push.event.id)? is .Some(d) {
+        if d.event != push.event || !flow.github_sha(d.observed) { fail sql.Error.Decode }
+        if d.run is .Some(run) { return .Matched { run:run.clone(),observed:d.observed.clone() } }
+        return .Moved { observed:d.observed.clone() }
+    }
+    if generation != push.generation { return .Restored }
+    if head.activation != push.event.activation { return .Replaced }
+    if head.paused { return .Paused }
+    .Pending
+}
+
+priv fn push_record(tx: sql.Tx, push: flow.Push, generation: str, head: flow.RegistrationHead,
+    origin: PushOrigin) -> flow.PushRecord needs { sql.Db } fails { sql.Error } {
+    if push.hook is .Some(h) {
+        let .Some(c) = origin.repo.connection else { fail sql.Error.Decode }
+        if c.app != h.app { fail sql.Error.Decode }
+    }
+    if origin.repo.pull_request.is_some() != push.pull_action.is_some() || origin.tag.is_some() != push.tag.is_some() ||
+        origin.repo.queue_base.is_empty() != push.event.merge_group.is_empty() { fail sql.Error.Decode }
+    let outcome = if origin.tag is .Some(tag) {
+        let .Some(notice) = push.tag else { fail sql.Error.Decode }
+        if notice.reference != tag.reference || lookup_delivery(tx,push.event.id)?.is_some() { fail sql.Error.Decode }
+        flow.PushOutcome.TagObserved { approved:tag.clone() }
+    } else { push_outcome(tx,push,generation,head)? }
+    flow.PushRecord { push:push.clone(),outcome }
+}
+
+priv fn push_history(q: flow.PushHistoryQuery) -> flow.Reply
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !flow.valid_push_history_query(q) { return .Conflict }
+    let name = q.registration
+    let active = q.activation
+    // Sample the pointer under source-policy so an operator who already
+    // fenced intake with the registration lock can recheck tag history.
+    // Recheck the period after reading any mutable routing outcomes.
+    let head = published_head(name) ?? return .Conflict
+    let origin = push_origin(q,head) ?? return .Conflict
+    let result = sql.tx { mut tx: sql.Tx =>
+        let generation = recovery_generation(tx)?
+        if !q.deliveries.is_empty() {
+            let page = flow.PushHistory { items:[],generation:generation.clone() }
+            for delivery in q.deliveries {
+                let id = flow.DeliveryId { registration:name.clone(),delivery:delivery.clone() }
+                let .Some(push) = lookup_push(tx,id)? else { continue }
+                if push.event.activation != active { continue }
+                page.items.push(push_record(tx,push,generation,head,origin)?)
+            }
+            if !flow.valid_push_history(q,page) { fail sql.Error.Decode }
+            return flow.Reply.PushHistory(page)
+        }
+        let before = q.before
+        let cursor = if before.is_empty() { 0i64 } else {
+            let id = flow.DeliveryId { registration:name.clone(),delivery:before.clone() }
+            let .Some(anchor) = lookup_push(tx,id)? else { return flow.Reply.Conflict }
+            if anchor.event.activation != active { return flow.Reply.Conflict }
+            tx.scalar_opt<i64>(sql"SELECT seq FROM github_pushes WHERE registration=$name AND activation=$active AND delivery=$before")?
+                ?? return flow.Reply.Conflict
+        }
+        if !before.is_empty() && cursor <= 0 { fail sql.Error.Decode }
+        let rows = tx.query_as<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE registration=$name AND activation=$active AND ($cursor=0 OR seq<$cursor) ORDER BY seq DESC LIMIT 17")?
+        let page = flow.PushHistory { items:[] }
+        for row in rows {
+            if page.items.len() == 16 {
+                page.before = page.items[15].push.event.id.delivery.clone()
+                break
+            }
+            page.items.push(push_record(tx,verified_push(tx,row)?,generation,head,origin)?)
+        }
+        if !flow.valid_push_history(q,page) { fail sql.Error.Decode }
+        flow.Reply.PushHistory(page)
+    }?
+    if (published_head(name) ?? return .Conflict) != head { return .Conflict }
+    result
+}
+
+priv fn final_tag_push(tx: sql.Tx, name: str, previous: str) -> flow.Push needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE registration=$name AND activation=$previous ORDER BY seq DESC LIMIT 1")? ?? fail sql.Error.Decode
+    let p = verified_push(tx,row)?
+    if lookup_delivery(tx,p.event.id)?.is_some() { fail sql.Error.Decode }
+    p
+}
+
+/// A notice accepted for the successor before its first poll requires
+/// another review, even if the ref still names the same object. Read the
+/// boundary in the admission writer, after checking for an exact retry.
+priv fn creation_current(tx: sql.Tx, reg: snapshots.Registration, active: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(link) = reg.from_tag_creation else { return true }
+    let name = reg.name
+    if reg.approval_generation != recovery_generation(tx)? ||
+        tx.scalar<i64>(sql"SELECT count(*) FROM github_pushes WHERE registration=$name AND activation=$active")? != 0 { return false }
+    let prior = final_tag_push(tx,name,reg.previous)?
+    link == snapshots.tag_creation(prior)
+}
+
+priv fn creation_push(reg: snapshots.Registration) -> flow.Push needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx => final_tag_push(tx,reg.name,reg.previous)? }?
+}
+
+test "a pending tag decision is fenced by newer intake and recovery" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let name = "api"
+        let tag = flow.GitTag { reference:"refs/tags/v1",commit:std.text.repeat("a",40),object:std.text.repeat("b",40) }
+        let reg = snapshots.Registration { name:name.clone(),repository:"/repo/.git",definition:tag.commit.clone(),
+            branch:"",snapshot:sha("source"),validator:sha("validator"),fixed:[],previous:"",provider:sha("provider"),
+            github:.Some(snapshots.GitHubRepository { id:1,name:"org/repo" }),tag:.Some(tag.clone()) }
+        let id = flow.DeliveryId { registration:name.clone(),delivery:"github-00000000-0000-0000-0000-000000000001" }
+        let event = flow.SourceEvent { id,activation:sha(std.json.encode(reg)),subject:tag.object.clone() }
+        let p = flow.Push { event,payload:sha("first"),before:std.text.repeat("0",40),received:"2026-12-24T00:00:00Z",
+            created:true,forced:false,tag:.Some(flow.TagNotice { reference:tag.reference.clone(),action:.Created }) }
+        assert receive_push(p)? is .Received
+        let .Some(next) = snapshots.tag_replacement(reg,p,0) else { assert false; return }
+        let active = sha(std.json.encode(next))
+        let restored = next.clone()
+        restored.approval_generation = sha("another")
+        sql.tx { mut tx: sql.Tx =>
+            assert creation_current(tx,next,active)?
+            assert !creation_current(tx,restored,active)?
+        }?
+        p.event.activation = active.clone()
+        p.event.id.delivery = "github-00000000-0000-0000-0000-000000000002"
+        p.payload = sha("second")
+        assert receive_push(p)? is .Received
+        sql.tx { mut tx: sql.Tx => assert !creation_current(tx,next,active)? }?
+    }
+}
+
+/// After replacement the old activation cannot accept another webhook.
+/// Reconstruct the exact successor from its predecessor's final receipt,
+/// including on an isolated restore where the generation has since changed.
+priv fn verify_tag_creation(reg: snapshots.Registration) needs { sql.Db, std.sys.Fs } fails { BackupError } {
+    let invalid = "Invalid GitHub tag creation approval"
+    let name = reg.name
+    let previous = reg.previous
+    let raw = object(previous)?.into_str() ?? fail refuse(invalid)
+    let prior = snapshots.registration(name,raw) ?? fail refuse(invalid)
+    let period = snapshots.previous_period(reg) ?? fail refuse(invalid)
+    let push = creation_push(reg) ?? fail refuse(invalid)
+    let expected = snapshots.tag_replacement(prior,push,period) ?? fail refuse(invalid)
+    if std.json.encode(expected) != std.json.encode(reg) { fail refuse(invalid) }
+}
+
+/// Bound the decoded rows even on a branch with no matching webhook.
+/// The transaction keeps the offsets stable across pages.
+priv fn matching_push(tx: sql.Tx, q: flow.ValidationSubject, generation: str, pull: bool,
+    through: i64) -> Option<flow.Push> needs { sql.Db } fails { sql.Error } {
+    let name = q.registration
+    let active = q.activation
+    for page in 0..65 {
+        let skip = page * 64
+        let rows = tx.query_as<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE registration=$name AND activation=$active AND generation=$generation AND seq<=$through ORDER BY seq DESC LIMIT 64 OFFSET $skip")?
+        if page == 64 && !rows.is_empty() { fail sql.Error.Decode }
+        for row in rows {
+            let push = checked_push(row)?
+            if push.tag.is_some() || !push.event.merge_group.is_empty() || pull != push.pull_action.is_some() { fail sql.Error.Decode }
+            if push.event.subject == q.commit {
+                if !complete_intake(tx,push,row.seq)? { fail sql.Error.Decode }
+                return .Some(push)
+            }
+        }
+        if rows.len() < 64 { break }
+    }
+    .None
+}
+
+priv fn latest_push(tx: sql.Tx, q: flow.ValidationSubject, generation: str, head: flow.RegistrationHead,
+    pull: bool) -> Option<flow.PushRecord> needs { sql.Db } fails { sql.Error } {
+    let .Some(push) = matching_push(tx,q,generation,pull,9223372036854775807)? else { return .None }
+    let outcome = push_outcome(tx,push,generation,head)?
+    .Some(flow.PushRecord { push:push.clone(),outcome })
+}
+
+/// This query compares local evidence for a supplied commit. The CLI
+/// independently reads the remote; the controller never infers a live tip
+/// from an operator request. No provider work occurs on the HTTP reactor.
+priv fn check_coverage(q: flow.ValidationSubject) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    if !flow.tip_subject(q) { return .Conflict }
+    let name = q.registration
+    let active = q.activation
+    let guard = registration_reader(name) ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move guard)
+    let (head,reg) = current_registration(name,active) ?? return .Conflict
+    if head.paused || (reg.tag is .Some(tag) && q.commit != tag.commit) { return .Conflict }
+    if snapshots.delivery_format(reg) is .Some(format) {
+        if q.commit.len() != snapshots.git_width(format) { return .Conflict }
+    } else if reg.github.is_none() || !flow.check_subject(q) || !snapshots.queue_base(reg).is_empty() { return .Conflict }
+    let (v,archive) = match published_verdict(q)? {
+        .Verdict(value) => (value.clone(),""),
+        .ArchivedVerdict(record) => (record.verdict.clone(),record.archived.clone()),
+        _ => return .Conflict,
+    }
+    let result = sql.tx { mut tx: sql.Tx =>
+        let generation = recovery_generation(tx)?
+        let archived = !archive.is_empty()
+        if archived && generation != archive { fail sql.Error.Decode }
+        let tracked: Option<flow.Delivery> = if reg.tag.is_none() {
+            tracked_head(tx,q,generation,head,reg.github.is_some())?
+        } else { .None }
+        let .Some(repo) = reg.github else {
+            let view = flow.CheckCoverage { verdict:v.clone(),archived,generation,tracked }
+            if reg.tag is .Some(approved) { view.tag = .Some(flow.TagCoverage { approved:approved.clone() }) }
+            return view
+        }
+        if reg.tag is .Some(approved) {
+            let tag = flow.TagCoverage { approved:approved.clone() }
+            if tx.query_opt<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE registration=$name AND activation=$active AND generation=$generation ORDER BY seq DESC LIMIT 1")? is .Some(row) {
+                let origin = PushOrigin { repo:repo.clone(),tag:reg.tag.clone() }
+                tag.latest = .Some(push_record(tx,verified_push(tx,row)?,generation,head,origin)?)
+            }
+            return flow.CheckCoverage { verdict:v.clone(),archived,generation,tag:.Some(tag) }
+        }
+        let latest = latest_push(tx,q,generation,head,repo.pull_request.is_some())?
+        let report: Option<flow.CheckReceipt> = if !archived && repo.connection.is_some() && flow.check_conclusion(v.state).is_some() {
+            report_state(tx,v)?
+        } else { .None }
+        flow.CheckCoverage { verdict:v.clone(),archived,generation,latest,report,tracked }
+    }?
+    if result.tracked is .Some(d) && d.event.tip is .Some(t) && !flow.matches_tip_paths(t,reg.tracked_paths) {
+        fail sql.Error.Decode
+    }
+    if !flow.valid_coverage(q,result,reg.github.is_some()) { fail sql.Error.Decode }
+    .Coverage(result)
+}
+
+test "tip lookup finds the newest matching event beyond a page of unrelated heads" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let q = flow.ValidationSubject { registration:"api",activation:std.text.repeat("c",64),commit:std.text.repeat("a",40) }
+        let head = flow.RegistrationHead { activation:q.activation.clone(),paused:false }
+        let event = flow.validation_event(q)
+        for i in 10..76 {
+            event.id.delivery = "github-00000000-0000-0000-0000-0000000000$i"
+            if i == 12 { event.subject = std.text.repeat("b",40) }
+            let push = flow.Push { event:event.clone(),payload:sha("event-$i"),before:std.text.repeat("0",40),
+                received:"2026-12-23T00:00:00Z",created:true,forced:false }
+            assert receive_push(push)? is .Received
+        }
+        let result = sql.tx { mut tx: sql.Tx => latest_push(tx,q,"",head,false)? }?
+        let .Some(item) = result else { assert false; return }
+        assert item.push.payload == sha("event-11") && item.outcome == .Pending
+        sql.tx { mut tx: sql.Tx =>
+            let .Some(first) = matching_push(tx,q,"",false,1)? else { assert false; return }
+            assert first.payload == sha("event-10")
+            assert matching_push(tx,q,"",false,0)?.is_none()
+            assert matching_push(tx,q,std.text.repeat("d",64),false,66)?.is_none()
+        }?
+        q.commit = std.text.repeat("e",40)
+        let missing = sql.tx { mut tx: sql.Tx => latest_push(tx,q,"",head,false)? }?
+        assert missing.is_none()
+    }
+}

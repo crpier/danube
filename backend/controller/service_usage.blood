@@ -1,0 +1,120 @@
+namespace controller
+
+/// Reconstruct key versions from the verified directory. A renewal of
+/// membership with the same key does not reset that credential's usage.
+priv struct ServiceKeys {
+    versions: Vec<flow.ServiceCredential> = [],
+    index: std.Map<str,u64>,
+}
+
+priv fn service_keys(name: str, roster: [str]) -> ServiceKeys needs { std.sys.Fs } fails { BackupError } {
+    let keys = ServiceKeys { index:std.Map.new() }
+    for i in 0..roster.len() {
+        let revision = roster[roster.len()-1-i]
+        let record = share_roster(revision)?
+        for who in record.roster.members {
+            if who.id != name { continue }
+            let .Some(service) = who.job_service else { fail refuse("Expected dedicated job service") }
+            // Count actual transitions. The inline list restarts after
+            // seven retirements, while journal attribution is permanent.
+            let id = flow.service_key_id(who.key)
+            let count = keys.versions.len()
+            if count == 0 || keys.versions[count-1].id != id {
+                if count > 0 { keys.versions[count-1].retired = record.installed.clone() }
+                keys.versions.push(flow.ServiceCredential {
+                    id,installed:record.installed.clone(),expires:service.expires.clone(),
+                })
+            } else if keys.versions[count-1].expires != service.expires { fail refuse("Inconsistent service key history") }
+            keys.index.insert_str_view(revision,keys.versions.len()-1)
+        }
+    }
+    keys
+}
+
+priv fn count_service_event(mut keys: ServiceKeys, name: str, event: flow.AccessEvent) fails { sql.Error } {
+    let .Some(who) = event.permission.recipient else { return }
+    if who.member != name { return }
+    let i = keys.index.get(who.roster) ?? fail sql.Error.Decode
+    if who.kind != .Service || i >= keys.versions.len() { fail sql.Error.Decode }
+    let at = instant(event.at)?
+    match event.action {
+        .Invite => { keys.versions[i].invitations += 1 },
+        .Claim => {
+            keys.versions[i].claims += 1
+            let last = keys.versions[i].last_claim
+            if last.is_empty() || at > instant(last)? { keys.versions[i].last_claim = event.at.clone() }
+        },
+        .Status | .Logs | .Tests | .Artifact | .Search | .Diagnosis => {
+            keys.versions[i].reads += 1
+            let last = keys.versions[i].last_read
+            if last.is_empty() || at > instant(last)? { keys.versions[i].last_read = event.at.clone() }
+        },
+        .Revoke => (),
+        .Retry | .Issue => fail sql.Error.Decode,
+    }
+}
+
+/// The single controller owns the access journal throughout this read.
+/// Verify each run once, including events on other grants, so a changed
+/// recipient cannot silently drop a disclosure from the totals.
+priv fn service_events(mut keys: ServiceKeys, name: str, roster: [str])
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let count = sql.scalar<i64>("SELECT count(*) FROM access_events",[])?
+    if count > 4096 { fail refuse("Too many access events for service inventory") }
+    let checked: std.Set<str> = std.Set.new()
+    let totals = AccessTotals {}
+    let after = 0i64
+    while after < count {
+        let rows = sql.tx { mut tx: sql.Tx =>
+            tx.query_as<AccessRow>(sql"SELECT seq,run,grant_id,revision,body FROM access_events WHERE seq>$after ORDER BY seq LIMIT 32")?
+        }?
+        if rows.is_empty() { fail sql.Error.Decode }
+        for row in rows {
+            if row.seq != after+1 || row.seq > count { fail sql.Error.Decode }
+            if checked.insert_str_view(row.run) {
+                if checked.len() > 128 { fail refuse("Too many observed runs for service inventory") }
+                let .Some(run) = read_run(row.run)? else { fail sql.Error.Decode }
+                let history = sql.tx { mut tx: sql.Tx => replay_run(tx,run,true)? }?
+                verify_attempts(history.proofs)?
+                audit_access(run,roster,mut totals)?
+            }
+            count_service_event(mut keys,name,decode_access(row)?)?
+            after = row.seq
+        }
+    }
+    check_access_totals(totals)?
+}
+
+priv fn service_usage(name: str) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    if !flow.token(name) || !prepare_access_locks() { return .Conflict }
+    let guard = source_reader("roster") ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move guard)
+    if (try folder("objects")).is_err() { return .Conflict }
+    try {
+        let roster = verified_roster()?
+        if roster.is_empty() { return .Missing }
+        let head = share_roster(roster[0])?
+        for who in head.roster.members {
+            if who.id != name { continue }
+            let .Some(service) = who.job_service else { return .Missing }
+            let keys = service_keys(name,roster)?
+            service_events(mut keys,name,roster)?
+            let now = std.sys.Clock.wall().ns
+            let directory = access_directory(now)?
+            let state: flow.JobServiceState = if !who.active { .Disabled }
+                else if now >= instant(service.expires)? { .Expired }
+                else if directory is .Active { revision, .. } && revision == roster[0] { .Active }
+                else { .DirectoryClosed }
+            let info = flow.ServiceUsage { member:name.clone(),organization:service.organization.clone(),
+                owner:service.owner.clone(),client:service.client.clone(),roster:roster[0].clone(),
+                observed:utc(now),state,credentials:keys.versions }
+            if !flow.valid_service_usage(name,info) { fail sql.Error.Decode }
+            return .ServiceUsage(info)
+        }
+        .Missing
+    } catch {
+        BackupError { .. } => .Conflict,
+        err => fail err,
+    }
+}

@@ -1,0 +1,205 @@
+namespace local
+
+/// Local objects live outside the database. Only digest names are resolved;
+/// neither a guest nor a controller reply can choose a filesystem path.
+priv fn objects(create: bool) -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    let state = Channel.storage()?
+    private_dir(state, create)?
+    let dir = "$state/objects"
+    private_dir(dir, create)?
+    dir
+}
+
+priv fn artifacts(create: bool) -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    let dir = "${objects(create)?}/artifacts"
+    private_dir(dir, create)?
+    dir
+}
+
+priv fn product_receipt(work: flow.Work, id: str, slot: str) -> flow.Artifact fails { Problem } {
+    if flow.artifact_expired(work, id) { fail problem("Artifact expired: ${work.id}/$id") }
+    let .Some(job) = flow.producer(work.graph, id, work.graph.stages.len()) else { fail problem("Unknown producer") }
+    if !flow.successful(job) || job.artifact.is_empty() ||
+        (!slot.is_empty() && job.artifact != slot) { fail problem("No accepted artifact") }
+    let .Some(report) = job.report else { fail problem("Missing producer report") }
+    let .Some(file) = report.artifact else { fail problem("Missing artifact receipt") }
+    // Guest artifacts bind the signed profile. Keep the native image
+    // allowlist unchanged for ordinary workers and resume.
+    let matches = if work.graph.guest.is_some() {
+        flow.guest_graph(work.graph) && work.graph.image == report.image
+    } else { image_matches(work.graph.image, report.image) }
+    if !matches || file.bytes > flow.ARTIFACT_LIMIT || !flow.digest(file.digest) { fail problem("Invalid artifact receipt") }
+    file.clone()
+}
+
+priv fn receipt_bytes(file: flow.Artifact) -> std.bytes.Bytes needs { Channel, std.sys.Fs } fails { Problem } {
+    let data = checked_object(artifacts(false)?,file.digest,file.bytes)?
+    if data.len() != file.bytes { fail problem("Invalid artifact receipt") }
+    data
+}
+
+priv fn product(work: flow.Work, id: str, slot: str) -> std.bytes.Bytes needs { Channel, std.sys.Fs } fails { Problem } {
+    receipt_bytes(product_receipt(work,id,slot)?)?
+}
+
+/// Stage the verified bytes privately. FailIfExists publishes via a sibling
+/// temporary file and link(2), so concurrent edits always win at the leaf.
+/// A single filename avoids traversing checkout-controlled parent paths.
+priv fn export_file(name: str, data: [u8]) needs { Channel, std.sys.Fs, std.sys.Random } fails { Problem } {
+    if !ci.file_path(name) || name.contains("/") { fail problem("Expected a visible filename in the current directory") }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate export name")
+    let staging = "${objects(false)?}/export-${id.text()}"
+    let fd = std.sys.Fs.open(staging, .CreateNew) ?? fail problem("Cannot stage artifact")
+    defer { std.sys.Fs.remove(staging) ?? () }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600) ?? fail problem("Cannot restrict export permissions")
+    std.sys.Fs.write_all(fd, data) ?? fail problem("Cannot stage verified bytes")
+    let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+    let count = std.sys.Fs.copy_file_with(staging, "./$name", options)
+        ?? fail problem("Cannot export $name; existing files are never replaced")
+    if count != data.len() { fail problem("Export length mismatch") }
+}
+
+priv const ARTIFACT_USAGE: str = "artifact RUN JOB [--list | (--out-dir|--compare-dir) NAME --sha256 DIGEST [--preserve-executables] | [--member NAME] [--out FILE [--sha256 DIGEST]]]"
+
+priv fn download(args: [str]) -> u8 needs { ImageExport, Channel, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    let usage = "Usage: danube $ARTIFACT_USAGE"
+    if args.len() < 3 || !flow.token(args[2]) { fail problem(usage) }
+    let list = args.len() == 4 && args[3] == "--list"
+    let directory = (args.len() == 7 || (args.len() == 8 && args[7] == "--preserve-executables")) &&
+        (args[3] == "--out-dir" || args[3] == "--compare-dir") && args[5] == "--sha256" && flow.digest(args[6])
+    let member = args.len() >= 5 && args[3] == "--member"
+    let index = if member { 5u64 } else { 3u64 }
+    if !list && !directory && args.len() != index && !((args.len() == index+2 || args.len() == index+4) &&
+        args[index] == "--out" && (args.len() == index+2 ||
+        (args[index+2] == "--sha256" && flow.digest(args[index+3])))) { fail problem(usage) }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let work = read_evidence(args[1])?
+    let bytes = product(work, args[2], "")?
+    let offset = 0u64
+    let end = bytes.len()
+    if list || member || directory {
+        let .Some(job) = flow.producer(work.graph,args[2],work.graph.stages.len()) else { fail problem("Missing producer") }
+        let .Some(entries) = flow.file_members(job.artifact_files,bytes.view_of()) else { fail problem("Expected a verified file set") }
+        if directory {
+            if hash(bytes.view_of()) != args[6] { fail problem("Unexpected artifact digest") }
+            let dest = tree_destination(args[4])?
+            if args[3] == "--compare-dir" {
+                let diff = compare_tree(dest,entries,args.len() == 8)?
+                std.sys.Stdio.write_out("${std.json.encode(diff)}\n") ?? fail problem("Cannot write directory comparison")
+                if !same_tree(diff) { return 3 }
+                return 0
+            }
+            export_tree(dest,entries,bytes.view_of(),args.len() == 8)?
+            return 0
+        }
+        if list {
+            std.sys.Stdio.write_out("${std.json.encode(entries)}\n") ?? fail problem("Cannot write artifact list")
+            return 0
+        }
+        let selected = for entry in entries {
+            if entry.name == args[4] { break entry.clone() }
+        } else { fail problem("Unknown artifact member") }
+        if selected.kind == .Some(.Directory) { fail problem("Expected a regular artifact member") }
+        offset = selected.offset
+        end = offset+selected.bytes
+    }
+    let data = bytes.view_of()[offset..end]
+    if args.len() > index {
+        if args.len() == index+4 && hash(data) != args[index+3] { fail problem("Unexpected artifact digest") }
+        export_file(args[index+1], data)?
+        return 0
+    }
+    std.sys.Stdio.write_out(data) ?? fail problem("Cannot write artifact")
+    0
+}
+
+priv fn hash(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn checked_object(dir: str, digest: str, limit: u64 = 1048576) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    if !flow.digest(digest) { fail problem("Invalid object identity") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/$digest", limit)
+        ?? fail problem("Cannot read retained object $digest")
+    if hash(data.view_of()) != digest { fail problem("Retained object digest mismatch: $digest") }
+    data
+}
+
+/// Atomic publication precedes admission. Concurrent writers for the same
+/// name have already verified identical content. Never repair corrupt data.
+priv fn publish(dir: str, digest: str, data: [u8], limit: u64 = 1048576) needs { std.sys.Fs } fails { Problem } {
+    if data.len() > limit || hash(data) != digest { fail problem("Content changed or exceeded $limit bytes") }
+    let path = "$dir/$digest"
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot inspect object")) {
+        std.sys.Fs.write_durable(path, data, .Stable) ?? fail problem("Cannot persist object $digest")
+    }
+    let _ = checked_object(dir, digest,limit)?
+}
+
+priv fn retain(snap: snapshots.Snapshot, source: str, pipeline: str) -> str needs { std.sys.Fs, Channel } fails { Problem } {
+    let state = Channel.storage()?
+    private_dir(state, true)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let dir = objects(true)?
+    let wasm = std.sys.Fs.read_regular_bounded_nofollow(pipeline, 1048576) ?? fail problem("Cannot retain pipeline")
+    publish(dir, snap.module, wasm.view_of())?
+    publish(dir, source, std.bytes.of_str(std.json.encode(snap)),snapshots.SNAPSHOT_BYTES)?
+    "$dir/${snap.module}"
+}
+
+priv fn read_snapshot(source: str) -> snapshots.Snapshot needs { Channel, std.sys.Fs } fails { Problem } {
+    let dir = objects(false)?
+    let data = checked_object(dir,source,snapshots.SNAPSHOT_BYTES)?
+    let raw = data.into_str() ?? fail problem("Invalid snapshot encoding")
+    let .Some(snap) = snapshots.decode(raw) else { fail problem("Invalid retained snapshot") }
+    check_runtime(snap.plan, snap.image)?
+    let _ = checked_object(dir, snap.module)?
+    snap.clone()
+}
+
+priv fn retained(work: flow.Work) -> snapshots.Snapshot needs { Channel, std.sys.Fs } fails { Problem } {
+    let snap = read_snapshot(work.source)?
+    if !image_matches(work.graph.image, snap.image) { fail problem("Retained image mismatch") }
+    if snap.queue_seconds != work.graph.queue_seconds { fail problem("Retained queue timeout mismatch") }
+    if snap.branch_queue != work.graph.branch_queue { fail problem("Retained branch queue mismatch") }
+    if snap.checkout != work.graph.checkout || snap.trial != work.graph.trial { fail problem("Retained Git origin mismatch") }
+    if snap.trial is .Some(t) && !snapshots.trial_matches(connection_record(t.project)?.connection,snap) {
+        fail problem("Retained trial connection mismatch")
+    }
+    if snap.checkout is .Some(checkout) { verify_capture(snap, checkout)? }
+    if snap.imports != work.graph.imports || snap.candidate != work.graph.candidate { fail problem("Retained import mismatch") }
+    if !snap.candidate.is_empty() { let _ = read_candidate(snap.candidate)? }
+    snap
+}
+
+/// Resume only from the original grant. A supervisor with no usable
+/// snapshot may still collect prior launches and reconcile their cleanup.
+priv fn restore(run: str, mode: DriveMode, maintenance: std.os.Fd) -> u8
+    needs { ImageExport, Channel, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock }
+    fails { Problem } {
+    let dir = objects(false)?
+    let work = read_work(run)?
+    if work.archived.is_some() { fail problem("Cannot resume a run from before restore") }
+    if mode != .Interactive && !work.graph.supervised { fail problem("Run was not enqueued") }
+    let snap = match (try retained(work)) {
+        .Ok(value) => value,
+        .Err(err) => {
+            if mode != .Interactive && (flow.queue_state(work) == .Bound ||
+                (mode == .RecoverTurn && (flow.conclusion(work.graph).is_some() || work.withdrawn || work.imports_blocked))) {
+                std.sys.Stdio.eprintln("Collection only: ${err.message}")
+                return collect_existing(destination()?,work)?
+            }
+            fail err
+        },
+    }
+    if snap.shard.is_some() { fail problem("Use danube suite run to recover a shard") }
+    let target = destination()?
+    if target_image(target) != snap.image { fail problem("Image changed since admission") }
+    if identity(target) != snap.worker || snap.worker != work.graph.worker { fail problem("Worker identity changed since admission") }
+    probe(target, true)?
+    let session = Session { target, run: run.clone(), source: work.source.clone(), pipeline: "$dir/${snap.module}", mode }
+    drive(session, move snap, true, maintenance)?
+}

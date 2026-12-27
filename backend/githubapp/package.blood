@@ -1,0 +1,9 @@
+Package {
+    name: "githubapp"
+    caps: [.Clock, .Fs, .Process]
+    deps: [
+        Dep { name: "flow", caps: [] }
+        Dep { name: "snapshots", caps: [] }
+        Dep { name: "gittransport", caps: [.Clock, .Fs, .Process], allow_ffi: true }
+    ]
+}

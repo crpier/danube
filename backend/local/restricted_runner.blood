@@ -1,0 +1,51 @@
+namespace local
+
+/// Fresh private executable tmpfs only inside the job namespace. The outer
+/// worker scratch stays noexec, and the job sees no writable host bindings.
+priv fn namespace_job(root: str, dir: str, s: Sandbox, profile: NativeLimits) -> std.sys.Command
+    needs { std.sys.Fs } fails { Problem } {
+    let a = s.assignment
+    let workspace = s.image == snapshots.WORKSPACE
+    let image = "$root/${tools(s.image)?}"
+    let source = "$root/scratch/source"
+    let count = if workspace { staged_count(a) } else { a.files.len()/2 }
+    stage_sources(source,a,count)?
+    let cmd = std.sys.command("/usr/bin/bwrap")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.args = ["--unshare-all","--unshare-user","--uid","65534","--gid","65534",
+        "--cap-drop","ALL","--new-session","--die-with-parent"]
+    // Chromium's own sandbox creates nested user namespaces. Only the
+    // separately authorized workspace image permits this.
+    if !workspace { cmd.args.push("--disable-userns") }
+    for name in runtime_roots(s.image) {
+        cmd.args.push("--ro-bind")
+        cmd.args.push("$image/$name")
+        cmd.args.push("/$name")
+    }
+    for i in count..(a.files.len()/2) {
+        if a.files[i*2+1].starts_with("@") {
+            cmd.args.push("--ro-bind")
+            cmd.args.push("$dir/input$i")
+            cmd.args.push("/input$i")
+        }
+    }
+    for arg in ["--ro-bind",source,"/source","--dev","/dev","--proc","/proc",
+        "--size","3221225472","--tmpfs","/tmp","--remount-ro","/","--","/bin/sh"] {
+        cmd.args.push(arg.clone())
+    }
+    if workspace {
+        cmd.env = .Some(["PATH=/usr/bin:/bin","HOME=/tmp","LD_LIBRARY_PATH=/lib:/usr/lib",
+            "BLOOD_CC=/usr/bin/clang","BLOOD_OFFLINE=1","BLOOD_TOOLCHAIN_AUTO=0","BLOOD_NO_VERDICT_CACHE=1",
+            "BLOOD_JOBS=4","BLOOD_THREADS=4","RAYON_NUM_THREADS=4","BLOOD_PKG_CACHE=/usr/blood/pkgs",
+            "CHROMIUM=/usr/lib/chromium/chromium","DANUBE_RENDERER=fallback"])
+        for value in supervision(a,profile,false,true) { cmd.args.push(value.clone()) }
+        cmd.timeout_ns = casket_timeout(profile)
+    } else {
+        cmd.args.push("/runner")
+        cmd.args.push(a.script.clone())
+        cmd.args.push(a.job.clone())
+        cmd.timeout_ns = profile.command_seconds * 1_000_000_000
+    }
+    cmd
+}

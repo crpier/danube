@@ -1,0 +1,49 @@
+namespace ci
+
+/// Like value(), logging passes explicit evaluation state. No host I/O
+/// or synchronization primitives are required by the Wasm adapter.
+pub service Logging {
+    fn write(mut plan: Plan, level: flow.Level, logger: str, text: str, fields: [flow.Field]);
+}
+
+pub layer Capture: Logging {
+    fn write(mut plan: Plan, level: flow.Level, logger: str, text: str, fields: [flow.Field]) {
+        let n = plan.messages.len()
+        if n > 0 && plan.messages[n - 1] == .Truncated { return }
+        if n >= 12 || !flow.valid_message(logger, text, fields) {
+            plan.messages.push(.Truncated)
+            return
+        }
+        let pairs: Vec<flow.Field> = []
+        for field in fields { pairs.push(field.clone()) }
+        plan.messages.push(.Line { level, logger: logger.clone(), text: text.clone(), fields: pairs })
+    }
+}
+
+pub layer Silent: Logging {
+    fn write(mut _plan: Plan, _level: flow.Level, _logger: str, _text: str, _fields: [flow.Field]) {}
+}
+
+pub fn field(name: str, value: str) -> flow.Field {
+    flow.Field { name: name.clone(), value: value.clone() }
+}
+
+pub fn log(mut plan: Plan, level: flow.Level, logger: str, text: str, fields: [flow.Field]) needs { Logging } {
+    Logging.write(mut plan, level, logger, text, fields)
+}
+
+test "capture bounds repeated messages and can be replaced by a silent provider" {
+    let plan = Plan { stages: [] }
+    provide { Silent } { log(mut plan, .Warn, "test", "same", []) }
+    assert plan.messages.is_empty()
+    provide { Capture } {
+        for _ in 0..15 { log(mut plan, .Warn, "test", "same", [field("k","v")]) }
+    }
+    assert plan.messages.len() == 13 && plan.messages[0] == plan.messages[11] && plan.messages[12] == .Truncated
+    let other = Plan { stages: [] }
+    provide { Capture } {
+        log(mut other, .Info, "test", "duplicate key", [field("k","v"), field("k","w")])
+        log(mut other, .Info, "test", "too late", [])
+    }
+    assert other.messages == [flow.Message.Truncated]
+}

@@ -1,0 +1,118 @@
+namespace vmprobe
+
+/// Verify every header, length and digest before creating any module.
+/// Paths come exclusively from the independently checked declaration.
+priv fn wheel_sources(q: Challenge, data: [u8]) -> Option<Vec<flow.FileMember>> {
+    if q.service == .Some(.Wheel) && q.members.is_empty() {
+        return .Some([flow.FileMember { name:"__init__.py",offset:0,bytes:data.len(),digest:sha(data) }])
+    }
+    if q.service != .Some(.WheelFiles) || !flow.wheel_modules(q.members) { return .None }
+    flow.file_members(q.members,data)
+}
+
+/// No interpreter, project-provided backend, executable input or shell.
+priv fn build_wheel(q: Challenge) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let data = payload_bytes(q.input) ?? return 41
+    let sources = wheel_sources(q,data.view_of()) ?? return 41
+    let metadata = std.sys.Fs.read_regular_bounded_nofollow("/pyproject.toml",8192) ?? return 42
+    std.sys.Fs.create_dir_mode("/seed/src",0o755) ?? return 43
+    std.sys.Fs.create_dir_mode("/seed/src/app",0o755) ?? return 43
+    if !stage_file("/seed/pyproject.toml",metadata.view_of()) { return 44 }
+    for source in sources {
+        if !stage_file("/seed/src/app/${source.name}",data.view_of()[source.offset..source.offset+source.bytes]) { return 44 }
+    }
+    let cmd = std.sys.command("/casket")
+    cmd.args = ["run","/wheel.json","/work/result"]
+    cmd.env = .Some(["PATH=/bin:/usr/bin"])
+    cmd.cwd = "/work"
+    cmd.timeout_ns = 3_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? return 45
+    if out.timed_out || !(out.status is .Code { code:0 }) { return 46 }
+    let files = std.sys.Fs.list_lossless("/work/result/out") ?? return 47
+    if !files.invalid.is_empty() || files.entries.len() != 1 { return 47 }
+    let name = files.entries[0].name
+    if !name.ends_with(".whl") || out.stdout != "$name\n" { return 48 }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/work/result/out/$name",32768) ?? return 49
+    if bytes.is_empty() { return 49 }
+    let product = flow.Artifact { digest:sha(bytes.view_of()),bytes:bytes.len() }
+    let result = Response { boot:q.boot.clone(),artifact:q.nonce.clone(),
+        digest:flow.wheel_evidence(q.nonce,sha(data.view_of()),q.members,product),output:std.enc.base64_str(bytes.view_of(),.Standard) }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 50
+    0
+}
+
+priv fn stage_file(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path,.CreateNew) ?? return false
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file,data) ?? return false
+    std.sys.set_file_mode(file,0o644) ?? return false
+    true
+}
+
+/// The host never parses a ZIP, imports a module or uses a guest path.
+priv fn wheel_result(raw: str, q: Challenge) -> Option<(flow.Artifact,str,str)> {
+    if !flow.wheel_service(q.service) || q.scratch.is_some() || raw.len() > FRAME { return .None }
+    let reply = std.json.decode<Response>(raw) ?? return .None
+    if reply.boot != q.boot || reply.artifact != q.nonce || !reply.stdout.is_empty() ||
+        raw != std.json.encode(reply) { return .None }
+    let source = payload_bytes(q.input) ?? return .None
+    if wheel_sources(q,source.view_of()).is_none() { return .None }
+    let bytes = payload_bytes(reply.output) ?? return .None
+    let product = flow.Artifact { digest:sha(bytes.view_of()),bytes:bytes.len() }
+    if reply.digest != flow.wheel_evidence(q.nonce,sha(source.view_of()),q.members,product) { return .None }
+    .Some((product,reply.digest.clone(),reply.output.clone()))
+}
+
+test "wheel file challenges require a complete ordered set and distinct result evidence" {
+    let text = "danube-files-v1\n__init__.py:0:${sha("")}\na.py:1:${sha("a")}\na"
+    let q = Challenge { boot:"one",nonce:sha("probe"),input:std.enc.base64_str(std.bytes.of_str(text),.Standard),
+        members:["__init__.py","a.py"],service:.Some(.WheelFiles) }
+    assert challenge(std.json.encode(q),"one",flow.smoke_program(.None)).is_some()
+    let .Some(sources) = wheel_sources(q,std.bytes.of_str(text)) else { assert false; return }
+    assert sources.len() == 2 && sources[1].offset == text.len()-1
+    assert wheel_sources(q,std.bytes.of_str("${text}x")).is_none()
+    let file = flow.Artifact { digest:sha("abc"),bytes:3 }
+    let reply = Response { boot:"one",artifact:q.nonce.clone(),output:"YWJj",
+        digest:flow.wheel_digest(q.nonce,sha(text),file) }
+    assert wheel_result(std.json.encode(reply),q).is_none()
+    reply.digest = flow.wheel_evidence(q.nonce,sha(text),q.members,file)
+    assert wheel_result(std.json.encode(reply),q).is_some()
+    q.members[1] = "b.py"
+    assert wheel_sources(q,std.bytes.of_str(text)).is_none() && wheel_result(std.json.encode(reply),q).is_none()
+    q.members[1] = "path/a.py"
+    assert challenge(std.json.encode(q),"one",flow.smoke_program(.None)).is_none()
+    q.service = .Some(.Wheel)
+    assert challenge(std.json.encode(q),"one",flow.smoke_program(.None)).is_none()
+}
+
+test "a full module set fits the guest challenge without expanding the response bound" {
+    let names: Vec<str> = ["__init__.py"]
+    for i in 0..7 { names.push("module_${i}_abcdefghijkl.py") }
+    let data = std.text.repeat("x",32768)
+    let q = Challenge { boot:"22222222-2222-2222-2222-222222222222",nonce:sha("probe"),
+        service:.Some(.WheelFiles),members:names,input:std.enc.base64_str(std.bytes.of_str(data),.Standard) }
+    let raw = std.json.encode(q)
+    assert raw.len() > FRAME && raw.len() <= MODULE_FRAME
+    assert challenge(raw,q.boot,flow.smoke_program(.None)).is_some()
+    assert wheel_sources(q,std.bytes.of_str(data)).is_none()
+}
+
+test "a wheel transfer cannot replace another input, response or boot" {
+    let q = Challenge { boot:"one",nonce:sha("probe"),input:"QQ==",service:.Some(.Wheel) }
+    let product = flow.Artifact { digest:sha("abc"),bytes:3 }
+    let response = Response { boot:"one",digest:flow.wheel_digest(q.nonce,sha("A"),product),
+        artifact:q.nonce.clone(),output:"YWJj" }
+    let raw = std.json.encode(response)
+    assert wheel_result(raw,q).is_some()
+    assert answer_for(raw,q,flow.smoke_program(.None)).is_none()
+    response.output = "YWJi"
+    assert wheel_result(std.json.encode(response),q).is_none()
+    q.boot = "two"
+    assert wheel_result(raw,q).is_none()
+    q.boot = "one"
+    q.input = "Qg=="
+    assert wheel_result(raw,q).is_none()
+    q.input = "QQ=="
+    q.service = .Some(.Sqlite)
+    assert wheel_result(raw,q).is_none()
+}

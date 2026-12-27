@@ -1,0 +1,9 @@
+Package {
+    name: "report"
+    entry: "report.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "flow", caps: [] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+    ]
+}

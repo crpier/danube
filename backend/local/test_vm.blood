@@ -1,0 +1,131 @@
+namespace local
+
+/// A separate cooperative development runtime, never an approved guest
+/// placement. Both the worker's pin and the typed recipe must select it.
+priv fn valid_test_runtime(pin: str, a: Assignment, budget: Option<NativeBudget>) -> bool {
+    let .Some(task) = a.task else { return !snapshots.bulk_image(pin) }
+    if pin == snapshots.WORKSPACE || task.runtime == .Some(.Workspace0023) {
+        return pin == snapshots.WORKSPACE && snapshots.workspace_task(task) && bulk_budget(budget) &&
+            staged_count(a) > 0 && a.args == [""] && a.script == task.script && a.job == task.id &&
+            a.testing == task.testing && a.exporting == !task.artifact.is_empty() &&
+            a.service.is_none() && a.shard.is_none() && a.header.is_empty()
+    }
+    if !snapshots.test_image(pin) { return task.runtime != .Some(.Blood0023Kvm) && task.runtime != .Some(.Blood0023Restricted) }
+    if !bulk_budget(budget) || !snapshots.native_test(task,pin) || a.args != [""] || a.shard.is_some() ||
+        a.service.is_some() || a.exporting || !a.header.is_empty() { return false }
+    for i in 0..(a.files.len()/2) { if a.files[2*i+1].starts_with("@") { return false } }
+    (try checked_recipe(a,task,pin,[])).is_ok()
+}
+
+/// Build a fresh read-only disk in the unit's private noexec tmpfs. The
+/// archive contains no host paths, identities or controller credentials.
+/// Include the consumed launch digest so identical jobs cannot swap frames.
+priv fn test_disk(dir: str, a: Assignment, launch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    stage_sources("$dir/source",a,a.files.len()/2)?
+    std.sys.write_text("$dir/recipe",a.script) ?? fail problem("Cannot stage test script")
+    std.sys.write_text("$dir/job",a.job) ?? fail problem("Cannot stage test job")
+    std.sys.write_text("$dir/launch",launch) ?? fail problem("Cannot stage test identity")
+    let pack = std.sys.command("/usr/bin/tar")
+    pack.cwd = dir.clone()
+    pack.env = .Some(["PATH=/usr/bin","LC_ALL=C"])
+    pack.args = ["--format=gnu","--sort=name","--mtime=@0","--owner=0","--group=0","--numeric-owner",
+        "-cf","disk","source","recipe","job","launch"]
+    pack.timeout_ns = 2_000_000_000
+    let result = std.sys.Process.run_status(pack) ?? fail problem("Cannot pack test inputs")
+    if result.timed_out || !(result.status is .Code { code:0 }) || !result.stderr.is_empty() {
+        fail problem("Cannot pack test inputs")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/disk",snapshots.SNAPSHOT_BYTES) ?? fail problem("Cannot verify test inputs")
+    hash(bytes.view_of())
+}
+
+/// QEMU sees one raw input drive, no host shares, no monitor and no NIC.
+/// Its result file lives only for the lifetime of the systemd unit.
+priv fn test_vm(root: str, profile: NativeLimits) -> std.sys.Command fails { Problem } {
+    let image = "$root/${tools(snapshots.BLOOD_KVM)?}"
+    let cmd = std.sys.command("$image/qemu")
+    cmd.cwd = "$root/scratch"
+    cmd.env = .Some(["PATH=/usr/bin","LD_LIBRARY_PATH=$image/lib"])
+    cmd.args = ["-nodefaults","-no-user-config","-no-reboot","-display","none","-monitor","none",
+        "-serial","null","-serial","file:frame","-nic","none","-L","$image/firmware",
+        "-machine","q35,accel=kvm","-cpu","host","-smp","4","-m","5504",
+        "-kernel","$image/kernel","-initrd","$image/initrd","-append","console=ttyS0 quiet panic=-1",
+        "-drive","if=virtio,format=raw,file=disk,readonly=on",
+        "-sandbox","on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]
+    cmd.timeout_ns = profile.command_seconds * 1_000_000_000
+    cmd
+}
+
+priv fn test_stream(encoded: str) -> str fails { Problem } {
+    let data = std.enc.base64_decode_vec(encoded,.Standard) ?? fail problem("Invalid VM log encoding")
+    if std.enc.base64_str(data,.Standard) != encoded { fail problem("Invalid VM log encoding") }
+    let text = std.text.from_utf8(data) ?? fail problem("Invalid VM log text")
+    if text.contains("\0") { fail problem("Invalid VM log text") }
+    text
+}
+
+/// A QEMU exit of zero says nothing about the test. Require a complete
+/// response, the exact disk identity and a canonical command exit code.
+priv fn test_frame(text: str, disk: str, mut record: NativeExit) fails { Problem } {
+    let rows = std.text.split(text,"\n")
+    if rows.len() != 6 || !rows[5].is_empty() || !flow.digest(rows[4]) ||
+        hash(text[0..text.len()-65]) != rows[4] { fail problem("Incomplete VM test response") }
+    let status = std.text.strip_prefix(rows[0],"danube-kvm-v1 $disk ") ?? fail problem("VM test identity mismatch")
+    let code = std.num.parse_u64(status) ?? fail problem("Missing VM test exit")
+    if code > 255 || status != "$code" { fail problem("Invalid VM test exit") }
+    let stdout = test_stream(rows[1])?
+    let stderr = test_stream(rows[2])?
+    if !flow.log_sizes(stdout.len(),stderr.len(),flow.LOG_LIMIT) { fail problem("Command output exceeded worker limits") }
+    let report = rows[3].clone()
+    if report != "missing" && report != "invalid" {
+        let encoded = std.text.strip_prefix(report,"data:") ?? fail problem("Invalid VM test header")
+        let data = std.enc.base64_decode_vec(encoded,.Standard) ?? fail problem("Invalid VM test report")
+        if std.enc.base64_str(data,.Standard) != encoded { fail problem("Invalid VM test report") }
+        if data.len() > 16384 { report = "invalid" }
+    }
+    record.stdout = "$report\n$stdout"
+    record.stderr = stderr
+    record.code = code.to_u8()
+}
+
+test "a test VM cannot run under the compiler pin or a smaller budget" {
+    let task = ci.Task { id:"unit",label:"Test",script:"true",runtime:.Some(.Blood0023Kvm),
+        stdout:ci.log_only(),testing:ci.json_tests(.Required) }
+    let a = Assignment { name:"danube-run-attempt",attempt:"attempt",job:"unit",source:IMAGE,
+        script:"true",args:[""],files:[],testing:task.testing.clone(),task:.Some(task.clone()),
+        container:"",recover:false,exporting:false }
+    assert valid_test_runtime(snapshots.BLOOD_KVM,a,.Some(.BulkBuild))
+    assert valid_test_runtime(snapshots.BLOOD_KVM,a,.Some(.LinkedBulkBuild))
+    assert !valid_test_runtime(snapshots.BLOOD_NATIVE,a,.Some(.BulkBuild))
+    assert !valid_test_runtime(snapshots.BLOOD_KVM,a,.Some(.Build))
+    assert !valid_test_runtime(snapshots.BLOOD_RESTRICTED,a,.Some(.BulkBuild))
+    let restricted = task.clone()
+    restricted.runtime = .Some(.Blood0023Restricted)
+    let candidate = a.clone()
+    candidate.task = .Some(restricted)
+    assert valid_test_runtime(snapshots.BLOOD_RESTRICTED,candidate,.Some(.BulkBuild))
+    assert !valid_test_runtime(snapshots.BLOOD_KVM,candidate,.Some(.BulkBuild))
+    assert !valid_test_runtime(snapshots.BLOOD_NATIVE,candidate,.Some(.BulkBuild))
+    assert !valid_test_runtime(snapshots.BLOOD_RESTRICTED,candidate,.Some(.Build))
+    a.script = "false"
+    assert !valid_test_runtime(snapshots.BLOOD_KVM,a,.Some(.BulkBuild))
+    a.task = .None
+    assert !valid_test_runtime(snapshots.BLOOD_KVM,a,.Some(.BulkBuild))
+}
+
+test "only a complete launch-bound frame supplies the VM command status and logs" {
+    let record = NativeExit { id:IMAGE,code:125,stdout:"",stderr:"",memory:.NoKill }
+    let frame = "danube-kvm-v1 $IMAGE 137\naGkK\nb29wcw==\ndata:W10=\n"
+    let text = "$frame${hash(frame)}\n"
+    for bad in ["",frame.clone(),"$text\n",text.replace("137","0"),text.trim()] {
+        assert (try test_frame(bad,IMAGE,mut record)).is_err()
+    }
+    assert (try test_frame(text,PYTHON,mut record)).is_err()
+    for status in ["00","-1","256"] {
+        let message = frame.replace("137",status)
+        assert (try test_frame("$message${hash(message)}\n",IMAGE,mut record)).is_err()
+    }
+    assert record.code == 125 && record.stdout.is_empty()
+    test_frame(text,IMAGE,mut record)?
+    assert record.code == 137 && record.stdout == "data:W10=\nhi\n" && record.stderr == "oops"
+}

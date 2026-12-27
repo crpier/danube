@@ -1,0 +1,337 @@
+namespace vmprobe
+
+/// This probe runs inside a private mount and PID namespace with one
+/// dedicated session daemon. No connection to the system libvirt socket.
+priv const HOME: str = "/tmp/probe"
+priv const URI: str = "qemu+unix:///session?socket=/tmp/probe/run/libvirt/virtqemud-sock"
+
+priv struct Failure { message: str }
+priv fn error(message: str) -> Failure { Failure { message:message.clone() } }
+
+priv fn domain(id: str) -> str {
+    "<domain type='kvm'>
+      <name>probe-$id</name><uuid>$id</uuid>
+      <memory unit='MiB'>384</memory><vcpu>1</vcpu>
+      <os>
+        <type arch='x86_64' machine='q35'>hvm</type>
+        <kernel>/kernel</kernel><initrd>$HOME/initrd</initrd>
+        <cmdline>console=ttyS0 quiet panic=1 oops=panic rdinit=/init</cmdline>
+      </os>
+      <features><acpi/><apic/></features>
+      <cpu mode='host-passthrough'/>
+      <on_poweroff>destroy</on_poweroff><on_reboot>destroy</on_reboot><on_crash>destroy</on_crash>
+      <devices>
+        <emulator>/usr/bin/qemu-system-x86_64</emulator>
+        <controller type='usb' model='none'/>
+        <memballoon model='none'/>
+        <serial type='file'><source path='$HOME/$id.console'/><target port='0'/></serial>
+        <channel type='unix'>
+          <source mode='connect' path='$HOME/$id.sock'/>
+          <target type='virtio' name='org.danube.probe'/>
+        </channel>
+      </devices>
+    </domain>"
+}
+
+priv fn virsh(args: [str]) -> str needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("/usr/bin/virsh")
+    cmd.args = ["-c",URI]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = HOME
+    cmd.timeout_ns = 2_000_000_000
+    let result = std.sys.Process.run_status(cmd) ?? fail error("Cannot contact session daemon")
+    if result.timed_out || !(result.status is .Code { code: 0 }) { fail error("Libvirt error: ${result.stderr}") }
+    std.text.trim(result.stdout)
+}
+
+/// Called only inside the qualification command's fresh PID and mount
+/// namespaces. The namespace owner terminates both daemons on exit.
+priv fn qualify(scoped: bool, program_id: str) -> u8
+    needs { Peer, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let reservation: Option<flow.ScopedBoot> = .None
+    if scoped {
+        let _ = check_scope()?
+        std.sys.Stdio.write_out("danube-guest-scope-v1\n") ?? fail error("No guest observer")
+        let raw = receive(0,4096) ?? fail error("No boot authority")
+        let boot = std.json.decode<flow.ScopedBoot>(raw) ?? fail error("Invalid boot authority")
+        let o = boot.offer
+        let now = std.sys.Clock.wall().ns
+        let tick = std.sys.Clock.now()
+        let start = std.time.parse_rfc3339(o.reserved) ?? fail error("Invalid reservation")
+        let end = std.time.parse_rfc3339(o.deadline) ?? fail error("Invalid deadline")
+        if raw != std.json.encode(boot) || !flow.valid_offer(o) || o.id.scope.is_none() ||
+            !o.cancelled.is_empty() || !o.retired.is_empty() || !o.assigned.is_empty() ||
+            now < start.ns || now >= end.ns || tick >= boot.deadline_ns || boot.deadline_ns-tick > 8_000_000_000 ||
+            !flow.guest_live(boot.bundle,now) || !flow.preparing_allowed(o.id,now) ||
+            !flow.guest_permits(boot.bundle,o.id) { fail error("Unexpected boot authority") }
+        reservation = .Some(boot)
+    }
+    std.sys.Fs.create_dir_mode("$HOME/run",0o700) ?? fail error("Cannot prepare private session")
+    std.sys.Fs.write_durable("$HOME/current","idle",.Stable) ?? fail error("Cannot initialize probe slot")
+    for service in ["virtlogd","virtqemud"] {
+        let cmd = std.sys.command("/usr/bin/$service")
+        cmd.args = ["-d","-t","45"]
+        cmd.cwd = HOME
+        cmd.timeout_ns = 5_000_000_000
+        let out = std.sys.Process.run_status(cmd) ?? fail error("Cannot start $service")
+        if out.timed_out || !(out.status is .Code { code:0 }) { fail error("Cannot start $service: ${out.stderr}") }
+    }
+    host(["exchange"],reservation,program_id)?
+}
+
+priv fn answer_for(raw: str, q: Challenge, program: flow.GuestProgram) -> Option<str> {
+    if flow.wheel_service(q.service) { return .None }
+    let reply = std.json.decode<Response>(raw) ?? return .None
+    if reply.boot != q.boot || reply.artifact != q.nonce ||
+        raw != std.json.encode(reply) { return .None }
+    if q.scratch.is_some() {
+        if program_bytes(q,program).is_none() || !reply.output.is_empty() || reply.stdout != "${program.line}\n" ||
+            sha("${q.nonce}${reply.stdout}") != reply.digest { return .None }
+        return .Some(reply.digest.clone())
+    }
+    if reply.output != q.input { return .None }
+    if q.service == .Some(.Sqlite) {
+        if reply.stdout != flow.SQLITE_OUTPUT || q.input.is_empty() { return .None }
+    } else if !reply.stdout.is_empty() { return .None }
+    let digest = if reply.output.is_empty() { sha(reply.artifact) } else {
+        let .Some(bytes) = payload_bytes(reply.output) else { return .None }
+        let payload = sha(bytes.view_of())
+        if q.service.is_some() { flow.sqlite_digest(q.nonce,payload) } else { payload }
+    }
+    if digest != reply.digest { return .None }
+    .Some(digest)
+}
+
+priv fn exchange(listener: std.os.Fd, mut child: std.sys.IoChild, mut offer: Offer, args: [str], started: u64, protocol: str, mut data: str)
+    -> flow.GuestObservation needs { Peer, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let id = offer.domain.clone()
+    if args[0] == "wrong-peer" {
+        std.sys.Stdio.write_out("${std.json.encode(offer)}\n") ?? fail error("Cannot signal test driver")
+    } else {
+        child.write_all("create $id.xml --autodestroy\n") ?? fail error("Cannot start probe")
+    }
+    let fds = std.os.poll_batch_fd(listener.borrow(),std.os.POLLIN)
+    let n = std.os.Libc.poll(mut fds,std.ffi.CNfds.from_u64(1),5000) ?? fail error("Probe interrupted")
+    if n != 1 { fail error("No guest connection") }
+    let socket = std.os.unix_accept(listener) ?? fail error("Cannot accept probe")
+    defer std.os.close_quiet(move socket)
+    let fd = socket.borrow().raw_fd()
+    let peer = channel_peer(fd)?
+    check_emulator(peer)?
+    interrupt(args[0],"boot-loss",offer)?
+    if args[0] == "cancel-boot" {
+        std.sys.Stdio.write_out("${std.json.encode(offer)}\n") ?? fail error("Cannot signal test driver")
+        if receive(0,36) != .Some(id.clone()) { fail error("Missing test acknowledgement") }
+    }
+    let raw = receive(fd,256) ?? fail error("Guest readiness timeout")
+    let ready = std.json.decode<Ready>(raw) ?? fail error("Invalid readiness")
+    let scratch: Option<flow.Scratch> = match offer.control { .Some(c) => c.scratch.clone(), .None => .None }
+    if ready.version != "danube-vm-probe-v1" || !flow.probe_uuid(ready.boot) || std.json.encode(ready) != raw ||
+        ready.scratch != protocol || ready.transfer != TRANSFER {
+        fail error("Unexpected readiness")
+    }
+    let ready_ms = (std.sys.Clock.now()-started)/1_000_000
+    let definition = virsh(["dumpxml",id.clone()])?
+    if !definition.contains("<domain type='kvm'") || !definition.contains("<uuid>$id</uuid>") { fail error("Unexpected domain") }
+    for denied in ["<interface","<disk","<filesystem","<hostdev","<graphics","<qemu:commandline"] {
+        if definition.contains(denied) { fail error("Unexpected guest device or override") }
+    }
+    check_emulator(peer)?
+    let result = flow.GuestObservation { domain:id.clone(), boot:ready.boot.clone(), mode:args[0].clone(), ready_ms, retired_ms:0, digest:"" }
+    offer.phase = .Ready
+    offer.boot = ready.boot.clone()
+    save(offer)?
+    if args[0] == "disconnect" || args[0] == "watchdog" {
+        // Keep the data channel open until libvirt destroys the guest.
+        // Closing it first would allow an ordinary agent exit to mask a
+        // failed auto-destroy policy.
+        if args[0] == "disconnect" { child.close_stdin() }
+        else {
+            let .Some(_) = child.wait_within(5_000_000_000) ?? fail error("Lost watchdog") else { fail error("Watchdog expired late") }
+        }
+        let tail = std.bytes.Bytes.new()
+        let count = std.sys.read_fd_within(fd,"probe",mut tail,3_000_000_000,false) ?? fail error("Guest survived control loss")
+        if count != 0 { fail error("Unexpected reply before challenge") }
+        return result
+    }
+    let boot = if args[0] == "stale" { args[1].clone() } else { ready.boot.clone() }
+    if args[0] == "stale" && boot == ready.boot { fail error("Guest boot ID was reused") }
+    let nonce = std.Uuid.v4() ?? fail error("Cannot allocate challenge")
+    let input = if args[0] == "stale" { "" } else { assign(mut offer,nonce.text(),args[0])? }
+    let service: Option<flow.GuestService> = match offer.control { .Some(c) => c.service, .None => .None }
+    let q = Challenge { boot,input,scratch,service,nonce:if args[0] == "stale" { sha(nonce.text()) } else { sha(offer.attempt) } }
+    if offer.control is .Some(c) && c.input is .Some(entry) { q.members = entry.members.clone() }
+    let program = flow.smoke_program(match offer.control { .Some(c) => flow.probe_program(c), .None => .None })
+    if q.scratch.is_some() && program_bytes(q,program).is_none() { fail error("Unexpected scratch program") }
+    std.os.send_all(socket,"${std.json.encode(q)}\n") ?? fail error("Guest disconnected")
+    interrupt(args[0],"assignment-loss",offer)?
+    if args[0] != "stale" {
+        let packet = receive(fd,if q.input.is_empty() || q.scratch.is_some() { 320 } else { FRAME }) ?? fail error("No probe result")
+        if flow.wheel_service(q.service) {
+            let (file,digest,bytes) = wheel_result(packet,q) ?? fail error("Invalid guest build result")
+            result.product = .Some(file.clone())
+            offer.product = .Some(file)
+            result.digest = digest
+            data = bytes
+        } else { result.digest = answer_for(packet,q,program) ?? fail error("Invalid probe result") }
+    }
+    let tail = std.bytes.Bytes.new()
+    let count = std.sys.read_fd_within(fd,"probe",mut tail,3_000_000_000,false) ?? fail error("Guest did not power off")
+    if count != 0 { fail error("Unexpected guest response") }
+    if !result.digest.is_empty() {
+        let _ = check_scope()?
+        offer.phase = .Accepted
+        offer.digest = result.digest.clone()
+        save(offer)?
+        if offer.control is .Some(key) && key.scope.is_none() {
+            let r = request(key,.Result { id:key.clone(),boot:offer.boot.clone(),attempt:offer.attempt.clone(),digest:offer.digest.clone() })?
+            if r.offer.digest != offer.digest { fail error("Guest result missing") }
+        }
+        interrupt(args[0],"result-loss",offer)?
+    }
+    result
+}
+
+priv fn host(args: [str], scoped: Option<flow.ScopedBoot>, program_id: str) -> u8
+    needs { Peer, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    if args.len() == 2 && args[0] == "cancel" { cancel(args[1])?; return 0 }
+    let lock = std.sys.Fs.open("$HOME/slot.lock",.ReadWriteCreateNoFollow) ?? fail error("Cannot open slot lock")
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking) ?? fail error("Probe slot busy")
+    let prior = read_slot()?
+    if args.len() == 2 && args[0] == "recover" {
+        let .Some(offer) = prior else { fail error("No previous offer") }
+        if offer.domain != args[1] { fail error("Wrong recovery domain") }
+        let current = offer.clone()
+        if !current.retired { release(mut current)? }
+        reconcile(current)?
+        std.sys.Stdio.write_out("${std.json.encode(current)}\n") ?? fail error("Cannot print recovery")
+        return 0
+    }
+    if prior is .Some(offer) && !offer.retired { fail error("Reconcile held probe slot first") }
+    if prior is .Some(offer) { reconcile(offer)? }
+    let controlled = args.len() == 2 && args[0] == "controlled"
+    let mode = if controlled { args[1].clone() } else if args.is_empty() { "" } else { args[0].clone() }
+    if controlled && mode != "exchange" && mode != "transfer" && mode != "boot-loss" && mode != "handoff-loss" && mode != "assignment-loss" &&
+        mode != "result-loss" && mode != "cancel-boot" && mode != "wrong-peer" && mode != "expire" { fail error("Invalid controlled probe") }
+    if args != ["exchange"] && args != ["disconnect"] && args != ["watchdog"] &&
+        args != ["boot-loss"] && args != ["assignment-loss"] && args != ["result-loss"] &&
+        args != ["cancel-boot"] && args != ["expire"] &&
+        !controlled && !(args.len() == 2 && args[0] == "stale" && flow.probe_uuid(args[1])) { fail error("Expected a VM probe mode") }
+    if !inactive()? { fail error("Expected an idle private session") }
+    let _ = check_scope()?
+    let uuid = std.Uuid.v4() ?? fail error("Cannot allocate domain")
+    let ttl = if mode == "expire" { 1_000_000u64 } else { 8_000_000_000u64 }
+    let offer = Offer { domain:uuid.text(), kernel:image_id("/kernel")?, initrd:image_id("$HOME/initrd")?,
+        deadline:std.sys.Clock.now()+ttl }
+    if scoped is .Some(b) {
+        let end = std.time.parse_rfc3339(flow.probe_deadline(b.offer)) ?? fail error("Invalid deadline")
+        if offer.kernel != b.bundle.kernel || offer.initrd != b.bundle.initrd ||
+            std.sys.Clock.wall().ns >= end.ns || std.sys.Clock.now() >= b.deadline_ns {
+            fail error("Guest inputs changed or offer expired")
+        }
+        offer.deadline = b.deadline_ns
+        offer.domain = b.offer.id.domain.clone()
+        offer.control = .Some(b.offer.id.clone())
+    } else if controlled {
+        let key = identify(offer,mode)?
+        offer.domain = key.domain.clone()
+        offer.control = .Some(key)
+    }
+    let id = offer.domain.clone()
+    if std.sys.Fs.exists("$HOME/$id.json") ?? fail error("Cannot check guest journal") {
+        fail error("Guest domain already used")
+    }
+    save(offer)?
+    std.sys.Fs.write_durable("$HOME/current",id,.Stable) ?? fail error("Cannot reserve slot")
+    if offer.control is .Some(key) && key.scope.is_none() {
+        let r = request(key,.Reserve { id:key.clone() })?
+        if !r.fresh || !r.offer.retired.is_empty() ||
+            signatures.public_key("/tmp/observer.pub") != .Some(r.offer.observer.clone()) {
+            fail error("Expected fresh controller reservation with matching observer")
+        }
+    }
+    let path = "$HOME/$id.sock"
+    let listener = std.os.unix_listen(path,1) ?? fail error("Cannot create probe channel")
+    defer std.os.close_quiet(move listener)
+    std.sys.Fs.write_atomic("$HOME/$id.xml",domain(id)) ?? fail error("Cannot stage domain")
+    let started = std.sys.Clock.now()
+    let cmd = std.sys.command("/usr/bin/timeout")
+    cmd.cwd = HOME
+    cmd.args = ["-k","1",if args[0] == "watchdog" { "3" } else { "20" },"/usr/bin/virsh","-c",URI]
+    cmd.timeout_ns = 23_000_000_000
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? fail error("Cannot start control client")
+    let protocol = if program_id == "--wheel-files" || (scoped is .Some(f) && !f.bundle.wheel_files.is_empty()) { WHEEL_FILES }
+        else if program_id == "--wheel" || (scoped is .Some(w) && !w.bundle.wheel.is_empty()) { WHEEL }
+        else if scoped is .Some(b) && b.bundle.program is .Some(p) { pinned_protocol(flow.program_id(p)) }
+        else if !program_id.is_empty() { pinned_protocol(program_id) } else { SMOKE }
+    let data = ""
+    let checked = if controlled { try exchange(listener,mut child,mut offer,[mode],started,protocol,mut data) }
+        else { try exchange(listener,mut child,mut offer,args,started,protocol,mut data) }
+    child.close_stdin()
+    let exit = child.close() ?? fail error("Lost control client")
+    release(mut offer)?
+    if scoped.is_none() { reconcile(offer)? }
+    if !exit.stderr.is_empty() { std.sys.Stdio.eprintln(exit.stderr) }
+    let result = match checked {
+        .Ok(value) => value.clone(),
+        .Err(reason) => fail error("Probe $id: ${reason.message}"),
+    }
+    if args[0] == "watchdog" {
+        if !(exit.status is .Code { code:124 }) { fail error("Expected watchdog intervention") }
+    } else if !(exit.status is .Code { code:0 }) { fail error("Control client failed") }
+    result.retired_ms = (std.sys.Clock.now()-started)/1_000_000
+    if scoped.is_some() { result.usage = .Some(guest_usage()?) }
+    let raw = if result.product.is_some() { std.json.encode(flow.GuestOutput { observation:result.clone(),data }) }
+        else { std.json.encode(result) }
+    std.sys.Stdio.write_out("$raw\n") ?? fail error("Cannot report observation")
+    0
+}
+
+test "host independently checks the exact response, digest and boot" {
+    let q = Challenge { boot:"one",nonce:sha("probe") }
+    let reply = Response { boot:q.boot.clone(),digest:sha(q.nonce),artifact:q.nonce.clone() }
+    let raw = std.json.encode(reply)
+    let program = flow.smoke_program(.None)
+    assert answer_for(raw,q,program) == .Some(sha(q.nonce))
+    assert answer_for("$raw\n$raw",q,program).is_none()
+    reply.boot = "two"
+    assert answer_for(std.json.encode(reply),q,program).is_none()
+    reply.boot = q.boot.clone()
+    reply.digest = sha("other")
+    assert answer_for(std.json.encode(reply),q,program).is_none()
+    reply.artifact = "other"
+    assert answer_for(std.json.encode(reply),q,program).is_none()
+}
+
+test "a SQLite service result binds the lookup bytes, attempt and exact client line" {
+    let q = Challenge { boot:"one",nonce:sha("probe"),input:"QQ==",service:.Some(.Sqlite) }
+    let program = flow.smoke_program(.None)
+    assert challenge(std.json.encode(q),"one",program).is_some()
+    let reply = Response { boot:"one",digest:sha("A"),artifact:q.nonce.clone(),output:q.input.clone() }
+    assert answer_for(std.json.encode(reply),q,program).is_none()
+    reply.stdout = flow.SQLITE_OUTPUT
+    assert answer_for(std.json.encode(reply),q,program).is_none()
+    reply.digest = flow.sqlite_digest(q.nonce,sha("A"))
+    assert answer_for(std.json.encode(reply),q,program) == .Some(reply.digest.clone())
+    reply.output = "Qg=="
+    assert answer_for(std.json.encode(reply),q,program).is_none()
+    q.input = ""
+    assert challenge(std.json.encode(q),"one",program).is_none()
+}
+
+test "guest transfer binds every binary byte, nonce and canonical encoding" {
+    let q = Challenge { boot:"one",nonce:sha("probe"),input:"AP8K" }
+    let data: [u8;3] = [0,255,10]
+    let reply = Response { boot:q.boot.clone(),digest:sha(data[0..3]),artifact:q.nonce.clone(),output:q.input.clone() }
+    assert answer_for(std.json.encode(reply),q,flow.smoke_program(.None)) == .Some(reply.digest.clone())
+    reply.output = "AAAA"
+    reply.digest = sha("\x00\x00\x00")
+    assert answer_for(std.json.encode(reply),q,flow.smoke_program(.None)).is_none()
+    reply.output = q.input.clone()
+    assert answer_for(std.json.encode(reply),q,flow.smoke_program(.None)).is_none()
+    assert payload_bytes("AQ==").is_some()
+    assert payload_bytes("AR==").is_none()
+    assert payload_bytes(std.text.repeat("A",43692)).is_none()
+    assert payload_bytes("").is_none()
+}

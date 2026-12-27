@@ -1,0 +1,11 @@
+namespace guest
+
+/// Trusted entry point. The pipeline has no FFI or system providers.
+/// The returned plan is a proposal; the native client validates it again.
+@export("danube_plan")
+pub fn plan(mut output: [u8]) -> i32 {
+    let data = std.json.encode(example.check())
+    if data.len() > output.len { return -1 }
+    for i in 0..data.len() { output[i] = data.byte(i) }
+    data.len().to_i32()
+}

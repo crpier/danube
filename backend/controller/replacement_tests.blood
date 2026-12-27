@@ -1,0 +1,40 @@
+namespace controller
+
+test "verified pre-start loss reserves one fresh attempt and fences all stale results" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let digest = std.text.repeat("d", 64)
+        let graph = flow.Graph { stages: [flow.Stage { label: "Checks", jobs: [
+            flow.Job { id: "unit", label: "Tests", phase: .Queued, recipe: digest.clone(), dependencies: [],
+                retry: .Some(flow.Retry { seconds: 60 }) },
+        ] }] }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "first", run: "r", job: "unit", revision: 1 }, "a", START_RETRY)?
+        let lost = flow.Command.ReplaceUnstarted { key: "lose", run: "r", attempt: "a", container: digest.clone() }
+        assert commit(lost, "", START_RETRY)? is .Conflict
+        let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", START_RETRY)?
+        let .Some(bound) = read_run("r")? else { assert false; return }
+        let .Some(stopping) = flow.cancel(bound.graph, 3, START_RETRY) else { assert false; return }
+        let .Some(stopped) = flow.replace_unstarted(stopping, 4, "a", digest, START_RETRY) else { assert false; return }
+        assert flow.conclusion(stopped) == .Some(.Cancelled)
+        assert flow.replace_unstarted(bound.graph, 3, "a", std.text.repeat("f", 64), START_RETRY).is_none()
+        assert commit(lost, "", START_RETRY)? is .Accepted { .. }
+        assert logs("a")?.is_none()
+        let .Some(queued) = read_run("r")? else { assert false; return }
+        assert queued.graph.stages[0].jobs[0].phase == .Queued
+        assert commit(.Assign { key: "repeat", run: "r", job: "unit", revision: 4 }, "a", START_RETRY)? is .Conflict
+        let _ = commit(.Assign { key: "second", run: "r", job: "unit", revision: 4 }, "b", START_RETRY)?
+        assert commit(.Bind { key: "again", run: "r", attempt: "b", container: digest.clone() }, "", START_RETRY)? is .Conflict
+        let id = std.text.repeat("c", 64)
+        let _ = commit(.Bind { key: "fresh", run: "r", attempt: "b", container: id.clone() }, "", START_RETRY)?
+        assert commit(.ReplaceUnstarted { key: "twice", run: "r", attempt: "b", container: id }, "", START_RETRY)? is .Conflict
+        let result = flow.Report { image: digest.clone(), code: 9, stdout: "", stderr: "bad", memory: .Some(.NoKill) }
+        assert commit(.Report { key: "stale", run: "r", job: "unit", attempt: "a", result: result.clone() }, "", START_RETRY)? is .Conflict
+        assert commit(.Report { key: "fail", run: "r", job: "unit", attempt: "b", result }, "", START_RETRY)? is .Accepted { .. }
+        assert commit(lost, "", START_RETRY)? is .Replayed(Receipt { revision: 4, .. })
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert flow.conclusion(run.graph) == .Some(.Failed)
+        assert run.graph.stages[0].jobs[0].failure.is_none()
+        assert run.graph.stages[0].jobs[0].interrupted is .Some(flow.Interrupted { attempt: "a", .. })
+    }
+}

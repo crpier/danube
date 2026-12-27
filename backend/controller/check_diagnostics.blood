@@ -1,0 +1,158 @@
+namespace controller
+
+/// Browser comparisons read only commits named in the signed login.
+/// Verify each original admission under the same policy and roster locks
+/// as the target, including worker proofs and retained source bytes.
+priv fn comparison_sample(run: Run, prior: flow.ValidationSubject, request: flow.DiagnosticRequest,
+    recipe: str, cutoff: i64) -> Option<ValidationRead>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let .Some(scope) = timing_scope(run) else { return .None }
+    if !request.baseline.contains(prior.commit) { return .None }
+    let memo = BranchReplay {}
+    let loaded = ValidationRead { timings:request.access == .Timings,branch_only:true }
+    let .Verdict(v) = project_verdict(prior,mut memo,mut loaded)? else { return .None }
+    if !flow.valid_verdict(prior,v) || v.state == .Pending { return .None }
+    let id = v.run ?? return .None
+    let old = loaded.run ?? return .None
+    if old.number >= run.number || timing_scope(old) != .Some(scope.clone()) || old.revision != v.revision ||
+        old.source != v.source || !flow.matches_event(flow.validation_event(prior),old.graph) { return .None }
+    let .Validation { recipe:pin,.. } = branch_resource(old,request.job) else { return .None }
+    if pin != recipe { return .None }
+    let last = sql.scalar<i64>("SELECT max(rowid) FROM transitions WHERE run=?",[sql.text(id)])?
+    if last >= cutoff { return .None }
+    .Some(loaded)
+}
+
+priv fn diagnostic_source(reader: SignedCheck, verdict: flow.ValidationVerdict, run: Run) -> bool {
+    let subject = reader.login.check ?? return false
+    if subject != verdict.subject || verdict.run != .Some(run.id.clone()) ||
+        run.revision != verdict.revision || run.source != verdict.source { return false }
+    let checkout = run.graph.checkout ?? return false
+    checkout.tag.is_none() && flow.matches_event(flow.validation_event(subject),run.graph)
+}
+
+/// Bind every diagnostic projection, including a stream confirmation,
+/// to the very same first-pass job and authorized recipe.
+priv fn diagnostic_recipe(reader: SignedCheck, roster: flow.Roster, verdict: flow.ValidationVerdict, run: Run) -> Option<str> {
+    let request = reader.login.diagnostic ?? return .None
+    if !diagnostic_source(reader,verdict,run) { return .None }
+    let .Validation { recipe, .. } = branch_resource(run,request.job) else { return .None }
+    if flow.diagnostic_account(roster,reader.login,recipe) != .Some(reader.identity.clone()) { return .None }
+    .Some(recipe)
+}
+
+/// Return no hidden job counts, graph positions or dependency names.
+priv fn job_directory(reader: SignedCheck, roster: flow.Roster, verdict: flow.ValidationVerdict, run: Run)
+    -> http.Response fails { sql.Error } {
+    if !diagnostic_source(reader,verdict,run) { return http.Response.status(403) }
+    let result = flow.JobDirectory { run:run.id.clone() }
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            let .Validation { recipe, .. } = branch_resource(run,job.id) else { continue }
+            if flow.listed_job_account(roster,reader.login,job.id,recipe) != .Some(reader.identity.clone()) { continue }
+            result.jobs.push(flow.observe_job(run.id,job.id,run.graph) ?? fail sql.Error.Decode)
+        }
+    }
+    result.jobs.sort_by(|a: flow.JobObservation,b: flow.JobObservation| -> std.Ordering { a.job.cmp(b.job) })
+    if !flow.matches_job_directory(run.id,result) { fail sql.Error.Decode }
+    http.Response.json(200,result)
+}
+
+priv fn diagnostic_status(reader: SignedCheck, roster: flow.Roster, verdict: flow.ValidationVerdict)
+    -> Option<flow.JobObservation> needs { sql.Db } fails { sql.Error } {
+    let request = reader.login.diagnostic ?? return .None
+    let id = verdict.run ?? return .None
+    if !flow.matches_diagnostic(request,id,.Status { run:id.clone() }) { return .None }
+    let run = read_run(id)? ?? return .None
+    if diagnostic_recipe(reader,roster,verdict,run).is_none() { return .None }
+    let view = flow.observe_job(id,request.job,run.graph) ?? return .None
+    if !flow.matches_job_status(id,request.job,view) { return .None }
+    .Some(view)
+}
+
+/// The request body can only confirm the admitted run. All artifact
+/// coordinates, including a member selection, come from the signed login.
+priv fn check_artifact(run: Run, request: flow.DiagnosticRequest) -> http.Response
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let missing = http.Response.status(404)
+    if expired_jobs(run)?.contains(request.job) { return missing }
+    let entry = flow.receipt_for("download",run.id,run.source,run.graph,request.job) ?? return missing
+    if request.download is .Some(pin) &&
+        (pin.attempt != entry.attempt || pin.digest != entry.artifact.digest) { return missing }
+    let (data,members) = product_scan(entry.artifact,entry.members,request.download.is_some())
+        ?? return http.Response.status(503)
+    if request.download is .Some(pin) {
+        let bytes = data.into_vec()
+        let payload = if pin.member is .Some(m) {
+            let file = selected_member(members,m) ?? return missing
+            bytes.slice(file.offset,file.offset+file.bytes)
+        } else { move bytes }
+        return http.Response.bytes(200,payload).with_content_type("application/octet-stream")
+            .with_header("ETag","\"${flow.download_digest(pin)}\"")
+            .with_header("Content-Disposition","attachment").with_header("X-Content-Type-Options","nosniff")
+    }
+    let value = flow.CheckArtifact { run:entry.run,job:entry.job,attempt:entry.attempt,slot:entry.slot,artifact:entry.artifact,members }
+    if !flow.matches_check_artifact(run.id,request.job,value) { fail sql.Error.Decode }
+    http.Response.json(200,value)
+}
+
+/// Called only after checking the live session and replaying its verdict
+/// under the source-policy and roster locks. Render that exact revision.
+priv fn diagnostic_read(reader: SignedCheck, roster: flow.Roster, verdict: flow.ValidationVerdict, read: flow.CheckRead,
+    loaded: ValidationRead)
+    -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let denied = http.Response.status(403)
+    let .Some(request) = reader.login.diagnostic else { return denied }
+    let .Some(id) = verdict.run else { return http.Response.status(409) }
+    if !flow.matches_diagnostic(request,id,read) { return denied }
+    if read is .Status { .. } {
+        let view = diagnostic_status(reader,roster,verdict)? ?? return denied
+        return http.Response.json(200,view)
+    }
+    let .Some(run) = loaded.run else { return http.Response.status(409) }
+    if run.revision != verdict.revision || run.source != verdict.source { return http.Response.status(409) }
+    if read is .Jobs { .. } { return job_directory(reader,roster,verdict,run)? }
+    let recipe = diagnostic_recipe(reader,roster,verdict,run) ?? return denied
+    if read is .Diagnosis { .. } {
+        let job = flow.producer(run.graph,request.job,run.graph.stages.len()) ?? return denied
+        let status = flow.observe_job(id,request.job,run.graph) ?? return denied
+        let attempts = completed_attempts(id,job,run.graph.guest.is_some(),false,false)
+        let view = flow.ObservedDiagnosis { status,attempts }
+        if !flow.matches_check_diagnosis(id,request.job,view) { fail sql.Error.Decode }
+        return http.Response.json(200,view)
+    }
+    // The CLI signs in separately for each page. A changed roster, pause
+    // period or signed subject invalidates previous continuations.
+    let period = reader.window.period ?? return denied
+    let cursor = "check-v1:${reader.window.roster}:$period:$recipe:${std.json.encode(reader.login)}"
+    match read {
+        .Jobs { .. } | .Status { .. } | .Diagnosis { .. } => denied,
+        .Artifact { .. } => {
+            if !reader.login.browser.is_empty() || reader.login.installation.is_none() { return denied }
+            check_artifact(run,request)?
+        },
+        .Timings { .. } => browser_timings(reader,request,run,recipe,loaded.timing ?? fail sql.Error.Decode)?,
+        .TestHistory { .. } => browser_tests(reader,request,run,recipe)?,
+        .Tests { attempt, .. } => {
+            let .Some(job) = flow.producer(run.graph,request.job,run.graph.stages.len()) else { return denied }
+            let .Some(report) = flow.observed_report(job,attempt) else { return http.Response.status(404) }
+            let .Some(tests) = report.tests else { return http.Response.status(404) }
+            http.Response.json(200,tests)
+        },
+        .CompleteLogs { attempt, .. } => {
+            if !reader.login.browser.is_empty() || reader.login.installation.is_none() { return denied }
+            let job = flow.producer(run.graph,request.job,run.graph.stages.len()) ?? return denied
+            let report = flow.observed_report(job,attempt) ?? return http.Response.status(404)
+            let data = report_logs(id,request.job,attempt,report)
+            http.Response.json(200,complete_logs(data) ?? return http.Response.status(503))
+        },
+        .Logs { window } => {
+            if !flow.valid_log_window(window) { return http.Response.status(400) }
+            output_response(graph_output(window,run.graph,cursor)?)
+        },
+        .Search { query } => {
+            if !flow.valid_log_query(query) { return http.Response.status(400) }
+            search_response(search_run(query,run.graph,cursor))
+        },
+    }
+}

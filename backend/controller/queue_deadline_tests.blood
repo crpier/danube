@@ -1,0 +1,70 @@
+namespace controller
+
+priv fn timed_submission() -> flow.Command {
+    let graph = flow.example()
+    graph.queue_seconds = .Some(60)
+    graph.supervised = true
+    let digest = std.text.repeat("d",64)
+    graph.stages[0].jobs[0].recipe = digest.clone()
+    graph.stages[0].jobs[1].recipe = digest.clone()
+    graph.stages[1].jobs[0].recipe = digest.clone()
+    .Submit { key:"enqueue",source:digest,graph }
+}
+
+test "queue expiry closes a supervised run without assigning or extending the wait on replay" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed } {
+        bootstrap()?
+        let submit = timed_submission()
+        assert commit(submit,"r",START_RETRY)? is .Accepted { .. }
+        let assign = flow.Command.Assign { key:"assign",run:"r",job:"api",revision:1 }
+        assert commit(assign,"a","2026-12-22T23:59:59Z")? is .Conflict
+        assert commit(assign,"a",LIMIT_RETRY)? is .Conflict
+        assert expire("2026-12-23T00:00:59Z")?.is_empty()
+        assert expire(LIMIT_RETRY)?.len() == 1
+        assert expire(LIMIT_RETRY)?.is_empty()
+        assert commit(submit,"new",LIMIT_RETRY)? is .Replayed(_)
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert run.revision == 2 && run.graph.queue_expired == LIMIT_RETRY
+        assert flow.conclusion(run.graph) == .Some(.Cancelled)
+        assert run.graph.stages[0].jobs[0].phase == .Cancelled
+        audit_history(run)?
+        let .Some(child) = flow.rerun("r",run.graph,"",true) else { assert false; return }
+        assert child.queue_seconds == .Some(60) && child.queue_expired.is_empty()
+        assert flow.rerun("r",run.graph,"",false).is_none()
+    }
+}
+
+test "a first assignment ends queue timing for the whole run and replay checks its exact timestamp" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed } {
+        bootstrap()?
+        assert commit(timed_submission(),"r",START_RETRY)? is .Accepted { .. }
+        let assign = flow.Command.Assign { key:"assign",run:"r",job:"api",revision:1 }
+        assert commit(assign,"a","2026-12-23T00:00:59Z")? is .Accepted { .. }
+        assert expire(LIMIT_RETRY)?.is_empty()
+        assert commit(assign,"ignored",LIMIT_RETRY)? is .Replayed(_)
+        assert commit(.Assign { key:"sibling",run:"r",job:"web",revision:2 },"b",LIMIT_RETRY)? is .Accepted { .. }
+        let .Some(run) = read_run("r")? else { assert false; return }
+        audit_history(run)?
+        sql.exec_script("UPDATE transitions SET recorded='2026-12-23T00:01:00Z' WHERE revision=2")?
+        assert (try audit_history(run)).is_err()
+    }
+}
+
+test "a projected queue timestamp or duration cannot override the admission" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        assert commit(timed_submission(),"r",START_RETRY)? is .Accepted { .. }
+        let assign = flow.Command.Assign { key:"assign",run:"r",job:"api",revision:1 }
+        sql.exec_script("UPDATE runs SET started='2026-12-23T00:00:30Z'")?
+        assert (try commit(assign,"a",LIMIT_RETRY)) is .Err(sql.Error.Decode)
+        let .Submit { graph, .. } = timed_submission() else { assert false; return }
+        let changed = graph.clone()
+        changed.queue_seconds = .None
+        let raw = std.json.encode(changed)
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE runs SET graph=$raw,started=$START_RETRY")?
+        }?
+        assert (try commit(assign,"a",LIMIT_RETRY)) is .Err(sql.Error.Decode)
+        assert (try commit(.Cancel { key:"stop",run:"r" },"",LIMIT_RETRY)) is .Err(sql.Error.Decode)
+    }
+}

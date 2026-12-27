@@ -1,0 +1,41 @@
+namespace controller
+
+/// Read the exact qualification in the same transaction as the slot
+/// count. Live files and signature verification stay outside SQLite.
+priv struct GuestExpectation {
+    profile: ProbeProfile, observer: str, remaining: u64,
+}
+
+priv fn guest_expectation(tx: sql.Tx, target: flow.Placement) -> GuestExpectation needs { sql.Db } fails { sql.Error } {
+    let record = qualification(tx,target)?
+    let .Some(route) = target.guest else { fail sql.Error.Decode }
+    if flow.qualified_guest(record.offer,route.preparations,route.project_preparations) != .Some(target.clone()) {
+        fail sql.Error.Decode
+    }
+    GuestExpectation { profile:record.profile,observer:route.scope.observer.clone(),remaining:remaining_probes(tx)? }
+}
+
+priv fn profile_issue(expected: GuestExpectation) -> Option<flow.GuestIssue>
+    needs { std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    if expected.remaining == 0 { return .Some(.HistoryFull) }
+    if signatures.public_key("guest-observer.pub") != .Some(expected.observer.clone()) { return .Some(.Observer) }
+    if probe_profile() != .Some(expected.profile.clone()) { return .Some(.Profile) }
+    if !flow.guest_live(expected.profile.bundle,std.sys.Clock.wall().ns) { return .Some(.Validity) }
+    .None
+}
+
+/// A grant may be proposed before its files exist. Rebuild the proposed
+/// job from the frozen source and verified artifact without consulting
+/// any live grant or contacting the worker.
+priv fn guest_materials(source: str, graph: flow.Graph, checked: CheckedImports) -> InputState
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let .Some(route) = graph.guest else { return .ImportsBlocked }
+    if flow.guest_validation(route.linked_source) is .Some(v) && !guest_validation_active(v) { return .ImportsBlocked }
+    if !check_producers(checked) || checked.entries.len() != 1 { return .ImportsBlocked }
+    let entry = checked.entries[0]
+    let .Some(data) = download_bytes(entry.artifact) else { return .ImportsBlocked }
+    if !entry.members.is_empty() && flow.file_members(entry.members,data.view_of()).is_none() { return .ImportsBlocked }
+    let payload = std.enc.base64_str(data.view_of(),.Standard)
+    if guest_snapshot(source,payload) != .Some(graph.clone()) { return .SnapshotBlocked }
+    .Available
+}

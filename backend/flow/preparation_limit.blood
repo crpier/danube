@@ -1,0 +1,244 @@
+namespace flow
+
+/// Omission preserves the original per-qualification policy and packet.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum PreparationScope { Fleet }
+
+/// Every admission to the boot phase counts, including cancellations.
+/// The physical slot and consecutive failure policy remain independent.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PreparationLimit {
+    pub count: u64, pub seconds: u64,
+    @std.Json(omit_empty) pub scope: Option<PreparationScope> = .None,
+    @std.Json(omit_empty) pub project: str = "",
+}
+
+/// The first fleet-wide approval sets the accounting boundary and the
+/// limit for all subsequent guest approvals in this recovery generation.
+pub fn first_metered_route(fleet: Fleet) -> Option<GuestRoute> {
+    for event in fleet.history {
+        if event.change is .Allow { target, .. } && target.guest is .Some(route) &&
+            route.preparations is .Some(limit) && limit.scope == .Some(.Fleet) { return .Some(route.clone()) }
+    }
+    .None
+}
+
+/// Recover the actual approval of the queued run. A second project on
+/// the same physical slot can have a more recent, unrelated approval.
+pub fn guest_route_at(fleet: Fleet, revision: i64, pin: str) -> Option<GuestRoute> {
+    if revision < 1 || revision > fleet.history.len().to_i64() { return .None }
+    for offset in 0..revision.to_u64() {
+        let change = fleet.history[revision.to_u64()-1-offset].change
+        if change is .Withdraw { pin:removed, .. } && removed == pin { return .None }
+        if change is .Allow { target, .. } && target.pin == pin { return target.guest.clone() }
+    }
+    .None
+}
+
+/// Two distinct qualifications may share the same physical slot only
+/// for different projects under one identical execution and fleet policy.
+priv fn share_guest_slot(a: GuestRoute, b: GuestRoute) -> bool {
+    let .Some(left) = a.project_preparations else { return false }
+    let .Some(right) = b.project_preparations else { return false }
+    if left.project == right.project || a.qualification == b.qualification || a.scope != b.scope ||
+        a.profile != b.profile || a.preparations != b.preparations || a.program != b.program ||
+        a.service != b.service { return false }
+    if a.linked_source == b.linked_source { return true }
+    // Two connected projects each need their own capture approval. Only
+    // the fixed wheel builder may share a slot across these authorities.
+    let .Some(x) = guest_validation(a.linked_source) else { return false }
+    let .Some(y) = guest_validation(b.linked_source) else { return false }
+    wheel_service(a.service) && x.project == left.project && y.project == right.project &&
+        x.validator.registration != y.validator.registration && x.validator.activation != y.validator.activation
+}
+
+priv fn compatible_preparations(earlier: GuestRoute, next: GuestRoute) -> bool {
+    if earlier.preparations is .Some(limit) && limit.scope == .Some(.Fleet) &&
+        earlier.preparations != next.preparations { return false }
+    let .Some(old) = earlier.project_preparations else { return true }
+    let .Some(current) = next.project_preparations else { return false }
+    if earlier.qualification == next.qualification && old.project != current.project { return false }
+    old.project != current.project || old == current
+}
+
+pub fn valid_preparation_policy(base: Option<PreparationLimit>, project: Option<PreparationLimit>) -> bool {
+    let .Some(limit) = base else { return project.is_none() }
+    if !valid_preparation_limit(limit) || !limit.project.is_empty() { return false }
+    let .Some(p) = project else { return true }
+    limit.scope == .Some(.Fleet) && !p.project.is_empty() && valid_preparation_limit(p)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PreparationUsage {
+    pub limit: PreparationLimit, pub used: u64,
+    @std.Json(omit_empty) pub retry_at: str = "",
+}
+
+pub fn valid_preparation_limit(limit: PreparationLimit) -> bool {
+    limit.count >= 1 && limit.count <= 32 && limit.seconds >= 1 && limit.seconds <= 3600 &&
+        (limit.project.is_empty() || (pool_name(limit.project) && limit.scope.is_none()))
+}
+
+pub struct PreparationCharge { pub at: i64, pub project: str = "" }
+
+pub fn preparation_charge(route: GuestRoute, at: i64) -> PreparationCharge {
+    let project = match route.project_preparations { .Some(p) => p.project.clone(), .None => "" }
+    PreparationCharge { at,project }
+}
+
+/// Count the same reservations against independent rolling windows.
+/// Offline replay passes the whole preceding prefix. Live decisions
+/// need only the most recent `count` matching starts for each limit.
+pub fn preparation_usage(limit: PreparationLimit, starts: [PreparationCharge], now: i64) -> Option<PreparationUsage> {
+    if !valid_preparation_limit(limit) || now <= 0 { return .None }
+    let span = limit.seconds.to_i64()*1_000_000_000
+    if now > 9223372036854775807-span { return .None }
+    let oldest = now
+    let usage = PreparationUsage { limit:limit.clone(),used:0 }
+    for charge in starts {
+        let start = charge.at
+        if start <= 0 || start > now { return .None }
+        if !limit.project.is_empty() && limit.project != charge.project { continue }
+        if now-start >= span { continue }
+        if start < oldest { oldest = start }
+        usage.used += 1
+        if usage.used > limit.count { return .None }
+    }
+    if usage.used == limit.count {
+        usage.retry_at = std.time.format_rfc3339(std.time.Timestamp { ns:oldest+span })
+    }
+    .Some(usage)
+}
+
+pub fn authorize_boot(route: GuestRoute, history: Option<BootFailures>, starts: [PreparationCharge], now: i64) -> Option<GuestBoot> {
+    if !valid_preparation_policy(route.preparations,route.project_preparations) { return .None }
+    let .Some(stamp) = next_boot(route.qualification,history,now) else { return .None }
+    let policy = stamp.clone()
+    if route.preparations is .Some(limit) {
+        let .Some(usage) = preparation_usage(limit,starts,now) else { return .None }
+        if usage.used >= limit.count { return .None }
+        policy.preparations = .Some(usage.clone())
+    }
+    if route.project_preparations is .Some(limit) {
+        let .Some(usage) = preparation_usage(limit,starts,now) else { return .None }
+        if usage.used >= limit.count { return .None }
+        policy.project_preparations = .Some(usage.clone())
+    }
+    .Some(policy)
+}
+
+test "preparation limits count reservations at equal times and expire on the exact boundary" {
+    let limit = PreparationLimit { count:2, seconds:1 }
+    let t = 1_000_000_000i64
+    let a = PreparationCharge { at:t }
+    let b = PreparationCharge { at:t+10 }
+    let .Some(full) = preparation_usage(limit,[b.clone(),a.clone()],2*t-1) else { assert false; return }
+    assert full.used == 2 && probe_time(full.retry_at) == 2*t
+    let .Some(free) = preparation_usage(limit,[a.clone(),b.clone()],2*t) else { assert false; return }
+    assert free.used == 1 && free.retry_at.is_empty()
+    assert preparation_usage(limit,[a.clone(),a.clone()],t).is_some()
+    assert preparation_usage(limit,[a.clone(),a.clone(),a.clone()],t).is_none()
+    assert preparation_usage(limit,[b.clone()],t).is_none()
+    assert preparation_usage(limit,[],9223372036854775807).is_none()
+    assert !valid_preparation_limit(PreparationLimit { count:0,seconds:1 })
+    assert !valid_preparation_limit(PreparationLimit { count:33,seconds:1 })
+    assert !valid_preparation_limit(PreparationLimit { count:32,seconds:3601 })
+    assert valid_preparation_limit(PreparationLimit { count:32,seconds:3600 })
+}
+
+test "a fleet preparation limit can be introduced but cannot be reset by replacing an approval" {
+    let generation = std.text.repeat("c",64)
+    let fleet = Fleet { generation:generation.clone() }
+    let at = "2026-01-01T00:00:00Z"
+    let scope = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222",revision:.Some(1) }
+    let limit = PreparationLimit { count:3,seconds:60,scope:.Some(.Fleet) }
+    let route = GuestRoute { qualification:"33333333-3333-3333-3333-333333333333",
+        profile:std.text.repeat("a",64),scope,preparations:.Some(limit.clone()) }
+    let .Some(first) = guest_placement(route) else { assert false; return }
+    assert change_workers(mut fleet,.Allow { generation:generation.clone(),revision:0,target:first.clone() },at,0)
+    assert change_workers(mut fleet,.Withdraw { generation:generation.clone(),revision:1,pin:first.pin.clone() },at,0)
+    assert first_metered_route(fleet) == .Some(route.clone())
+    route.qualification = "44444444-4444-4444-4444-444444444444"
+    let denied: Vec<Option<PreparationLimit>> = [.None,.Some(PreparationLimit { count:3,seconds:60 }),
+        .Some(PreparationLimit { count:3,seconds:20,scope:.Some(.Fleet) })]
+    for policy in denied {
+        route.preparations = policy.clone()
+        let .Some(t) = guest_placement(route) else { assert false; return }
+        assert !change_workers(mut fleet,.Allow { generation:generation.clone(),revision:2,target:t.clone() },at,0)
+    }
+    route.preparations = .Some(limit)
+    let .Some(t) = guest_placement(route) else { assert false; return }
+    assert change_workers(mut fleet,.Allow { generation,revision:2,target:t.clone() },at,0)
+    assert valid_fleet(fleet) && first_metered_route(fleet) == first.guest
+}
+
+test "projects can share one guest slot only under identical execution policy and separate qualifications" {
+    let generation = std.text.repeat("d",64)
+    let fleet = Fleet { generation:generation.clone() }
+    let at = "2026-01-01T00:00:00Z"
+    let scope = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222",revision:.Some(1) }
+    let route = GuestRoute { qualification:"33333333-3333-3333-3333-333333333333",
+        profile:std.text.repeat("a",64),scope,preparations:.Some(PreparationLimit { count:4,seconds:60,scope:.Some(.Fleet) }),
+        project_preparations:.Some(PreparationLimit { count:2,seconds:30,project:"north" }) }
+    let .Some(north) = guest_placement(route) else { assert false; return }
+    assert change_workers(mut fleet,.Allow { generation:generation.clone(),revision:0,target:north.clone() },at,0)
+    let other = route.clone()
+    other.qualification = "44444444-4444-4444-4444-444444444444"
+    other.project_preparations = .Some(PreparationLimit { count:1,seconds:60,project:"south" })
+    for i in 0..7 {
+        let bad = other.clone()
+        match i {
+            0 => bad.qualification = route.qualification.clone(),
+            1 => bad.scope.revision = .Some(2),
+            2 => bad.project_preparations = route.project_preparations.clone(),
+            3 => bad.profile = std.text.repeat("b",64),
+            4 => bad.service = .Some(.Sqlite),
+            5 => bad.project_preparations = .None,
+            _ => bad.preparations = .Some(PreparationLimit { count:5,seconds:60,scope:.Some(.Fleet) }),
+        }
+        let .Some(target) = guest_placement(bad) else { assert false; return }
+        assert !change_workers(mut fleet,.Allow { generation:generation.clone(),revision:1,target },at,0)
+    }
+    let .Some(south) = guest_placement(other) else { assert false; return }
+    assert change_workers(mut fleet,.Allow { generation:generation.clone(),revision:1,target:south.clone() },at,0)
+    assert valid_fleet(fleet) && north.daemon == south.daemon && north.pin != south.pin
+    assert guest_route_at(fleet,1,south.pin).is_none() && guest_route_at(fleet,2,north.pin) == north.guest
+    assert change_workers(mut fleet,.Withdraw { generation,revision:2,pin:north.pin.clone() },at,0)
+    assert valid_fleet(fleet) && guest_route_at(fleet,3,north.pin).is_none()
+    assert guest_route_at(fleet,3,south.pin) == south.guest && guest_route_at(fleet,2,north.pin) == north.guest
+}
+
+test "project windows count matching preparations even beyond the narrower fleet window" {
+    let t = 1_000_000_000i64
+    let fleet = PreparationLimit { count:1,seconds:1,scope:.Some(.Fleet) }
+    let north = PreparationLimit { count:2,seconds:5,project:"north" }
+    let scope = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222",revision:.Some(1) }
+    let route = GuestRoute { qualification:"33333333-3333-3333-3333-333333333333",
+        profile:std.text.repeat("a",64),scope,preparations:.Some(fleet.clone()),project_preparations:.Some(north.clone()) }
+    let charges: Vec<PreparationCharge> = [preparation_charge(route,t),preparation_charge(route,2*t),
+        PreparationCharge { at:3*t,project:"south" }]
+    assert authorize_boot(route,.None,charges,6*t-1).is_none()
+    let .Some(allowed) = authorize_boot(route,.None,charges,6*t) else { assert false; return }
+    assert allowed.project_preparations == .Some(PreparationUsage { limit:north.clone(),used:1 })
+    assert allowed.preparations == .Some(PreparationUsage { limit:fleet.clone(),used:0 })
+    let other = route.clone()
+    other.qualification = "44444444-4444-4444-4444-444444444444"
+    other.project_preparations = .Some(PreparationLimit { count:3,seconds:5,project:"south" })
+    assert authorize_boot(other,.None,charges,4*t-1).is_none()
+    assert authorize_boot(other,.None,charges,4*t).is_some()
+    assert compatible_preparations(route,other)
+    other.project_preparations = .Some(PreparationLimit { count:3,seconds:5,project:"north" })
+    assert !compatible_preparations(route,other)
+    other.project_preparations = .None
+    assert !compatible_preparations(route,other)
+    assert !valid_preparation_policy(.None,.Some(north.clone()))
+    assert !valid_preparation_policy(.Some(north.clone()),.None)
+    assert !valid_preparation_policy(.Some(fleet.clone()),.Some(fleet.clone()))
+    assert !valid_preparation_policy(.Some(PreparationLimit { count:1,seconds:1 }),.Some(north.clone()))
+}

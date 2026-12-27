@@ -1,0 +1,36 @@
+namespace local
+
+@derive(std.Json)
+priv struct BallotPreview { digest: str, policy: flow.ReviewPolicy, ballot: flow.Ballot }
+
+/// Never resolve the controller, connect to a server, or open a signing key
+/// during preview. Only sign the canonical bytes reviewed by the caller.
+priv fn sign_review(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let preview = args.len() == 10 && args[9] == "--plan"
+    let signing = args.len() == 13 && args[9] == "--expect" && flow.digest(args[10]) &&
+        args[11] == "--key" && args[12].starts_with("/")
+    if (!preview && !signing) || !flow.token(args[2]) || !flow.digest(args[3]) ||
+        !flow.token(args[4]) || !flow.token(args[5]) || !args[7].starts_with("/") || !args[8].starts_with("/") {
+        fail problem("Usage: danube review sign TARGET REVISION PERSON SLOT approve|reject|withdraw /record.json /ballot.json --plan|--expect DIGEST --key /private/key")
+    }
+    let decision = parse_vote(args[6])?
+    let raw = read_file(args[7],131072)?
+    let review = std.json.decode<flow.Review>(raw) ?? fail problem("Invalid review record")
+    let text = read_file(args[8],16384)?
+    let packet = std.json.decode<flow.Ballot>(text) ?? fail problem("Invalid ballot")
+    if raw != "${std.json.encode(review)}\n" || text != "${std.json.encode(packet)}\n" ||
+        packet.target != args[2] || packet.seat.person != args[4] || packet.seat.slot != args[5] ||
+        packet.decision != decision || flow.checked_ballot(review,args[3],packet,std.sys.Clock.wall().ns).is_none() {
+        fail problem("Ballot differs from the pinned review, signer, decision or time window")
+    }
+    let digest = hash("danube-reviewed-ballot-v1\n$text")
+    if preview {
+        let plan = BallotPreview { digest,policy:review.policy,ballot:packet }
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print review plan")
+        return 0
+    }
+    if args[10] != digest { fail problem("Ballot differs from preview") }
+    let signature = signatures.sign_review(args[12],review,args[3],packet) ?? fail problem("Cannot sign with the expected review key")
+    std.sys.Stdio.write_out(signature) ?? fail problem("Cannot print review signature")
+    0
+}

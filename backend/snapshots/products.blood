@@ -1,0 +1,104 @@
+namespace snapshots
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProductUpdate {
+    pub alias: str, pub product: str,
+    @std.Json(omit_empty) pub follow: Option<ProductFollow> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProductFollow { pub roster: str, pub policy: str }
+
+/// One approval covers one handover in the immediately following
+/// roster. The old activation commits to every existing input.
+pub fn follow_policy(consumer: flow.BranchValidator, alias: str, period: u64, roster: str) -> ProductFollow {
+    let subject = "${consumer.registration}:${consumer.activation}:$alias:$period:$roster"
+    ProductFollow { roster:roster.clone(),policy:hash("danube-follow-product-v1:$subject") }
+}
+
+pub fn product_input(snap: Snapshot, alias: str) -> Option<flow.Import> {
+    for entry in snap.imports { if entry.alias == alias { return .Some(entry.clone()) } }
+    .None
+}
+
+/// Rebuild the successor using only the original approved program and
+/// one replacement receipt. The caller verifies the two producer runs.
+pub fn product_replacement(prior: Registration, before: Snapshot, input: flow.Import, update: ProductUpdate,
+    period: u64) -> Option<(Registration,Snapshot)> {
+    if !connected_imports_allowed(prior) || period % 2 != 0 || !flow.digest(update.product) ||
+        prior.snapshot != hash(std.json.encode(before)) || activated_validator(prior,before).is_none() { return .None }
+    let old = product_input(before,update.alias) ?? return .None
+    if update.follow.is_some() && before.imports.len() != 1 { return .None }
+    if old.alias != input.alias || old.job != input.job || old.slot != input.slot ||
+        old.members != input.members || old.run == input.run { return .None }
+    let snap = before.clone()
+    for i in 0..snap.imports.len() {
+        if snap.imports[i].alias == update.alias { snap.imports[i] = input.clone() }
+    }
+    let reg = prior.clone()
+    reg.previous = hash(std.json.encode(prior))
+    reg.prior_period = "$period"
+    reg.from_product = .Some(update.clone())
+    reg.restoration = .None
+    reg.snapshot = hash(std.json.encode(snap))
+    reg.validator = flow.validator_digest(validation_graph(snap) ?? return .None)
+    if activated_validator(reg,snap).is_none() || registration(reg.name,std.json.encode(reg)).is_none() { return .None }
+    .Some((reg,snap))
+}
+
+test "a product update preserves the connected template, alias, slot, job and active period" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",40)
+    let c = RepositoryConnection { project:"app",repository:"/app/.git",branch:"main",
+        initial:b.clone(),worker:"",image:ALPINE }
+    let old = flow.Import { alias:"pkg",job:"pack",run:"one",attempt:"first",source:a.clone(),slot:"payload",
+        artifact:flow.Artifact { bytes:3,digest:a.clone() } }
+    let job = ci.Task { id:"verify",label:"Verify",mounts:[ci.materialize(ci.imported("pkg"),"input")],
+        script:"test -s input" }
+    let before = Snapshot { scope:.Commit,base:b.clone(),module:a.clone(),definition:a.clone(),image:ALPINE,
+        plan:ci.Plan { stages:[ci.Stage { label:"Check",tasks:[job] }] },files:[],imports:[old.clone()],
+        evaluator:.Some(Evaluator { executable:a.clone(),wasmtime:a.clone() }) }
+    let .Some(graph) = validation_graph(before) else { assert false; return }
+    let prior = Registration { name:"check",repository:c.repository.clone(),branch:"main",pipeline:"check",
+        definition:b,snapshot:hash(std.json.encode(before)),fixed:[],previous:"",connection:.Some(c),
+        validator:flow.validator_digest(graph) }
+    let update = ProductUpdate { alias:"pkg",product:a.clone() }
+    let input = old.clone()
+    assert product_replacement(prior,before,input,update,0).is_none()
+    input.run = "two"
+    input.attempt = "second"
+    let .Some((next,after)) = product_replacement(prior,before,input,update,2) else { assert false; return }
+    assert next.prior_period == "2" && next.previous == hash(std.json.encode(prior))
+    assert next.from_product == .Some(update.clone()) && next.validator != prior.validator
+    let consumer = flow.BranchValidator { registration:prior.name.clone(),activation:next.previous.clone() }
+    update.follow = .Some(follow_policy(consumer,"pkg",2,a))
+    assert product_replacement(prior,before,input,update,2).is_some()
+    assert product_replacement(prior,before,input,update,4).is_none()
+    update.follow = .Some(follow_policy(consumer,"other",2,a))
+    assert product_replacement(prior,before,input,update,2).is_none()
+    update.follow = .None
+    after.imports[0] = old.clone()
+    assert after == before
+    assert product_replacement(prior,before,input,update,3).is_none()
+    input.slot = "other"
+    assert product_replacement(prior,before,input,update,2).is_none()
+    input.slot = old.slot.clone()
+    input.job = "other"
+    assert product_replacement(prior,before,input,update,2).is_none()
+    input.job = old.job.clone()
+    input.alias = "other"
+    assert product_replacement(prior,before,input,update,2).is_none()
+}
+
+/// Only an approved first-pass producer can be selected before any
+/// branch has run. Transitive imports need a separate provenance policy.
+pub fn product_job(reg: Registration, snap: Snapshot, job: str) -> bool {
+    if !flow.digest(reg.validator) || reg.tag.is_some() || pull_request(reg).is_some() ||
+        !queue_base(reg).is_empty() || !snap.imports.is_empty() { return false }
+    for stage in snap.plan.stages {
+        for task in stage.tasks { if task.id == job { return !task.artifact.is_empty() } }
+    }
+    false
+}

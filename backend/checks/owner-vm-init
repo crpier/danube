@@ -1,0 +1,141 @@
+#!/bin/bash
+# PID 1 on an offline project host. Only public keys, reviews and signed
+# decisions leave the guest. The two accounts cannot read each other's key.
+set -Eeuo pipefail
+[[ $$ = 1 && -x /usr/bin/danube && ! -e /usr/bin/danube-controller ]] || exit 1
+export PATH=/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs -o nodev,nosuid,noexec,mode=0755 tmpfs /tmp
+trap 'echo "Failed at line $LINENO"' ERR
+stty -echo
+umask 077
+echo "Boot: $(cat /proc/sys/kernel/random/boot_id)"
+read -r team
+case "$team" in
+    builders) sponsor=producer; signer=exporter; side=export ;;
+    apps) sponsor=consumer; signer=importer; side=import ;;
+    api|web) sponsor="$team-owner"; signer="$team-backup" ;;
+    provenance) ;;
+    catalog) read -r utc
+        [[ $utc =~ ^[0-9]{10}\.[0-9]{3}$ ]]
+        date -u -s "@$utc" >/dev/null ;;
+    *) exit 1 ;;
+esac
+as_user() {
+    setpriv --reuid="$uid" --regid="$uid" --clear-groups --no-new-privs \
+        env -i HOME="/tmp/$uid" PATH=/usr/bin "$@"
+}
+provenance() {
+    local dir=/tmp/$uid/evidence
+    as_user mkdir -m 0700 "$dir"
+    echo "Ready: provenance"
+    while read -r candidate alias activation commit; do
+        [[ $candidate =~ ^[a-f0-9]{64}$ && $alias =~ ^[a-z0-9-]+$ &&
+           $activation =~ ^[a-f0-9]{64}$ && $commit =~ ^[a-f0-9]{40,64}$ ]]
+        for file in candidate.json statement.json artifact.bin; do
+            echo "File: $file"
+            read -r bytes
+            [[ $bytes =~ ^[0-9]{1,6}$ && $bytes -le 524288 ]]
+            # Keep one base64 line in flight; never send binary to the TTY.
+            remaining=$(( (bytes + 2) / 3 * 4 ))
+            echo "Remaining: $remaining"
+            {
+                while (( remaining )); do
+                    read -r part
+                    [[ ${#part} -gt 0 && ${#part} -le 1024 && ${#part} -le $remaining ]]
+                    echo "$part"
+                    remaining=$((remaining - ${#part}))
+                    echo "Remaining: $remaining" >&2
+                done
+            } | as_user bash -c 'base64 -d > "$1"' _ "$dir/$file"
+        done
+        args=(provenance sign "$candidate" "$alias" "$activation" "$commit" "$dir" "/tmp/$uid/key.pub")
+        # Compare every byte of the preview with the separately checked
+        # copy on the test driver. No automatic approval from this preview.
+        preview=$(as_user danube "${args[@]}" --plan | sha256sum)
+        echo "Preview: ${preview%% *}"
+        while read -r digest; do
+            [[ $digest =~ ^[a-f0-9]{64}$ ]]
+            if reply=$(as_user danube "${args[@]}" --expect "$digest" --key "/tmp/$uid/key" 2>/tmp/error); then
+                echo "Signature: $(base64 -w0 <<< "$reply")"
+                break
+            fi
+            [[ -z $reply ]]
+            echo 'Signature: refused'
+        done
+    done
+    exit 1
+}
+for uid in 1731 1732; do
+    mkdir -m 0700 /tmp/"$uid"
+    chown "$uid:$uid" /tmp/"$uid"
+    as_user ssh-keygen -q -t ed25519 -N '' -f "/tmp/$uid/key"
+    read -r type key _ < "/tmp/$uid/key.pub"
+    echo "Public: $(as_user id -u) $type $key"
+    if [[ $team = provenance ]]; then provenance; fi
+    if [[ $team = catalog ]]; then
+        stty raw -echo
+        as_user danube
+        exit 1
+    fi
+done
+receive() {
+    local part data=
+    while read -r part && [[ $part != . ]]; do
+        [[ ${#part} -le 768 && ${#data} -lt 22000 && $part =~ ^[A-Za-z0-9+/=]+$ ]]
+        data+=$part
+    done
+    as_user bash -c 'base64 -d > "$HOME/$1"' _ "$1" <<< "$data"
+}
+while read -r utc kind site digest; do
+    [[ $utc =~ ^[0-9]{10}\.[0-9]{3}$ && $site =~ ^[a-f0-9]{64}$ ]]
+    date -u -s "@$utc" >/dev/null
+    case "$kind" in
+        review|replacement)
+            [[ $team = api || $team = web ]]
+            uid=1731
+            person=$sponsor
+            if [[ $kind = replacement ]]; then
+                uid=1732
+                person=$signer
+            fi
+            args=(review sign paired "$site" "$person" "$team" approve /tmp/$uid/record /tmp/$uid/request)
+            receive record
+            ;;
+        membership)
+            [[ $team = builders || $team = apps ]]
+            uid=1731
+            args=(memberships sign "$site" "$sponsor" /tmp/$uid/request --team "$team")
+            ;;
+        share)
+            [[ $team = builders || $team = apps ]]
+            uid=1732
+            args=(shares sign "$side" "$site" "$signer" /tmp/$uid/request --grant north "$team" /tmp/$uid/grant)
+            receive grant
+            ;;
+        *) exit 1 ;;
+    esac
+    receive request
+    if [[ $digest = plan ]]; then
+        args+=(--plan)
+    else
+        [[ $digest =~ ^[a-f0-9]{64}$ ]]
+        args+=(--expect "$digest" --key "/tmp/$uid/key")
+    fi
+    if reply=$(as_user danube "${args[@]}" 2>/tmp/error); then
+        if [[ $team = api || $team = web ]]; then
+            echo "Review: $(base64 -w0 <<< "$reply")"
+        else
+            echo "Reply: $reply"
+        fi
+    else
+        [[ $? = 2 && -z $reply ]]
+        if [[ $team = api || $team = web ]]; then
+            echo 'Review: refused'
+        else
+            echo 'Reply: refused'
+        fi
+    fi
+done

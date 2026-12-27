@@ -1,0 +1,192 @@
+namespace controller
+
+/// The final transition is already committed atomically with the outcome.
+/// A producer can finish after a later admission, so advance by transition
+/// sequence, never run number, admission time or the artifact's creation.
+@derive(sql.Row)
+priv struct ProductPosition { sequence: i64, run: str, revision: i64, latest: i64 }
+
+priv fn product_cursor(q: flow.ProductQuery, generation: str, row: ProductPosition, context: str = "") -> str {
+    let scope = "${q.registration}:${q.activation}:${q.job}:$generation$context"
+    let key = sha("danube-product-cursor-v1:$scope:${row.sequence}:${row.run}:${row.revision}")
+    "${row.sequence}.$key"
+}
+
+/// Both sides must be original products of the same producer activation.
+/// Use the run's historical generation, including when auditing a restore.
+priv fn update_origin(entry: flow.Import, generation: str) -> (flow.ValidationVerdict,i64)
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let id = entry.run
+    let (run,history,sequence) = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,id)? else { fail sql.Error.Decode }
+        let fleet = policy_for_run(tx,run.number)?
+        let original = if fleet.recovery.is_empty() { "" } else { fleet.generation.clone() }
+        if original != generation || !run.graph.imports.is_empty() { fail sql.Error.Decode }
+        let revision = run.revision
+        let sequence = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=$revision")?
+        (run,replay_run(tx,run,false)?,sequence)
+    }?
+    let work = flow.Work { id:id.clone(),source:run.source.clone(),revision:run.revision,graph:run.graph.clone() }
+    let .Some(pin) = flow.component_source(entry,work) else { fail sql.Error.Decode }
+    let subject = pin.validation.subject
+    let head = registration_head(subject.registration) ?? fail sql.Error.Decode
+    let (reg,_) = historical_activation(subject.registration,subject.activation,head) ?? fail sql.Error.Decode
+    // Product streams are one hop. Reject an imported producer before
+    // following any of its own activation evidence.
+    if reg.from_product.is_some() { fail sql.Error.Decode }
+    verify_activation_generation(reg) ?? fail sql.Error.Decode
+    let snap = verify_template(reg.snapshot) ?? fail sql.Error.Decode
+    if snapshots.activated_validator(reg,snap).is_none() || !snapshots.product_job(reg,snap,entry.job) ||
+        !verified_branch_history(reg,run,history)? { fail sql.Error.Decode }
+    (pin.validation,sequence)
+}
+
+priv fn verify_product_update(reg: snapshots.Registration, update: snapshots.ProductUpdate)
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    let invalid = "Invalid product replacement"
+    let raw = object(reg.previous)?.into_str() ?? fail refuse(invalid)
+    let prior = snapshots.registration(reg.name,raw) ?? fail refuse(invalid)
+    let before = captured_inputs(prior.snapshot)?
+    let old = snapshots.product_input(before,update.alias) ?? fail refuse(invalid)
+    let input = snapshots.product_input(captured_inputs(reg.snapshot)?,update.alias) ?? fail refuse(invalid)
+    let period = snapshots.previous_period(reg) ?? fail refuse(invalid)
+    let (expected,_) = snapshots.product_replacement(prior,before,input,update,period) ?? fail refuse(invalid)
+    if std.json.encode(expected) != std.json.encode(reg) { fail refuse(invalid) }
+    let (first,start) = update_origin(old,reg.connection_generation) ?? fail refuse(invalid)
+    let (next,end) = update_origin(input,reg.connection_generation) ?? fail refuse(invalid)
+    if start >= end || first.subject.registration == reg.name || first.subject.registration != next.subject.registration ||
+        first.subject.activation != next.subject.activation || flow.product_id(next,input) != update.product {
+        fail refuse(invalid)
+    }
+    if update.follow is .Some(f) {
+        let producer = flow.BranchValidator { registration:next.subject.registration.clone(),activation:next.subject.activation.clone() }
+        verify_follow(reg,f,producer,old,input)?
+    }
+}
+
+/// Follow only the roster immediately superseding the signed opening.
+/// A later approval or a staged object cannot fill a gap in that chain.
+priv fn verify_follow(reg: snapshots.Registration, f: snapshots.ProductFollow, producer: flow.BranchValidator,
+    old: flow.Import, input: flow.Import) needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    let invalid = "Invalid signed product handover"
+    let roster = audit_roster(recovery() ?? fail refuse(invalid))?
+    let successor = ""
+    for id in roster {
+        if id == f.roster {
+            if successor.is_empty() { fail refuse(invalid) }
+            let opening = share_roster(id)?
+            let record = share_roster(successor)?
+            let root = directory_root()?
+            provide { ControllerRecovery } {
+                if !flow.recovery_history(root,successor,record) { fail refuse(invalid) }
+            }
+            let prior = flow.BranchValidator { registration:reg.name.clone(),activation:reg.previous.clone() }
+            let first = flow.follow_grant(opening,prior,old) ?? fail refuse(invalid)
+            let next = flow.follow_successor(opening,first,record) ?? fail refuse(invalid)
+            let renewed = flow.shared_grant(record.roster,producer,prior,old) ?? fail refuse(invalid)
+            let limit = flow.roster_deadline(opening.roster) ?? fail refuse(invalid)
+            let at = std.time.parse_rfc3339(record.installed) ?? fail refuse(invalid)
+            if at.ns >= limit || opening.generation != reg.connection_generation || first.producer != producer ||
+                next.input != input || next.consumer.activation != sha(std.json.encode(reg)) ||
+                verified_approval(opening,first).is_none() || verified_approval(record,renewed).is_none() ||
+                verified_approval(record,next).is_none() { fail refuse(invalid) }
+            return
+        }
+        successor = id.clone()
+    }
+    fail refuse(invalid)
+}
+
+/// Select by the journal admission. Checking only the current graph
+/// would silently skip a producer whose checkout was removed or changed.
+priv fn product_candidate(tx: sql.Tx, q: flow.ProductQuery, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let first = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND revision=1")?
+    let .Submit { graph, .. } = decode_record(first)? else { return false }
+    if !submission_key(graph,first.request_key) { fail sql.Error.Decode }
+    let .Some(v) = flow.branch_validator(graph) else { return false }
+    v.registration == q.registration && v.activation == q.activation
+}
+
+priv fn product_updates(q: flow.UpdateQuery) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let head = published_head(q.registration) ?? return .Conflict
+    let (reg,snap,_) = historical_validator(q.registration,q.activation,head) ?? return .Conflict
+    if !snapshots.connected_imports_allowed(reg) { return .Conflict }
+    let input = snapshots.product_input(snap,q.alias) ?? return .Conflict
+    let (validation,sequence) = update_origin(input,reg.connection_generation)?
+    let v = validation.subject
+    if v.registration == q.registration { return .Conflict }
+    let restored = recovery()?
+    let generation = match restored { .Some(r) => r.generation.clone(), .None => "" }
+    let receipt = input.clone()
+    receipt.alias = input.job.clone()
+    let pinned = flow.ProductEvent { id:flow.product_id(validation,input),sequence,
+        archived:generation != reg.connection_generation,validation:validation.clone(),receipt }
+    let stream = flow.ProductQuery { registration:v.registration.clone(),activation:v.activation.clone(),
+        job:input.job.clone(),after:q.after.clone() }
+    let context = ":update:${q.registration}:${q.activation}:${q.alias}:${pinned.id}"
+    if stream.after.is_empty() {
+        let boundary = ProductPosition { sequence,run:input.run.clone(),revision:validation.revision,latest:validation.revision }
+        stream.after = product_cursor(stream,generation,boundary,context)
+    }
+    if (flow.product_offset(stream.after) ?? return .Conflict) < sequence { return .Conflict }
+    let .Products(products) = product_history(stream,context)? else { return .Conflict }
+    let view = flow.ProductUpdates { consumer:flow.BranchValidator { registration:q.registration.clone(),
+        activation:q.activation.clone() },alias:q.alias.clone(),pinned,start:stream.after.clone(),products }
+    if !flow.matches_updates(q,input,view) { fail sql.Error.Decode }
+    .Updates(view)
+}
+
+priv fn product_history(q: flow.ProductQuery, context: str = "") -> flow.Reply
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let head = published_head(q.registration) ?? return .Conflict
+    let (reg,snap,_) = historical_validator(q.registration,q.activation,head) ?? return .Conflict
+    if !snapshots.product_job(reg,snap,q.job) { return .Conflict }
+    let start = flow.product_offset(q.after) ?? return .Conflict
+    let restored = recovery()?
+    let generation = match restored { .Some(r) => r.generation.clone(), .None => "" }
+    // Include the boundary again to verify its identity even at the tail.
+    // A changed latest revision does not invalidate a pending run's cursor.
+    let rows = sql.tx { mut tx: sql.Tx =>
+        if q.run is .Some(id) {
+            let found = tx.query_as<ProductPosition>(sql"SELECT t.rowid AS sequence,t.run,t.revision,r.revision AS latest FROM runs r LEFT JOIN transitions t ON t.run=r.id AND t.revision=r.revision WHERE r.id=$id")?
+            if found.is_empty() && tx.scalar<i64>(sql"SELECT count(*) FROM transitions WHERE run=$id")? != 0 {
+                fail sql.Error.Decode
+            }
+            return found
+        }
+        tx.query_as<ProductPosition>(sql"SELECT t.rowid AS sequence,t.run,t.revision,(SELECT max(revision) FROM transitions WHERE run=t.run) AS latest FROM transitions t WHERE t.rowid>=$start ORDER BY t.rowid LIMIT 34")?
+    }?
+    if start > 0 && (rows.is_empty() || rows[0].sequence != start ||
+        product_cursor(q,generation,rows[0],context) != q.after) { return .Conflict }
+    let page = flow.ProductPage { after:q.after.clone() }
+    let last = start
+    for row in rows {
+        if start > 0 && row.sequence == start { continue }
+        if row.sequence < 1 || row.revision < 1 || row.revision > row.latest || row.latest > 64 { fail sql.Error.Decode }
+        if q.run.is_none() {
+            if row.sequence != last+1 { fail sql.Error.Decode }
+            if last-start == 32 || page.items.len() == 4 { page.more = true; break }
+            page.after = product_cursor(q,generation,row,context)
+        }
+        last = row.sequence
+        if row.latest != row.revision { continue }
+        let candidate = sql.tx { mut tx: sql.Tx => product_candidate(tx,q,row.run)? }?
+        if !candidate { continue }
+        let .Some(run) = read_run(row.run)? else { fail sql.Error.Decode }
+        if run.revision != row.revision { fail sql.Error.Decode }
+        let .Some(v) = flow.branch_validator(run.graph) else { fail sql.Error.Decode }
+        if v.registration != q.registration || v.activation != q.activation { fail sql.Error.Decode }
+        let history = sql.tx { mut tx: sql.Tx => replay_run(tx,run,false)? }?
+        if !verified_branch_history(reg,run,history)? { return .Conflict }
+        if flow.conclusion(run.graph) != .Some(.Succeeded) { continue }
+        let receipt = flow.receipt_for(q.job,run.id,run.source,run.graph,q.job) ?? fail sql.Error.Decode
+        let work = flow.Work { id:run.id.clone(),source:run.source.clone(),revision:run.revision,graph:run.graph.clone() }
+        let pin = flow.component_source(receipt,work) ?? fail sql.Error.Decode
+        let archived = archived_run(restored,run.number)?.is_some()
+        page.items.push(flow.ProductEvent { id:flow.product_id(pin.validation,receipt),sequence:last,
+            validation:pin.validation,receipt,archived })
+    }
+    if !flow.matches_products(q,page) { fail sql.Error.Decode }
+    .Products(page)
+}

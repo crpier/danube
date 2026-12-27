@@ -1,0 +1,57 @@
+namespace flow
+
+priv fn guarded_setup() -> RosterRecord {
+    let a = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let b = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER"
+    let guard = RecoveryGuard { first:Custodian { person:PersonId { name:"alice" },key:a },
+        second:Custodian { person:PersonId { name:"ben" },key:b } }
+    let now = "2026-12-24T00:00:00Z"
+    let site = InstallationId { id:std.text.repeat("e",64) }
+    let roster = Roster { observed:now.clone(),members:[Member { id:"qa",active:true,kind:.Person,key }] }
+    let q = RecoveryRequest { installation:site.clone(),guard:guard.clone(),previous:"",generation:"",suspension:"",
+        proposed:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(roster)))),reason:"setup",
+        nonce:std.text.repeat("c",64),issued:now.clone(),expires:"2026-12-24T00:05:00Z" }
+    RosterRecord { roster,installed:now,previous:"",number:1,reset:false,installation:.Some(site),
+        guard:.Some(guard),unlock:.Some(RecoveryApproval { request:q,first:"sig-a",second:"sig-b" }) }
+}
+
+test "directory recovery binds a fresh observation, two separate keys and an exclusive five minute deadline" {
+    let first = guarded_setup()
+    assert valid_roster(first)
+    let .Some(proof) = first.unlock else { assert false; return }
+    let q = proof.request.clone()
+    let clock = std.time.parse_rfc3339(q.issued)?
+    assert !live_recovery_request(q,clock.ns-1)
+    assert live_recovery_request(q,clock.ns+299_999_999_999)
+    assert !live_recovery_request(q,clock.ns+300_000_000_000)
+    q.expires = "2026-12-24T00:05:00.000000001Z"
+    assert !live_recovery_request(q,clock.ns)
+    q = proof.request.clone()
+    q.guard.second.key = q.guard.first.key.clone()
+    assert !live_recovery_request(q,clock.ns)
+    q = proof.request.clone()
+    q.guard.second.person = q.guard.first.person.clone()
+    assert !live_recovery_request(q,clock.ns)
+    first.roster.members[0].active = false
+    assert !valid_roster(first)
+}
+
+test "directory custody cannot be dropped or silently reset by the next observation" {
+    let first = guarded_setup()
+    let next = first.clone()
+    next.number = 2
+    next.previous = std.text.repeat("a",64)
+    next.installed = "2026-12-24T00:00:01Z"
+    next.roster.observed = next.installed.clone()
+    next.unlock = .None
+    assert valid_roster(next) && roster_successor(first,next)
+    next.reset = true
+    assert !valid_roster(next) && !roster_successor(first,next)
+    next.reset = false
+    next.guard = .None
+    assert !roster_successor(first,next)
+    next.guard = first.guard.clone()
+    next.roster.members[0].id = "alice"
+    assert !valid_roster(next)
+}

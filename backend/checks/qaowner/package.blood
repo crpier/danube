@@ -1,0 +1,11 @@
+Package {
+    name: "qaowner"
+    entry: "qaowner.main"
+    caps: [.Clock, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "flow", caps: [] }
+        Dep { name: "signatures", caps: [.Fs, .Process] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

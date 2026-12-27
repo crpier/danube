@@ -1,0 +1,31 @@
+namespace controller
+
+test "a service job cannot succeed with missing, mismatched or failed service evidence" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let digest = std.text.repeat("d", 64)
+        let graph = flow.Graph { stages: [
+            flow.Stage { label: "Test", jobs: [
+                flow.Job { id: "unit", label: "Unit", recipe: digest.clone(), dependencies: [], phase: .Queued, service: "db" },
+            ] },
+        ] }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "claim", run: "r", job: "unit", revision: 1 }, "a", START_RETRY)?
+        let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", START_RETRY)?
+        let report = flow.Report { image: digest.clone(), code: 0, stdout: "", stderr: "", memory: .Some(.NoKill) }
+        assert commit(.Report { key: "missing", run: "r", job: "unit", attempt: "a", result: report.clone() }, "", START_RETRY)? is .Conflict
+        let service = flow.ServiceResult { name: "other", state: .Ready, command_exit: .Some(0), log: "up" }
+        report.service = .Some(service.clone())
+        assert commit(.Report { key: "swap", run: "r", job: "unit", attempt: "a", result: report.clone() }, "", START_RETRY)? is .Conflict
+        service.name = "db"
+        service.state = .Exited
+        report.service = .Some(service.clone())
+        assert !flow.valid_report(report)
+        assert !flow.passed(report)
+        report.code = 125
+        assert commit(.Report { key: "actual", run: "r", job: "unit", attempt: "a", result: report }, "", START_RETRY)? is .Accepted { .. }
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert flow.conclusion(run.graph) == .Some(.Failed)
+        assert flow.evidence(run.graph, "unit").is_none()
+    }
+}

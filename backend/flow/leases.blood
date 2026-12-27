@@ -1,0 +1,142 @@
+namespace flow
+
+/// Step zero is the controller's launch signature. Each successor adds
+/// four seconds, with a four-second overlap for delivery and recovery.
+/// All deadlines stay relative to the original binding, including retries.
+pub const LEASE_STEP_NS: i64 = 4_000_000_000
+pub const MAX_LEASE_STEP: u64 = 34
+
+/// Absolute limits from binding: 32 seconds normally, 144 for a build.
+pub fn lease_limit(budget: Option<EnrollmentBudget>) -> u64 {
+    match budget { .None => 6, .Some(_) => MAX_LEASE_STEP }
+}
+
+pub fn linked_artifact_limit(budget: Option<EnrollmentBudget>) -> u64 {
+    match budget {
+        .Some(.BulkBuild) => ARTIFACT_LIMIT,
+        .Some(.LargeBuild) => LARGE_ARTIFACT_LIMIT,
+        .Some(.BuildArtifacts) => BUILD_ARTIFACT_LIMIT,
+        .None | .Some(.Build) => 32768,
+    }
+}
+
+pub fn linked_output(budget: Option<EnrollmentBudget>, report: Report) -> bool {
+    let .Some(e) = report.execution else { return false }
+    if report.bulk_logs.is_some() && budget != .Some(.BulkBuild) { return false }
+    if report.artifact is .Some(a) && (e.expired || a.bytes > linked_artifact_limit(budget)) { return false }
+    e.step <= lease_limit(budget) && (!sealed_logs(report) || (budget.is_some() && !e.expired))
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Lease { pub launch: Launch, pub step: u64, pub signature: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Execution {
+    pub step: u64, pub signature: str, pub finished: str, pub expired: bool,
+}
+
+@derive(std.Json)
+priv struct Extension { permit: str, step: u64 }
+
+pub fn lease_packet(grant: Lease, prepared: str) -> str {
+    let start = launch_packet(grant.launch,prepared)
+    if grant.step == 0 { return start }
+    let permit = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(start)))
+    let extension = Extension { permit, step: grant.step }
+    "${std.json.encode(extension)}\n"
+}
+
+pub fn valid_lease(grant: Lease) -> bool {
+    let l = grant.launch
+    let issued = std.time.parse_rfc3339(l.issued) ?? return false
+    launch_live(l,l.run,l.attempt,l.container,issued.ns) && grant.step <= MAX_LEASE_STEP &&
+        grant.signature.len() <= 1024 && grant.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") &&
+        grant.signature.ends_with("-----END SSH SIGNATURE-----\n")
+}
+
+pub fn lease_live(grant: Lease, now: i64) -> bool {
+    if !valid_lease(grant) { return false }
+    let issued = std.time.parse_rfc3339(grant.launch.issued) ?? return false
+    let start = grant.step.to_i64()*LEASE_STEP_NS
+    now >= issued.ns && now-issued.ns >= start && now-issued.ns < start+2*LEASE_STEP_NS
+}
+
+pub fn renewable(grant: Lease, now: i64) -> bool {
+    if grant.step >= MAX_LEASE_STEP || !lease_live(grant,now) { return false }
+    let issued = std.time.parse_rfc3339(grant.launch.issued) ?? return false
+    now-issued.ns >= (grant.step.to_i64()+1)*LEASE_STEP_NS
+}
+
+pub fn successor(prior: Lease, next: Lease, now: i64) -> bool {
+    renewable(prior,now) && prior.launch == next.launch && next.step == prior.step+1 && lease_live(next,now)
+}
+
+test "renewals overlap but cannot skip, revive, or slide after a delayed replay" {
+    let l = Launch { run: "r", revision: 3, attempt: "a", container: std.text.repeat("c",64), issued: "2026-12-01T00:00:00Z" }
+    let t = std.time.parse_rfc3339(l.issued)?.ns
+    let grant = Lease { launch: l.clone(), step: 0, signature: "-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n" }
+    assert lease_packet(grant,"p") == launch_packet(l,"p")
+    for step in 0..MAX_LEASE_STEP {
+        let next = grant.clone()
+        next.step = step+1
+        let due = t+next.step.to_i64()*LEASE_STEP_NS
+        assert !successor(grant,next,due-1) && successor(grant,next,due)
+        assert successor(grant,next,due+LEASE_STEP_NS-1) && !successor(grant,next,due+LEASE_STEP_NS)
+        assert !successor(next,grant,due) && !successor(grant,grant,due)
+        assert lease_packet(grant,"p") != lease_packet(next,"p") && lease_packet(next,"p") != lease_packet(next,"q")
+        next.launch.revision += 1
+        assert !successor(grant,next,due)
+        grant.step += 1
+    }
+    assert lease_live(grant,t+143_999_999_999) && !renewable(grant,t+143_999_999_999)
+    assert !lease_live(grant,t+144_000_000_000)
+    grant.step = lease_limit(.None)
+    assert lease_live(grant,t+31_999_999_999) && !lease_live(grant,t+32_000_000_000)
+}
+
+test "linked results require the approved duration and diagnostic budget" {
+    let e = Execution { step:6,signature:"sig",finished:"2026-12-01T00:00:00Z",expired:false }
+    let r = Report { code:1,image:std.text.repeat("c",64),stdout:"",stderr:"",execution:.Some(e.clone()),memory:.Some(.NoKill) }
+    assert linked_output(.None,r)
+    e.step = 7
+    r.execution = .Some(e.clone())
+    assert !linked_output(.None,r) && linked_output(.Some(.Build),r)
+    e.step = 1
+    r.execution = .Some(e.clone())
+    r.stderr_log = std.text.repeat("d",64)
+    assert valid_report(r) && !linked_output(.None,r) && linked_output(.Some(.Build),r)
+    r.bulk_logs = .Some(true)
+    assert valid_report(r) && linked_output(.Some(.BulkBuild),r)
+    assert !linked_output(.Some(.LargeBuild),r) && !linked_output(.Some(.Build),r)
+    r.bulk_logs = .Some(false)
+    assert !valid_report(r)
+    r.bulk_logs = .None
+    r.stdout_log = r.stderr_log.clone()
+    r.stderr_log = ""
+    assert valid_report(r) && !linked_output(.None,r) && linked_output(.Some(.Build),r)
+    r.stdout = "partial"
+    assert !valid_report(r)
+    r.stdout = ""
+    e.expired = true
+    r.execution = .Some(e)
+    r.code = 124
+    r.stderr = "Execution lease expired"
+    assert !valid_report(r) && !linked_output(.Some(.Build),r)
+}
+
+test "expiry can only report a stop, never task output or a service log" {
+    let e = Execution { step: 0, signature: "signature", finished: "2026-12-01T00:00:00Z", expired: true }
+    let r = Report { code: 124, image: std.text.repeat("c",64), stdout: "", stderr: "Execution lease expired",
+        execution: .Some(e), memory: .Some(.NoKill) }
+    assert valid_report(r) && !passed(r)
+    r.code = 0
+    assert !valid_report(r)
+    r.code = 124
+    r.stdout = "partial"
+    assert !valid_report(r)
+    r.stdout = ""
+    r.service = .Some(ServiceResult { name: "db", state: .Interrupted, command_exit: .None, log: "partial" })
+    assert !valid_report(r)
+}

@@ -1,0 +1,140 @@
+namespace flow
+
+/// One optional extension of an organization verdict grant. An inspection
+/// signs status, tests and committed output together for this one recipe.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DiagnosticRule {
+    pub job: str, pub recipe: str, pub logs: bool = false, pub tests: bool = false,
+    @std.Json(omit_empty) pub live: Option<bool> = .None,
+    @std.Json(omit_empty) pub timings: Option<bool> = .None,
+    @std.Json(omit_empty) pub test_history: Option<bool> = .None,
+    @std.Json(omit_empty) pub live_history: Option<bool> = .None,
+    @std.Json(omit_empty) pub diagnosis: Option<bool> = .None,
+    @std.Json(omit_empty) pub listed: Option<bool> = .None,
+    @std.Json(omit_empty) pub artifact: Option<bool> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum DiagnosticAccess { Status, Tests, Logs, Live, Timings, TestHistory, LiveHistory, Inspection, Diagnosis, DetailedInspection, Jobs, Artifact }
+
+/// Never assemble a broader diagnostic from separate rules or teams.
+priv fn permits_diagnostic(rule: DiagnosticRule, request: DiagnosticRequest) -> bool {
+    if request.access != .Jobs && rule.job != request.job { return false }
+    match request.access {
+        .Jobs => request.job.is_empty() && rule.listed == .Some(true),
+        .Artifact => rule.artifact == .Some(true),
+        .Status => true,
+        .Tests => rule.tests,
+        .Logs => rule.logs,
+        .Inspection => rule.tests && rule.logs,
+        .Diagnosis => rule.diagnosis == .Some(true),
+        .DetailedInspection => rule.tests && rule.logs && rule.diagnosis == .Some(true),
+        .Timings => rule.timings == .Some(true),
+        .TestHistory => rule.tests && rule.test_history == .Some(true),
+        .Live => rule.logs && rule.live == .Some(true),
+        .LiveHistory => rule.logs && rule.live == .Some(true) && rule.live_history == .Some(true),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DiagnosticRequest {
+    pub job: str, pub access: DiagnosticAccess,
+    @std.Json(omit_empty) pub baseline: Vec<str> = [],
+    @std.Json(omit_empty) pub download: Option<ArtifactGrant> = .None,
+}
+
+@derive(std.Json)
+@std.Json(tag:"kind", rename_all:"snake_case", deny_unknown_fields)
+pub enum CheckRead {
+    Jobs { run: str },
+    Artifact { run: str },
+    Status { run: str },
+    Diagnosis { run: str },
+    Timings { run: str },
+    TestHistory { run: str },
+    Tests { run: str, attempt: str },
+    CompleteLogs { run: str, attempt: str },
+    Logs { window: LogWindow },
+    Search { query: LogQuery },
+}
+
+pub fn diagnostic_account(roster: Roster, login: CheckLogin, recipe: str) -> Option<OpenSshLogin> {
+    let request = login.diagnostic ?? return .None
+    if request.access == .Jobs || !digest(recipe) { return .None }
+    reader_account(roster,login,.Some(recipe.clone()))
+}
+
+/// At sign-in one listing grant is sufficient. Projection checks each
+/// name and actual recipe together on the same rule and membership.
+pub fn listed_job_account(roster: Roster, login: CheckLogin, job: str, recipe: str) -> Option<OpenSshLogin> {
+    let request = login.diagnostic ?? return .None
+    if request.access != .Jobs || !token(job) || job.len() > 32 || !digest(recipe) { return .None }
+    reader_account(roster,login,.Some(recipe.clone()),job)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JobDirectory { pub run: str, pub jobs: Vec<JobObservation> = [] }
+
+pub fn matches_job_directory(run: str, page: JobDirectory) -> bool {
+    if !token(run) || run != page.run || page.jobs.len() > 16 { return false }
+    for i in 0..page.jobs.len() {
+        let item = page.jobs[i]
+        if !token(item.job) || item.job.len() > 32 || !matches_job_status(run,item.job,item) ||
+            (i > 0 && page.jobs[i-1].job.cmp(item.job) != .Less) { return false }
+    }
+    true
+}
+
+pub fn matches_diagnostic(request: DiagnosticRequest, run: str, read: CheckRead) -> bool {
+    let detailed = request.access == .DetailedInspection
+    let inspect = detailed || request.access == .Inspection
+    let logs = inspect || request.access == .Logs
+    match read {
+        .Jobs { run:id } => request.access == .Jobs && request.job.is_empty() && run == id,
+        .Artifact { run:id } => request.access == .Artifact && run == id,
+        .Status { run:id } => (inspect || request.access == .Status) && run == id,
+        .Diagnosis { run:id } => (detailed || request.access == .Diagnosis) && run == id,
+        .Timings { run:id } => request.access == .Timings && run == id,
+        .TestHistory { run:id } => request.access == .TestHistory && run == id,
+        .Tests { run:id,attempt } => (inspect || request.access == .Tests) && run == id && token(attempt),
+        .CompleteLogs { run:id,attempt } => request.access == .Logs && run == id && token(attempt),
+        .Logs { window } => logs && window.run == run && window.job == request.job,
+        .Search { query } => logs && query.run == run && query.job == request.job,
+    }
+}
+
+test "complete attempt logs require the dedicated logs scope and exact run" {
+    let request = DiagnosticRequest { job:"build",access:.Logs }
+    let read = CheckRead.CompleteLogs { run:"run",attempt:"first" }
+    assert matches_diagnostic(request,"run",read)
+    assert !matches_diagnostic(request,"other",read)
+    assert !matches_diagnostic(request,"run",.CompleteLogs { run:"run",attempt:"" })
+    for access in [DiagnosticAccess.Status,.Tests,.Diagnosis,.Live,.LiveHistory,.Inspection,.DetailedInspection] {
+        request.access = access
+        assert !matches_diagnostic(request,"run",read)
+    }
+}
+
+/// The session may discover a job on the current tip only when the very
+/// same rule grants listing, following and the first-pass job recipe. Do
+/// not union evidence permissions across memberships or reader rules.
+pub fn latest_job_access(roster: Roster, login: CheckLogin, validator: BranchValidator,
+    job: str, recipe: str) -> Option<DiagnosticAccess> {
+    if login.inspect_latest != .Some(true) || !valid_check_login(login) || !login.follow.contains(validator) ||
+        !token(job) || job.len() > 32 || !digest(recipe) { return .None }
+    let who = member(roster,login.person) ?? return .None
+    if enrolled_login(who).is_none() { return .None }
+    let allowed: Option<DiagnosticAccess> = .None
+    for rule in roster.check_readers {
+        if rule.validator != validator || rule.follow != .Some(.Latest) || !lists_validator(roster,login,who,rule) { continue }
+        let .Some(d) = rule.diagnostic else { continue }
+        if d.listed != .Some(true) || d.job != job || d.recipe != recipe { continue }
+        if d.logs && d.tests { return .Some(.Inspection) }
+        allowed = .Some(.Status)
+    }
+    allowed
+}

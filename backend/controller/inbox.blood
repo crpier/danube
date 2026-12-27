@@ -1,0 +1,118 @@
+namespace controller
+
+/// One local recipient. Each purpose has at most one current summary per
+/// run. The sequence orders changes; the run revision fences acknowledgments.
+@derive(sql.Row)
+priv struct InboxRow {
+    seq: i64, run: str, purpose: str, revision: i64, body: str, unread: i64,
+}
+
+priv fn inbox_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE inbox (seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), purpose TEXT NOT NULL CHECK(purpose IN ('retry','failure')), revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 64), body TEXT NOT NULL, unread INTEGER NOT NULL CHECK(unread IN (0,1)), UNIQUE(run,purpose), FOREIGN KEY(run,revision) REFERENCES transitions(run,revision))")?
+    let _ = tx.exec(sql"CREATE INDEX inbox_unread ON inbox(unread,seq)")?
+}
+
+priv fn label_for(purpose: flow.Purpose) -> str {
+    match purpose { .Retry => "retry", .Failure => "failure" }
+}
+
+/// Run inside the same transaction as the event, never on a replay.
+/// A reminder is removed when its last decision closes. An acknowledgement
+/// survives unrelated sibling progress but cannot hide a new cause.
+priv fn sync_inbox(tx: sql.Tx, run: Run) needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let revision = run.revision
+    for kind in [flow.Purpose.Retry, flow.Purpose.Failure] {
+        let issues = flow.causes(run.graph, kind)
+        let purpose = label_for(kind)
+        let prior = tx.query_opt<InboxRow>(sql"SELECT seq,run,purpose,revision,body,unread FROM inbox WHERE run=$id AND purpose=$purpose")?
+        let body = std.json.encode(issues)
+        let opened = prior.is_none()
+        if prior is .Some(row) {
+            if row.revision >= revision { fail sql.Error.Decode }
+            if row.body == body { continue }
+            if kind == .Failure && issues.is_empty() { fail sql.Error.Decode }
+            if kind == .Retry {
+                for issue in issues { if issue.decision == .Some(revision) { opened = true } }
+                if opened || issues.is_empty() { suppress_notice(tx, id, purpose)? }
+            }
+            let _ = tx.exec(sql"DELETE FROM inbox WHERE run=$id AND purpose=$purpose")?
+        }
+        if !issues.is_empty() {
+            let event = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=$revision")?
+            if event < 1 || event >= 4611686018427387903 { fail sql.Error.Decode }
+            let seq = event * 2 + if kind == .Failure { 1i64 } else { 0i64 }
+            let _ = tx.exec(sql"INSERT INTO inbox(seq,run,purpose,revision,body,unread) VALUES ($seq,$id,$purpose,$revision,$body,1)")?
+            if opened { enqueue_notice(tx, run, kind, seq)? }
+        }
+    }
+}
+
+priv fn checked_item(row: InboxRow, run: Run) -> flow.InboxItem fails { sql.Error } {
+    let purpose = match row.purpose {
+        "retry" => flow.Purpose.Retry, "failure" => flow.Purpose.Failure, _ => fail sql.Error.Decode,
+    }
+    let causes = flow.causes(run.graph, purpose)
+    if row.seq < 1 || row.run != run.id || row.revision < 1 || row.revision > run.revision ||
+        (row.unread != 0 && row.unread != 1) || causes.is_empty() || std.json.encode(causes) != row.body {
+        fail sql.Error.Decode
+    }
+    flow.InboxItem {
+        run: row.run.clone(), purpose, revision: row.revision, unread: row.unread == 1, causes,
+    }
+}
+
+priv fn audit_inbox(run: Run) needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx => check_inbox(tx, run)? }?
+}
+
+priv fn check_inbox(tx: sql.Tx, run: Run) needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let rows = tx.query_as<InboxRow>(sql"SELECT seq,run,purpose,revision,body,unread FROM inbox WHERE run=$id")?
+    for row in rows { let _ = checked_item(row, run)? }
+    audit_notices(tx, id)?
+    for kind in [flow.Purpose.Retry, flow.Purpose.Failure] {
+        let found = for row in rows { if row.purpose == label_for(kind) { break true } } else { false }
+        if found == flow.causes(run.graph, kind).is_empty() { fail sql.Error.Decode }
+    }
+}
+
+priv fn inbox(q: flow.InboxRequest) -> flow.InboxPage needs { sql.Db } fails { sql.Error } {
+    if q.before < 0 { fail sql.Error.Usage }
+    let before = if q.before == 0 { 9223372036854775807i64 } else { q.before }
+    sql.tx { mut tx: sql.Tx =>
+        let rows = if q.all {
+            tx.query_as<InboxRow>(sql"SELECT seq,run,purpose,revision,body,unread FROM inbox WHERE seq < $before ORDER BY seq DESC LIMIT 17")?
+        } else {
+            tx.query_as<InboxRow>(sql"SELECT seq,run,purpose,revision,body,unread FROM inbox WHERE unread=1 AND seq < $before ORDER BY seq DESC LIMIT 17")?
+        }
+        let page = flow.InboxPage { items: [], before: .None }
+        for i in 0..rows.len() {
+            if i == 16 { page.before = .Some(rows[i - 1].seq); break }
+            let row = rows[i]
+            let .Some(run) = load(tx, row.run)? else { fail sql.Error.Decode }
+            page.items.push(checked_item(row, run)?)
+        }
+        page
+    }?
+}
+
+priv fn acknowledge(q: flow.Acknowledge) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    if !flow.valid_acknowledgment(q) { return .Conflict }
+    let id = q.run
+    let purpose = label_for(q.purpose)
+    let rev = q.revision
+    sql.tx_write { mut tx: sql.Tx =>
+        let .Some(row) = tx.query_opt<InboxRow>(sql"SELECT seq,run,purpose,revision,body,unread FROM inbox WHERE run=$id AND purpose=$purpose AND revision=$rev")?
+            else { return flow.Reply.Conflict }
+        let .Some(run) = load(tx, id)? else { fail sql.Error.Decode }
+        let item = checked_item(row, run)?
+        if item.unread {
+            let changed = tx.exec(sql"UPDATE inbox SET unread=0 WHERE run=$id AND purpose=$purpose AND revision=$rev")?
+            if changed != 1 { fail sql.Error.Internal }
+            suppress_notice(tx, id, purpose)?
+            item.unread = false
+        }
+        flow.Reply.Acknowledged(item)
+    }?
+}

@@ -1,0 +1,96 @@
+namespace controller
+
+/// Both proposal journals compare against the same published validator.
+/// A staged object with a known digest is insufficient.
+priv fn trial_target(c: snapshots.RepositoryConnection, pipeline: str, v: flow.BranchValidator)
+    -> Option<snapshots.PreviewTarget> needs { sql.Db, std.sys.Fs, AttemptVerifier } {
+    let head = published_head(v.registration) ?? return .None
+    let (reg,snap,_) = historical_validator(v.registration,v.activation,head) ?? return .None
+    if reg.connection != .Some(c.clone()) || reg.pipeline != pipeline { return .None }
+    .Some(snapshots.PreviewTarget { validator:v.clone(),template:snap })
+}
+
+priv fn preview_history(q: flow.TrialQuery) -> flow.Reply
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    if !flow.valid_trial_query(q) || !q.run.is_empty() || q.key.is_some() { return .Conflict }
+    let c = repository_connection(q.project) ?? return .Missing
+    let target: Option<snapshots.PreviewTarget> = .None
+    if q.compare is .Some(v) {
+        target = .Some(trial_target(c,q.pipeline,v) ?? return .Conflict)
+    }
+    let generation = sql.tx { mut tx: sql.Tx => recovery_generation(tx)? }?
+    // Atomic replacement publishes the entire checksummed journal.
+    let index = read_previews(std.sys.Clock.wall().ns,generation) ?? return .Conflict
+    let page = snapshots.preview_page(index,c,q.pipeline,q.before.to_u64(),target) ?? return .Conflict
+    .Previews(page)
+}
+
+/// Use immutable admissions to select trials. Replaying only the selected
+/// runs bounds history work even on an installation with many unrelated
+/// checks. An empty page can still have a continuation.
+priv fn trial_history(q: flow.TrialQuery) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    if !flow.valid_trial_query(q) { return .Conflict }
+    let c = repository_connection(q.project) ?? return .Missing
+    let template: Option<snapshots.Snapshot> = .None
+    let baseline: Option<flow.TrialBaseline> = .None
+    if q.compare is .Some(v) {
+        let target = trial_target(c,q.pipeline,v) ?? return .Conflict
+        baseline = .Some(flow.TrialBaseline { validator:v.clone(),definition:target.template.base.clone() })
+        template = .Some(target.template)
+    }
+    let (page,proofs,admissions) = sql.tx { mut tx: sql.Tx =>
+        let floor = recovery_floor(read_recovery(tx)?)?
+        let before = q.before
+        let target = q.run
+        let keys = if q.key is .Some(k) {
+            // Only the original admission can satisfy a lost-response
+            // lookup. A miss must never fall back to the newest trials.
+            let key = flow.trial_request_key(k)
+            tx.query_as<NumberedRun>(sql"SELECT number,id FROM runs WHERE id=(SELECT run FROM transitions WHERE request_key=$key AND revision=1)")?
+        } else if !target.is_empty() {
+            tx.query_as<NumberedRun>(sql"SELECT number,id FROM runs WHERE id=$target")?
+        } else if before == 0 {
+            tx.query_as<NumberedRun>(sql"SELECT number,id FROM runs ORDER BY number DESC LIMIT 33")?
+        } else {
+            tx.query_as<NumberedRun>(sql"SELECT number,id FROM runs WHERE number<$before ORDER BY number DESC LIMIT 33")?
+        }
+        let result = flow.TrialPage { connection:snapshots.connection_id(c) }
+        let evidence: Vec<HostProof> = []
+        let initial: Vec<flow.Graph> = []
+        let last = 0i64
+        for i in 0..keys.len() {
+            if i == 32 || result.items.len() == 4 || evidence.len() >= 24 {
+                result.before = .Some(last)
+                break
+            }
+            let id = keys[i].id
+            let row = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND revision=1")?
+            last = keys[i].number
+            let cmd = decode_record(row)?
+            if q.key is .Some(k) && row.request_key != flow.trial_request_key(k) { fail sql.Error.Decode }
+            if cmd is .Start { .. } || cmd is .Rerun { .. } { continue }
+            let .Submit { graph, .. } = cmd else { fail sql.Error.Decode }
+            let .Some(t) = graph.trial else { continue }
+            if t.project != q.project || t.pipeline != q.pipeline { continue }
+            let .Some(run) = load(tx,id)? else { fail sql.Error.Decode }
+            if t.connection != result.connection || run.number != last { fail sql.Error.Decode }
+            let history = replay_run(tx,run,false)?
+            for proof in history.proofs { evidence.push(proof.clone()) }
+            initial.push(graph.clone())
+            result.items.push(flow.TrialRun { trial:t.clone(),run:id.clone(),revision:run.revision,
+                source:run.source.clone(),started:run.started.clone(),conclusion:flow.conclusion(run.graph),archived:last <= floor })
+        }
+        (result,evidence,initial)
+    }?
+    verify_attempts(proofs)?
+    page.baseline = baseline
+    for i in 0..page.items.len() {
+        let snap = verify_template(page.items[i].source) ?? return .Conflict
+        if !snapshots.trial_matches(c,snap) || !snapshots.matches_submission(snap,admissions[i]) { return .Conflict }
+        if template is .Some(approved) {
+            page.items[i].comparison = .Some(snapshots.compare_trial(approved,snap))
+        }
+    }
+    .Trials(page)
+}

@@ -1,0 +1,422 @@
+namespace flow
+
+priv fn test_offer() -> WorkerInvite {
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let enrollment = std.text.repeat("e",64)
+    let daemon = std.text.repeat("d",64)
+    let target = Placement { pin: worker_pin(enrollment,daemon,key), enrollment, daemon,
+        image: std.text.repeat("a",64), slots: 1 }
+    WorkerInvite { generation: std.text.repeat("b",64), revision: 0,
+        challenge: std.text.repeat("c",64), key, target }
+}
+
+test "a linked build requires its own signed route and cannot upgrade a prior pin" {
+    let offer = test_offer()
+    let prior = offer.target.pin.clone()
+    offer.target.link_budget = .Some(.Build)
+    assert !valid_worker_invite(offer)
+    offer.target.launch_key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKior"
+    offer.target.pin = linked_pin(prior,offer.target.launch_key,.None)
+    assert !valid_worker_invite(offer)
+    offer.target.pin = linked_pin(prior,offer.target.launch_key,.Some(.Build))
+    assert valid_worker_invite(offer)
+    offer.target.link_budget = .Some(.BuildArtifacts)
+    assert !valid_worker_invite(offer)
+    offer.target.pin = linked_pin(prior,offer.target.launch_key,.Some(.BuildArtifacts))
+    assert valid_worker_invite(offer)
+    offer.target.link_budget = .Some(.LargeBuild)
+    assert !valid_worker_invite(offer)
+    offer.target.pin = linked_pin(prior,offer.target.launch_key,.Some(.LargeBuild))
+    assert valid_worker_invite(offer)
+    offer.target.link_budget = .Some(.BuildArtifacts)
+    assert !valid_worker_invite(offer)
+    offer.target.link_budget = .Some(.Build)
+    assert !valid_worker_invite(offer)
+    offer.target.link_budget = .None
+    assert !valid_worker_invite(offer)
+}
+
+test "a link challenge binds the complete offer and is valid for exactly five minutes" {
+    let issued = "2026-12-01T00:00:00Z"
+    let start = std.time.parse_rfc3339(issued)?.ns
+    let packet = WorkerChallenge { invitation: test_offer(), issued }
+    let t = packet.invitation.target.clone()
+    assert matches_worker(packet,t,start)
+    assert matches_worker(packet,t,start+299999999999)
+    assert !matches_worker(packet,t,start+300000000000)
+    assert !matches_worker(packet,t,start-1)
+    t.validation = .Some(BranchValidator { registration: "main", activation: std.text.repeat("a",64) })
+    assert !matches_worker(packet,t,start)
+    packet.invitation.target = t.clone()
+    assert matches_worker(packet,t,start)
+    t.validation = .None
+    assert !matches_worker(packet,t,start)
+    packet.invitation.target.daemon = std.text.repeat("f",64)
+    assert !valid_worker_invite(packet.invitation)
+}
+
+test "a shared invitation binds a canonical bounded set of exact validators" {
+    let offer = test_offer()
+    let a = BranchValidator { registration: "a", activation: std.text.repeat("1",64) }
+    let b = BranchValidator { registration: "b", activation: std.text.repeat("2",64) }
+    offer.target.validators = [a.clone()]
+    assert !valid_worker_invite(offer)
+    offer.target.validators = [b.clone(),a.clone()]
+    assert !valid_worker_invite(offer)
+    offer.target.validators = [a.clone(),a.clone()]
+    assert !valid_worker_invite(offer)
+    offer.target.validators = [a.clone(),b.clone()]
+    offer.target.validation = .Some(a.clone())
+    assert !valid_worker_invite(offer)
+    offer.target.validation = .None
+    assert valid_worker_invite(offer)
+    let issued = "2026-12-01T00:00:00Z"
+    let now = std.time.parse_rfc3339(issued)?.ns
+    let packet = WorkerChallenge { invitation: offer.clone(), issued }
+    assert matches_worker(packet,offer.target,now)
+    offer.target.validators[1].activation = a.activation.clone()
+    assert !matches_worker(packet,offer.target,now)
+    for i in 0..6 {
+        offer.target.validators.push(BranchValidator { registration: "c$i", activation: b.activation.clone() })
+    }
+    assert valid_worker_invite(offer)
+    offer.target.validators.push(BranchValidator { registration: "d", activation: b.activation.clone() })
+    assert !valid_worker_invite(offer)
+}
+
+test "a shared worker still requires each run's exact live validator after reapproval" {
+    let target = test_offer().target.clone()
+    let graph = Graph { stages: [], worker: target.pin.clone(), image: target.image.clone(), supervised: true }
+    let a = BranchValidator { registration: "one", activation: std.text.repeat("1",64) }
+    let b = BranchValidator { registration: "two", activation: std.text.repeat("2",64) }
+    let shared = target.clone()
+    shared.validators = [a.clone(),b.clone()]
+    let single = target.clone()
+    single.validation = .Some(a.clone())
+    let budget = Budget { generation: "g", slots: 1, free: 1, active: .Some(true), validators: [
+        ValidatorStatus { validation: a.clone(), active: false }, ValidatorStatus { validation: b.clone(), active: true },
+    ] }
+    assert !active_for(budget,graph) && !preserves_placement(target,shared,graph)
+    let c = Checkout { registration: a.registration.clone(), activation: a.activation.clone(), branch: "main",
+        definition: std.text.repeat("a",40), subject: std.text.repeat("b",40) }
+    graph.checkout = .Some(c.clone())
+    assert !active_for(budget,graph)
+    assert preserves_placement(shared,single,graph) && preserves_placement(single,shared,graph)
+    assert !preserves_placement(shared,target,graph)
+    c.registration = b.registration.clone()
+    graph.checkout = .Some(c.clone())
+    assert !preserves_placement(target,shared,graph)
+    c.activation = b.activation.clone()
+    graph.checkout = .Some(c)
+    assert active_for(budget,graph) && preserves_placement(target,shared,graph)
+    assert !preserves_placement(shared,single,graph)
+    graph.parent = "prior"
+    assert !active_for(budget,graph) && !preserves_placement(target,shared,graph)
+}
+
+test "a shared worker limit applies to new assignments across runs of one validator" {
+    let target = test_offer().target.clone()
+    let a = BranchValidator { registration: "one", activation: std.text.repeat("1",64) }
+    let b = BranchValidator { registration: "two", activation: std.text.repeat("2",64) }
+    target.per_validation = .Some(1)
+    target.slots = 2
+    assert !valid_target(target)
+    target.validators = [a.clone(),b.clone()]
+    assert valid_target(target)
+    target.per_validation = .Some(2)
+    assert !valid_target(target)
+    target.per_validation = .Some(0)
+    assert !valid_target(target)
+    target.per_validation = .Some(1)
+    target.slots = 1
+    assert !valid_target(target)
+    let budget = Budget { generation: "g", slots: 2, free: 2, active: .Some(true), per_validation: .Some(1),
+        validators: [
+            ValidatorStatus { validation: a.clone(), active: true, reserved: .Some(0) },
+            ValidatorStatus { validation: b.clone(), active: false, reserved: .Some(0) },
+        ] }
+    let c = Checkout { registration: a.registration.clone(), activation: a.activation.clone(), branch: "main",
+        definition: std.text.repeat("a",40), subject: std.text.repeat("b",40) }
+    let graph = Graph { supervised: true, checkout: .Some(c.clone()), stages: [] }
+    assert free_for(budget,graph) == 1 && has_available_scope(budget)
+    budget.validators[0].reserved = .Some(1)
+    budget.free = 1
+    assert free_for(budget,graph) == 0 && !has_available_scope(budget)
+    assert queue_state(Work { id: "another", revision: 1, source: "input", graph: graph.clone(),
+        budget: .Some(budget.clone()) }) == .ValidatorLimit
+    budget.validators[1].active = true
+    assert has_available_scope(budget)
+    c.registration = b.registration.clone()
+    c.activation = b.activation.clone()
+    graph.checkout = .Some(c)
+    assert free_for(budget,graph) == 1
+    budget.free = 0
+    assert free_for(budget,graph) == 0 && !has_available_scope(budget)
+}
+
+test "a pooled run cannot move out of its signed quota and cleanup stays with the original approval" {
+    let invitation = test_offer()
+    let generation = invitation.generation.clone()
+    let target = invitation.target.clone()
+    let pool = Pool { name: "shared", limit: 2 }
+    target.pool = .Some(pool)
+    assert !valid_target(target)
+    let v = BranchValidator { registration: "one", activation: std.text.repeat("1",64) }
+    target.validation = .Some(v.clone())
+    assert valid_target(target)
+    let c = Checkout { registration: v.registration.clone(), activation: v.activation.clone(), branch: "main",
+        definition: std.text.repeat("a",40), subject: std.text.repeat("b",40) }
+    let graph = Graph { supervised: true, checkout: .Some(c), worker: target.pin.clone(),
+        image: target.image.clone(), stages: [] }
+    let fleet = Fleet { generation: generation.clone() }
+    let now = "2026-12-01T00:00:00Z"
+    assert change_workers(mut fleet,.Allow { generation: generation.clone(),revision: 0,target: target.clone() },now,0)
+    assert change_workers(mut fleet,.Withdraw { generation: generation.clone(),revision: 1,pin: target.pin.clone() },now,2)
+    let other = target.clone()
+    other.pool = .Some(Pool { name: "shared", limit: 2, weight:.Some(2) })
+    assert valid_target(other) && !preserves_placement(target,other,graph)
+    assert !preserves_placement(other,target,graph)
+    other.pool = .Some(Pool { name: "shared", limit: 3 })
+    assert !change_workers(mut fleet,.Allow { generation: generation.clone(),revision: 2,target: other.clone() },now,3)
+    other.pool = .None
+    assert !preserves_placement(target,other,graph)
+    other.pool = .Some(Pool { name: "different", limit: 2 })
+    assert !preserves_placement(target,other,graph)
+    assert change_workers(mut fleet,.Allow { generation, revision: 2,target: other.clone() },now,3)
+    assert placement_at(fleet,graph,2) == .Some(target)
+    assert placement_at(fleet,graph,3).is_none()
+    assert placement_at(fleet,graph,4) == .Some(other)
+    let budget = Budget { generation: fleet.generation.clone(), slots: 2, free: 2 }
+    budget.pool = .Some(PoolUsage { name: "shared", limit: 2, reserved: 1 })
+    assert free_for(budget,graph) == 1 && has_available_scope(budget)
+    budget.pool = .Some(PoolUsage { name: "shared", limit: 2, reserved: 2 })
+    assert free_for(budget,graph) == 0 && !has_available_scope(budget)
+    assert queue_state(Work { id: "another", revision: 1, source: "input", graph, budget: .Some(budget) }) == .PoolLimit
+}
+
+test "weighted pool headroom admits only complete attempts at the route's signed cost" {
+    let pool = Pool { name:"compute",limit:5 }
+    assert valid_pool(pool)
+    for bad in [0u64,1u64,6u64] {
+        pool.weight = .Some(bad)
+        assert !valid_pool(pool)
+    }
+    pool.weight = .Some(2)
+    assert valid_pool(pool)
+    let graph = example()
+    let budget = Budget { generation:"generation", slots:2, free:2 }
+    for reserved in 0..6 {
+        budget.pool = .Some(PoolUsage { name:"compute", limit:5, reserved, weight:pool.weight })
+        assert free_for(budget,graph) == (5-reserved)/2
+        assert pool_full(budget) == (reserved >= 4)
+        assert has_available_scope(budget) == (reserved <= 3)
+    }
+    budget.pool = .Some(PoolUsage { name:"compute",limit:5,reserved:4 })
+    assert free_for(budget,graph) == 1
+    budget.free = 0
+    assert free_for(budget,graph) == 0
+}
+
+test "registration and validator limits must both fit the same active scope" {
+    let pool = Pool { name:"compute",limit:7,weight:.Some(2) }
+    for bad in [0u64,1u64,7u64,8u64] {
+        pool.per_registration = .Some(bad)
+        assert !valid_pool(pool)
+    }
+    pool.per_registration = .Some(3)
+    assert valid_pool(pool)
+    let a = BranchValidator { registration:"one", activation:std.text.repeat("1",64) }
+    let b = BranchValidator { registration:"two", activation:std.text.repeat("2",64) }
+    let c = Checkout { registration:a.registration.clone(),activation:a.activation.clone(),branch:"main",
+        definition:std.text.repeat("a",40),subject:std.text.repeat("b",40) }
+    let graph = Graph { supervised:true,checkout:.Some(c.clone()),stages:[] }
+    let usage = PoolUsage { name:"compute",limit:7,reserved:2,weight:pool.weight,per_registration:pool.per_registration }
+    assert charge_registration(mut usage.registrations,"one",2,3)
+    assert !charge_registration(mut usage.registrations,"one",2,3)
+    let budget = Budget { generation:"g",slots:2,free:1,active:.Some(true),per_validation:.Some(1),
+        validators:[ValidatorStatus { validation:a.clone(),active:true,reserved:.Some(0) },
+            ValidatorStatus { validation:b.clone(),active:true,reserved:.Some(1) }],pool:.Some(usage.clone()) }
+    assert !pool_full(budget) && pool_full_for(budget,graph)
+    assert free_for(budget,graph) == 0 && !has_available_scope(budget)
+    budget.validators[1].reserved = .Some(0)
+    assert has_available_scope(budget) && free_for(budget,graph) == 0
+    c.registration = "two"
+    c.activation = b.activation.clone()
+    graph.checkout = .Some(c)
+    assert free_for(budget,graph) == 1
+    budget.validators = []
+    budget.validation = .Some(a)
+    budget.per_validation = .None
+    assert !has_available_scope(budget)
+    usage.weight = .None
+    budget.pool = .Some(usage)
+    assert has_available_scope(budget)
+}
+
+test "a project budget binds the signed invitation and every later activation in that pool" {
+    let offer = test_offer()
+    let generation = offer.generation.clone()
+    let now = "2026-12-01T00:00:00Z"
+    let v = BranchValidator { registration:"api", activation:std.text.repeat("1",64) }
+    let pool = Pool { name:"compute",limit:7,weight:.Some(2),project:"store" }
+    assert !valid_pool(pool)
+    for bad in [0u64,1u64,7u64,8u64] {
+        pool.per_project = .Some(bad)
+        assert !valid_pool(pool)
+    }
+    pool.per_project = .Some(4)
+    pool.per_registration = .Some(5)
+    assert !valid_pool(pool)
+    pool.per_registration = .Some(3)
+    offer.target.pool = .Some(pool.clone())
+    offer.target.validation = .Some(v.clone())
+    let packet = WorkerChallenge { invitation:offer.clone(),issued:now.clone() }
+    let start = std.time.parse_rfc3339(now)?.ns
+    let route = offer.target.clone()
+    assert matches_worker(packet,route,start)
+    pool.project = "tools"
+    route.pool = .Some(pool.clone())
+    assert !matches_worker(packet,route,start)
+    let fleet = Fleet { generation:generation.clone() }
+    assert change_workers(mut fleet,.Allow { generation:generation.clone(),revision:0,target:route.clone() },now,0)
+    assert change_workers(mut fleet,.Withdraw { generation:generation.clone(),revision:1,pin:route.pin.clone() },now,1)
+    offer.revision = 2
+    offer.target.validation = .None
+    offer.target.validators = [
+        BranchValidator { registration:"api", activation:std.text.repeat("2",64) },
+        BranchValidator { registration:"web", activation:std.text.repeat("3",64) },
+    ]
+    assert !change_workers(mut fleet,.Invite { invitation:offer.clone() },now,1)
+    offer.target.pool = .Some(pool)
+    assert change_workers(mut fleet,.Invite { invitation:offer },now,1)
+    assert valid_fleet(fleet)
+}
+
+test "a route fits the project, registration and pool simultaneously in whole attempts" {
+    let policy = PoolUsage { name:"compute",limit:12,reserved:5,weight:.Some(2),per_project:.Some(5),
+        project:"store",per_registration:.Some(4) }
+    assert charge_project(mut policy.projects,"store",2,5)
+    assert charge_project(mut policy.projects,"tools",3,5)
+    assert !charge_project(mut policy.projects,"store",4,5)
+    assert registration_slots(policy,"api") == 1
+    assert charge_registration(mut policy.registrations,"api",3,4)
+    assert registration_slots(policy,"api") == 0
+    assert charge_project(mut policy.projects,"store",2,5)
+    policy.reserved = 7
+    assert pool_slots(policy) == 0 && registration_slots(policy,"web") == 0
+    policy.project = "tools"
+    assert pool_slots(policy) == 1
+    policy.project = "new"
+    assert pool_slots(policy) == 2
+    policy.project = ""
+    assert pool_slots(policy) == 0
+}
+
+test "fleet project limits survive invitations, replacement and movement across pools" {
+    let offer = test_offer()
+    let now = "2026-12-01T00:00:00Z"
+    let pool = Pool { name:"linux",limit:8,weight:.Some(2),per_project:.Some(3),project:"store",fleet_project:.Some(4) }
+    let v = BranchValidator { registration:"api",activation:std.text.repeat("1",64) }
+    offer.target.validation = .Some(v.clone())
+    offer.target.pool = .Some(pool.clone())
+    let packet = WorkerChallenge { invitation:offer.clone(),issued:now.clone() }
+    let start = std.time.parse_rfc3339(now)?.ns
+    assert matches_worker(packet,offer.target,start)
+    let target = offer.target.clone()
+    pool.fleet_project = .Some(5)
+    target.pool = .Some(pool.clone())
+    assert !matches_worker(packet,target,start)
+    assert !compatible_routes(offer.target,target)
+    pool.name = "build"
+    pool.per_project = .Some(4)
+    pool.fleet_project = .Some(4)
+    target.pool = .Some(pool.clone())
+    assert compatible_routes(offer.target,target)
+    pool.project = "other"
+    target.pool = .Some(pool.clone())
+    assert !compatible_routes(offer.target,target)
+    v.registration = "web"
+    target.validation = .Some(v)
+    assert compatible_routes(offer.target,target)
+    pool.project = "store"
+    pool.fleet_project = .None
+    target.pool = .Some(pool)
+    assert !compatible_routes(target,offer.target)
+    target.pool = .None
+    assert compatible_routes(offer.target,target)
+    target.validation = .None
+    assert !compatible_routes(offer.target,target) && !compatible_routes(target,offer.target)
+}
+
+test "fleet headroom includes this pool and limits whole weighted attempts" {
+    let usage = PoolUsage { name:"build",limit:8,reserved:2,weight:.Some(2),per_project:.Some(6),
+        project:"store",projects:[ProjectUsage { project:"store",reserved:2 }] }
+    assert pool_slots(usage) == 2
+    for bad in [0u64,1u64,7u64,8u64,9u64] {
+        usage.fleet_project = .Some(FleetProjectUsage { limit:8,reserved:bad })
+        assert pool_slots(usage) == 0
+    }
+    usage.fleet_project = .Some(FleetProjectUsage { limit:8,reserved:6 })
+    assert pool_slots(usage) == 1
+    usage.fleet_project = .Some(FleetProjectUsage { limit:8,reserved:4 })
+    assert pool_slots(usage) == 2
+    usage.fleet_project = .Some(FleetProjectUsage { limit:5,reserved:2 })
+    assert pool_slots(usage) == 0
+}
+
+test "issuing an invitation grants no slots and the next decision consumes it" {
+    let invitation = test_offer()
+    let generation = invitation.generation.clone()
+    let target = invitation.target.clone()
+    let fleet = Fleet { generation: generation.clone() }
+    let graph = Graph { worker: target.pin.clone(), image: target.image.clone(), stages: [] }
+    let now = "2026-12-01T00:00:00Z"
+    assert change_workers(mut fleet,.Invite { invitation: invitation.clone() },now,0)
+    assert valid_fleet(fleet) && fleet.allowed.is_empty() && slots_at(fleet,graph,1) == 0
+    assert !change_workers(mut fleet,.Allow { generation: generation.clone(),revision: 1,target: target.clone() },now,0)
+    invitation.revision = 1
+    assert !change_workers(mut fleet,.Invite { invitation: invitation.clone() },now,0)
+    // Cryptographic verification is a separate controller check.
+    target.signature = "-----BEGIN SSH SIGNATURE-----\nproof\n-----END SSH SIGNATURE-----\n"
+    let grant = Workers.Allow { generation: generation.clone(), revision: 1, target: target.clone() }
+    assert !change_workers(mut fleet,grant,"2026-12-01T00:05:00Z",0)
+    assert change_workers(mut fleet,grant,now,0)
+    assert !change_workers(mut fleet,grant,now,0) && pending_worker(fleet).is_none()
+    assert change_workers(mut fleet,.Withdraw { generation: generation.clone(),revision: 2,pin: graph.worker.clone() },now,1)
+    assert worker_key(fleet,target) == .Some(invitation.key.clone())
+    assert !change_workers(mut fleet,.Allow { generation: generation.clone(),revision: 3,target: target.clone() },now,1)
+    target.signature = ""
+    assert !change_workers(mut fleet,.Allow { generation, revision: 3, target },now,1)
+    assert valid_fleet(fleet) && slots_at(fleet,graph,1) == 1 && slots_at(fleet,graph,2) == 0
+}
+
+test "a retirement binds the exact retired attempt and distinguishes cancellation from replacement" {
+    let offer = test_offer()
+    let id = std.text.repeat("c",64)
+    let q = Cleanup { generation: offer.generation.clone(), pin: offer.target.pin.clone(),
+        run: "r", attempt: "first", container: id.clone() }
+    let source = std.text.repeat("1",64)
+    let graph = Graph { worker: offer.target.pin.clone(), image: offer.target.image.clone(),
+        stages: [Stage { label: "Build", jobs: [Job { id: "unit", label: "Unit", dependencies: [],
+            phase: .Running { attempt: "first" }, container: id.clone() }] }] }
+    assert retirement(q,source,graph).is_none()
+    graph.stages[0].jobs[0].phase = .Finished { attempt: "first", outcome: .Cancelled }
+    let .Some(cancel) = retirement(q,source,graph) else { assert false; return }
+    assert cancel.reason == .Cancelled
+    graph.stages[0].jobs[0].phase = .Running { attempt: "second" }
+    graph.stages[0].jobs[0].container = ""
+    graph.stages[0].jobs[0].interrupted = .Some(Interrupted {
+        attempt: "first", container: id, started: "", finished: "",
+    })
+    let .Some(lost) = retirement(q,source,graph) else { assert false; return }
+    assert lost.reason == .Interrupted && retirement_packet(lost) != retirement_packet(cancel)
+    q.signature = "-----BEGIN SSH SIGNATURE-----\nproof\n-----END SSH SIGNATURE-----\n"
+    assert retirement(q,source,graph) == .Some(lost.clone())
+    q.container = ""
+    assert retirement(q,source,graph).is_none()
+    q.attempt = "second"
+    assert retirement(q,source,graph).is_none()
+    graph.stages[0].jobs[0].phase = .Finished { attempt: "second", outcome: .Cancelled }
+    let .Some(unbound) = retirement(q,source,graph) else { assert false; return }
+    assert unbound.reason == .Cancelled && unbound.cleanup.container.is_empty()
+}

@@ -1,0 +1,214 @@
+namespace controller
+
+/// These are observed limits, never a promise that a worker is online.
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum SlotWait { Dispatch, SlotsFull, Cleanup }
+
+/// This is the controller's reservation ledger. A worker need not be
+/// reachable for a reservation to remain outstanding.
+@derive(Eq,std.Json)
+priv struct DedicatedSlots {
+    slots: u64, reserved: u64, cleanup: u64,
+    @std.Json(omit_empty) oldest_queued: str = "",
+    @std.Json(omit_empty) wait: Option<SlotWait> = .None,
+}
+
+priv fn slot_wait(counts: DedicatedSlots) -> Option<SlotWait> {
+    if counts.oldest_queued.is_empty() { return .None }
+    if counts.reserved < counts.slots { return .Some(.Dispatch) }
+    if counts.cleanup > 0 { return .Some(.Cleanup) }
+    .Some(.SlotsFull)
+}
+
+test "queue conditions distinguish a full worker from waiting for retirement" {
+    let counts = DedicatedSlots { slots:2,reserved:2,cleanup:0 }
+    assert slot_wait(counts).is_none()
+    counts.oldest_queued = "2026-12-23T00:00:00Z"
+    assert slot_wait(counts) == .Some(.SlotsFull)
+    counts.cleanup = 1
+    assert slot_wait(counts) == .Some(.Cleanup)
+    counts.reserved = 1
+    assert slot_wait(counts) == .Some(.Dispatch)
+    counts.oldest_queued = ""
+    assert slot_wait(counts).is_none()
+}
+
+@derive(Eq,std.Json)
+priv struct BranchCapacity { dedicated: Option<DedicatedSlots> = .None }
+
+priv struct SlotOwner { subject: flow.ValidationSubject, run: str, revision: i64 }
+priv struct SlotEvidence {
+    capacity: BranchCapacity = BranchCapacity {}, owners: Vec<SlotOwner> = [], proofs: Vec<HostProof> = [],
+}
+
+/// No indication of another validator using the worker. A general,
+/// shared, pooled or missing approval produces the same empty answer.
+priv fn dedicated_slots(v: flow.BranchValidator, pin: str, image: str)
+    -> SlotEvidence needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        let result = SlotEvidence {}
+        let route = for target in fleet.allowed {
+            if target.pin == pin && target.image == image && target.validation == .Some(v.clone()) &&
+                target.pool.is_none() && target.guest.is_none() && !target.daemon.is_empty() { break target.clone() }
+        } else { return result }
+        placement_proof(mut result.proofs,fleet,route,activity_revision(tx)?)?
+        let usage = budget(tx,fleet,pin)?
+        if usage.slots != route.slots || usage.held.len() > usage.slots { fail sql.Error.Decode }
+        let counts = DedicatedSlots { slots:usage.slots,reserved:usage.held.len(),cleanup:0 }
+        for held in usage.held {
+            let .Some(run) = load(tx,held.run)? else { fail sql.Error.Decode }
+            if run.graph.worker != pin || run.graph.image != image ||
+                flow.branch_validator(run.graph) != .Some(v.clone()) { fail sql.Error.Decode }
+            let .Some(c) = run.graph.checkout else { fail sql.Error.Decode }
+            let phase = flow.holder_phase(run.graph,held.attempt) ?? fail sql.Error.Decode
+            if phase == .Cleanup { counts.cleanup += 1 }
+            let subject = flow.ValidationSubject {
+                registration:v.registration.clone(),activation:v.activation.clone(),commit:c.subject.clone(),
+            }
+            result.owners.push(SlotOwner { subject,run:run.id.clone(),revision:run.revision })
+        }
+        result.capacity.dedicated = .Some(counts)
+        result
+    }?
+}
+
+/// Use the same ordering as scheduling. In particular a retry queues at
+/// the decision and a dependent job at the release of its last blocker.
+/// Only the timestamp leaves the controller, never a global sequence.
+priv fn oldest_queued(active: [ActiveCheck]) -> str needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let oldest = 0i64
+        let owner = ""
+        for item in active {
+            if item.queued == 0 { continue }
+            let id = item.verdict.run ?? fail sql.Error.Decode
+            let .Some(run) = load(tx,id)? else { fail sql.Error.Decode }
+            let jobs = project_jobs(tx,run)?
+            if run.revision != item.verdict.revision || jobs.len() != item.queued ||
+                !flow.valid_ready_job(jobs[0]) { fail sql.Error.Decode }
+            if oldest == 0 || jobs[0].sequence < oldest {
+                oldest = jobs[0].sequence
+                owner = id.clone()
+            }
+        }
+        if oldest == 0 { return "" }
+        let at = tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE rowid=$oldest AND run=$owner")?
+        let _ = instant(at)?
+        at
+    }?
+}
+
+/// Resolve the worker from the reviewed activation, including before the
+/// first run. Replay each holder even if a newer result hides it from the
+/// work list. Share that verification with the rest of this refresh.
+priv fn verified_capacity(mut subjects: Vec<CheckedSubject>, v: flow.BranchValidator)
+    -> Option<BranchCapacity> needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let (head,reg) = current_registration(v.registration,v.activation) ?? return .None
+    if head.paused { return .None }
+    let template = verify_template(reg.snapshot) ?? return .None
+    if snapshots.activated_validator(reg,template).is_none() { return .None }
+    let checked = dedicated_slots(v,template.worker,template.image) ?? return .None
+    if (try verify_attempts(checked.proofs)).is_err() { return .None }
+    for owner in checked.owners {
+        let index = subject_index(mut subjects,owner.subject)
+        let value = verified_subject(mut subjects,index) ?? return .None
+        if value.run != .Some(owner.run.clone()) || value.revision != owner.revision { return .None }
+    }
+    .Some(checked.capacity)
+}
+
+priv fn branch_capacity(mut subjects: Vec<CheckedSubject>, v: flow.BranchValidator, work: BranchWork)
+    -> Option<BranchCapacity> needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let capacity = verified_capacity(mut subjects,v) ?? return .None
+    let .Some(slots) = capacity.dedicated else { return .Some(BranchCapacity {}) }
+    let counts = slots.clone()
+    counts.oldest_queued = oldest_queued(work.active.view_of()) ?? return .None
+    counts.wait = slot_wait(counts)
+    .Some(BranchCapacity { dedicated:.Some(counts) })
+}
+
+/// This projection has no representation for branch admissions, queue
+/// timestamps, worker identities or the jobs behind a reservation.
+@derive(Copy,Eq,std.Json)
+priv struct Occupancy { slots: u64, reserved: u64, cleanup: u64 }
+
+@derive(Eq,std.Json)
+priv struct SlotRow { validator: flow.BranchValidator, dedicated: Option<Occupancy> = .None }
+
+@derive(Eq,std.Json)
+priv struct SlotSnapshot { resources: Vec<SlotRow> = [] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SlotRequest { organization: flow.OrganizationId, follow: Vec<flow.BranchValidator> }
+
+priv fn slot_snapshot(mut cache: Vec<SlotRow>, mut subjects: Vec<CheckedSubject>, login: flow.CheckLogin)
+    -> Option<SlotSnapshot> needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    if login.capacity != .Some(.SlotsOnly) || !flow.valid_check_login(login) { return .None }
+    let result = SlotSnapshot {}
+    for v in login.follow {
+        let index = for i in 0..cache.len() {
+            if cache[i].validator == v { break i }
+        } else {
+            let capacity = verified_capacity(mut subjects,v) ?? return .None
+            let row = SlotRow { validator:v.clone() }
+            if capacity.dedicated is .Some(d) {
+                row.dedicated = .Some(Occupancy { slots:d.slots,reserved:d.reserved,cleanup:d.cleanup })
+            }
+            cache.push(row)
+            cache.len()-1
+        }
+        result.resources.push(cache[index].clone())
+    }
+    .Some(result)
+}
+
+priv fn slots_frame(snapshot: SlotSnapshot) -> http.SseFrame {
+    http.SseFrame { event:"slots.snapshot",data:std.json.encode(snapshot) }
+}
+
+priv fn slots_confirmation(snapshot: SlotSnapshot, at: i64) -> http.SseFrame {
+    let digest = sha(std.bytes.of_str("danube-browser-slots-snapshot-v1:${std.json.encode(snapshot)}"))
+    let view = CurrentView { cursor:"slots.$digest",confirmed_at:utc(at) }
+    http.SseFrame { event:"view.current",data:std.json.encode(view) }
+}
+
+priv fn read_slots(state: std.sync.Mutex<CheckSessions>, reader: SignedCheck, revision: str,
+    browser: BrowserCheck, req: http.Request) -> http.Response
+    needs { std.sys.Fs, sql.Db, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let query = req.json<SlotRequest>() ?? return http.Response.status(400)
+    if reader.login.organization != .Some(query.organization.clone()) || query.follow != reader.login.follow {
+        return http.Response.status(403)
+    }
+    let rows: Vec<SlotRow> = []
+    let subjects: Vec<CheckedSubject> = []
+    let snapshot = slot_snapshot(mut rows,mut subjects,reader.login) ?? return http.Response.status(409)
+    if browser.watch is .Some(conn) {
+        return start_check_watch(state,conn,reader,revision,.Slots(snapshot))
+    }
+    let at = std.sys.Clock.wall().ns
+    if !within_check(reader.window,revision,std.sys.Clock.now(),at) ||
+        !record_check_read(state,reader.scope,at) { return http.Response.status(401) }
+    http.Response.json(200,snapshot).with_header("Danube-Scope",reader.scope)
+}
+
+priv fn refresh_slots(state: std.sync.Mutex<CheckSessions>, mut rows: Vec<SlotRow>, mut subjects: Vec<CheckedSubject>,
+    reader: SignedCheck, watch: CheckWatch, previous: SlotSnapshot, revision: str, tick: u64, reason: CheckRefresh)
+    -> Option<CheckWatch> needs { std.sys.Fs, sql.Db, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    if !current_watch(reader) || tick < watch.tick { return .None }
+    let due = (reason == .Periodic || reason == .Resume) && confirmation_due(watch.tick,tick)
+    if reason == .Periodic && !due { return .Some(watch.clone()) }
+    let snapshot = slot_snapshot(mut rows,mut subjects,reader.login) ?? return .None
+    let at = std.sys.Clock.wall().ns
+    if at < watch.confirmed || !within_check(reader.window,revision,std.sys.Clock.now(),at) { return .None }
+    if snapshot != previous {
+        if !http.SseHub.push_to(watch.conn,slots_frame(snapshot)) || !record_check_read(state,watch.scope,at) { return .None }
+    }
+    if due {
+        if at <= watch.confirmed || !http.SseHub.push_to(watch.conn,slots_confirmation(snapshot,at)) { return .None }
+    }
+    let updated = BrowserView.Slots(snapshot)
+    .Some(refreshed_watch(watch,move updated,due,at,tick))
+}

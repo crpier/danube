@@ -1,0 +1,80 @@
+namespace ci
+
+pub fn valid_guest_service(task: Task) -> bool {
+    if task.guest_service == .Some(.WheelFiles) {
+        return task.mounts.len() == 1 && flow.wheel_modules(task.mounts[0].members) &&
+            task == wheel_package(task.id,task.label,imported_files("probe",task.mounts[0].members.clone()))
+    }
+    task == sqlite_check(task.id,task.label,imported("probe")) ||
+        task == wheel_build(task.id,task.label,imported("probe"))
+}
+
+test "wheel packages require a declared external file set and an exclusive build task" {
+    let task = wheel_package("pack","Pack",imported_files("probe",["__init__.py","util.py"]))
+    assert valid_guest_service(task)
+    assert graph(Plan { stages:[Stage { label:"Build",tasks:[task.clone()] }] }).is_some()
+    task.mounts[0].producer = "source"
+    assert !valid_guest_service(task)
+    task.mounts[0].producer = ""
+    task.mounts[0].members = ["__init__.py","pyproject.toml"]
+    assert !valid_guest_service(task)
+    task.mounts[0].members = []
+    assert !valid_guest_service(task)
+}
+
+test "a wheel task cannot supply a build command, metadata or another output" {
+    let task = wheel_build("package","Wheel",imported("probe"))
+    let plan = Plan { stages:[Stage { label:"Build",tasks:[task.clone()] }] }
+    let .Some(g) = graph(plan) else { assert false; return }
+    let job = g.stages[0].jobs[0]
+    assert job.service.is_empty() && job.artifact == "wheel" && job.imports == ["probe"]
+    plan.stages[0].tasks[0].script = "true"
+    assert graph(plan).is_none()
+    task.files = ["pyproject.toml"]
+    assert !valid_guest_service(task)
+    task.files = []
+    task.artifact = "other"
+    assert !valid_guest_service(task)
+}
+
+test "a SQLite guest check has one opaque input and no arbitrary client or server" {
+    let task = sqlite_check("verify","Database",imported("probe"))
+    let plan = Plan { stages:[Stage { label:"Check",tasks:[task.clone()] }] }
+    let .Some(g) = graph(plan) else { assert false; return }
+    assert g.stages[0].jobs[0].service == "sqlite" && g.stages[0].jobs[0].imports == ["probe"]
+    plan.stages[0].tasks[0].script = "true"
+    assert graph(plan).is_none()
+    plan.stages[0].tasks[0] = task.clone()
+    plan.stages[0].tasks[0].service = .Some(Service { name:"sqlite",command:"true",ready:"true" })
+    assert graph(plan).is_none()
+    assert !valid_guest_service(sqlite_check("verify","Database",imported("other")))
+    task.retry = manual_retry(5)
+    assert !valid_guest_service(task)
+}
+
+pub fn valid_service(service: Service) -> bool {
+    if !flow.token(service.name) || service.name.len() > 32 || service.probes == 0 || service.probes > 5 ||
+        service.command.is_empty() || service.ready.is_empty() { return false }
+    for script in [service.command.clone(), service.ready.clone(), service.setup.clone()] {
+        if script.len() > 2048 || script.contains("\0") { return false }
+    }
+    true
+}
+
+test "a service is part of the task recipe and has a finite readiness budget" {
+    let service = Service { name: "fixture", command: "sleep 10", ready: "true" }
+    let task = Task { id: "client", label: "Client", script: "true", service: .Some(service.clone()) }
+    let plan = Plan { stages: [Stage { label: "Check", tasks: [task] }] }
+    let .Some(a) = graph(plan) else { assert false; return }
+    assert a.stages[0].jobs[0].service == "fixture"
+    service.ready = "false"
+    plan.stages[0].tasks[0].service = .Some(service.clone())
+    let .Some(b) = graph(plan) else { assert false; return }
+    assert !flow.prefix(a, b)
+    service.probes = 6
+    plan.stages[0].tasks[0].service = .Some(service.clone())
+    assert graph(plan).is_none()
+    service.probes = 1
+    service.name = "../host"
+    assert !valid_service(service)
+}

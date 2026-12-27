@@ -1,0 +1,32 @@
+namespace local
+
+/// Linux/amd64 image configuration digests. The driver and the worker
+/// each allow exactly one per invocation. Neither resolves a mutable tag.
+pub const IMAGE: str = snapshots.ALPINE
+priv const PYTHON: str = snapshots.PYTHON
+
+priv fn supported_image(id: str) -> bool { snapshots.supported_image(id) }
+
+priv fn configured_image() -> str needs { std.sys.Env } fails { Problem } {
+    let id = std.sys.Env.var("DANUBE_IMAGE") ?? IMAGE
+    if !supported_image(id) { fail problem("DANUBE_IMAGE must be a supported image configuration digest") }
+    id
+}
+
+priv fn check_runtime(plan: ci.Plan, id: str) fails { Problem } {
+    try { snapshots.check_runtime(plan,id)? } catch { e => fail problem(e.message) }
+}
+
+/// Graphs admitted before explicit image binding used only Alpine.
+priv fn image_matches(pin: str, id: str) -> bool {
+    supported_image(id) && (pin == id || (pin.is_empty() && id == IMAGE))
+}
+
+test "a Python recipe requires independent operator selection and a matching admission" {
+    let job = ci.Task { id: "wheel", label: "Wheel", script: "true", runtime: .Some(.Python313Uv) }
+    let plan = ci.Plan { stages: [ci.Stage { label: "Build", tasks: [job] }] }
+    assert (try check_runtime(plan, IMAGE)).is_err()
+    check_runtime(plan, PYTHON)?
+    assert image_matches("", IMAGE) && !image_matches("", PYTHON)
+    assert !image_matches(PYTHON, IMAGE) && !image_matches("latest", "latest")
+}

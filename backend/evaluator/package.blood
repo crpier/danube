@@ -1,0 +1,20 @@
+Package {
+    name: "evaluator"
+    entry: "evaluator.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "ci", caps: [] }]
+    ffi: Ffi {
+        symbols: ["wasm_config_new", "wasm_engine_new_with_config", "wasm_engine_delete",
+            "wasmtime_config_consume_fuel_set", "wasmtime_config_wasm_threads_set",
+            "wasmtime_config_memory_reservation_set", "wasmtime_config_memory_init_cow_set",
+            "wasmtime_config_wasm_relaxed_simd_set", "wasmtime_config_cranelift_nan_canonicalization_set",
+            "wasmtime_config_cranelift_opt_level_set",
+            "wasmtime_config_parallel_compilation_set", "wasmtime_module_new", "wasmtime_module_delete",
+            "wasmtime_store_new", "wasmtime_store_delete", "wasmtime_store_context",
+            "wasmtime_store_limiter", "wasmtime_context_set_fuel", "wasmtime_instance_new",
+            "wasmtime_instance_export_get", "wasmtime_func_call", "wasmtime_memory_data",
+            "wasmtime_memory_data_size", "wasmtime_extern_delete", "wasmtime_error_delete",
+            "wasm_trap_delete", "wasmtime_val_unroot"]
+        linux: Link { libs: ["wasmtime"] }
+    }
+}

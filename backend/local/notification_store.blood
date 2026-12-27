@@ -1,0 +1,173 @@
+namespace local
+
+/// The sender alone opens this file. Destination details are supplied
+/// independently by the operator and authenticated with both boxes.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NotifyBinding {
+    credential: flow.NoticeCredential, purpose: flow.Purpose,
+    @std.Json(omit_empty) scope: Option<flow.NoticeScope> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SealedNotice { binding: NotifyBinding, wrapped: KeyBox, value: KeyBox }
+
+priv fn permitted_hook(h: Hook, purpose: Option<flow.Purpose>, scope: Option<flow.NoticeScope>) -> bool {
+    let .Some(b) = h.binding else { return true }
+    purpose == .Some(b.purpose) && scope == b.scope
+}
+
+priv fn notice_context(target: HookTarget, binding: NotifyBinding) -> str {
+    "danube-notify-sealed-v2:${std.json.encode(binding)}:${notification_binding(target)}"
+}
+
+priv fn hook_credential(h: Hook) -> Option<flow.NoticeCredential> {
+    .Some(h.binding?.credential.clone())
+}
+
+/// Read the purpose's predecessor and recovery generation atomically.
+/// Key administration has no need to load recent delivery history.
+priv fn notification_predecessor(purpose: flow.Purpose) -> (str,flow.NoticeRoute) needs { Channel } fails { Problem } {
+    let page = notifications(.Routing)?
+    let generation = page.generation ?? fail problem("Missing notification recovery generation")
+    if !generation.is_empty() && !flow.digest(generation) { fail problem("Invalid notification recovery generation") }
+    (generation.clone(),flow.for_purpose(page.route,purpose))
+}
+
+priv fn require_live_key(binding: NotifyBinding) needs { Channel, std.sys.Clock } fails { Problem } {
+    let c = binding.credential
+    let (generation,current) = notification_predecessor(binding.purpose)?
+    if c.generation != generation {
+        fail problem("Notification credential from another recovery generation")
+    }
+    if current.revision != c.previous && (current.credential != .Some(c.clone()) || current.scope != binding.scope) {
+        fail problem("Notification credential withdrawn or superseded")
+    }
+    if !flow.notice_window(c,std.sys.Clock.wall().ns) {
+        fail problem("Notification credential outside its validity period")
+    }
+}
+
+priv fn notice_file(variable: str) -> str needs { Channel, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = std.sys.Env.var(variable) ?? fail problem("Set $variable to an absolute private file")
+    let state = std.sys.Fs.resolve(Channel.storage()?) ?? fail problem("Cannot resolve controller state")
+    let resolved = std.sys.Fs.resolve(path) ?? fail problem("Cannot resolve $variable")
+    if path != resolved || resolved == state || resolved.starts_with("$state/") {
+        fail problem("Use a canonical $variable path outside controller state")
+    }
+    path
+}
+
+priv fn load_notification_key(variable: str, mut key: Key32)
+    needs { Channel, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let raw = notification_hex(notice_file(variable)?)?
+    defer std.text.zeroize(mut raw)
+    if (std.enc.hex_decode(raw,mut key.bytes) ?? 0u64) != 32 { fail problem("Invalid notification key") }
+}
+
+priv fn unlock_notification(target: HookTarget, wrapping: Key32, mut data: Key32, mut key: Key32) -> SealedNotice
+    needs { KeyStore, Channel, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    if std.sys.Env.var("DANUBE_NOTIFY_KEY").is_some() { fail problem("Remove DANUBE_NOTIFY_KEY when using sealed credentials") }
+    let raw = private_notification(notice_file("DANUBE_NOTIFY_SEALED")?,2048)?
+    let sealed = std.json.decode<SealedNotice>(raw) ?? fail problem("Invalid sealed notification credential")
+    if raw != std.json.encode(sealed) {
+        fail problem("Invalid sealed notification credential")
+    }
+    if sealed.binding.scope is .Some(s) && !flow.valid_notice_scope(s) { fail problem("Invalid sealed scope") }
+    require_live_key(sealed.binding)?
+    let context = notice_context(target,sealed.binding)
+    if !open_key(wrapping,sealed.wrapped,"wrap:$context",mut data) ||
+        !open_key(data,sealed.value,"value:$context",mut key) {
+        fail problem("Cannot authenticate notification credential for this destination")
+    }
+    sealed
+}
+
+priv fn sealed_hook(target: HookTarget) -> Hook
+    needs { KeyStore, Channel, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    if !ready_store() { fail problem("Notification key store unavailable") }
+    let wrapping = Key32 {}
+    let data = Key32 {}
+    let key = Key32 {}
+    defer KeyStore.wipe(mut wrapping,32)
+    defer KeyStore.wipe(mut data,32)
+    defer KeyStore.wipe(mut key,32)
+    load_notification_key("DANUBE_NOTIFY_WRAP_KEY",mut wrapping)?
+    let sealed = unlock_notification(target,wrapping,mut data,mut key)?
+    let text = std.enc.hex_32(key.bytes)
+    let destination = hook_mac(text,notice_context(target,sealed.binding))
+    Hook { target:target.clone(),key:text,destination,binding:.Some(sealed.binding) }
+}
+
+priv fn seal_notification(args: [str]) -> u8
+    needs { KeyStore, ImageExport, Channel, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let usage = "Usage: danube notify seal failure|retry NAME [--branch NAME ACTIVATION] [--until UTC] | rewrap NAME"
+    let rotate = args[1] == "rewrap"
+    let flag = if args.len() >= 7 && args[4] == "--branch" { 7u64 } else { 4u64 }
+    if rotate {
+        if args.len() != 3 { fail problem(usage) }
+    } else if args.len() != flag && !(args.len() == flag+2 && args[flag] == "--until") { fail problem(usage) }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let dest = tree_destination(if rotate { args[2] } else { args[3] })?
+    private_dir(std.sys.Fs.resolve(".") ?? fail problem("Cannot resolve credential directory"),false)?
+    let target = notification_target()?
+    if !ready_store() { fail problem("Notification key store unavailable") }
+    let wrapping = Key32 {}
+    let data = Key32 {}
+    let key = Key32 {}
+    defer KeyStore.wipe(mut wrapping,32)
+    defer KeyStore.wipe(mut data,32)
+    defer KeyStore.wipe(mut key,32)
+    load_notification_key("DANUBE_NOTIFY_WRAP_KEY",mut wrapping)?
+    let sealed = if rotate {
+        let current = unlock_notification(target,wrapping,mut data,mut key)?
+        let next = Key32 {}
+        defer KeyStore.wipe(mut next,32)
+        load_notification_key("DANUBE_NOTIFY_NEXT_WRAP_KEY",mut next)?
+        if std.crypto.ct_eq(next.bytes,wrapping.bytes) || std.crypto.ct_eq(next.bytes,key.bytes) {
+            fail problem("Expected a distinct replacement wrapping key")
+        }
+        let context = notice_context(target,current.binding)
+        current.wrapped = seal_key(next,data,"wrap:$context")?
+        current
+    } else {
+        if std.sys.Env.var("DANUBE_NOTIFY_SEALED").is_some() || std.sys.Env.var("DANUBE_NOTIFY_NEXT_WRAP_KEY").is_some() {
+            fail problem("Unexpected settings for notification key import")
+        }
+        let purpose = match args[2] { "failure" => flow.Purpose.Failure,"retry" => flow.Purpose.Retry,_ => fail problem(usage) }
+        let scope: Option<flow.NoticeScope> = if flag == 7 { .Some(notice_scope(args[5],args[6])?) } else { .None }
+        let version = std.sys.Random.bytes(32) ?? fail problem("Cannot allocate notification version")
+        let (generation,current) = notification_predecessor(purpose)?
+        let start = std.sys.Clock.wall()
+        if start.ns <= 0 || start.ns > 9223372036854775807-2_592_000_000_000_000 { fail problem("Invalid notification clock") }
+        let until = if args.len() == flag+2 { args[flag+1].clone() }
+            else { std.time.format_rfc3339(std.time.Timestamp { ns:start.ns+2_592_000_000_000_000 }) }
+        let credential = flow.NoticeCredential { version:std.enc.hex_str(version),generation,previous:current.revision,
+            issued:std.time.format_rfc3339(start),until }
+        if !flow.valid_notice_credential(credential) { fail problem("Expected a canonical future UTC deadline within 365 days") }
+        let binding = NotifyBinding { credential,purpose,scope }
+        let context = notice_context(target,binding)
+        load_notification_key("DANUBE_NOTIFY_KEY",mut key)?
+        if std.crypto.ct_eq(wrapping.bytes,key.bytes) { fail problem("Expected distinct notification and wrapping keys") }
+        let random = std.sys.Random.bytes(32) ?? fail problem("Cannot allocate notification data key")
+        defer random.zeroize()
+        for i in 0..32 { data.bytes[i] = random[i] }
+        SealedNotice { binding,wrapped:seal_key(wrapping,data,"wrap:$context")?,value:seal_key(data,key,"value:$context")? }
+    }
+    require_live_key(sealed.binding)?
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate credential staging name")
+    let path = "./.danube-notify-${id.text()}"
+    let file = std.sys.Fs.open(path,.CreateNew) ?? fail problem("Cannot stage sealed credential")
+    defer { std.sys.Fs.remove(path) ?? () }
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file,0o600) ?? fail problem("Cannot restrict credential permissions")
+    let raw = std.json.encode(sealed)
+    std.sys.Fs.write_all(file,std.bytes.of_str(raw)) ?? fail problem("Cannot write sealed credential")
+    std.sys.Fs.sync(file,.Stable) ?? fail problem("Cannot sync sealed credential")
+    if statefiles.inspect(file,path).is_none() || !publish_new(path,dest)? { fail problem("Expected a new credential file") }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(".")) ?? fail problem("Credential published; cannot sync directory")
+    std.sys.Stdio.write_out("${std.json.encode(sealed.binding)}\n") ?? fail problem("Cannot print credential binding")
+    0
+}

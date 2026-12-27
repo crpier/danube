@@ -1,0 +1,101 @@
+namespace controller
+
+/// The request is local to the private installation. Never accept a
+/// caller-supplied path, a network credential or an unlocked stale nonce.
+priv const CHECKPOINT_REQUEST: str = "locks/backup-checkpoint"
+
+priv fn complete_checkpoint(status: sql.sqlite.CheckpointStatus) -> bool {
+    status.busy == 0 && status.log >= 0 && status.log == status.checkpointed
+}
+
+test "a checkpoint requires WAL mode, an available writer and every frame" {
+    assert complete_checkpoint(sql.sqlite.CheckpointStatus { busy:0,log:0,checkpointed:0 })
+    assert complete_checkpoint(sql.sqlite.CheckpointStatus { busy:0,log:12,checkpointed:12 })
+    assert !complete_checkpoint(sql.sqlite.CheckpointStatus { busy:0,log:-1,checkpointed:-1 })
+    assert !complete_checkpoint(sql.sqlite.CheckpointStatus { busy:1,log:12,checkpointed:12 })
+    assert !complete_checkpoint(sql.sqlite.CheckpointStatus { busy:0,log:12,checkpointed:11 })
+}
+
+priv fn checkpoint_file(id: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(DATABASE) ?? return false
+    statefiles.single(stat) && stat.file_id() == .Some(id)
+}
+
+/// Called on the sole writer reactor, between requests. FULL must copy
+/// every committed WAL frame before the main file is a standalone image.
+/// An incomplete checkpoint must never produce a usable digest.
+priv fn checkpoint_digest(id: std.sys.FileId) -> str
+    needs { sql.sqlite.Sqlite, std.sys.Fs } fails { BackupError, sql.Error } {
+    if !checkpoint_file(id) { fail refuse("Live database changed") }
+    let status = sql.sqlite.Sqlite.wal_checkpoint_mode(.Full)?
+    if !complete_checkpoint(status) { fail refuse("Incomplete live checkpoint") }
+    let data = bounded(DATABASE,.Database)?
+    if !checkpoint_file(id) { fail refuse("Live database changed") }
+    sha(data.view_of())
+}
+
+priv fn service_checkpoint(id: std.sys.FileId) needs { std.sys.Fs, sql.sqlite.Sqlite } {
+    let nonce = owned_journal(CHECKPOINT_REQUEST,64) ?? return
+    if !flow.digest(nonce) { return }
+    let work = "backup-checkpoint-$nonce"
+    if (try folder(work)).is_err() { return }
+    let path = "$work/reply"
+    if std.sys.Fs.exists(path) ?? true { return }
+    let result = checkpoint_digest(id) ?? "refused"
+    if owned_journal(CHECKPOINT_REQUEST,64) != .Some(nonce) { return }
+    std.sys.Fs.write_atomic(path,result) ?? ()
+}
+
+/// The caller holds the state directory exclusively, excluding local
+/// publishers and live pruning. The HTTP server keeps its writer lock.
+/// A later checkpoint may race this read; only an exact match is usable.
+priv fn request_checkpoint(nonce: str, work: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock } fails { BackupError, std.sys.IoError } {
+    let serving = statefiles.lock_file("server.lock",false) ?? fail refuse("Live backup requires a running server")
+    defer std.sys.Fs.close_quiet(move serving)
+    let .Err(busy) = try std.sys.Fs.lock(serving,.SharedNonBlocking) else {
+        fail refuse("Live backup requires a running server")
+    }
+    if !(busy.kind is .WouldBlock) { fail refuse("Cannot confirm live server") }
+    folder("locks")?
+    let request = statefiles.lock_file(CHECKPOINT_REQUEST,true) ?? fail refuse("Unsafe live checkpoint request")
+    defer std.sys.Fs.close_quiet(move request)
+    std.sys.Fs.lock(request,.ExclusiveNonBlocking)?
+    std.sys.Fs.truncate(request,0)?
+    std.sys.Fs.write_all(request,nonce)?
+    let started = std.sys.Clock.now()
+    let reply = "$work/reply"
+    while !std.sys.Fs.exists(reply)? {
+        if std.sys.Clock.now()-started >= 5_000_000_000 { fail refuse("Live checkpoint timed out") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let digest = std.sys.Fs.read_regular_bounded_nofollow(reply,64)?.into_str() ?? fail refuse("Invalid checkpoint reply")
+    if !flow.digest(digest) { fail refuse("Server refused live checkpoint") }
+    let data = bounded(DATABASE,.Database)?
+    if sha(data.view_of()) != digest { fail refuse("Database advanced during live capture; retry") }
+    data.into_vec()
+}
+
+/// Audit an independent copy. Neither the audit connection nor its WAL
+/// can touch the serving database. Keep the original bytes for the archive.
+priv fn live_image(opt: BackupOptions, trusted: BackupEvidence) -> (Vec<u8>,str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, AttemptVerifier }
+    fails { BackupError, std.os.Errno, std.sys.IoError, sql.Error } {
+    let nonce = credential()?
+    let work = "backup-checkpoint-$nonce"
+    std.sys.Fs.create_dir_mode(work,0o700)?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let data = request_checkpoint(nonce,work)?
+    let copy = "$work/audit.db"
+    std.sys.Fs.write_atomic(copy,data.view_of())?
+    if sha(bounded(copy,.Database)?.view_of()) != sha(data.view_of()) { fail refuse("Live audit copy changed") }
+    let observation = provide { sql.sqlite.Open(copy, busy_ms: 250) } {
+        require_database_settings()?
+        verify()?
+        verify_worker_proofs(true)?
+        let (activations,_) = audit(.Offline)?
+        let _ = candidate_holds("", "")?
+        if opt.history { pin_text(history_pin(trusted.pin,activations)?)? } else { "" }
+    }
+    (move data,observation)
+}

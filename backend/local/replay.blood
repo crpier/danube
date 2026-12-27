@@ -1,0 +1,62 @@
+namespace local
+
+/// A later pass may consume an earlier grant, but can never reopen the
+/// filesystem or add a new file to the snapshot.
+priv fn replay_plan(pipeline: str, snap: snapshots.Snapshot, answers: Vec<ci.Answer>) -> planning.Evaluation
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    try {
+        let wasm = planning.read_module(pipeline)?
+        planning.replay(wasm.view_of(),snap,answers)?
+    } catch { e => fail problem(e.message) }
+}
+
+/// Reconstruct every committed pass on resume. During normal execution
+/// snap.plan is the latest verified pass. Only successful, explicitly
+/// awaited outputs are sent to the evaluator, in the committed order.
+priv fn replay(pipeline: str, work: flow.Work, mut snap: snapshots.Snapshot) -> bool
+    needs { Channel, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let graph = work.graph
+    if graph.passes.is_empty() {
+        let plan = concrete_graph(snap)?
+        if snap.plan.waiting.is_some() || !snap.plan.reads.is_empty() ||
+            plan.stages.len() != graph.stages.len() || plan.messages != graph.messages || !flow.prefix(plan, graph) {
+            fail problem("Controller graph differs from local plan")
+        }
+        return false
+    }
+    let answers: Vec<ci.Answer> = []
+    if snap.plan.reads.len() >= graph.passes.len() { fail problem("Missing committed pass") }
+    for i in 0..graph.passes.len() {
+        let pass = graph.passes[i]
+        if i >= snap.plan.reads.len() {
+            let .Some(plan) = ci.graph(snap.plan) else { fail problem("Invalid plan") }
+            if plan.stages.len() != pass.through || plan.messages.len() != (pass.logged ?? 0u64) || !flow.prefix(plan, graph) ||
+                snap.plan.waiting != pass.waiting || !ci.matches(snap.plan, answers) {
+                fail problem("Replay diverged from committed pass")
+            }
+        }
+        let .Some(id) = pass.waiting else { return false }
+        // A terminal rejection commits no proposal. Reconstruct only the
+        // previously accepted prefix, even if a sibling still needs work.
+        if i + 1 < graph.passes.len() && graph.passes[i + 1].rejected.is_some() { return false }
+        let .Some(proof) = flow.evidence(graph, id) else { return false }
+        let .Some(job) = flow.producer(graph, id, pass.through) else { fail problem("Missing producer") }
+        let .Some(report) = job.report else { fail problem("Missing report") }
+        if report.image != snap.image || !flow.passed(report) { fail problem("Unexpected producer report") }
+        answers.push(ci.Answer { job: id.clone(), stdout: report.stdout.clone() })
+        if i < snap.plan.reads.len() { continue }
+        let result = replay_plan(pipeline, snap, answers)?
+        if i + 1 == graph.passes.len() {
+            let command = planning.decision(work,proof,result)
+            let receipt = send(command)?
+            if receipt.run != work.id || receipt.revision != work.revision + 1 || receipt.attempt.is_some() {
+                fail problem("Replay receipt mismatch")
+            }
+            if command is .Expand { .. } && result is .Proposed(p) { snap.plan = p.plan.clone() }
+            return true
+        }
+        let .Proposed(p) = result else { fail problem("Previously committed replay diverged") }
+        snap.plan = p.plan.clone()
+    }
+    false
+}

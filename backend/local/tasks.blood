@@ -1,0 +1,64 @@
+namespace local
+
+/// Show the initial graph only. Do not copy scripts, parameters, service
+/// commands, pipeline log messages or the contents of any job input.
+@derive(std.Json)
+priv struct TaskInfo {
+    id: str, label: str, stage: str, dependencies: Vec<str>, imports: Vec<str>,
+    files: Vec<str>, trees: Vec<str>, runtime: Option<ci.Runtime>,
+}
+
+@derive(std.Json)
+priv struct TaskList { tasks: Vec<TaskInfo> = [], waiting: Option<str> }
+
+priv fn task_list(plan: ci.Plan) -> TaskList fails { Problem } {
+    let .Some(graph) = ci.graph(plan) else { fail problem("Invalid initial task graph") }
+    let list = TaskList { waiting:plan.waiting.clone() }
+    for i in 0..graph.stages.len() {
+        let stage = graph.stages[i]
+        for j in 0..stage.jobs.len() {
+            let job = stage.jobs[j]
+            let task = plan.stages[i].tasks[j]
+            list.tasks.push(TaskInfo {
+                id:job.id.clone(), label:job.label.clone(), stage:stage.label.clone(),
+                dependencies:job.dependencies.clone(), imports:job.imports.clone(),
+                files:ci.sources(task), trees:task.trees.clone(), runtime:task.runtime,
+            })
+        }
+    }
+    list
+}
+
+/// This path deliberately has no controller channel or worker services.
+priv fn inspect_pipeline(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let options = review_options(args)?
+    let view = git_view(options)?
+    let (pipeline,scratch) = pipeline_paths(options)?
+    defer clean_compiler(scratch)
+    if !scratch.is_empty() {
+        let libraries: Vec<snapshots.Library> = []
+        let _ = compile(options,mut view,scratch,mut libraries)?
+    }
+    let initial = initial_proposal(pipeline)?
+    let plan = initial.proposal.plan
+    let result = if args[0] == "tasks" { std.json.encode(task_list(plan)?) }
+        else { std.json.encode(input_review(plan)?) }
+    std.sys.Stdio.write_out("$result\n") ?? fail problem("Cannot print pipeline details")
+    0
+}
+
+test "task inspection projects artifact edges and paths without copying recipes" {
+    let build = ci.Task { id:"build",label:"Build",script:"private-command",input:"version",artifact:"app" }
+    let verify = ci.Task { id:"verify",label:"Test",script:"private-command",trees:["src"],
+        mounts:[ci.materialize(ci.artifact(build),"bin/app"),ci.materialize(ci.imported("docs"),"manual")] }
+    let plan = ci.Plan { stages:[ci.Stage {label:"First",tasks:[build]},ci.Stage {label:"Last",tasks:[verify]}],
+        waiting:.Some("verify") }
+    let list = task_list(plan)?
+    assert list.waiting == .Some("verify") && list.tasks.len() == 2
+    assert list.tasks[0].files == ["version"] && list.tasks[1].trees == ["src"]
+    assert list.tasks[1].dependencies == ["build"] && list.tasks[1].imports == ["docs"]
+    assert !std.json.encode(list).contains("private-command")
+    plan.stages[1].tasks[0].id = "build"
+    assert (try task_list(plan)).is_err()
+}

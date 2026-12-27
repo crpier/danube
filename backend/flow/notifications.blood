@@ -1,0 +1,211 @@
+namespace flow
+
+/// One operator-managed development destination. Only its fingerprint
+/// enters the database. A new route revision never inherits pending sends.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoticeRoute {
+    pub revision: str, pub destination: str,
+    @std.Json(omit_empty) pub scope: Option<NoticeScope> = .None,
+    @std.Json(omit_empty) pub credential: Option<NoticeCredential> = .None,
+}
+
+/// Public metadata only. The sender authenticates this exact window,
+/// recovery generation, purpose and scope with the encrypted key.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoticeCredential {
+    pub version: str, pub issued: str, pub until: str, pub generation: str, pub previous: str,
+}
+
+pub fn valid_notice_credential(c: NoticeCredential) -> bool {
+    let start = hold_time(c.issued)
+    let end = hold_time(c.until)
+    digest(c.version) && token(c.previous) && (c.generation.is_empty() || digest(c.generation)) &&
+        start > 0 && end > start && end-start <= 31_536_000_000_000_000
+}
+
+pub fn notice_window(c: NoticeCredential, at: i64) -> bool {
+    valid_notice_credential(c) && at >= hold_time(c.issued) && at < hold_time(c.until)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoticeScope { pub validator: BranchValidator, pub resumes: u64 }
+
+pub fn valid_notice_scope(scope: NoticeScope) -> bool {
+    token(scope.validator.registration) && digest(scope.validator.activation) && scope.resumes <= 9007199254740991
+}
+
+/// Only original validations of an ordinary branch. Imported material
+/// requires additional live sharing authority outside this subscription.
+pub fn notice_subject(graph: Graph, scope: NoticeScope) -> Option<ValidationSubject> {
+    if !valid_notice_scope(scope) || branch_validator(graph) != .Some(scope.validator.clone()) ||
+        !graph.imports.is_empty() || graph.trial.is_some() { return .None }
+    let c = graph.checkout?
+    if c.tag.is_some() || c.pull_request.is_some() || !c.queue_base.is_empty() { return .None }
+    .Some(ValidationSubject { registration:c.registration.clone(),activation:c.activation.clone(),commit:c.subject.clone() })
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoticeSplit { pub failure: NoticeRoute, pub retry: NoticeRoute }
+
+/// Keep the original one-destination encoding unless purposes diverge.
+/// A watcher pins the whole configuration. Each pending delivery pins
+/// only the revision and destination of its own purpose.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoticeRouting {
+    pub revision: str, pub destination: str,
+    @std.Json(omit_empty) pub split: Option<NoticeSplit> = .None,
+}
+
+pub fn for_purpose(routes: NoticeRouting, purpose: Purpose) -> NoticeRoute {
+    if routes.split is .Some(pair) {
+        return match purpose { .Failure => pair.failure.clone(), .Retry => pair.retry.clone() }
+    }
+    NoticeRoute { revision:routes.revision.clone(),destination:routes.destination.clone() }
+}
+
+priv fn valid_destination(route: NoticeRoute) -> bool {
+    if route.scope is .Some(scope) && (route.destination.is_empty() || !valid_notice_scope(scope)) { return false }
+    if route.credential is .Some(c) && (route.destination.is_empty() || c.previous == route.revision ||
+        !valid_notice_credential(c)) { return false }
+    token(route.revision) && (route.destination.is_empty() || (digest(route.destination) && route.revision != "new"))
+}
+
+pub fn valid_notice_routing(routes: NoticeRouting) -> bool {
+    let failure = for_purpose(routes,.Failure)
+    if !valid_destination(failure) { return false }
+    let .Some(pair) = routes.split else { return true }
+    routes.destination.is_empty() && routes.revision != "new" && valid_destination(pair.retry) &&
+        failure.destination != pair.retry.destination && failure.revision != pair.retry.revision &&
+        (routes.revision == failure.revision || routes.revision == pair.retry.revision)
+}
+
+pub fn change_recipient(routes: NoticeRouting, purpose: Purpose, destination: str, fresh: str,
+    scope: Option<NoticeScope> = .None, credential: Option<NoticeCredential> = .None) -> Option<NoticeRouting> {
+    if !valid_notice_routing(routes) || !token(fresh) || fresh == "new" ||
+        (!destination.is_empty() && !digest(destination)) { return .None }
+    let pair = NoticeSplit { failure:for_purpose(routes,.Failure),retry:for_purpose(routes,.Retry) }
+    // A replacement or withdrawal consumes the per-purpose predecessor.
+    // Updating the other recipient leaves this version eligible.
+    if credential is .Some(c) && c.previous != for_purpose(routes,purpose).revision { return .None }
+    if fresh == pair.failure.revision || fresh == pair.retry.revision ||
+        for_purpose(routes,purpose).destination == destination { return .None }
+    let next = NoticeRoute { revision:fresh.clone(),destination:destination.clone(),scope:scope.clone(),credential:credential.clone() }
+    if !valid_destination(next) { return .None }
+    match purpose { .Failure => pair.failure = next, .Retry => pair.retry = next }
+    let result = NoticeRouting { revision:fresh.clone(),destination:"" }
+    if !pair.failure.destination.is_empty() || !pair.retry.destination.is_empty() { result.split = .Some(pair) }
+    if !valid_notice_routing(result) { return .None }
+    .Some(result)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum NoticeState { Pending, Scheduled, Unknown, Accepted, Failed, Suppressed }
+
+/// The complete external payload. Re-read the inbox for current details.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoticeEvent { pub id: str, pub run: str, pub purpose: Purpose }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Notice {
+    pub event: NoticeEvent, pub route: NoticeRoute, pub revision: i64,
+    pub state: NoticeState, pub attempts: i64, pub next: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Notices {
+    pub route: NoticeRouting, pub items: Vec<Notice> = [],
+    @std.Json(omit_empty) pub generation: Option<str> = .None,
+    pub before: Option<i64> = .None,
+    @std.Json(omit_empty) pub expires: Option<str> = .None,
+    @std.Json(omit_empty) pub paused_until: Option<str> = .None,
+    @std.Json(omit_empty) pub retry_paused_until: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum NoticeResult { Accepted, Rejected, Retry }
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Notify {
+    Routing,
+    Status { before: i64 },
+    Configure { previous: str, destination: str },
+    Route { previous: str, purpose: Purpose, destination: str, @std.Json(omit_empty) credential: Option<NoticeCredential> = .None },
+    Subscribe { previous: str, purpose: Purpose, destination: str, scope: NoticeScope,
+        @std.Json(omit_empty) credential: Option<NoticeCredential> = .None },
+    Suppress { id: str },
+    Claim { destination: str, revision: str },
+    Inspect { destination: str, id: str },
+    Record { id: str, attempt: i64, result: NoticeResult, delay: i64 },
+}
+
+pub fn valid_notify(q: Notify) -> bool {
+    match q {
+        .Routing => true,
+        .Status { before } => before >= 0,
+        .Configure { previous, destination } => token(previous) && (destination.is_empty() || digest(destination)),
+        .Route { previous,destination,credential,.. } | .Subscribe { previous,destination,credential,.. } => {
+            if q is .Subscribe { scope,.. } && (destination.is_empty() || !valid_notice_scope(scope)) { return false }
+            if credential is .Some(c) && (destination.is_empty() || !valid_notice_credential(c)) { return false }
+            token(previous) && (destination.is_empty() || digest(destination))
+        },
+        .Suppress { id } => digest(id),
+        .Claim { destination, revision } => digest(destination) && token(revision) && revision != "new",
+        .Inspect { destination, id } => digest(destination) && digest(id),
+        .Record { id, attempt, result, delay } => digest(id) && attempt >= 1 && attempt <= 3 &&
+            (if result == .Retry { delay >= 1 && delay <= 3600 } else { delay == 0 }),
+    }
+}
+
+test "notification edits preserve the other route and never merge distinct queues implicitly" {
+    let dest = std.text.repeat("d",64)
+    let start = NoticeRouting { revision:"new",destination:"" }
+    let .Some(one) = change_recipient(start,.Failure,dest,"one") else { assert false; return }
+    assert for_purpose(one,.Retry).destination.is_empty()
+    assert change_recipient(one,.Retry,dest,"two").is_none()
+    let other = std.text.repeat("c",64)
+    let .Some(both) = change_recipient(one,.Retry,other,"two") else { assert false; return }
+    assert for_purpose(both,.Failure) == for_purpose(one,.Failure)
+    assert change_recipient(both,.Retry,"","one").is_none()
+    let .Some(muted) = change_recipient(both,.Failure,"","three") else { assert false; return }
+    assert for_purpose(muted,.Retry) == for_purpose(both,.Retry)
+    assert change_recipient(muted,.Retry,"","four") is .Some(NoticeRouting { split:.None, .. })
+}
+
+pub fn notice_id(route: NoticeRoute, run: str, purpose: Purpose, revision: i64) -> str {
+    let data = "danube-notice-v1:${route.revision}:${route.destination}:$run:${std.json.encode(purpose)}:$revision"
+    if route.scope is .Some(scope) { data = "danube-notice-scope-v1:${std.json.encode(scope)}:$data" }
+    if route.credential is .Some(c) { data = "danube-notice-credential-v1:${std.json.encode(c)}:$data" }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+pub fn valid_notice(n: Notice) -> bool {
+    if !valid_destination(n.route) || n.route.destination.is_empty() ||
+        !token(n.event.run) || n.revision < 1 || n.revision > 64 ||
+        n.event.id != notice_id(n.route, n.event.run, n.event.purpose, n.revision) { return false }
+    if n.route.credential is .Some(c) {
+        if n.next is .Some(due) && !notice_window(c,hold_time(due)) { return false }
+    }
+    notice_progress(n.state,n.attempts,n.next)
+}
+
+pub fn notice_progress(state: NoticeState, attempts: i64, next: Option<str>) -> bool {
+    if attempts < 0 || attempts > 3 || next.is_some() != (state == .Scheduled) { return false }
+    if next is .Some(t) && (try std.time.parse_rfc3339(t)).is_err() { return false }
+    match state {
+        .Pending => attempts == 0,
+        .Scheduled => attempts == 1 || attempts == 2,
+        .Suppressed => attempts < 3,
+        .Accepted | .Unknown | .Failed => attempts >= 1,
+    }
+}

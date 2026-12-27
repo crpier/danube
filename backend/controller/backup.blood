@@ -1,0 +1,792 @@
+namespace controller
+
+/// A drained development installation. The archive is deliberately
+/// not a runnable state directory. Its manifest digest travels separately.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Area { Database, Object, Artifact, Registration, Review, Suite, Publication, Roster, Tags, Rollout, Connection, Previews, Visibility }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Part { area: Area, name: str, digest: str, bytes: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Archive { format: str, capture: flow.CaptureTime, parts: Vec<Part> }
+
+@derive(std.Json)
+priv struct BackupInspection { manifest: str, capture: flow.CaptureTime, parts: u64, bytes: u64, age_seconds: i64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReviewPointer { revision: str, closed: bool }
+
+/// An object digest alone cannot establish that the object belongs to
+/// the retained history. Only walks from installed heads populate this map.
+priv struct ActivationInfo {
+    name: str, cron: str, worker: str, image: str,
+    github: bool = false, pull: bool = false, queue: bool = false, app: i64 = 0,
+    tag: Option<flow.GitTag> = .None,
+    delivery_format: Option<snapshots.GitFormat> = .None,
+    connected_branch: str = "", connected_project: str = "",
+    tracked_paths: Vec<flow.TrackedPath> = [],
+    event_key: str = "", connection_generation: str = "",
+    period: Option<u64> = .None,
+    evaluator: Option<snapshots.Evaluator> = .None,
+}
+priv struct Activations {
+    records: std.Map<str,ActivationInfo>, heads: Vec<str> = [], connections: Vec<str> = [],
+    previews: Vec<str> = [], suspensions: Vec<str> = [],
+}
+
+priv fn activation_known(history: Activations, name: str, id: str) -> bool {
+    let info = history.records.get(id) ?? return false
+    info.name == name
+}
+
+priv struct BackupError { message: str, busy: bool = false }
+
+priv fn refuse(message: str) -> BackupError { BackupError { message: message.clone() } }
+
+priv fn sha(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn folder(path: str) needs { std.sys.Fs } fails { BackupError } {
+    let stat = std.sys.Fs.lstat(path) ?? fail refuse("Missing backup directory: $path")
+    if !(stat.kind is .Dir) || (stat.mode & 0o077u16) != 0 { fail refuse("Expected private directory: $path") }
+}
+
+priv fn listing(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { BackupError } {
+    if !(std.sys.Fs.exists(path) ?? fail refuse("Cannot inspect inventory")) { return [] }
+    folder(path)?
+    let entries = std.sys.Fs.list_lossless(path) ?? fail refuse("Cannot enumerate inventory")
+    if !entries.invalid.is_empty() { fail refuse("Unexpected non-UTF-8 entry") }
+    entries.entries
+}
+
+priv fn bounded(path: str, area: Area) -> std.bytes.Bytes needs { std.sys.Fs } fails { BackupError } {
+    let limit = match area {
+        .Database => 67108864u64, .Object => snapshots.SNAPSHOT_BYTES, .Artifact => flow.ARTIFACT_LIMIT,
+        .Registration => 1024u64, .Review | .Roster => 512u64, .Suite => 64u64, .Publication => 4096u64,
+        .Tags => 524288u64, .Rollout | .Connection => 32768u64,
+        .Previews => snapshots.PREVIEW_BYTES,
+        .Visibility => flow.VISIBILITY_BYTES,
+    }
+    std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail refuse("Missing, oversized or unsafe file: $path")
+}
+
+priv fn object(id: str, limit: u64 = 1048576) -> std.bytes.Bytes needs { std.sys.Fs } fails { BackupError } {
+    if !flow.digest(id) { fail refuse("Invalid object name") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("objects/$id",limit)
+        ?? fail refuse("Missing, oversized or unsafe file: objects/$id")
+    if sha(bytes.view_of()) != id { fail refuse("Object digest mismatch: $id") }
+    bytes
+}
+
+priv fn verify_template(id: str) -> snapshots.Snapshot needs { std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    let snap = captured_inputs(id)?
+    if !library_signatures(snap.libraries) { fail refuse("Invalid retained library signature") }
+    let _ = object(snap.module)?
+    snap
+}
+
+priv fn verify_registration(name: str, mut history: Activations)
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    let bytes = bounded("registrations/$name", .Registration)?
+    let raw = bytes.into_str() ?? fail refuse("Invalid pointer encoding")
+    let pointer = std.json.decode<flow.RegistrationHead>(raw) ?? fail refuse("Invalid registration pointer")
+    let period = flow.registration_period(pointer)
+    if period.is_none() { fail refuse("Invalid registration pointer") }
+    history.heads.push(pointer.activation.clone())
+    let id = pointer.activation.clone()
+    let repository = ""
+    let connection: Option<snapshots.RepositoryConnection> = .None
+    for _ in 0..snapshots.MAX_ACTIVATIONS {
+        if history.records.len() >= 8192 { fail refuse("Development backup limited to 8192 activations") }
+        let link = object(id)?
+        let data = link.into_str() ?? fail refuse("Invalid activation encoding")
+        let record = activation_record(name,data)?
+        verify_activation_generation(record)?
+        if repository.is_empty() {
+            repository = record.repository.clone()
+            connection = record.connection.clone()
+            if pointer.suspension is .Some(s) {
+                if connection.is_none() || s.tip.len() != record.definition.len() ||
+                    s.tip == record.definition || s.interrupted == record.definition {
+                    fail refuse("Invalid connected entry suspension")
+                }
+                history.suspensions.push(s.checksum.clone())
+            }
+        }
+        if record.restoration is .Some(s) { history.suspensions.push(s.checksum.clone()) }
+        if record.connection != connection { fail refuse("Registration connection changed") }
+        if record.repository != repository { fail refuse("Registration repository changed") }
+        if !record.cron.is_empty() && (try schedule.CronSchedule.parse(record.cron)).is_err() {
+            fail refuse("Invalid registration schedule")
+        }
+        if id == pointer.activation && (record.cron.is_empty() != pointer.since.is_empty() ||
+            (!pointer.since.is_empty() && (try std.time.parse_rfc3339(pointer.since)).is_err())) {
+            fail refuse("Invalid schedule cursor")
+        }
+        let snap = verify_template(record.snapshot)?
+        if snapshots.activated_validator(record,snap).is_none() { fail refuse("Invalid activated template") }
+        history.records.insert_str_view(id,ActivationInfo {
+            name:name.clone(),cron:record.cron.clone(),worker:snap.worker.clone(),image:snap.image.clone(),
+            github:record.github.is_some(),pull:snapshots.pull_request(record).is_some(),
+            app:if record.github is .Some(remote) && remote.connection is .Some(c) { c.app } else { 0 },
+            queue:!snapshots.queue_base(record).is_empty(),tag:record.tag.clone(),
+            delivery_format:snapshots.delivery_format(record),
+            connected_branch:snapshots.connected_branch(record),
+            connected_project:match record.connection { .Some(c) => c.project.clone(), .None => "" },
+            tracked_paths:record.tracked_paths.clone(),
+            event_key:record.event_key.clone(),connection_generation:record.connection_generation.clone(),
+            period,
+            evaluator:if id == pointer.activation { snap.evaluator.clone() } else { .None },
+        })
+        if record.previous.is_empty() { return }
+        period = snapshots.previous_period(record)
+        id = record.previous.clone()
+    }
+    fail refuse("Registration history exceeds backup limit")
+}
+
+priv fn audit_smoke(review: flow.Review, value: flow.Candidate) -> Option<snapshots.ScratchContent>
+    needs { sql.Db, std.sys.Fs } fails { BackupError, sql.Error } {
+    let .Some(proof) = review.policy.scratch else { return .None }
+    let .Some(run) = read_run(proof.run)? else { fail refuse("Missing scratch check") }
+    let work = flow.Work { id: run.id, source: run.source, graph: run.graph, revision: run.revision }
+    let snap = captured_inputs(work.source)?
+    if !flow.matches_candidate(value.components,review.evidence.candidate) ||
+        flow.smoke_evidence(value,work,proof.job,proof.stdout_sha256) != .Some(proof.clone()) ||
+        !snapshots.matches_smoke(snap,work,proof) {
+        fail refuse("Invalid retained scratch evidence")
+    }
+    let bytes = download_bytes(value.components[0].artifact)
+        ?? fail refuse("Reviewed scratch image differs from retained artifact")
+    let .Some(image) = snapshots.scratch_content(proof.image,snap.images[0].header,bytes.view_of()) else {
+        fail refuse("Reviewed scratch image differs from retained artifact")
+    }
+    .Some(image)
+}
+
+priv fn suite_materials(record: flow.SuiteRecord) -> snapshots.Snapshot
+    needs { std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    if !record.claim.is_empty() && !AttemptVerifier.accepts(HostProof { purpose:.SuiteTarget,
+        key:record.suite.observer.clone(),packet:flow.suite_packet(record,.Claim),signature:record.claim.clone() }) {
+        fail refuse("Invalid acceptance target claim")
+    }
+    if record.release is .Some(proof) && !AttemptVerifier.accepts(HostProof { purpose:.SuiteTarget,
+        key:record.suite.observer.clone(),packet:flow.suite_packet(record,proof.action),signature:proof.signature.clone() }) {
+        fail refuse("Invalid acceptance target release")
+    }
+    let snap = verify_template(record.suite.template)?
+    if !snapshots.suite_template(record,snap) { fail refuse("Suite template mismatch") }
+    let _ = object(record.suite.candidate)?
+    snap
+}
+
+/// Reviews retain the passed revision even after a suite is invalidated,
+/// replaced or closed on restore. Check its shards independently of the head.
+priv fn audit_suite(record: flow.SuiteRecord) needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let snap = suite_materials(record)?
+    for j in 0..record.results.len() {
+        let .Some(_) = suite_run(record,snap,j+1)? else { fail refuse("Invalid shard evidence") }
+    }
+    if !record.run.is_empty() && !record.pending {
+        let .Some(_) = suite_run(record,snap,record.results.len()+1)? else { fail refuse("Invalid rejected shard") }
+    }
+}
+
+priv fn audit_suites() needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    for entry in listing("suites")? {
+        if !flow.token(entry.name) { fail refuse("Invalid suite target") }
+        let data = bounded("suites/${entry.name}", .Suite)?
+        let revision = data.into_str() ?? fail refuse("Invalid suite pointer")
+        for i in 0..flow.MAX_SUITES_PER_TARGET {
+            let raw = object(revision)?
+            let text = raw.into_str() ?? fail refuse("Invalid suite record")
+            let record = std.json.decode<flow.SuiteRecord>(text) ?? fail refuse("Invalid suite record")
+            if record.suite.target != entry.name || !flow.valid_suite(record) || flow.suite_reserved(record) ||
+                std.json.encode(record) != text {
+                fail refuse("Finish or invalidate all acceptance sessions before backup")
+            }
+            audit_suite(record)?
+            if record.suite.previous.is_empty() { break }
+            if i+1 == flow.MAX_SUITES_PER_TARGET { fail refuse("Suite history exceeds backup limit") }
+            revision = record.suite.previous.clone()
+        }
+    }
+}
+
+/// A backup can predate a target change or revocation. Keep the original
+/// evidence for inspection but never make it eligible for a new review.
+priv fn retire_restored_suites() needs { std.sys.Fs } fails { BackupError } {
+    for entry in listing("suites")? {
+        if !flow.token(entry.name) { fail refuse("Invalid suite target") }
+        let path = "suites/${entry.name}"
+        let pointer = bounded(path, .Suite)?
+        let revision = pointer.into_str() ?? fail refuse("Invalid suite pointer")
+        let data = object(revision)?
+        let raw = data.into_str() ?? fail refuse("Invalid suite record")
+        let record = std.json.decode<flow.SuiteRecord>(raw) ?? fail refuse("Invalid suite record")
+        if record.state != .Passed { continue }
+        record.state = .Invalidated
+        if !flow.valid_suite(record) { fail refuse("Cannot retire restored suite") }
+        let text = std.json.encode(record)
+        let id = sha(text)
+        if !(std.sys.Fs.exists("objects/$id") ?? fail refuse("Cannot inspect suite directory")) {
+            std.sys.Fs.write_durable("objects/$id", text, .Stable) ?? fail refuse("Cannot store retired suite")
+        }
+        let _ = object(id)?
+        std.sys.Fs.write_durable(path, id, .Stable) ?? fail refuse("Cannot retire restored suite")
+    }
+}
+
+priv layer ControllerRecovery: flow.RecoveryWitness needs { std.sys.Fs, AttemptVerifier } {
+    fn directory(revision: str) -> Option<flow.RosterRecord> { login_roster(revision) }
+    fn accepts(who: flow.Custodian, packet: str, signature: str) -> bool {
+        AttemptVerifier.accepts(HostProof { purpose:.DirectoryRecovery,key:who.key.clone(),
+            packet:packet.clone(),signature:signature.clone() })
+    }
+    fn membership(request: flow.MembershipRequest, signature: str) -> bool {
+        AttemptVerifier.accepts(HostProof { purpose:signatures.membership_purpose(request),key:request.owner.key.clone(),
+            packet:flow.membership_packet(request),signature:signature.clone() })
+    }
+    fn authorized_login(invitation: flow.LoginInvitation, signature: str) -> bool {
+        verified_authorization(invitation,signature)
+    }
+}
+
+/// Older archives did not carry the presence marker. A guarded directory
+/// always requires the exact first record, including both signatures.
+priv fn directory_root() -> str needs { std.sys.Fs } fails { BackupError } {
+    if !(std.sys.Fs.exists("roster.required") ?? fail refuse("Cannot inspect roster requirement")) { return "1" }
+    bounded("roster.required",.Roster)?.into_str() ?? fail refuse("Invalid directory setup")
+}
+
+priv fn roster_pointer() -> flow.RosterHead needs { std.sys.Fs } fails { BackupError } {
+    let data = bounded("roster.json", .Roster)?
+    let raw = data.into_str() ?? fail refuse("Invalid roster pointer")
+    let head = std.json.decode<flow.RosterHead>(raw) ?? fail refuse("Invalid roster pointer")
+    if !flow.valid_roster_head(head) { fail refuse("Invalid roster identity") }
+    head
+}
+
+priv fn audit_roster(restored: Option<flow.Recovery>) -> Vec<str> needs { std.sys.Fs } fails { BackupError } {
+    let ids: Vec<str> = []
+    if !(std.sys.Fs.exists("roster.json") ?? fail refuse("Cannot inspect roster")) {
+        if std.sys.Fs.exists("roster.required") ?? fail refuse("Cannot inspect roster requirement") {
+            fail refuse("Missing roster pointer")
+        }
+        return ids
+    }
+    let head = roster_pointer()?
+    let generation = match restored { .Some(r) => r.generation.clone(), .None => "" }
+    if head.generation != generation { fail refuse("Wrong roster recovery generation") }
+    let id = head.revision.clone()
+    let next: Option<flow.RosterRecord> = .None
+    loop {
+        let bytes = object(id)?
+        let text = bytes.into_str() ?? fail refuse("Invalid roster encoding")
+        let record = std.json.decode<flow.RosterRecord>(text) ?? fail refuse("Invalid roster record")
+        if !flow.valid_roster(record) || text != std.json.encode(record) { fail refuse("Invalid roster record") }
+        if id == head.revision && head.suspension.is_empty() && (!record.generation.is_empty() || record.guard.is_some()) &&
+            record.generation != generation { fail refuse("Wrong active roster generation") }
+        if id == head.revision && head.suspension.is_empty() && restored is .Some(r) &&
+            !flow.recovered_observation(r,record.roster.observed) { fail refuse("Stale restored roster") }
+        if next is .Some(later) && !flow.roster_successor(record, later) { fail refuse("Invalid roster history") }
+        ids.push(id.clone())
+        if record.previous.is_empty() {
+            let root = if record.guard.is_some() { id.clone() } else { "1" }
+            if root != directory_root()? { fail refuse("Invalid directory setup pin") }
+            return ids
+        }
+        id = record.previous.clone()
+        next = .Some(record)
+    }
+}
+
+priv fn have_previews() -> bool needs { std.sys.Fs } fails { BackupError } {
+    match (try std.sys.Fs.lstat("previews.json")) {
+        .Err(err) => {
+            if err.kind is .NotFound { return false }
+            fail refuse("Cannot inspect preview history")
+        },
+        .Ok(stat) => if !(stat.kind is .File) { fail refuse("Expected a regular preview journal") },
+    }
+    true
+}
+
+priv fn read_previews(now: i64, generation: str) -> snapshots.PreviewIndex needs { std.sys.Fs } fails { BackupError } {
+    if !have_previews()? { return snapshots.PreviewIndex {} }
+    let raw = bounded("previews.json",.Previews)?.into_str() ?? fail refuse("Invalid preview encoding")
+    let journal = snapshots.preview_journal(raw) ?? fail refuse("Invalid preview journal")
+    snapshots.preview_index(journal,now,generation) ?? fail refuse("Invalid preview history")
+}
+
+priv fn audit_previews() -> Vec<str> needs { sql.Db, std.sys.Fs } fails { BackupError } {
+    let index = read_previews(0,"")?
+    let seen: std.Set<str> = std.Set.new()
+    let generations: std.Set<str> = std.Set.new()
+    for row in index.rows {
+        let t = row.item.trial
+        let binding = "${t.project}:${t.connection}:${t.commit.len()}"
+        if seen.insert_str_view(binding) {
+            let c = repository_connection(t.project)?
+            if t.connection != snapshots.connection_id(c) || t.commit.len() != c.initial.len() {
+                fail refuse("Unknown preview connection")
+            }
+        }
+        if !t.generation.is_empty() && generations.insert_str_view(t.generation) &&
+            !(bound_generation(t.generation) ?? false) { fail refuse("Unknown preview recovery generation") }
+    }
+    index.prefixes
+}
+
+priv fn activation_history() -> Activations needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    let activations = Activations { records:std.Map.new() }
+    let connections = listing("connections")?
+    if connections.len() > snapshots.MAX_CONNECTIONS { fail refuse("Too many repository connections") }
+    for entry in connections {
+        activations.connections.push(snapshots.connection_id(repository_connection(entry.name)?))
+    }
+    activations.previews = audit_previews()?
+    for entry in listing("registrations")? {
+        if !flow.token(entry.name) { fail refuse("Invalid registration name") }
+        verify_registration(entry.name,mut activations)?
+    }
+    activations
+}
+
+priv fn verified_roster() -> Vec<str> needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let roster = audit_roster(recovery()?)?
+    let next: Option<flow.RosterRecord> = .None
+    for id in roster {
+        let record = share_roster(id)?
+        if next is .Some(later) {
+            provide { ControllerRecovery } {
+                if !flow.verified_memberships(record,later) { fail refuse("Invalid organization membership signature") }
+            }
+        }
+        if !verified_grants(record) { fail refuse("Invalid artifact share signature") }
+        if !verified_readers(record,"") { fail refuse("Invalid check reader signature") }
+        for who in record.roster.members {
+            if !verified_service(record,who) { fail refuse("Invalid job service signature") }
+        }
+        if record.unlock is .Some(proof) {
+            provide { ControllerRecovery } {
+                if !flow.verified_recovery(proof) { fail refuse("Invalid directory recovery signatures") }
+            }
+        }
+        if record.enrollment is .Some(proof) && !verified_enrollment(proof) {
+            fail refuse("Invalid login enrollment signature")
+        }
+        if record.guard.is_some() { next = .Some(record) }
+    }
+    roster
+}
+
+priv enum Inventory {
+    Offline, Pruning,
+    Expiring { run: str, job: str },
+}
+
+priv fn audit(mode: Inventory) -> (Activations,DeliveryInventory) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    if sql.sqlite.Sqlite.pragma_str("integrity_check")? != "ok" { fail refuse("Database integrity check failed") }
+    let slots = collecting_slots(mode)?
+    if sql.scalar<i64>("SELECT count(*) FROM reservations WHERE run NOT IN (SELECT id FROM runs)", [])? != 0 {
+        fail refuse("Orphaned worker reservation")
+    }
+    // Check parent directories before following any database references.
+    for path in ["objects", "objects/artifacts"] {
+        if std.sys.Fs.exists(path) ?? fail refuse("Cannot inspect object directory") { folder(path)? }
+    }
+    let activations = activation_history()?
+    audit_probes(activations)?
+    audit_deliveries(activations)?
+    audit_fleet(activations)?
+    audit_suites()?
+    audit_occurrences(activations)?
+    let roster = verified_roster()?
+    audit_logins(activations,roster)?
+    audit_endings(activations)?
+    let delivery = DeliveryInventory {}
+    let _ = audit_publications(roster,mut delivery)?
+    let collectors: std.Map<str,bool> = std.Map.new()
+    let supervisors: std.Map<str,str> = std.Map.new()
+    for entry in listing("locks")? {
+        if entry.name.starts_with("current-") && !(mode is .Offline) {
+            let pin = std.text.strip_prefix(entry.name,"current-") ?? fail refuse("Invalid supervisor name")
+            if pin != "local" && !flow.digest(pin) { fail refuse("Invalid supervisor name") }
+            let turn = owned_journal("locks/current-$pin",96) ?? fail refuse("Reconcile pending supervisor turn")
+            if !flow.token(turn) || owned_journal("locks/supervisor-$pin",0).is_none() {
+                fail refuse("Invalid supervisor turn")
+            }
+            supervisors.insert_str_view(pin,turn.clone())
+        } else if entry.name.starts_with("current-") || (mode is .Offline && entry.name.starts_with("cleanup-")) {
+            fail refuse("Reconcile pending Casket cleanup first")
+        }
+        if (try std.text.strip_prefix(entry.name,"cleanup-")) is .Ok(attempt) {
+            collectors.insert_str_view(attempt,true)
+        }
+    }
+    if sql.scalar<i64>("SELECT count(*) FROM share_grants WHERE run NOT IN (SELECT id FROM runs)",[])? != 0 {
+        fail refuse("Orphaned share authorization")
+    }
+    let access = AccessTotals {}
+    let keys = sql.query_as<RunKey>("SELECT id FROM runs ORDER BY number LIMIT 4097", [])?
+    if keys.len() > 4096 { fail refuse("Development backup limited to 4096 runs") }
+    let receipts = 0i64
+    let branches: std.Map<str,BranchExit> = std.Map.new()
+    for key in keys {
+        let .Some(run) = read_run(key.id)? else { fail refuse("Missing run") }
+        if run.graph.checkout is .Some(c) && !activation_known(activations,c.registration,c.activation) {
+            fail refuse("Run outside retained registration history")
+        }
+        if run.graph.checkout is .Some(c) && !c.queue_base.is_empty() {
+            let confirmed = sql.tx { mut tx: sql.Tx => group_receipt(tx,run)? }?
+            if !confirmed { fail refuse("Missing merge group intake or admission receipt") }
+        }
+        if flow.conclusion(run.graph).is_none() {
+            match mode {
+                .Offline => fail refuse("Drain all active runs before backup"),
+                .Expiring { run: producer, job } => {
+                    if protects_receipt(run,producer,job) { fail refuse("Artifact in use by active run") }
+                },
+                .Pruning => (),
+            }
+            let pin = if run.graph.worker.is_empty() { "local" } else { run.graph.worker }
+            for stage in run.graph.stages {
+                for job in stage.jobs {
+                    let .Running { attempt } = job.phase else { continue }
+                    if collectors.remove(attempt).is_none() ||
+                        !collecting_driver(mut slots,run,job) { fail refuse("Reconcile assigned attempts first") }
+                    if run.graph.supervised && (supervisors.get(pin) ?? "") == run.id {
+                        let _ = supervisors.remove(pin)
+                    }
+                }
+            }
+            let available = sql.tx { mut tx: sql.Tx => available_inputs(tx,run.graph)? }?
+            if !available { fail refuse("Expired input on active run") }
+        }
+        let history = sql.tx { mut tx: sql.Tx => replay_run(tx,run,true)? }?
+        audit_branch_queue(run,mut branches)?
+        verify_run_materials(run,history)?
+        audit_run_shares(mut history.shares,roster)?
+        audit_access(run,roster,mut access)?
+        audit_inbox(run)?
+        receipts += audit_outputs(run)?
+    }
+    if !slots.is_empty() { fail refuse("Reconcile pending worker reservations first") }
+    if !collectors.is_empty() || !supervisors.is_empty() { fail refuse("Reconcile pending Casket cleanup first") }
+    check_access_totals(access)?
+    if sql.scalar<i64>("SELECT count(*) FROM custody", [])? != receipts ||
+        sql.scalar<i64>("SELECT count(*) FROM custody_heads", [])? != receipts { fail refuse("Unexpected custody row") }
+    (activations,delivery)
+}
+
+/// Count original receipts only. Selective reuse still requires the
+/// parent's custody record and, while retained, the complete product.
+priv fn audit_outputs(run: Run) -> i64 needs { sql.Db, std.sys.Fs } fails { BackupError, sql.Error } {
+    let receipts = 0i64
+    let expired = expired_jobs(run)?
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            if job.failure is .Some(first) && !checked_diagnostic(run.id,job.id,first.attempt,first.report) {
+                fail refuse("Missing or invalid diagnostic for ${first.attempt}")
+            }
+            if job.phase is .Finished { attempt, .. } && job.report is .Some(r) &&
+                !checked_diagnostic(run.id,job.id,attempt,r) { fail refuse("Missing or invalid diagnostic for $attempt") }
+            if job.report is .Some(report) && report.artifact is .Some(file) {
+                if !(job.phase is .Reused { .. }) { receipts += 1 }
+                if expired.contains(job.id) {
+                    if flow.conclusion(run.graph).is_none() { fail refuse("Expired artifact on active run: ${run.id}") }
+                    continue
+                }
+                if !valid_product(file,job.artifact_files) {
+                    fail refuse("Invalid stored artifact: ${file.digest}")
+                }
+            }
+        }
+    }
+    receipts
+}
+
+priv fn location(area: Area, name: str) -> str fails { BackupError } {
+    if area == .Database && name == DATABASE { return DATABASE }
+    if area == .Roster && name == "roster.json" { return "roster.json" }
+    if area == .Roster && name == "roster.required" { return "roster.required" }
+    if area == .Registration && flow.token(name) { return "registrations/$name" }
+    if area == .Connection && flow.token(name) { return "connections/$name" }
+    if area == .Previews && name == "previews.json" { return "previews.json" }
+    if area == .Review && flow.token(name) { return "reviews/$name" }
+    if area == .Suite && flow.token(name) { return "suites/$name" }
+    if area == .Publication && flow.digest(name) { return "publications/$name" }
+    if area == .Visibility && flow.digest(name) { return "publications/visibility-$name" }
+    if area == .Tags && flow.digest(name) { return "tag-observations/$name" }
+    if area == .Rollout && flow.digest(name) { return "rollouts/$name" }
+    if area == .Object && flow.digest(name) { return "objects/$name" }
+    if area == .Artifact && flow.digest(name) { return "objects/artifacts/$name" }
+    fail refuse("Invalid inventory entry")
+}
+
+/// Normal backups write each part immediately. Early resume retains a
+/// bounded copy, optionally pinning immutable artifacts by descriptor.
+/// Upgrade preflight only needs the inventory and uses neither destination.
+priv struct BackupSink {
+    dir: str = "", mode: BackupMode = .Stopped,
+    remaining: u64 = 67108864, staged: Vec<Vec<u8>> = [],
+}
+
+priv fn write_part(dir: str, i: u64, part: Part, data: [u8]) needs { std.sys.Fs } fails { BackupError } {
+    std.sys.Fs.write_durable("$dir/part-$i",data,.Stable) ?? fail refuse("Cannot write backup part")
+    let _ = read_part(dir,i,part)?
+}
+
+/// Expired and unreferenced products still occupy storage. Validate the
+/// name against the bytes before including or removing them, even though
+/// there may be no live recipient or producer left to supply their size.
+priv fn stored_inventory(name: str, retain: bool) -> (std.sys.Stat,std.bytes.Bytes)
+    needs { std.sys.Fs } fails { BackupError } {
+    let path = location(.Artifact,name)?
+    let invalid = "Missing, oversized or unsafe file: $path"
+    let stat = std.sys.Fs.lstat(path) ?? fail refuse(invalid)
+    if !statefiles.single(stat) || stat.len > flow.ARTIFACT_LIMIT { fail refuse(invalid) }
+    let file = flow.Artifact { digest:name.clone(),bytes:stat.len }
+    let (data,_) = product_scan(file,[],retain) ?? fail refuse("Refusing mismatched content: $path")
+    if (std.sys.Fs.lstat(path) ?? fail refuse(invalid)) != stat { fail refuse(invalid) }
+    (stat,move data)
+}
+
+priv fn backup_bytes(area: Area, name: str, retain: bool) -> (Part,std.bytes.Bytes)
+    needs { std.sys.Fs } fails { BackupError } {
+    if area == .Artifact {
+        let (stat,data) = stored_inventory(name,retain)?
+        return (Part { area,name:name.clone(),digest:name.clone(),bytes:stat.len },move data)
+    }
+    let path = location(area, name)?
+    let data = bounded(path, area)?
+    let digest = sha(data.view_of())
+    if area == .Object && name != digest { fail refuse("Digest mismatch: $path") }
+    (Part { area,name:name.clone(),digest,bytes:data.len() },move data)
+}
+
+priv fn include_file(mut sink: BackupSink, area: Area, name: str, mut parts: Vec<Part>)
+    needs { std.sys.Fs } fails { BackupError } {
+    if parts.len() >= 8192 { fail refuse("Development backup limited to 8192 files") }
+    let pinned = pins_artifacts(sink.mode) && area == .Artifact
+    let (part,data) = backup_bytes(area,name,!pinned && !sink.dir.is_empty())?
+    if sink.mode != .Stopped {
+        if !pinned {
+            if part.bytes > sink.remaining { fail refuse("Early resume limited to 64 MiB total in memory; use ordinary backup") }
+            sink.remaining -= part.bytes
+        }
+        sink.staged.push(data.into_vec())
+    } else if !sink.dir.is_empty() {
+        write_part(sink.dir,parts.len(),part,data.view_of())?
+    }
+    parts.push(part)
+}
+
+priv fn backup_inventory(mut sink: BackupSink, snapshot: i64) -> Archive needs { std.sys.Fs } fails { BackupError } {
+    let archive = Archive { format: "danube-offline-2", parts: [],
+        capture: flow.CaptureTime { snapshot: utc(snapshot), copied: "" } }
+    if sink.mode == .Live {
+        if sink.staged.len() != 1 || sink.staged[0].is_empty() || sink.staged[0].len() > sink.remaining {
+            fail refuse("Missing or oversized live checkpoint")
+        }
+        let bytes = sink.staged[0].len()
+        sink.remaining -= bytes
+        archive.parts.push(Part { area:.Database,name:DATABASE,digest:sha(sink.staged[0].view_of()),bytes })
+    } else {
+        include_file(mut sink, .Database, DATABASE, mut archive.parts)?
+    }
+    if std.sys.Fs.exists("roster.json") ?? fail refuse("Cannot inspect roster") {
+        include_file(mut sink, .Roster, "roster.json", mut archive.parts)?
+        if directory_root()? != "1" { include_file(mut sink,.Roster,"roster.required",mut archive.parts)? }
+    }
+    for entry in listing("objects")? {
+        if entry.name == "artifacts" { continue }
+        include_file(mut sink, .Object, entry.name, mut archive.parts)?
+    }
+    for entry in listing("objects/artifacts")? { include_file(mut sink, .Artifact, entry.name, mut archive.parts)? }
+    for entry in listing("registrations")? { include_file(mut sink, .Registration, entry.name, mut archive.parts)? }
+    for entry in listing("connections")? { include_file(mut sink, .Connection, entry.name, mut archive.parts)? }
+    if have_previews()? {
+        include_file(mut sink,.Previews,"previews.json",mut archive.parts)?
+    }
+    for entry in listing("reviews")? { include_file(mut sink, .Review, entry.name, mut archive.parts)? }
+    for entry in listing("suites")? { include_file(mut sink, .Suite, entry.name, mut archive.parts)? }
+    for entry in listing("publications")? {
+        if visibility_id(entry.name) is .Some(id) { include_file(mut sink,.Visibility,id,mut archive.parts)? }
+        else { include_file(mut sink,.Publication,entry.name,mut archive.parts)? }
+    }
+    for entry in listing("tag-observations")? { include_file(mut sink, .Tags, entry.name, mut archive.parts)? }
+    for entry in listing("rollouts")? { include_file(mut sink, .Rollout, entry.name, mut archive.parts)? }
+    archive
+}
+
+priv fn archive_parent(dir: str) -> str needs { std.sys.Fs } fails { BackupError } {
+    let root = std.sys.Fs.resolve(".") ?? fail refuse("Cannot resolve state directory")
+    let target = std.sys.Fs.resolve(dir) ?? fail refuse("Cannot resolve backup destination")
+    if target.starts_with("$root/") || target == root { fail refuse("Choose a backup outside controller state") }
+    canonical_parent(dir,target)?
+}
+
+priv fn canonical_parent(dir: str, target: str) -> str needs { std.sys.Fs } fails { BackupError } {
+    let names = std.text.split(dir,"/")
+    if dir != target || names.len() < 2 || !names[0].is_empty() || names[names.len()-1].is_empty() {
+        fail refuse("Expected canonical absolute backup path")
+    }
+    let parent = ""
+    for i in 1..(names.len()-1) {
+        parent = "$parent/${names[i]}"
+        let stat = std.sys.Fs.lstat(parent) ?? fail refuse("Cannot inspect backup parent")
+        if !(stat.kind is .Dir) { fail refuse("Expected directories without symlinks in backup path") }
+    }
+    if parent.is_empty() { return "/" }
+    parent
+}
+
+priv fn backup(dir: str, snapshot: i64, mode: BackupMode, lock: std.os.Fd, directory: std.os.Fd, move image: Vec<u8>) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { BackupError } {
+    let parent = archive_parent(dir)?
+    let owner = std.sys.Fs.open(parent,.ReadNonBlockNoFollow) ?? fail refuse("Cannot open backup parent")
+    defer std.sys.Fs.close_quiet(move owner)
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail refuse("Backup requires a new directory")
+    std.sys.Fs.sync(owner,.Stable) ?? fail refuse("Cannot sync backup parent")
+    let sink = BackupSink { dir:dir.clone(),mode }
+    if mode == .Live { sink.staged.push(move image) }
+    let archive = backup_inventory(mut sink,snapshot)?
+    if mode != .Stopped {
+        if sink.staged.len() != archive.parts.len() { fail refuse("Incomplete staged backup") }
+        let pins = Vec.new_linear<std.os.Fd>()
+        defer close_backup_pins(move pins)
+        if pins_artifacts(mode) { pin_backup_artifacts(archive,mut pins)? }
+        // The audit connection is closed. After release use only memory and
+        // retained descriptors, never resolve a name in live state again.
+        if mode != .Live { std.sys.Fs.lock(lock,.Unlock) ?? fail refuse("Cannot release controller") }
+        std.sys.Fs.lock(directory,.Unlock) ?? fail refuse("Cannot release installation")
+        std.sys.Stdio.eprintln("Snapshot captured; installation may resume. Backup incomplete.")
+        let next = 0u64
+        for i in 0..archive.parts.len() {
+            let part = archive.parts[i]
+            if pins_artifacts(mode) && part.area == .Artifact {
+                if next >= pins.len_linear() { fail refuse("Missing backup descriptor") }
+                write_pinned_part(dir,i,part,pins.view_linear()[next])?
+                next += 1
+            } else {
+                write_part(dir,i,part,sink.staged[i].view_of())?
+            }
+        }
+        if next != pins.len_linear() { fail refuse("Unexpected backup descriptor") }
+    }
+    let copied = std.sys.Clock.wall().ns
+    archive.capture.copied = utc(copied)
+    if flow.recovery_age(archive.capture,copied).is_none() { fail refuse("Invalid backup clock") }
+    let manifest = std.json.encode(archive)
+    if manifest.len() > 2097152 { fail refuse("Inventory exceeds 2 MiB") }
+    std.sys.Fs.write_durable("$dir/manifest.json", manifest, .Stable) ?? fail refuse("Cannot complete backup")
+    sha(manifest)
+}
+
+priv fn open_archive(dir: str, expected: str, now: i64, limit: i64) -> Archive needs { std.sys.Fs } fails { BackupError } {
+    folder(dir)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 2097152) ?? fail refuse("Missing backup manifest")
+    if !flow.digest(expected) || sha(data.view_of()) != expected { fail refuse("Manifest digest mismatch") }
+    let text = data.into_str() ?? fail refuse("Invalid manifest encoding")
+    let archive = std.json.decode<Archive>(text) ?? fail refuse("Invalid manifest")
+    if archive.format != "danube-offline-2" || archive.parts.is_empty() || archive.parts.len() > 8192 ||
+        archive.parts[0].area != .Database { fail refuse("Unsupported backup") }
+    let .Some(age) = flow.recovery_age(archive.capture,now) else { fail refuse("Invalid or future backup time") }
+    if !flow.within_recovery_limit(age,limit) { fail refuse("Snapshot exceeds maximum age") }
+    let paths: std.Set<str> = std.Set.new()
+    for part in archive.parts {
+        let path = location(part.area, part.name)?
+        if !paths.insert_str_view(path) { fail refuse("Duplicate restore entry") }
+    }
+    archive
+}
+
+priv fn read_part(dir: str, i: u64, part: Part) -> std.bytes.Bytes needs { std.sys.Fs } fails { BackupError } {
+    let path = location(part.area, part.name)?
+    let bytes = bounded("$dir/part-$i", part.area)?
+    if bytes.view_of().len() != part.bytes || sha(bytes.view_of()) != part.digest ||
+        ((part.area == .Object || part.area == .Artifact) && part.digest != part.name) {
+        fail refuse("Backup part mismatch: $path")
+    }
+    move bytes
+}
+
+/// Verify bytes without opening SQLite or creating a destination.
+priv fn inspect_archive(dir: str, expected: str, now: i64, limit: i64) needs { std.sys.Fs, std.sys.Stdio } fails { BackupError } {
+    let archive = open_archive(dir,expected,now,limit)?
+    let total = 0u64
+    for i in 0..archive.parts.len() {
+        let part = archive.parts[i]
+        let bytes = read_part(dir,i,part)?
+        total += bytes.view_of().len()
+    }
+    let .Some(age) = flow.recovery_age(archive.capture,now) else { fail refuse("Invalid backup time") }
+    let result = BackupInspection { manifest: expected.clone(), capture: archive.capture, parts: archive.parts.len(),
+        bytes: total, age_seconds: age / 1000000000 }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail refuse("Cannot print backup inspection")
+}
+
+priv fn restore(dir: str, expected: str, now: i64, limit: i64, prior: Option<HistoryPin>, mut fences: RestoreFences) -> BackupInspection needs { std.sys.Fs } fails { BackupError } {
+    let archive = open_archive(dir,expected,now,limit)?
+    let closed: std.Set<str> = std.Set.new()
+    let periods: std.Map<str,u64> = std.Map.new()
+    if prior is .Some(old) && old.sources is .Some(s) {
+        for i in 0..s.activations.len() {
+            let minimum = flow.parse_period(s.periods[i]) ?? fail refuse("Invalid registration period")
+            periods.insert_str_view(s.activations[i],minimum)
+        }
+    }
+    if prior is .Some(old) && old.releases is .Some(history) {
+        for head in history.reviews { if head.closed { let _ = closed.insert_str_view(head.revision) } }
+    }
+    for entry in listing(".")? {
+        if entry.name != "controller.lock" { fail refuse("Restore requires an empty private directory") }
+    }
+    std.sys.Fs.write_durable(".restoring", expected, .Stable) ?? fail refuse("Cannot fence incomplete restore")
+    for path in ["objects", "objects/artifacts", "registrations", "connections", "reviews", "suites", "publications", "tag-observations", "rollouts"] {
+        std.sys.Fs.create_dir_mode(path, 0o700) ?? fail refuse("Cannot create restore directory")
+    }
+    let total = 0u64
+    for i in 0..archive.parts.len() {
+        let part = archive.parts[i]
+        let path = location(part.area, part.name)?
+        if std.sys.Fs.exists(path) ?? fail refuse("Cannot inspect restore entry") { fail refuse("Duplicate restore entry") }
+        let bytes = read_part(dir,i,part)?
+        total += part.bytes
+        if part.area == .Registration {
+            fences.registrations += 1
+            let raw = bytes.into_str() ?? fail refuse("Invalid registration")
+            let pointer = std.json.decode<flow.RegistrationHead>(raw) ?? fail refuse("Invalid registration")
+            let period = flow.registration_period(pointer) ?? fail refuse("Invalid registration")
+            // The recovery pause must not conceal a missing prior pause.
+            if period < (periods.get(pointer.activation) ?? 0) {
+                fail refuse("History divergence: registration pause or resume missing")
+            }
+            if !pointer.paused { let _ = fences.active.insert_str_view(pointer.activation) }
+            pointer.paused = true
+            std.sys.Fs.write_durable(path, std.json.encode(pointer), .Stable) ?? fail refuse("Cannot restore paused registration")
+        } else if part.area == .Review {
+            fences.reviews += 1
+            let raw = bytes.into_str() ?? fail refuse("Invalid review")
+            let pointer = std.json.decode<ReviewPointer>(raw) ?? fail refuse("Invalid review pointer")
+            // Closing the restored copy must not hide a lost closure.
+            if !pointer.closed && closed.contains(pointer.revision) { fail refuse("History divergence: closed review reopened") }
+            if !pointer.closed { let _ = fences.open.insert_str_view(pointer.revision) }
+            pointer.closed = true
+            std.sys.Fs.write_durable(path, std.json.encode(pointer), .Stable) ?? fail refuse("Cannot restore closed review")
+        } else {
+            if part.area == .Suite { fences.suites += 1 }
+            if part.area == .Roster && part.name == "roster.json" { fences.roster = true }
+            std.sys.Fs.write_durable(path, bytes.view_of(), .Stable) ?? fail refuse("Cannot restore backup part")
+        }
+    }
+    let age = flow.recovery_age(archive.capture,now) ?? fail refuse("Invalid backup time")
+    BackupInspection { manifest:expected.clone(),capture:archive.capture,parts:archive.parts.len(),
+        bytes:total,age_seconds:age/1000000000 }
+}

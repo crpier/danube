@@ -1,0 +1,38 @@
+namespace local
+
+/// One-based position in the proposed check_readers array. The reviewed
+/// packet contains the actual rule and recipients, never just the index.
+priv fn request_reader(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube readers request /roster.json NUMBER PERSON"
+    if args.len() != 5 || args[1] != "request" || !args[2].starts_with("/") || !flow.token(args[4]) { fail problem(usage) }
+    let number = std.num.parse_i64(args[3]) ?? fail problem(usage)
+    if number < 1 || number > 64 || "$number" != args[3] { fail problem(usage) }
+    let head = roster_head()?
+    if !head.suspension.is_empty() { fail problem("Resume membership before requesting reader approval") }
+    let prior = read_roster(head.revision)?
+    let .Some(site) = prior.installation else { fail problem("Install a current roster before requesting reader approval") }
+    let roster = std.json.decode<flow.Roster>(read_file(args[2],32768)?) ?? fail problem("Invalid roster input")
+    if number.to_u64() > roster.check_readers.len() { fail problem("Missing check reader") }
+    let rule = roster.check_readers[number.to_u64()-1]
+    if rule.approval.is_some() { fail problem("Expected unsigned check reader") }
+    let q = flow.reader_request(site,head.generation,head.revision,roster,rule,flow.PersonId { name:args[4].clone() })
+        ?? fail problem("Expected enrolled recipients and an independent active reader owner")
+    if !flow.reader_predecessor(prior,q) { fail problem("Install reader ownership and enroll recipients first") }
+    std.sys.Stdio.write_out("${std.json.encode(q)}\n") ?? fail problem("Cannot print reader request")
+    0
+}
+
+priv fn check_reader_signatures(record: flow.RosterRecord)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    for reader in record.roster.check_readers {
+        let .Some(proof) = reader.approval else { continue }
+        let q = flow.approved_reader(record,reader) ?? fail problem("Invalid reader approval")
+        let dir = verification_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let signer = signatures.Signer { id:q.owner.person.name.clone(),key:q.owner.key.clone() }
+        if !signatures.verify(dir,.CheckReader,signer,flow.reader_packet(q),proof.signature) {
+            fail problem("Invalid check reader signature")
+        }
+    }
+}

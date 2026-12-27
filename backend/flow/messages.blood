@@ -1,0 +1,55 @@
+namespace flow
+
+priv fn valid_messages(entries: [Message]) -> bool {
+    if entries.len > 13 { return false }
+    for i in 0..entries.len {
+        match entries[i] {
+            .Line { logger, text, fields, .. } => {
+                if i >= 12 || !valid_message(logger, text, fields) { return false }
+            },
+            .Truncated => return i + 1 == entries.len,
+        }
+    }
+    true
+}
+
+priv fn message_prefix(prior: [Message], current: [Message]) -> bool {
+    if prior.len > current.len { return false }
+    for i in 0..prior.len { if prior[i] != current[i] { return false } }
+    true
+}
+
+priv fn logged(graph: Graph) -> Option<u64> {
+    if graph.messages.is_empty() { .None } else { .Some(graph.messages.len()) }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MessageRecord { pub position: u64, pub pass: u64, pub message: Message }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PipelineLog { pub run: str, pub records: Vec<MessageRecord> }
+
+pub fn pipeline_log(run: str, graph: Graph) -> PipelineLog {
+    let records: Vec<MessageRecord> = []
+    let pass = 0u64
+    for i in 0..graph.messages.len() {
+        while pass < graph.passes.len() && (graph.passes[pass].logged ?? 0u64) <= i { pass += 1 }
+        records.push(MessageRecord { position: i + 1, pass: pass + 1, message: graph.messages[i].clone() })
+    }
+    PipelineLog { run: run.clone(), records }
+}
+
+pub fn valid_pipeline_log(run: str, log: PipelineLog) -> bool {
+    if log.run != run || log.records.len() > 13 { return false }
+    let entries: Vec<Message> = []
+    let pass = 1u64
+    for i in 0..log.records.len() {
+        let record = log.records[i]
+        if record.position != i + 1 || record.pass < pass || record.pass > 17 { return false }
+        entries.push(record.message.clone())
+        pass = record.pass
+    }
+    valid_messages(entries)
+}

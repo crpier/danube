@@ -1,0 +1,34 @@
+namespace controller
+
+test "restore migrates dev-17 through dev-19 and never repairs a damaged current journal" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        assert restore_format()? == ""
+        sql.exec_script("DROP TABLE access_head; DROP TABLE custody_heads")?
+        assert restore_format()? == ""
+        assert (try verify()).is_err()
+        sql.exec_script("UPDATE installation SET format='danube-dev-19'")?
+        assert restore_format()? == "danube-dev-19"
+        verify()?
+        sql.exec_script("DROP TABLE access_head; DROP TABLE custody_heads; DROP TABLE session_end_head; DROP TABLE session_ends")?
+        assert restore_format()? == ""
+        assert (try verify()).is_err()
+        sql.exec_script("UPDATE installation SET format='danube-dev-18'")?
+        assert restore_format()? == "danube-dev-18"
+        verify()?
+        sql.exec_script("DROP TABLE access_head; DROP TABLE custody_heads; DROP TABLE session_end_head; DROP TABLE session_ends; DROP TABLE login_head; DROP TABLE check_logins")?
+        assert restore_format()? == ""
+        assert (try verify()).is_err()
+        sql.exec_script("UPDATE installation SET format='danube-dev-16'")?
+        let earlier: Option<str> = try restore_format()
+        assert earlier.is_none()
+        sql.exec_script("UPDATE installation SET format='future'")?
+        let future: Option<str> = try restore_format()
+        assert future.is_none()
+        sql.exec_script("UPDATE installation SET format='danube-dev-17'")?
+        assert restore_format()? == "danube-dev-17"
+        verify()?
+        assert login_records(0)?.is_empty()
+        assert restore_format()? == ""
+    }
+}

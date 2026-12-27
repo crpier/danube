@@ -1,0 +1,97 @@
+namespace snapshots
+
+/// Approval context only. A trial never supplies the registered verdict.
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrialLink {
+    pub run: str, pub revision: i64, pub source: str, pub trial: flow.Trial,
+}
+
+pub fn valid_trial_link(c: RepositoryConnection, link: TrialLink) -> bool {
+    let t = link.trial
+    flow.token(link.run) && link.revision > 1 && link.revision <= 64 && flow.digest(link.source) &&
+        flow.valid_trial(t) && t.project == c.project && t.connection == connection_id(c) &&
+        t.branch != c.branch && t.commit.len() == c.initial.len() && t.parameters.is_empty()
+}
+
+pub fn successful_trial(c: RepositoryConnection, id: str, page: flow.TrialPage) -> Option<TrialLink> {
+    if page.connection != connection_id(c) || page.before.is_some() || page.items.len() != 1 { return .None }
+    let item = page.items[0]
+    if item.run != id || item.archived || item.conclusion != .Some(.Succeeded) { return .None }
+    let link = TrialLink { run:id.clone(),revision:item.revision,source:item.source.clone(),trial:item.trial.clone() }
+    if valid_trial_link(c,link) { .Some(link) } else { .None }
+}
+
+priv fn linked_registration(reg: Registration, link: TrialLink) -> bool {
+    let .Some(c) = reg.connection else { return false }
+    valid_trial_link(c,link) && link.trial.pipeline == reg.pipeline &&
+        link.trial.generation == reg.connection_generation && reg.restoration.is_none() &&
+        reg.renewal.is_none() && reg.fixed.is_empty() && reg.cron.is_empty() && reg.event_key.is_empty() &&
+        (reg.previous.is_empty() || (flow.parse_period(reg.prior_period) ?? 1) % 2 == 0)
+}
+
+/// Reconstruct the complete trial object from the freshly compiled
+/// integration template. Only the Git origin may differ. This also pins
+/// every granted file's bytes, the ordered helpers and the first pass.
+pub fn same_trial_source(link: TrialLink, template: Snapshot) -> bool {
+    if template.trial.is_some() || !template.trees.is_empty() || template.queue_seconds.is_some() ||
+        template.branch_queue.is_some() { return false }
+    let sample = template.clone()
+    sample.trial = .Some(link.trial.clone())
+    sample.base = link.trial.commit.clone()
+    trial_snapshot(link.trial,sample) && hash(std.json.encode(sample)) == link.source
+}
+
+/// Existing bindings with additional policy or changed input grants
+/// need the full explicit replacement review.
+pub fn trial_replacement(prior: Registration, before: Snapshot, next: Registration, after: Snapshot) -> bool {
+    if !next.trial_delegation.is_empty() && (!valid_trial_delegation(next) ||
+        before.evaluator != after.evaluator || prior.definition == next.definition) { return false }
+    if next.from_trial.is_none() || prior.connection != next.connection || prior.pipeline != next.pipeline ||
+        !same_trial_policy(prior,next) || prior.tracked_paths != next.tracked_paths ||
+        prior.connection_generation != next.connection_generation || prior.renewal.is_some() ||
+        !prior.fixed.is_empty() || !prior.cron.is_empty() || !prior.event_key.is_empty() ||
+        !before.imports.is_empty() || !after.imports.is_empty() ||
+        before.branch_queue.is_some() || before.queue_seconds.is_some() || !before.trees.is_empty() ||
+        before.files.len() != after.files.len() { return false }
+    for file in before.files {
+        let kept = for other in after.files { if file.name == other.name { break true } } else { false }
+        if !kept { return false }
+    }
+    true
+}
+
+test "a linked activation can change its Git origin but cannot change a trial input or grant" {
+    let b = std.text.repeat("b",40)
+    let digest = std.text.repeat("c",64)
+    let c = RepositoryConnection { project:"demo",repository:"/demo/.git",branch:"main",initial:b.clone(),worker:"",image:ALPINE }
+    let t = flow.Trial { project:"demo",connection:connection_id(c),pipeline:"check",branch:"topic",commit:b.clone() }
+    let sample = Snapshot { scope:.Commit,base:b,module:digest.clone(),definition:digest.clone(),image:ALPINE,
+        trial:.Some(t.clone()),plan:ci.Plan { stages:[] },files:[Input { name:"version",text:"one" }],
+        evaluator:.Some(Evaluator { executable:digest.clone(),wasmtime:digest.clone() }) }
+    let link = TrialLink { run:"run",revision:4,source:hash(std.json.encode(sample)),trial:t.clone() }
+    assert valid_trial_link(c,link) && !same_trial_source(link,sample)
+    let page = flow.TrialPage { connection:t.connection.clone(),items:[
+        flow.TrialRun { run:"run",revision:4,trial:t.clone(),source:link.source.clone(),
+            started:"2026-01-02T00:00:00Z",archived:false,conclusion:.Some(.Succeeded) }
+    ] }
+    assert successful_trial(c,"run",page) == .Some(link.clone()) && successful_trial(c,"other",page).is_none()
+    page.items[0].archived = true
+    assert successful_trial(c,"run",page).is_none()
+    page.items[0].archived = false
+    page.items[0].conclusion = .Some(.Failed)
+    assert successful_trial(c,"run",page).is_none()
+    sample.trial = .None
+    sample.base = std.text.repeat("d",40)
+    assert same_trial_source(link,sample)
+    sample.files[0].text = "two"
+    assert !same_trial_source(link,sample)
+    sample.files[0].text = "one"
+    sample.module = std.text.repeat("f",64)
+    assert !same_trial_source(link,sample)
+    link.trial.branch = "main"
+    assert !valid_trial_link(c,link)
+    link.trial = t
+    link.trial.parameters = digest
+    assert !valid_trial_link(c,link)
+}

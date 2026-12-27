@@ -1,0 +1,49 @@
+namespace controller
+
+/// Offline audit verified the records, signatures, runs and complete
+/// predecessor chain. A final session may subsequently be invalidated.
+/// Only that one change can supersede the pinned bytes in-place.
+priv fn suite_prefix(head: str, mut prior: std.Map<str,bool>) needs { std.sys.Fs } fails { BackupError } {
+    let revision = head.clone()
+    for _ in 0..flow.MAX_SUITES_PER_TARGET {
+        if prior.remove(revision).is_some() { return }
+        let text = object(revision)?.into_str() ?? fail refuse("Invalid suite encoding")
+        let record = std.json.decode<flow.SuiteRecord>(text) ?? fail refuse("Invalid suite record")
+        if record.state == .Invalidated && record.results.len() == record.suite.count {
+            record.state = .Passed
+            if flow.valid_suite(record) {
+                let accepted = sha(std.json.encode(record))
+                if prior.remove(accepted).is_some() {
+                    let _ = object(accepted)?
+                    return
+                }
+            }
+        }
+        if record.suite.previous.is_empty() { return }
+        revision = record.suite.previous.clone()
+    }
+    fail refuse("Suite history exceeds backup limit")
+}
+
+/// Each revision commits its own target. One current target can extend
+/// at most one independently recorded head. Never count unrelated new
+/// targets toward the number of required predecessors.
+priv fn suite_heads(previous: Option<ReleaseHistory>) -> Vec<str> needs { std.sys.Fs } fails { BackupError } {
+    let prior: std.Map<str,bool> = std.Map.new()
+    if previous is .Some(old) && old.suites is .Some(ids) {
+        for id in ids { prior.insert_str_view(id,true) }
+    }
+    let heads: Vec<str> = []
+    for entry in listing("suites")? {
+        let id = bounded("suites/${entry.name}",.Suite)?.into_str() ?? fail refuse("Invalid suite pointer")
+        if !prior.is_empty() { suite_prefix(id,mut prior)? }
+        heads.push(id)
+    }
+    if !prior.is_empty() { fail refuse("History divergence: acceptance session missing or changed") }
+    heads.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    heads
+}
+
+priv fn has_suite_pins(evidence: BackupEvidence) -> bool {
+    evidence.pin is .Some(p) && p.releases is .Some(r) && r.suites.is_some()
+}

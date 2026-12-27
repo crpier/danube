@@ -1,0 +1,140 @@
+namespace local
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Collection { bound: Binding, job: str, exporting: bool, testing: Option<flow.Testing>, service: str }
+priv enum ReceivedProduct { Inline(Vec<u8>), Parts(ResultParts), Direct }
+priv struct Received {
+    container: str, report: flow.Report, product: ReceivedProduct, raw: str, logs: SealedLogs,
+}
+priv enum Collected { Done(Received), Failed(Problem) }
+
+/// An SSH result may still write private checkpoints while the controller
+/// inventories its own files. Keep overlapping or uncertain paths locked.
+priv fn separate_link_storage(target: Target) -> bool needs { Channel, std.sys.Fs } {
+    let .Linked { dir, .. } = target else { return false }
+    let root = Channel.storage() ?? return false
+    let state = std.sys.Fs.resolve(root) ?? return false
+    let link = std.sys.Fs.resolve(dir) ?? return false
+    state != "/" && link != "/" && link != state && !link.starts_with("$state/") && !state.starts_with("$link/")
+}
+
+/// Lock the journal itself. After a crash the old file remains but the
+/// lock vanishes. A recovered binding never advertises a fresh wait:
+/// publication might already have happened before the crash.
+priv fn lock_journal(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let fd = statefiles.lock_file(path,false) ?? fail problem("Missing execution journal")
+    if (try std.sys.Fs.lock(fd,.ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        fail problem("Execution journal already owned")
+    }
+    move fd
+}
+
+priv fn wait_collectors(maintenance: std.os.Fd, pending: Vec<Collection>, replies: std.sync.Channel<Collected>) -> Collected
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    if pending.is_empty() || pending.len() > 2 { fail problem("Unexpected pending attempts") }
+    let lifetime = hold_state("${Channel.storage()?}/locks")?
+    defer std.sys.Fs.close_quiet(move lifetime)
+    let first = lock_journal(intent_path(pending[0].bound.attempt)?)?
+    defer std.sys.Fs.close_quiet(move first)
+    if pending.len() == 2 {
+        let second = lock_journal(intent_path(pending[1].bound.attempt)?)?
+        defer std.sys.Fs.close_quiet(move second)
+        return wait_reply(maintenance,replies)?
+    }
+    wait_reply(maintenance,replies)?
+}
+
+/// Collectors use only worker storage. Resume shared state ownership
+/// before handling any result, including artifact publication and cleanup.
+priv fn wait_reply(maintenance: std.os.Fd, replies: std.sync.Channel<Collected>) -> Collected
+    needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.lock(maintenance,.Unlock) ?? fail problem("Cannot yield driver lock")
+    let reply: Option<Collected> = try replies.recv()
+    std.sys.Fs.lock(maintenance,.Shared) ?? fail problem("Cannot resume driver")
+    reply ?? fail problem("Collector stopped")
+}
+
+priv fn launched(work: flow.Work, assignment: Assignment, container: str) -> Collection {
+    Collection {
+        bound: binding(work, assignment.attempt, container), exporting: assignment.exporting,
+        job: assignment.job.clone(), testing: assignment.testing.clone(),
+        service: match assignment.service { .Some(spec) => spec.name.clone(), .None => "" },
+    }
+}
+
+/// Ask the original worker to compare the complete persisted request
+/// with the driver's journal. Collection needs no second input transfer.
+priv fn resume_collection(target: Target, work: flow.Work, job: flow.Job, attempt: str) -> Option<Collection>
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let bound = binding(work,attempt,job.container)
+    let .Some(intent) = load_intent(target,bound)? else { fail problem("Missing bound attempt journal") }
+    if intent.before_start && !work.graph.cancelled { return .None }
+    if intent.before_start || intent.retiring { fail problem("Uncertain assignment; refusing to repeat work") }
+    let .Located { container,state } = exchange(target,.Locate { bound:bound.clone(),request:intent.request.clone() })?
+        else { fail problem("Missing bound container") }
+    if container != job.container || (state != "running" && state != "exited") {
+        fail problem("Uncertain lifecycle; refusing to repeat work")
+    }
+    .Some(Collection { bound, job:job.id.clone(), exporting:!job.artifact.is_empty(),
+        testing:job.testing.clone(), service:job.service.clone() })
+}
+
+/// A supervisor can lose its retained files after starting a job, or
+/// after committing the report but before clearing the worker. Use only
+/// existing bindings and journals. No renewals, preparation or replay.
+priv fn collect_existing(target: Target, prior: flow.Work) -> u8
+    needs { ImageExport, std.sys.Clock, Channel, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Problem } {
+    let owner = exclusive("run-${prior.id}")?
+    defer std.sys.Fs.close_quiet(move owner)
+    let work = read_work(prior.id)?
+    if work.archived.is_some() || !work.graph.supervised || work.graph.guest.is_some() ||
+        work.graph.cancelled || work.source != prior.source || work.revision != prior.revision ||
+        work.graph != prior.graph || work.graph.worker != identity(target) || work.graph.image != target_image(target) {
+        fail problem("Run changed during recovery")
+    }
+    probe(target,true)?
+    reconcile(target,work)?
+    let _ = release_retired(target,work)?
+    let backend = std.sys.Env.var("DANUBE_BACKEND") ?? ""
+    for stage in work.graph.stages {
+        for job in stage.jobs {
+            let .Running { attempt } = job.phase else { continue }
+            if job.container.is_empty() {
+                if load_intent(target,binding(work,attempt,""))?.is_some() { discard_unbound(target,work,attempt)? }
+                continue
+            }
+            let .Some(request) = resume_collection(target,work,job,attempt)? else { continue }
+            let done = result(target,request)?
+            finish(target,work,request,done,true,backend)?
+        }
+    }
+    let final = read_work(prior.id)?
+    if flow.queue_state(final) == .Bound { fail problem("Restore retained source to reconcile an interrupted preparation") }
+    match flow.conclusion(final.graph) {
+        .Some(.Succeeded) => 0,
+        .Some(_) => 1,
+        .None => 4,
+    }
+}
+
+priv fn dispatch(requests: std.sync.Channel<Collection>, mut pending: Vec<Collection>, move request: Collection)
+    fails { Problem } {
+    pending.push(request.clone())
+    if requests.try_send(move request).is_err() { fail problem("Cannot dispatch collector") }
+}
+
+priv fn collector(target: Target, requests: std.sync.Channel<Collection>, replies: std.sync.Channel<Collected>)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    loop {
+        let request = requests.recv() ?? return
+        let reply = match (try result(target, request)) {
+            .Ok(done) => Collected.Done(done),
+            .Err(err) => Collected.Failed(err),
+        }
+        // At most two in flight, including replies not yet consumed. Even
+        // when the scheduler fails, both workers can publish and join.
+        if replies.send(move reply).is_err() { return }
+    }
+}

@@ -1,0 +1,302 @@
+namespace controller
+
+priv enum Directory {
+    Unmanaged, Closed, Active { revision: str, roster: flow.Roster, deadline: i64 },
+}
+
+/// Read a single atomically published pointer and its immutable snapshot.
+/// A new revision ends all invitations and sessions from the old revision.
+priv fn access_directory(now: i64) -> Directory needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { BackupError } {
+    let parsed = RosterDecoder {}
+    directory_at(now,mut parsed)?
+}
+
+/// Only the pure decode, canonical encoding and structural checks are
+/// reusable, and only for byte-identical input. No current authority,
+/// recovery proof or expiry decision is stored here.
+priv struct ParsedRoster { text: str, record: flow.RosterRecord }
+priv struct RosterDecoder { remember: bool = false, previous: Option<ParsedRoster> = .None }
+
+priv fn parse_directory(text: str, mut parsed: RosterDecoder) -> Option<flow.RosterRecord> fails { BackupError } {
+    if parsed.previous is .Some(prior) && prior.text == text { return .Some(prior.record.clone()) }
+    let record = std.json.decode<flow.RosterRecord>(text) ?? fail refuse("Invalid roster record")
+    if !flow.valid_roster(record) || text != std.json.encode(record) { return .None }
+    if parsed.remember { parsed.previous = .Some(ParsedRoster { text:text.clone(),record:record.clone() }) }
+    .Some(record)
+}
+
+test "a repeated roster decode requires the entire canonical record" {
+    let at = "2026-12-01T00:00:00Z"
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let who = flow.Member { id:"reader",key,kind:.Person,active:true }
+    let record = flow.RosterRecord { installed:at.clone(),number:1,previous:"",reset:false,
+        roster:flow.Roster { observed:at,members:[who] } }
+    let text = std.json.encode(record)
+    let decoder = RosterDecoder {}
+    assert parse_directory(text,mut decoder)? == .Some(record.clone()) && decoder.previous.is_none()
+    decoder.remember = true
+    assert parse_directory(text,mut decoder)? == .Some(record.clone()) && decoder.previous.is_some()
+    assert parse_directory(text,mut decoder)? == .Some(record.clone())
+    assert parse_directory("$text\n",mut decoder)?.is_none()
+    assert (try parse_directory("{}",mut decoder)).is_err()
+    record.roster.members[0].active = false
+    assert parse_directory(std.json.encode(record),mut decoder)? == .Some(record.clone())
+    record.roster.members[0].key = ""
+    assert parse_directory(std.json.encode(record),mut decoder)?.is_none()
+}
+
+priv fn directory_at(now: i64, mut parsed: RosterDecoder) -> Directory
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { BackupError } {
+    let restored = recovery() ?? fail refuse("Cannot verify recovery generation")
+    if !(std.sys.Fs.exists("roster.json") ?? fail refuse("Cannot inspect roster")) {
+        if restored.is_some() { return .Closed }
+        if std.sys.Fs.exists("roster.required") ?? fail refuse("Cannot inspect roster requirement") { return .Closed }
+        return .Unmanaged
+    }
+    // An interrupted setup is closed until recovery publishes a suspended
+    // pointer followed by the final pin. Read in the opposite order.
+    let root = directory_root()?
+    if root != "1" && !flow.digest(root) { return .Closed }
+    let data = bounded("roster.json", .Roster)?
+    let raw = data.into_str() ?? fail refuse("Invalid roster pointer")
+    let head = std.json.decode<flow.RosterHead>(raw) ?? fail refuse("Invalid roster pointer")
+    if !flow.valid_roster_head(head) || !head.suspension.is_empty() { return .Closed }
+    folder("objects")?
+    let bytes = object(head.revision)?
+    let text = bytes.into_str() ?? fail refuse("Invalid roster encoding")
+    let record = parse_directory(text,mut parsed)? ?? return Directory.Closed
+    if root != "1" || record.guard.is_some() {
+        if record.generation != head.generation { return .Closed }
+        provide { ControllerRecovery } {
+            if !flow.recovery_history(root,head.revision,record) { return .Closed }
+        }
+    }
+    if !record.generation.is_empty() && record.generation != head.generation { return .Closed }
+    if restored is .Some(r) {
+        if head.generation != r.generation || !flow.recovered_observation(r, record.roster.observed) { return .Closed }
+    } else if !head.generation.is_empty() { return .Closed }
+    let installed = std.time.parse_rfc3339(record.installed) ?? return Directory.Closed
+    let .Some(end) = flow.roster_deadline(record.roster) else { return .Closed }
+    if now < installed.ns || now >= end { return .Closed }
+    .Active { revision: head.revision, roster: record.roster, deadline: end }
+}
+
+priv fn recipient(dir: Directory, member: str, revision: str) -> Option<flow.Member> {
+    let .Active { revision: current, roster, .. } = dir else { return .None }
+    if current != revision { return .None }
+    for who in roster.members {
+        if who.id == member && who.active { return .Some(who.clone()) }
+    }
+    .None
+}
+
+/// A standing rule only follows the reviewed first proposal of a current
+/// branch validator. A trial, schedule, merge group or rerun is distinct.
+priv fn branch_resource(run: Run, job: str) -> flow.ObserverTarget {
+    let .Some(c) = run.graph.checkout else { return .Local }
+    let exact = flow.ObserverTarget.Registered { registration:c.registration.clone() }
+    if !c.merge_group.is_empty() || !c.intended.is_empty() || !run.graph.parent.is_empty() { return exact }
+    let through = if run.graph.passes.is_empty() { run.graph.stages.len() } else { run.graph.passes[0].through }
+    let .Some(entry) = flow.producer(run.graph, job, through) else { return exact }
+    .Validation { registration: c.registration.clone(), activation: c.activation.clone(), recipe: entry.recipe.clone() }
+}
+
+priv fn observation_resource(run: Run, job: str) -> flow.ObserverTarget
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let resource = branch_resource(run, job)
+    if !(resource is .Validation { .. }) { return resource }
+    let .Some(c) = run.graph.checkout else { fail sql.Error.Decode }
+    let exact = flow.ObserverTarget.Registered { registration:c.registration.clone() }
+    let subject = flow.ValidationSubject {
+        registration: c.registration.clone(), activation: c.activation.clone(), commit: c.subject.clone(),
+    }
+    let .Verdict(result) = verdict(subject)? else { return exact }
+    if result.run != .Some(run.id.clone()) || result.source != run.source || !flow.valid_verdict(subject, result) {
+        return exact
+    }
+    resource
+}
+
+priv fn verified_service(record: flow.RosterRecord, who: flow.Member) -> bool needs { AttemptVerifier } {
+    let .Some(service) = who.job_service else { return true }
+    let .Some(proof) = service.approval else { return !who.active || service.management.is_none() }
+    let .Some(q) = flow.approved_service(record,who) else { return false }
+    AttemptVerifier.accepts(HostProof { purpose:.JobService,key:q.owner.key.clone(),
+        packet:flow.service_packet(q),signature:proof.signature.clone() })
+}
+
+/// Establish continuity before issuing an invitation, even for apparently
+/// unmanaged credentials: removing both delegation and approval from one
+/// observation cannot restore operator control. Subsequent requests must
+/// present a lease pinned to the very same content-addressed revision.
+priv fn live_recipient(revision: str, who: flow.Member, fresh: bool) -> bool needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    if fresh {
+        let restored = recovery() ?? return false
+        let chain = audit_roster(restored) ?? return false
+        if chain.is_empty() || chain[0] != revision { return false }
+    }
+    let .Some(service) = who.job_service else { return true }
+    if service.management.is_none() { return true }
+    let record = login_roster(revision) ?? return false
+    verified_service(record,who)
+}
+
+priv fn access_decision(dir: Directory, name: str, revision: str, scope: flow.Observation, wall: i64, expected: str)
+    -> flow.ObserverDecision needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let .Active { revision: current, roster, deadline } = dir else { return flow.ObserverDecision { state: .StaleRoster } }
+    if current != revision { return flow.ObserverDecision { state: .StaleRoster } }
+    let .Some(who) = recipient(dir,name,revision) else { return flow.ObserverDecision { state: .Inactive } }
+    if !flow.valid_observation(scope) || deadline - wall < (scope.seconds * 1000000000).to_i64() ||
+        !flow.observer_lifetime(who,wall + (scope.seconds * 1000000000).to_i64()) {
+        return flow.ObserverDecision { state: .Lifetime }
+    }
+    let unavailable = flow.ObserverDecision { state: .Unavailable }
+    if !live_recipient(revision,who,expected.is_empty()) { return unavailable }
+    let .Some(run) = read_run(scope.run)? else { return unavailable }
+    if flow.producer(run.graph, scope.job, run.graph.stages.len()).is_none() { return unavailable }
+    if scope.retry.is_some() {
+        if !retry_target(run,scope) { return unavailable }
+        // Historical direct-worker decisions predate the tag exclusion.
+        if run.graph.checkout is .Some(checkout) && checkout.tag.is_some() { return unavailable }
+        if expected.is_empty() && (!retry_open(run,scope,utc(wall)) || checked_retry(run,scope)? is .Invalid) {
+            return unavailable
+        }
+    }
+    let target = observation_resource(run, scope.job)?
+    let decision = flow.observer_decision(roster, name, scope, target, expected)
+    if decision.state == .Allowed && expected.is_empty() && scope.artifact.is_some() {
+        if expired_jobs(run)?.contains(scope.job) { return unavailable }
+        let .Some(file) = flow.granted_artifact(scope, run.id, run.source, run.graph) else { return unavailable }
+        if !available_download(file) { return unavailable }
+    }
+    decision
+}
+
+/// Exact-run reads survive a registration pause. Standing reads and
+/// validation retries need uninterrupted activity since invitation.
+priv fn resource_period(resource: flow.ObserverResource) -> Option<u64> needs { std.sys.Fs } {
+    match resource {
+        .Run { .. } => .Some(0),
+        .Validation { registration, activation, .. } | .ValidationRetry { registration, activation, .. } =>
+            active_period(registration,activation),
+    }
+}
+
+priv fn grant_period(directory: Directory, id: str) -> Option<u64> needs { std.sys.Fs } {
+    if id.is_empty() { return .Some(0) }
+    let .Active { roster, .. } = directory else { return .None }
+    for rule in roster.observers {
+        if rule.id != id { continue }
+        return resource_period(rule.resource)
+    }
+    .None
+}
+
+priv fn authorized_lease(lease: Lease, directory: Directory) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    if !permitted(lease, directory) { return false }
+    let p = lease.permission
+    let .Some(who) = p.recipient else { return p.rule.is_empty() }
+    if p.rule.is_empty() || grant_period(directory,p.rule) != .Some(lease.period) { return false }
+    let decision = access_decision(directory, who.member, who.roster, p.scope, lease.wall, p.rule) ?? return false
+    decision.state == .Allowed && decision.rule == p.rule
+}
+
+priv fn permitted(lease: Lease, directory: Directory) -> bool {
+    let .Some(target) = lease.permission.recipient else {
+        return directory is .Unmanaged && lease.permission.scope.retry.is_none() && lease.permission.scope.organization.is_none()
+    }
+    let .Active { deadline, .. } = directory else { return false }
+    let .Some(who) = recipient(directory, target.member, target.roster) else { return false }
+    let until = lease.wall + lease.duration.to_i64()
+    who.kind == target.kind && until <= deadline && flow.observer_lifetime(who,until)
+}
+
+/// Checking a validation rule can invoke multiple signature verifiers.
+/// A roster change or deadline during that work ends the authorization.
+priv fn still_live(lease: Lease) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let dir = access_directory(std.sys.Clock.wall().ns) ?? return false
+    permitted(lease,dir) && live(lease,std.sys.Clock.now(),std.sys.Clock.wall().ns)
+}
+
+test "a recipient is pinned to one observation and cannot outlive its freshness" {
+    let scope = flow.Observation { client: "bot", run: "r", job: "j", seconds: 1 }
+    let grant = flow.Permission { id: "p", scope, expires: "" }
+    let lease = Lease { permission: grant, start: 5, wall: 10, duration: 100 }
+    let roster = flow.Roster { observed: "", members: [
+        flow.Member { id: "a", key: "", kind: .Service, active: true },
+    ] }
+    let dir = Directory.Active { revision: "v", roster: roster.clone(), deadline: 110 }
+    assert permitted(lease, .Unmanaged) && !permitted(lease, dir)
+    lease.permission.recipient = .Some(flow.Recipient { member: "a", kind: .Service, roster: "v" })
+    assert permitted(lease, dir) && !permitted(lease, .Closed) && !permitted(lease, .Unmanaged)
+    assert !permitted(lease, .Active { revision: "w", roster: roster.clone(), deadline: 110 })
+    assert !permitted(lease, .Active { revision: "v", roster: roster.clone(), deadline: 109 })
+    roster.members[0].active = false
+    assert !permitted(lease, .Active { revision: "v", roster, deadline: 110 })
+}
+
+/// Consume the challenge before running the verifier. A malformed signature,
+/// a lost response or a deadline during verification cannot renew a lease.
+priv fn take_invitation(state: std.sync.Mutex<Permissions>, challenge: str, now: u64, wall: i64) -> Option<Lease> {
+    std.sync.Mutex.with<Permissions, Option<Lease>>(state, |mut store: Permissions| -> Option<Lease> {
+        for i in 0..store.leases.len() {
+            let .Some(invite) = store.leases[i].invitation else { continue }
+            if !std.crypto.ct_eq(invite.challenge, challenge) { continue }
+            let lease = store.leases[i].clone()
+            store.leases[i].duration = 0
+            if live(lease, now, wall) { return .Some(lease) }
+            return .None
+        }
+        .None
+    })
+}
+
+priv fn claim_access(state: std.sync.Mutex<Permissions>, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let claim = req.json<flow.Claim>() ?? return http.Response.status(400)
+    if !flow.digest(claim.challenge) || claim.signature.len() > 1024 { return http.Response.status(400) }
+    let wall = std.sys.Clock.wall().ns
+    let .Some(lease) = take_invitation(state, claim.challenge, std.sys.Clock.now(), wall) else { return http.Response.status(401) }
+    let .Some(invite) = lease.invitation else { return http.Response.status(401) }
+    let .Some(target) = invite.permission.recipient else { return http.Response.status(401) }
+    let dir = access_directory(wall) ?? return http.Response.status(503)
+    let .Some(who) = recipient(dir, target.member, target.roster) else { return http.Response.status(401) }
+    if !permitted(lease, dir) || !flow.valid_invitation(invite) { return http.Response.status(401) }
+    let scratch = "verify-${invite.permission.id}"
+    std.sys.Fs.create_dir_mode(scratch, 0o700) ?? return http.Response.status(503)
+    defer { std.sys.Fs.remove_tree(scratch) ?? () }
+    let signer = signatures.Signer { id: who.id.clone(), key: who.key.clone() }
+    let purpose = if invite.permission.scope.retry.is_some() { signatures.Purpose.Retry } else { signatures.Purpose.Observation }
+    if !signatures.verify(scratch, purpose, signer, flow.invitation_packet(invite), claim.signature) {
+        return http.Response.status(401)
+    }
+    let secret = credential() ?? return http.Response.status(503)
+    let at = std.sys.Clock.wall().ns
+    let now = std.sys.Clock.now()
+    let current = access_directory(at) ?? return http.Response.status(503)
+    if !live(lease, now, at) || !authorized_lease(lease, current) || !still_live(lease) {
+        return http.Response.status(401)
+    }
+    if lease.permission.scope.retry.is_some() {
+        let .Some(run) = read_run(lease.permission.scope.run) ?? return http.Response.status(503) else { return http.Response.status(401) }
+        let evidence = checked_retry(run,lease.permission.scope) ?? return http.Response.status(503)
+        if evidence is .Invalid || !retry_open(run,lease.permission.scope,utc(std.sys.Clock.wall().ns)) ||
+            !still_live(lease) { return http.Response.status(401) }
+    }
+    let scope = lease.permission.scope
+    if scope.artifact.is_some() {
+        let run = diagnostic_run(scope.run) ?? return http.Response.status(503)
+        let .Some(current_run) = run else { return http.Response.status(401) }
+        let expired = expired_jobs(current_run) ?? return http.Response.status(503)
+        let .Some(grant) = flow.granted_artifact(scope,current_run.id,current_run.source,current_run.graph)
+            else { return http.Response.status(401) }
+        if expired.contains(scope.job) || !available_download(grant) || !still_live(lease) { return http.Response.status(401) }
+    }
+    lease.invitation = .None
+    lease.permission.pending = false
+    lease.bearer = access_id(secret)
+    let .Some(entries) = update_grants(state, current, .Some(lease), "", now, at) else { return http.Response.status(409) }
+    if !record_grant(state,current,entries[0],.Claim,now,at) { return http.Response.status(503) }
+    http.Response.json(200, flow.AccessReceipt { grants: entries, secret })
+}

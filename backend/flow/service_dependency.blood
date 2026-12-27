@@ -1,0 +1,56 @@
+namespace flow
+
+/// One previously deployed publication, read under the same service
+/// owner as the new target. Only the new target is authorized to change.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceDependency {
+    pub service: str, pub container: str, pub configuration: str, pub desired: u64, pub outcome: ServiceOutcome,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServicePair { pub service: ServiceView, pub dependency: ServiceView }
+
+priv fn valid_dependency(s: TestService, dep: ServiceDependency) -> bool {
+    let pin = dep.outcome
+    // Keep the joint sample and eventual signed receipt within the
+    // existing 16 KiB response and 32 KiB journal budgets.
+    !s.observer.is_empty() && s.desired <= 8 && dep.desired > 0 && dep.desired <= 8 &&
+        token(dep.service) && token(dep.container) && digest(dep.configuration) &&
+        pin.state == .Succeeded && digest(pin.operation) && digest(pin.receipt) && digest(pin.revision) &&
+        digest(std.text.strip_prefix(pin.manifest,"sha256:") ?? return false) && transfer_time(pin.observed).is_some()
+}
+
+pub fn dependency_service(s: TestService, dep: ServiceDependency) -> TestService {
+    TestService { port:s.port,cluster:s.cluster.clone(),observer:s.observer.clone(),
+        container:dep.container.clone(),configuration:dep.configuration.clone(),desired:dep.desired,
+        previous:dep.outcome.revision.clone(),previous_manifest:dep.outcome.manifest.clone(),after:.Some(dep.outcome.clone()) }
+}
+
+pub fn dependency_matches(policy: ReviewPolicy, opened: i64, prior: Rollout) -> bool {
+    let service = policy.test_service ?? return false
+    let dep = service.dependency ?? return false
+    let old = prior.decision.service
+    valid_test_service(service) && dep.service != policy.target && old.dependency.is_none() &&
+        old.observer == service.observer && policy.prerequisite == .Some(prior.decision.publication.clone()) &&
+        follows_rollout(dependency_service(service,dep),dep.service,policy.organization,opened,prior)
+}
+
+priv fn valid_dependency_view(d: RolloutDecision, issued: i64) -> bool {
+    let s = d.service
+    let .Some(dep) = s.dependency else { return d.dependency.is_none() }
+    let pin = dep.outcome
+    dep.service != d.publication.target && pin.operation != d.publication.revision &&
+        (transfer_time(pin.observed) ?? return false) <= issued && dependency_serving(s,d.dependency)
+}
+
+pub fn dependency_serving(s: TestService, view: Option<ServiceView>) -> bool {
+    let .Some(dep) = s.dependency else { return view.is_none() }
+    serving(dependency_service(s,dep),dep.service,view ?? return false,dep.outcome.revision,dep.outcome.manifest)
+}
+
+priv fn baseline_text(d: RolloutDecision) -> str {
+    let .Some(view) = d.dependency else { return std.json.encode(d.baseline) }
+    std.json.encode(ServicePair { service:d.baseline.clone(),dependency:view.clone() })
+}

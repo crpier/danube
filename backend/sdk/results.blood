@@ -1,0 +1,88 @@
+namespace ci
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Answer { pub job: str, pub stdout: str }
+
+@derive(Copy, Eq, Show)
+pub enum ReadError { Pending, Diverged, InvalidOutput, InvalidInput }
+
+/// Manual arguments are independent of observed job results. A first
+/// pass has no answers, and every later pass receives the original input.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Invocation { pub parameters: str, pub answers: Vec<Answer> }
+
+pub fn bounded_parameters(raw: str) -> bool {
+    raw.len() <= 1024 && raw.starts_with("{") && raw.ends_with("}") && !raw.contains("\0")
+}
+
+pub service Manual {
+    fn supplied() -> str;
+}
+
+pub layer Supplied(move raw: str): Manual {
+    fn supplied() -> str { raw.clone() }
+}
+
+/// Decode a public, non-secret record inside the guest. Exact encoding
+/// prevents ignored fields, duplicate keys and alternate representations.
+/// Apply application-specific range checks before declaring any jobs.
+pub fn manual<T: std.Json + std.Clone>(mut plan: Plan, defaults: T) -> T needs { Manual } fails { ReadError } {
+    if !plan.stages.is_empty() || !plan.parameters.is_empty() || !plan.reads.is_empty() || plan.waiting.is_some() {
+        fail ReadError.InvalidInput
+    }
+    let raw = Manual.supplied()
+    if raw.is_empty() { return defaults.clone() }
+    if !bounded_parameters(raw) { fail ReadError.InvalidInput }
+    let input = std.json.decode<T>(raw) ?? fail ReadError.InvalidInput
+    if std.json.encode(input) != raw { fail ReadError.InvalidInput }
+    plan.parameters = raw
+    input
+}
+
+/// A decoder is chosen by the pipeline and runs inside its Wasm guest.
+/// The host stores the original output and never loads a user type.
+pub fn json_output<T: std.Json>(task: Task) -> Output<T> {
+    Output<T> { id: task.id.clone() }
+}
+
+pub fn read_json<T: std.Json>(mut plan: Plan, output: Output<T>) -> T needs { Results } fails { ReadError } {
+    let raw = value(mut plan, Output<Text> { id: output.id.clone() })?
+    std.json.decode<T>(raw) ?? fail ReadError.InvalidOutput
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum GuestFailure { InvalidOutput, InvalidProposal, Trapped }
+
+/// Only an evaluator that checked the pinned module and received the
+/// observation stream can return a classified replay failure.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Refusal { pub module: str, pub observations: str, pub reason: GuestFailure }
+
+/// Pipelines see only earlier ordered answers. No access to the controller,
+/// other reports, clocks or scheduling order is needed to read a future.
+pub service Results {
+    fn read(index: u64, output: Output<Text>) -> str fails { ReadError };
+}
+
+pub layer Playback(move answers: Vec<Answer>): Results {
+    fn read(index: u64, output: Output<Text>) -> str fails { ReadError } {
+        if index == answers.len() { fail ReadError.Pending }
+        if index > answers.len() || answers[index].job != output.id { fail ReadError.Diverged }
+        answers[index].stdout.clone()
+    }
+}
+
+/// Propagate Pending through ordinary Blood calls to the trusted adapter.
+/// The request and all previously visited recipes remain in the proposal.
+pub fn value(mut plan: Plan, output: Output<Text>) -> str needs { Results } fails { ReadError } {
+    if plan.waiting.is_some() || contains(plan.reads, output.id) { fail ReadError.Diverged }
+    plan.waiting = .Some(output.id.clone())
+    let text = Results.read(plan.reads.len(), output)?
+    plan.reads.push(output.id.clone())
+    plan.waiting = .None
+    text
+}

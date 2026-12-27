@@ -1,0 +1,305 @@
+namespace controller
+
+@derive(std.Json)
+priv struct QueueWait { run: str, deadline: str }
+
+@derive(std.Json)
+priv struct RetryWait { run: str, job: str, attempt: str, decision: i64, deadline: str }
+
+/// Only current credential lifetimes matter for the upcoming outage.
+/// Never put endpoint data, key handles or historical bindings in the plan.
+@derive(std.Json)
+priv struct SenderWindow { purpose: flow.Purpose, issued: str, until: str, generation_matches: bool }
+
+priv fn sender_windows(tx: sql.Tx) -> Vec<SenderWindow> needs { sql.Db } fails { sql.Error } {
+    let routes = notice_route(tx)?
+    let result: Vec<SenderWindow> = []
+    for purpose in [flow.Purpose.Failure,flow.Purpose.Retry] {
+        let route = flow.for_purpose(routes,purpose)
+        if route.credential is .Some(c) {
+            result.push(SenderWindow { purpose,issued:c.issued.clone(),until:c.until.clone(),
+                generation_matches:c.generation == recovery_generation(tx)? })
+        }
+    }
+    result
+}
+
+@derive(Copy, std.Json)
+priv struct ActiveProducts { imports: i64 = 0, shared: i64 = 0, reused_jobs: i64 = 0, produced: i64 = 0 }
+
+@derive(std.Json)
+priv struct UpgradePlan {
+    from: str, to: str, active: i64, reservations: i64, replay_waits: i64 = 0,
+    assigned: i64 = 0, bound: i64 = 0, retained: i64 = 0,
+    queue_waits: i64 = 0, retry_waits: i64 = 0, replay_prefixes: i64 = 0,
+    @std.Json(omit_empty) sign_ins: Option<i64> = .None,
+    @std.Json(omit_empty) session_ends: Option<i64> = .None,
+    @std.Json(omit_empty) custody: Option<i64> = .None,
+    @std.Json(omit_empty) job_access: Option<AccessTotals> = .None,
+    @std.Json(omit_empty) first_queue: Option<QueueWait> = .None,
+    @std.Json(omit_empty) first_retry: Option<RetryWait> = .None,
+    @std.Json(omit_empty) worker_holds: Vec<UpgradeHold> = [],
+    @std.Json(omit_empty) guest_hold: Option<UpgradeGuest> = .None,
+    @std.Json(omit_empty) github_checks: Option<CheckBacklog> = .None,
+    @std.Json(omit_empty) notifications: Option<NoticeBacklog> = .None,
+    @std.Json(omit_empty) sender_windows: Vec<SenderWindow> = [],
+    @std.Json(omit_empty) registry: Option<RegistryBacklog> = .None,
+    @std.Json(omit_empty) acceptance: Option<SuiteBacklog> = .None,
+    @std.Json(omit_empty) products: Option<ActiveProducts> = .None,
+    @std.Json(omit_empty) evaluator: Option<snapshots.Evaluator> = .None,
+    @std.Json(omit_empty) second_evaluator: Option<snapshots.Evaluator> = .None,
+    @std.Json(omit_empty) additional_evaluators: Vec<snapshots.Evaluator> = [],
+    @std.Json(omit_empty) runtime: Option<RuntimeCheck> = .None,
+    @std.Json(omit_empty) guard: Option<UpgradeGuard> = .None,
+}
+
+/// The caller has already checked the historical grants. Verify each
+/// direct producer even when live transfer is paused or withdrawn.
+priv fn upgrade_products(mut totals: ActiveProducts, run: Run)
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let graph = run.graph
+    if graph.checkout.is_some() && !graph.imports.is_empty() {
+        totals.shared += graph.imports.len().to_i64()
+    }
+    if !graph.imports.is_empty() || reuses_parent(graph) {
+        let checked = retained_inputs(graph)?
+        if !(checked is .Some(inputs) && check_origins(inputs)) {
+            fail refuse("Unavailable imported or reused inputs for ${run.id}")
+        }
+        totals.imports += graph.imports.len().to_i64()
+        for stage in graph.stages {
+            for job in stage.jobs { if job.phase is .Reused { .. } { totals.reused_jobs += 1 } }
+        }
+    }
+    totals.produced += audit_outputs(run)?
+}
+
+/// Inventory durable decisions without sweeping already elapsed deadlines.
+/// A stopped controller cannot pause a deadline or confirm worker liveness.
+priv fn upgrade_waits(mut plan: UpgradePlan, run: Run) fails { sql.Error } {
+    if run.revision == 1 && run.graph.queue_seconds.is_some() {
+        let deadline = queue_limit(run)?
+        plan.queue_waits += 1
+        let earlier = if plan.first_queue is .Some(old) { instant(deadline)? < instant(old.deadline)? } else { true }
+        if earlier { plan.first_queue = .Some(QueueWait { run:run.id.clone(),deadline }) }
+    }
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            if job.phase is .Running { .. } {
+                if job.container.is_empty() { plan.assigned += 1 } else { plan.bound += 1 }
+            }
+            if job.phase != .AwaitingRetry { continue }
+            let .Some(first) = job.failure else { fail sql.Error.Decode }
+            plan.retry_waits += 1
+            if plan.first_retry is .Some(old) && instant(first.deadline)? >= instant(old.deadline)? { continue }
+            plan.first_retry = .Some(RetryWait { run:run.id.clone(),job:job.id.clone(),
+                attempt:first.attempt.clone(),decision:first.decision,deadline:first.deadline.clone() })
+        }
+    }
+}
+
+priv fn verify_predecessor(version: str) needs { sql.Db, AttemptVerifier } fails { BackupError, sql.Error } {
+    if !flow.supported_predecessor(version) { fail refuse("Upgrade preview requires danube-dev-17, danube-dev-18 or danube-dev-19") }
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name IN ('access_head','custody_heads')",[])? != 0 {
+        fail refuse("Unexpected history heads before upgrade")
+    }
+    if version != flow.HISTORY_PREDECESSOR &&
+        sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name IN ('session_ends','session_end_head')",[])? != 0 {
+        fail refuse("Unexpected session endings before upgrade")
+    }
+    if version == flow.LOGIN_PREDECESSOR &&
+        sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name IN ('check_logins','login_head')",[])? != 0 {
+        fail refuse("Unexpected sign-in journal before upgrade")
+    }
+    verify_shared_state()?
+}
+
+/// Both paths hold the maintenance locks. A runtime check requires the
+/// current schema and its existing history heads. It never migrates.
+priv fn upgrade_plan(runtime: bool) -> UpgradePlan
+    needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, AttemptVerifier }
+    fails { BackupError, sql.Error } {
+    let version = sql.scalar<str>("SELECT format FROM installation WHERE singleton=1",[])?
+    if runtime {
+        if version != flow.STATE_FORMAT { fail refuse("Runtime check requires ${flow.STATE_FORMAT}") }
+        verify()?
+    } else { verify_predecessor(version)? }
+    // A runtime rehearsal can include an in-flight guest. Use the same
+    // live qualification and signature checks as service startup.
+    verify_worker_proofs(false)?
+    let plan = UpgradePlan { from:version,to:flow.STATE_FORMAT,
+        active:sql.scalar<i64>("SELECT count(*) FROM runs WHERE active=1",[])?,
+        reservations:sql.scalar<i64>("SELECT count(*) FROM reservations WHERE released=0",[])? }
+    let now = std.sys.Clock.wall().ns
+    let workers = sql.tx { mut tx: sql.Tx => upgrade_workers(tx,mut plan,now)? }?
+    for path in ["objects","objects/artifacts"] {
+        if std.sys.Fs.exists(path) ?? fail refuse("Cannot inspect object directory") { folder(path)? }
+    }
+    let roster = verified_roster()?
+    let activations = activation_history()?
+    if runtime {
+        let primary = try { planning.primary_evaluator()? } catch { e => fail refuse(e.message) }
+        plan.runtime = .Some(runtime_check(activations,primary)?)
+        audit_deliveries(activations)?
+        audit_occurrences(activations)?
+        audit_fleet(activations)?
+    }
+    if sql.scalar<i64>("SELECT count(*) FROM share_grants WHERE run NOT IN (SELECT id FROM runs)",[])? != 0 {
+        fail refuse("Orphaned share authorization")
+    }
+    if plan.from != flow.LOGIN_PREDECESSOR {
+        let count = sql.tx { mut tx: sql.Tx => login_tail(tx)?.seq }?
+        if count > 0 { audit_logins(activations,roster)? }
+        plan.sign_ins = .Some(count)
+    }
+    if runtime || plan.from == flow.HISTORY_PREDECESSOR {
+        audit_endings(activations)?
+        plan.session_ends = .Some(sql.tx { mut tx: sql.Tx => ending_tail(tx)?.seq }?)
+    }
+    let delivery = DeliveryInventory {}
+    plan.registry = audit_publications(roster,mut delivery)?
+    plan.acceptance = upgrade_suites()?
+    let notices = sql.tx { mut tx: sql.Tx => notice_backlog(tx)? }?
+    plan.sender_windows = sql.tx { mut tx: sql.Tx => sender_windows(tx)? }?
+    if notices.pending > 0 || notices.scheduled > 0 || notices.unknown > 0 { plan.notifications = .Some(notices) }
+    if sql.scalar<i64>("SELECT count(*) FROM github_checks",[])? > 0 {
+        folder("objects")?
+        let checks = sql.tx { mut tx: sql.Tx => audit_checks(tx,activations)? }?
+        if checks.pending > 0 || checks.unknown > 0 { plan.github_checks = .Some(checks) }
+    }
+    let products = ActiveProducts {}
+    let producers = 0i64
+    let access = AccessTotals {}
+    let after = 0i64
+    // A delegated decision on a completed run still requires its grant.
+    // Walk from runs, not grants: even deleting all events for a decision
+    // must stop migration before it changes the schema.
+    loop {
+        let page = sql.tx { mut tx: sql.Tx =>
+            tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number>$after ORDER BY number LIMIT 32")?
+        }?
+        if page.is_empty() { break }
+        for key in page {
+            let .Some(run) = read_run(key.id)? else { fail sql.Error.Decode }
+            if run.number <= after { fail sql.Error.Decode }
+            after = run.number
+            let projection = for row in workers.rows {
+                if row.run == run.id { break Projection.Timing }
+            } else { Projection.History }
+            let history = sql.tx { mut tx: sql.Tx => replay_projection(tx,run,true,projection)? }?
+            verify_attempts(history.proofs)?
+            if history.timing is .Some(timing) { collect_upgrade_holds(mut plan,workers,run,timing)? }
+            audit_run_shares(mut history.shares,roster)?
+            // Validate every producer before establishing its checksum,
+            // including expired receipts whose bytes have been pruned.
+            let _ = expired_jobs(run)?
+            for stage in run.graph.stages {
+                for job in stage.jobs {
+                    if job.phase is .Finished { .. } && job.report is .Some(report) && report.artifact.is_some() {
+                        producers += 1
+                    }
+                }
+            }
+            let before = access.events
+            audit_access(run,roster,mut access)?
+            if (runtime || access.events != before) && run.graph.checkout is .Some(c) {
+                if !activation_known(activations,c.registration,c.activation) || !audit_source(run,history.admission) {
+                    if runtime { fail refuse("Unverified registration for ${run.id}") }
+                    fail refuse("Unverified observer registration for ${run.id}")
+                }
+            }
+            if flow.conclusion(run.graph).is_some() { continue }
+            upgrade_waits(mut plan,run)?
+            if run.graph.cancelled || run.graph.guest.is_some() { continue }
+            upgrade_products(mut products,run)?
+            let waiting = flow.waiting(run.graph).is_some()
+            // Resume reconstructs accepted expansions before dispatching
+            // their jobs, even when the last pass closed discovery.
+            let prefix = run.graph.passes.len() > 1 && run.graph.passes[1].rejected.is_none()
+            let replay = waiting || prefix
+            if !flow.needs_snapshot(run.graph) {
+                if replay { fail refuse("Missing replay snapshot for ${run.id}") }
+                continue
+            }
+            if retained_issue(run.source,run.graph) is .Some(issue) {
+                let kind = if replay { "replay" } else { "execution" }
+                fail refuse("Cannot verify retained $kind inputs for ${run.id}: ${std.json.encode(issue)}")
+            }
+            plan.retained += 1
+            if !replay { continue }
+            if waiting { plan.replay_waits += 1 }
+            if prefix { plan.replay_prefixes += 1 }
+            let snap = captured_inputs(run.source)?
+            let .Some(required) = snap.evaluator else { fail refuse("Missing evaluator pin for ${run.id}") }
+            if plan.evaluator == snap.evaluator || plan.second_evaluator == snap.evaluator ||
+                plan.additional_evaluators.contains(required) { continue }
+            if plan.additional_evaluators.len() >= 14 {
+                fail refuse("More than 16 evaluator versions required at run ${run.id}")
+            }
+            let installed = try { planning.installed_evaluator(required)? } catch {
+                err => fail refuse("Cannot resume ${run.id}: ${err.message}; required evaluator ${required.executable}, Wasmtime ${required.wasmtime}"),
+            }
+            if plan.evaluator.is_none() { plan.evaluator = .Some(installed) }
+            else if plan.second_evaluator.is_none() { plan.second_evaluator = .Some(installed) }
+            else { plan.additional_evaluators.push(installed) }
+        }
+    }
+    check_access_totals(access)?
+    if plan.worker_holds.len() != workers.rows.len() { fail refuse("Unmatched worker reservations") }
+    if sql.scalar<i64>("SELECT count(*) FROM custody",[])? != producers { fail refuse("Unexpected custody row") }
+    if runtime && sql.scalar<i64>("SELECT count(*) FROM custody_heads",[])? != producers {
+        fail refuse("Unexpected custody head")
+    }
+    if producers > 0 { plan.custody = .Some(producers) }
+    if access.events > 0 { plan.job_access = .Some(access) }
+    if products.imports > 0 || products.reused_jobs > 0 || products.produced > 0 { plan.products = .Some(products) }
+    plan
+}
+
+test "registry inventory separates possible writes and orders uncertain handoffs independent of enumeration" {
+    let backlog = RegistryBacklog {}
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",64)
+    let transfer = flow.Transfer { roster:a.clone(),at:"2026-12-23T00:00:00.001Z",missing:[a.clone(),b.clone()] }
+    let record = flow.Publication { target:"stage",revision:b.clone(),candidate:a.clone(),manifest:b.clone(),
+        registry:flow.TestRegistry { port:5000,repository:"example" },verified_once:true,transfer:.Some(transfer.clone()) }
+    inventory_publication(mut backlog,record)?
+    assert backlog.first.is_none() && backlog.preflight == 0
+    record.verified_once = false
+    inventory_publication(mut backlog,record)?
+    transfer.at = "2026-12-23T00:00:00Z"
+    transfer.issued.push(transfer.at.clone())
+    record.revision = std.text.repeat("c",64)
+    record.transfer = .Some(transfer.clone())
+    inventory_publication(mut backlog,record)?
+    assert backlog.first is .Some(earlier) && earlier.revision == record.revision
+    transfer.issued.push(transfer.at.clone())
+    record.transfer = .Some(transfer)
+    record.revision = a.clone()
+    inventory_publication(mut backlog,record)?
+    assert backlog.first is .Some(tie) && tie.revision == a
+    record.transfer = .None
+    record.revision = std.text.repeat("d",64)
+    inventory_publication(mut backlog,record)?
+    assert backlog.first is .Some(unknown) && unknown.at.is_empty() && unknown.revision == record.revision
+    assert backlog.preflight == 1 && backlog.partial == 1 && backlog.issued == 1 && backlog.legacy == 1
+}
+
+test "upgrade inventories compare exact UTC instants and stop counting queues at first assignment" {
+    let plan = UpgradePlan { from:flow.LOGIN_PREDECESSOR,to:flow.STATE_FORMAT,active:3,reservations:0 }
+    let run = Run { id:"later",number:1,source:"",started:"2026-01-01T00:00:00.001Z",revision:1,
+        graph:flow.Graph { stages:[],queue_seconds:.Some(1) } }
+    upgrade_waits(mut plan,run)?
+    run.id = "earlier"
+    run.started = "2026-01-01T00:00:00Z"
+    upgrade_waits(mut plan,run)?
+    run.id = "assigned"
+    run.revision = 2
+    run.graph.stages.push(flow.Stage { label:"Build",jobs:[
+        flow.Job { id:"one",label:"One",dependencies:[],phase:.Running { attempt:"a" } },
+        flow.Job { id:"two",label:"Two",dependencies:[],phase:.Running { attempt:"b" },container:"container" },
+    ] })
+    upgrade_waits(mut plan,run)?
+    assert plan.queue_waits == 2 && plan.assigned == 1 && plan.bound == 1
+    assert plan.first_queue is .Some(first) && first.run == "earlier" && first.deadline == "2026-01-01T00:00:01Z"
+}

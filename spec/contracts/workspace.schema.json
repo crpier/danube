@@ -1,0 +1,1325 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://danube.example/contracts/workspace.schema.json",
+  "title": "Danube workspace · first browser contract candidate",
+  "description": "Use the named definition for each endpoint or frame. This document covers the first recorded workflows; it is not the public V1 schema.",
+  "oneOf": [
+    { "$ref": "#/$defs/Session" },
+    { "$ref": "#/$defs/Context" },
+    { "$ref": "#/$defs/ActivitySnapshot" },
+    { "$ref": "#/$defs/RunSnapshot" },
+    { "$ref": "#/$defs/Directory" },
+    { "$ref": "#/$defs/HistoryPage" },
+    { "$ref": "#/$defs/Change" },
+    { "$ref": "#/$defs/Page" },
+    { "$ref": "#/$defs/Current" },
+    { "$ref": "#/$defs/Reset" },
+    { "$ref": "#/$defs/Diagnosis" },
+    { "$ref": "#/$defs/LogPage" },
+    { "$ref": "#/$defs/Decision" },
+    { "$ref": "#/$defs/Cancel" },
+    { "$ref": "#/$defs/Rerun" },
+    { "$ref": "#/$defs/Plan" },
+    { "$ref": "#/$defs/Queue" },
+    { "$ref": "#/$defs/Lookup" },
+    { "$ref": "#/$defs/Vote" },
+    { "$ref": "#/$defs/Withdraw" },
+    { "$ref": "#/$defs/DeliveryLookup" },
+    { "$ref": "#/$defs/DeliverySnapshot" },
+    { "$ref": "#/$defs/DeliveryChange" },
+    { "$ref": "#/$defs/Observe" },
+    { "$ref": "#/$defs/Receipt" },
+    { "$ref": "#/$defs/Problem" }
+  ],
+  "$defs": {
+    "Id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "Cursor": { "type": "string", "minLength": 1, "maxLength": 2048 },
+    "Count": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "Positive": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "Instant": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "Ids": { "type": "array", "items": { "$ref": "#/$defs/Id" }, "uniqueItems": true },
+    "Session": {
+      "type": "object",
+      "required": ["installationId", "generation", "actorId", "clientId", "organizations", "requirements"],
+      "properties": {
+        "installationId": { "$ref": "#/$defs/Id" },
+        "generation": { "$ref": "#/$defs/Id" },
+        "actorId": { "$ref": "#/$defs/Id" },
+        "clientId": { "$ref": "#/$defs/Id" },
+        "organizations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "name"],
+            "properties": { "id": { "$ref": "#/$defs/Id" }, "name": { "type": "string" } }
+          }
+        },
+        "requirements": { "$ref": "#/$defs/Ids" },
+        "resources": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "projects",
+              "server",
+              "artifacts",
+              "administration",
+              "access",
+              "account",
+              "environments",
+              "credentials"
+            ]
+          }
+        }
+      }
+    },
+    "Context": {
+      "type": "object",
+      "required": ["orgId", "actorId", "clientId", "serverTime", "context", "expiresAt", "features"],
+      "properties": {
+        "orgId": { "$ref": "#/$defs/Id" },
+        "actorId": { "$ref": "#/$defs/Id" },
+        "clientId": { "$ref": "#/$defs/Id" },
+        "delegationId": { "$ref": "#/$defs/Id" },
+        "serverTime": { "$ref": "#/$defs/Instant" },
+        "context": { "$ref": "#/$defs/Id" },
+        "expiresAt": { "$ref": "#/$defs/Instant" },
+        "features": { "$ref": "#/$defs/Ids" }
+      }
+    },
+    "RunStatus": {
+      "type": "object",
+      "required": ["id", "state", "sourceCheck"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "sourceCheck": { "enum": ["pending", "passed", "failed"] },
+        "state": { "enum": ["active", "stopping", "finished"] },
+        "conclusion": { "enum": ["succeeded", "failed", "cancelled", "timed_out"] }
+      },
+      "if": { "properties": { "state": { "const": "finished" } } },
+      "then": { "required": ["conclusion"] },
+      "else": { "properties": { "conclusion": false } }
+    },
+    "Window": {
+      "type": "object",
+      "required": ["order", "pinned", "anchor"],
+      "properties": {
+        "order": { "$ref": "#/$defs/Ids", "type": "array", "maxItems": 200 },
+        "pinned": { "$ref": "#/$defs/Ids", "type": "array", "maxItems": 20 },
+        "anchor": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }
+      }
+    },
+    "VisibleRun": {
+      "type": "object",
+      "required": ["id", "number", "state"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "number": { "$ref": "#/$defs/Positive" },
+        "state": { "enum": ["active", "stopping", "finished"] },
+        "startedAt": { "$ref": "#/$defs/Instant" },
+        "ref": { "type": "string" },
+        "reason": { "type": "string" },
+        "conclusion": { "type": "string" }
+      }
+    },
+    "ActivityEntity": {
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": { "id": { "$ref": "#/$defs/Id" } },
+      "oneOf": [
+        {
+          "required": ["scope", "pipelines", "activeRuns"],
+          "properties": {
+            "kind": { "const": "activity" },
+            "scope": { "const": "all_accessible" },
+            "pipelines": { "$ref": "#/$defs/Count" },
+            "activeRuns": { "$ref": "#/$defs/Count" },
+            "queuedJobs": { "$ref": "#/$defs/Count" }
+          }
+        },
+        {
+          "required": ["scope", "health", "workersOnline", "workersEnrolled", "queuedJobs"],
+          "properties": {
+            "kind": { "const": "server" },
+            "scope": { "const": "installation" },
+            "health": { "enum": ["healthy", "degraded", "unavailable"] },
+            "workersOnline": { "$ref": "#/$defs/Count" },
+            "workersEnrolled": { "$ref": "#/$defs/Count" },
+            "queuedJobs": { "$ref": "#/$defs/Count" }
+          }
+        },
+        {
+          "required": ["orgId", "project", "name", "activeRuns", "latest"],
+          "properties": {
+            "kind": { "const": "pipeline" },
+            "projectId": { "$ref": "#/$defs/Id" },
+            "visibleRuns": { "type": "array", "maxItems": 10, "items": { "$ref": "#/$defs/VisibleRun" } },
+            "orgId": { "$ref": "#/$defs/Id" },
+            "project": { "type": "string" },
+            "name": { "type": "string" },
+            "activeRuns": { "$ref": "#/$defs/Count" },
+            "queuedJobs": { "$ref": "#/$defs/Count" },
+            "latest": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+            "watched": {
+              "$ref": "#/$defs/RunStatus",
+              "type": "object",
+              "required": ["number"],
+              "properties": { "number": { "$ref": "#/$defs/Positive" }, "attention": { "type": "string" } }
+            }
+          }
+        }
+      ]
+    },
+    "Inspection": {
+      "type": "object",
+      "required": [
+        "jobId",
+        "worker",
+        "input",
+        "image",
+        "startedAt",
+        "readLogs",
+        "outputReceipts",
+        "services",
+        "coverage",
+        "tests"
+      ],
+      "properties": {
+        "jobId": { "$ref": "#/$defs/Id" },
+        "worker": { "$ref": "#/$defs/Id" },
+        "input": { "$ref": "#/$defs/Id" },
+        "image": { "$ref": "#/$defs/Id" },
+        "startedAt": { "$ref": "#/$defs/Instant" },
+        "finishedAt": { "$ref": "#/$defs/Instant" },
+        "readLogs": { "type": "boolean" },
+        "outputReceipts": { "$ref": "#/$defs/Ids" },
+        "services": { "$ref": "#/$defs/Ids" },
+        "coverage": { "enum": ["pending", "complete", "partial", "missing"] },
+        "tests": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": ["id", "attemptId", "name", "result"],
+            "properties": {
+              "id": { "$ref": "#/$defs/Id" },
+              "attemptId": { "$ref": "#/$defs/Id" },
+              "name": { "type": "string" },
+              "result": { "enum": ["passed", "failed", "skipped"] },
+              "message": { "type": "string" },
+              "file": { "type": "string" },
+              "line": { "$ref": "#/$defs/Positive" },
+              "logRecord": { "$ref": "#/$defs/Id" }
+            }
+          }
+        }
+      }
+    },
+    "Attempt": {
+      "type": "object",
+      "required": ["number", "state"],
+      "properties": {
+        "kind": { "const": "attempt" },
+        "number": { "$ref": "#/$defs/Positive" },
+        "inspection": { "$ref": "#/$defs/Inspection" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": { "enum": ["assigned", "preparing", "running", "collecting", "stopping"] },
+            "outcome": false,
+            "reason": false,
+            "inspection": { "type": "object", "properties": { "finishedAt": false } }
+          }
+        },
+        {
+          "required": ["outcome"],
+          "properties": {
+            "state": { "const": "finished" },
+            "outcome": { "enum": ["succeeded", "failed", "cancelled", "timed_out", "lost"] },
+            "reason": { "$ref": "#/$defs/Reason" },
+            "inspection": { "type": "object", "required": ["finishedAt"] }
+          }
+        }
+      ]
+    },
+    "Reason": {
+      "type": "object",
+      "required": ["code"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "exitCode": { "type": "integer" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2048 }
+      }
+    },
+    "Job": {
+      "type": "object",
+      "required": ["state", "label"],
+      "properties": {
+        "kind": { "const": "job" },
+        "label": { "type": "string" },
+        "attempts": { "$ref": "#/$defs/Ids" },
+        "reusedFrom": {
+          "type": "object",
+          "required": ["runId", "jobId", "attemptId"],
+          "properties": {
+            "runId": { "$ref": "#/$defs/Id" },
+            "jobId": { "$ref": "#/$defs/Id" },
+            "attemptId": { "$ref": "#/$defs/Id" }
+          }
+        },
+        "decisionRevision": { "$ref": "#/$defs/Positive" },
+        "allowedActions": { "$ref": "#/$defs/Ids" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": { "const": "queued" },
+            "reservedAttemptNumber": { "$ref": "#/$defs/Positive" },
+            "retryDeadline": false,
+            "conclusion": false
+          }
+        },
+        {
+          "properties": {
+            "state": { "enum": ["waiting", "executing", "retry_delay", "stopping", "reconciling"] },
+            "reservedAttemptNumber": false,
+            "retryDeadline": false,
+            "conclusion": false
+          }
+        },
+        {
+          "required": ["attempts", "retryDeadline", "decisionRevision", "allowedActions"],
+          "properties": {
+            "state": { "const": "awaiting_retry" },
+            "attempts": { "type": "array", "minItems": 1 },
+            "retryDeadline": { "$ref": "#/$defs/Instant" },
+            "reservedAttemptNumber": false,
+            "conclusion": false
+          }
+        },
+        {
+          "required": ["conclusion"],
+          "properties": {
+            "state": { "const": "finished" },
+            "conclusion": { "enum": ["succeeded", "failed", "cancelled", "skipped", "blocked"] },
+            "artifactId": { "$ref": "#/$defs/Id" },
+            "reservedAttemptNumber": false,
+            "retryDeadline": false
+          }
+        }
+      ]
+    },
+    "RunEntity": {
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": { "id": { "$ref": "#/$defs/Id" } },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RunStatus",
+          "properties": {
+            "kind": { "const": "run" },
+            "parent": { "$ref": "#/$defs/Id" },
+            "linked": { "$ref": "#/$defs/Id" },
+            "controlRevision": { "$ref": "#/$defs/Positive" },
+            "closure": { "enum": ["operator_closed", "window_expired"] },
+            "cleanup": { "enum": ["unconfirmed", "confirmed"] },
+            "workerHeld": { "type": "boolean" },
+            "warnings": { "$ref": "#/$defs/Ids" },
+            "allowedActions": { "$ref": "#/$defs/Ids" }
+          }
+        },
+        { "$ref": "#/$defs/Job" },
+        { "$ref": "#/$defs/Attempt" },
+        {
+          "required": ["label", "membership"],
+          "properties": { "kind": { "const": "group" }, "label": { "type": "string" } },
+          "oneOf": [
+            { "properties": { "membership": { "const": "pending" }, "members": false } },
+            {
+              "required": ["members"],
+              "properties": { "membership": { "const": "complete" }, "members": { "$ref": "#/$defs/Ids" } }
+            }
+          ]
+        },
+        {
+          "required": ["label", "state"],
+          "properties": {
+            "kind": { "const": "gate" },
+            "label": { "type": "string" },
+            "approvalId": { "$ref": "#/$defs/Id" },
+            "operationId": { "$ref": "#/$defs/Id" },
+            "artifactIds": { "$ref": "#/$defs/Ids" },
+            "waitingFor": { "$ref": "#/$defs/Ids" },
+            "blockedBy": { "$ref": "#/$defs/Ids" }
+          },
+          "oneOf": [
+            {
+              "required": ["waitingFor"],
+              "properties": { "state": { "const": "waiting" }, "operationId": false }
+            },
+            {
+              "required": ["blockedBy"],
+              "properties": { "state": { "const": "blocked" }, "operationId": false }
+            },
+            {
+              "required": ["approvalId", "artifactIds"],
+              "properties": {
+                "state": { "enum": ["awaiting_approval", "approved", "rejected"] },
+                "operationId": false
+              }
+            },
+            {
+              "required": ["approvalId", "artifactIds", "operationId"],
+              "properties": { "state": { "enum": ["dispatched", "verified"] } }
+            }
+          ]
+        }
+      ]
+    },
+    "ApprovalState": {
+      "enum": [
+        "awaiting_approval",
+        "approved",
+        "rejected",
+        "expired",
+        "superseded",
+        "verification_required",
+        "blocked"
+      ]
+    },
+    "Progress": { "enum": ["waiting", "partial", "verified"] },
+    "DeliveryIndex": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orgId",
+          "approvalId",
+          "releaseId",
+          "revision",
+          "state",
+          "deployment",
+          "canReview",
+          "needsRecovery"
+        ],
+        "properties": {
+          "orgId": { "$ref": "#/$defs/Id" },
+          "approvalId": { "$ref": "#/$defs/Id" },
+          "releaseId": { "$ref": "#/$defs/Id" },
+          "revision": { "$ref": "#/$defs/Positive" },
+          "name": { "type": "string" },
+          "state": { "$ref": "#/$defs/ApprovalState" },
+          "deployment": { "$ref": "#/$defs/Progress" },
+          "publication": { "$ref": "#/$defs/Progress" },
+          "canReview": { "type": "boolean" },
+          "needsRecovery": { "type": "boolean" }
+        }
+      }
+    },
+    "Binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "candidateId",
+        "requester",
+        "target",
+        "expectedGeneration",
+        "config",
+        "policy",
+        "deadline",
+        "components",
+        "acceptance",
+        "prerequisite",
+        "intermediateCompatibility",
+        "registry",
+        "publicationSubject"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "candidateId": { "$ref": "#/$defs/Id" },
+        "requester": { "$ref": "#/$defs/Id" },
+        "target": { "type": "string" },
+        "expectedGeneration": { "$ref": "#/$defs/Id" },
+        "config": { "$ref": "#/$defs/Id" },
+        "policy": { "$ref": "#/$defs/Id" },
+        "deadline": { "$ref": "#/$defs/Instant" },
+        "acceptance": { "$ref": "#/$defs/Id" },
+        "prerequisite": { "$ref": "#/$defs/Id" },
+        "intermediateCompatibility": { "const": "verified" },
+        "registry": { "type": "string", "minLength": 1 },
+        "publicationSubject": { "$ref": "#/$defs/Id" },
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["slot", "name", "current", "proposed", "source"],
+            "properties": {
+              "slot": { "$ref": "#/$defs/Id" },
+              "name": { "type": "string" },
+              "current": { "$ref": "#/$defs/Id" },
+              "proposed": { "$ref": "#/$defs/Id" },
+              "source": { "$ref": "#/$defs/Id" }
+            }
+          }
+        }
+      }
+    },
+    "Acceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "deploymentId",
+        "generation",
+        "endGeneration",
+        "config",
+        "requiredShards",
+        "passedShards",
+        "limit",
+        "result",
+        "prerequisite",
+        "prerequisiteResult"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "deploymentId": { "$ref": "#/$defs/Id" },
+        "generation": { "$ref": "#/$defs/Id" },
+        "endGeneration": { "$ref": "#/$defs/Id" },
+        "config": { "$ref": "#/$defs/Id" },
+        "requiredShards": { "$ref": "#/$defs/Positive" },
+        "passedShards": { "$ref": "#/$defs/Count" },
+        "limit": { "$ref": "#/$defs/Positive" },
+        "result": { "enum": ["verified", "inconclusive", "incomplete"] },
+        "waitingCandidate": { "$ref": "#/$defs/Id" },
+        "missing": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "$ref": "#/$defs/Positive" }
+        },
+        "sessionClaim": { "const": "held" },
+        "prerequisite": { "$ref": "#/$defs/Id" },
+        "prerequisiteResult": { "const": "verified" }
+      }
+    },
+    "Review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision", "bindingId", "handoff", "votes", "eligibleSlots", "allowedActions"],
+      "properties": {
+        "revision": { "$ref": "#/$defs/Positive" },
+        "bindingId": { "$ref": "#/$defs/Id" },
+        "handoff": {
+          "enum": ["waiting_for_capacity", "waiting_for_review", "queued", "paused", "dispatched", "closed"]
+        },
+        "eligibility": { "type": "string", "minLength": 1 },
+        "votes": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["slot", "person"],
+            "properties": { "slot": { "$ref": "#/$defs/Id" }, "person": { "$ref": "#/$defs/Id" } }
+          }
+        },
+        "eligibleSlots": { "$ref": "#/$defs/Ids" },
+        "allowedActions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["review", "withdraw_vote"] }
+        },
+        "reason": { "type": "string" }
+      }
+    },
+    "Operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "name", "subject", "revision", "state", "allowedActions"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "kind": { "enum": ["component", "copy", "version", "channel"] },
+        "name": { "type": "string" },
+        "subject": { "$ref": "#/$defs/Id" },
+        "revision": { "$ref": "#/$defs/Positive" },
+        "state": { "enum": ["waiting", "verified", "unknown", "reconciling", "rolled_back", "conflict"] },
+        "observed": { "$ref": "#/$defs/Id" },
+        "receipt": { "$ref": "#/$defs/Id" },
+        "reason": { "enum": ["reply_lost", "timeout", "target_changed", "provider_rollback"] },
+        "allowedActions": { "type": "array", "maxItems": 1, "items": { "const": "reconcile" } }
+      },
+      "if": { "properties": { "state": { "const": "verified" } } },
+      "then": { "required": ["observed", "receipt"] },
+      "else": { "properties": { "receipt": false } }
+    },
+    "DeliverySnapshot": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["orgId", "revision", "cursor", "access", "state", "deployment"],
+      "properties": {
+        "orgId": { "$ref": "#/$defs/Id" },
+        "revision": { "$ref": "#/$defs/Positive" },
+        "cursor": { "$ref": "#/$defs/Cursor" },
+        "state": { "$ref": "#/$defs/ApprovalState" },
+        "deployment": { "$ref": "#/$defs/Progress" }
+      },
+      "oneOf": [
+        {
+          "required": ["kind", "id"],
+          "properties": {
+            "access": { "const": "status" },
+            "kind": { "enum": ["approval", "release"] },
+            "id": { "$ref": "#/$defs/Id" },
+            "remaining": { "$ref": "#/$defs/Count" }
+          }
+        },
+        {
+          "required": [
+            "viewer",
+            "name",
+            "approvalId",
+            "releaseId",
+            "binding",
+            "evidence",
+            "review",
+            "publication",
+            "targetClaim",
+            "operations",
+            "history"
+          ],
+          "properties": {
+            "access": { "const": "packet" },
+            "viewer": { "$ref": "#/$defs/Id" },
+            "name": { "type": "string" },
+            "approvalId": { "$ref": "#/$defs/Id" },
+            "releaseId": { "$ref": "#/$defs/Id" },
+            "binding": { "$ref": "#/$defs/Binding" },
+            "evidence": { "$ref": "#/$defs/Acceptance" },
+            "review": { "$ref": "#/$defs/Review" },
+            "publication": { "$ref": "#/$defs/Progress" },
+            "targetClaim": { "enum": ["waiting", "held", "released"] },
+            "operations": { "type": "array", "maxItems": 35, "items": { "$ref": "#/$defs/Operation" } },
+            "history": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "at", "message"],
+                "properties": {
+                  "id": { "$ref": "#/$defs/Id" },
+                  "at": { "$ref": "#/$defs/Instant" },
+                  "message": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "DeliveryChange": {
+      "type": "object",
+      "required": ["type", "baseRevision", "revision", "cursor", "snapshot"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["approval.changed", "release.changed"] },
+        "baseRevision": { "$ref": "#/$defs/Positive" },
+        "revision": { "$ref": "#/$defs/Positive" },
+        "cursor": { "$ref": "#/$defs/Cursor" },
+        "snapshot": { "$ref": "#/$defs/DeliverySnapshot" }
+      }
+    },
+    "ActivitySnapshot": {
+      "type": "object",
+      "required": ["revision", "cursor", "entities", "next"],
+      "properties": {
+        "revision": { "$ref": "#/$defs/Positive" },
+        "cursor": { "$ref": "#/$defs/Cursor" },
+        "entities": { "type": "array", "items": { "$ref": "#/$defs/ActivityEntity" } },
+        "delivery": { "$ref": "#/$defs/DeliveryIndex" },
+        "window": { "$ref": "#/$defs/Window" },
+        "next": { "anyOf": [{ "$ref": "#/$defs/Cursor" }, { "type": "null" }] }
+      }
+    },
+    "StageTiming": {
+      "type": "object",
+      "required": ["key", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "$ref": "#/$defs/Id" },
+        "state": { "type": "string" },
+        "seconds": { "$ref": "#/$defs/Count" },
+        "since": { "$ref": "#/$defs/Instant" },
+        "estimate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seconds", "samples", "match"],
+          "properties": {
+            "seconds": { "$ref": "#/$defs/Positive" },
+            "samples": { "type": "integer", "minimum": 1, "maximum": 20 },
+            "match": { "enum": ["same", "similar"] }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "properties": { "state": { "enum": ["executing", "dispatched"] } },
+          "required": ["since"],
+          "not": { "required": ["seconds"] }
+        },
+        {
+          "properties": {
+            "state": {
+              "enum": ["succeeded", "failed", "cancelled", "timed_out", "awaiting_retry", "stopping"]
+            }
+          },
+          "not": { "anyOf": [{ "required": ["since"] }, { "required": ["estimate"] }] }
+        },
+        {
+          "properties": {
+            "state": {
+              "enum": [
+                "waiting",
+                "queued",
+                "discovering",
+                "skipped",
+                "blocked",
+                "reused",
+                "awaiting_approval",
+                "approved"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [{ "required": ["seconds"] }, { "required": ["since"] }, { "required": ["estimate"] }]
+          }
+        }
+      ]
+    },
+    "HistoryColumn": {
+      "type": "object",
+      "required": ["key", "label"],
+      "properties": { "key": { "$ref": "#/$defs/Id" }, "label": { "type": "string" } }
+    },
+    "HistoryStage": {
+      "type": "object",
+      "allOf": [{ "$ref": "#/$defs/HistoryColumn" }],
+      "required": ["nodes"],
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 80,
+          "items": {
+            "type": "object",
+            "required": ["label", "timing", "needs"],
+            "properties": {
+              "label": { "type": "string" },
+              "timing": { "$ref": "#/$defs/StageTiming" },
+              "needs": { "type": "array", "maxItems": 80, "$ref": "#/$defs/Ids" }
+            }
+          }
+        }
+      }
+    },
+    "HistoryEntry": {
+      "type": "object",
+      "required": ["orgId", "projectId", "pipelineId", "id", "number", "state"],
+      "properties": {
+        "orgId": { "$ref": "#/$defs/Id" },
+        "projectId": { "$ref": "#/$defs/Id" },
+        "pipelineId": { "$ref": "#/$defs/Id" },
+        "id": { "$ref": "#/$defs/Id" },
+        "number": { "$ref": "#/$defs/Positive" },
+        "state": {
+          "enum": [
+            "active",
+            "executing",
+            "stopping",
+            "queued",
+            "cleanup_pending",
+            "awaiting_retry",
+            "awaiting_approval",
+            "approved",
+            "dispatched",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "timed_out"
+          ]
+        },
+        "ref": { "type": "string" },
+        "commit": { "type": "string" },
+        "subject": { "type": "string" },
+        "startedAt": { "$ref": "#/$defs/Instant" },
+        "durationSeconds": { "$ref": "#/$defs/Count" },
+        "stages": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/HistoryStage" } },
+        "actor": { "type": "string" },
+        "diagnostic": { "type": "string" },
+        "responsibility": { "enum": ["initiator", "investigator", "reviewer"] }
+      }
+    },
+    "HistoryPage": {
+      "type": "object",
+      "required": ["kind", "asOf", "snapshot", "total", "offset", "previous", "next", "items"],
+      "properties": {
+        "kind": { "const": "runs" },
+        "stageColumns": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/HistoryColumn" } },
+        "snapshot": { "$ref": "#/$defs/Id" },
+        "asOf": { "$ref": "#/$defs/Instant" },
+        "total": { "$ref": "#/$defs/Count" },
+        "offset": { "$ref": "#/$defs/Count" },
+        "items": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/HistoryEntry" } },
+        "previous": { "anyOf": [{ "$ref": "#/$defs/Cursor" }, { "type": "null" }] },
+        "next": { "anyOf": [{ "$ref": "#/$defs/Cursor" }, { "type": "null" }] }
+      }
+    },
+    "Registration": {
+      "type": "object",
+      "required": ["orgId", "projectId", "pipelineId", "project", "name", "active", "last", "recent"],
+      "properties": {
+        "orgId": { "$ref": "#/$defs/Id" },
+        "projectId": { "$ref": "#/$defs/Id" },
+        "pipelineId": { "$ref": "#/$defs/Id" },
+        "project": { "type": "string" },
+        "name": { "type": "string" },
+        "defaultRef": { "type": "string" },
+        "active": { "type": "array", "maxItems": 10, "items": { "$ref": "#/$defs/HistoryEntry" } },
+        "last": { "anyOf": [{ "$ref": "#/$defs/HistoryEntry" }, { "type": "null" }] },
+        "recent": { "type": "array", "maxItems": 5, "items": { "$ref": "#/$defs/HistoryEntry" } },
+        "branches": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["ref", "latest", "last"],
+            "properties": {
+              "ref": { "type": "string" },
+              "latest": { "$ref": "#/$defs/HistoryEntry" },
+              "last": { "anyOf": [{ "$ref": "#/$defs/HistoryEntry" }, { "type": "null" }] }
+            }
+          }
+        },
+        "configuration": {
+          "type": "object",
+          "required": ["definition", "path", "purpose", "triggers", "inputs"],
+          "properties": {
+            "definition": { "$ref": "#/$defs/Id" },
+            "path": { "type": "string" },
+            "purpose": { "type": "string" },
+            "triggers": { "type": "array", "maxItems": 32, "items": { "type": "string" } },
+            "inputs": { "type": "array", "maxItems": 32, "items": { "type": "string" } },
+            "unmatched": { "type": "string" }
+          }
+        }
+      }
+    },
+    "Directory": {
+      "type": "object",
+      "required": ["kind", "registrations", "attention"],
+      "properties": {
+        "kind": { "const": "directory" },
+        "registrations": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/Registration" } },
+        "attention": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": ["kind", "run"],
+            "properties": {
+              "kind": { "enum": ["incident", "review", "retry"] },
+              "run": { "$ref": "#/$defs/HistoryEntry" },
+              "deadline": { "$ref": "#/$defs/Instant" }
+            },
+            "if": { "properties": { "kind": { "const": "retry" } } },
+            "then": { "required": ["deadline"] },
+            "else": { "properties": { "deadline": false } }
+          }
+        }
+      }
+    },
+    "RejectedExpansion": {
+      "type": "object",
+      "required": ["evaluation", "inputRevision", "operation", "message"],
+      "properties": {
+        "evaluation": { "$ref": "#/$defs/Id" },
+        "inputRevision": { "$ref": "#/$defs/Positive" },
+        "operation": { "$ref": "#/$defs/Id" },
+        "message": { "type": "string" }
+      }
+    },
+    "RunSnapshot": {
+      "type": "object",
+      "required": ["runId", "number", "revision", "cursor", "entities"],
+      "properties": {
+        "runId": { "$ref": "#/$defs/Id" },
+        "historical": {
+          "type": "object",
+          "required": ["pipelineId", "projectId", "subject", "ref", "commit", "actor", "startedAt"],
+          "properties": {
+            "pipelineId": { "$ref": "#/$defs/Id" },
+            "projectId": { "$ref": "#/$defs/Id" },
+            "subject": { "type": "string" },
+            "ref": { "type": "string" },
+            "commit": { "type": "string" },
+            "actor": { "type": "string" },
+            "startedAt": { "$ref": "#/$defs/Instant" },
+            "diagnostic": { "type": "string" }
+          }
+        },
+        "rejectedExpansion": { "$ref": "#/$defs/RejectedExpansion" },
+        "stages": {
+          "type": "array",
+          "maxItems": 32,
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["label", "nodes"],
+            "properties": {
+              "label": { "type": "string" },
+              "nodes": {
+                "type": "array",
+                "maxItems": 80,
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["id", "needs"],
+                  "properties": { "id": { "$ref": "#/$defs/Id" }, "needs": { "$ref": "#/$defs/Ids" } }
+                }
+              }
+            }
+          }
+        },
+        "about": {
+          "type": "object",
+          "required": [
+            "projectId",
+            "pipelineId",
+            "definition",
+            "trigger",
+            "ref",
+            "sourceRevision",
+            "startedAt"
+          ],
+          "properties": {
+            "projectId": { "$ref": "#/$defs/Id" },
+            "pipelineId": { "$ref": "#/$defs/Id" },
+            "definition": { "$ref": "#/$defs/Id" },
+            "trigger": { "type": "string" },
+            "ref": { "type": "string" },
+            "sourceRevision": { "type": "string" },
+            "startedAt": { "$ref": "#/$defs/Instant" }
+          }
+        },
+        "number": { "$ref": "#/$defs/Positive" },
+        "revision": { "$ref": "#/$defs/Positive" },
+        "cursor": { "$ref": "#/$defs/Cursor" },
+        "entities": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/RunEntity" } }
+      }
+    },
+    "Change": {
+      "type": "object",
+      "required": ["type", "baseRevision", "revision", "cursor", "upsert"],
+      "properties": {
+        "baseRevision": { "$ref": "#/$defs/Positive" },
+        "revision": { "$ref": "#/$defs/Positive" },
+        "cursor": { "$ref": "#/$defs/Cursor" },
+        "remove": { "$ref": "#/$defs/Ids" }
+      },
+      "oneOf": [
+        {
+          "dependentRequired": { "window": ["next"], "next": ["window"] },
+          "properties": {
+            "type": { "const": "activity.changed" },
+            "delivery": { "$ref": "#/$defs/DeliveryIndex" },
+            "window": { "$ref": "#/$defs/Window" },
+            "next": { "anyOf": [{ "$ref": "#/$defs/Cursor" }, { "type": "null" }] },
+            "upsert": { "type": "array", "items": { "$ref": "#/$defs/ActivityEntity" } }
+          }
+        },
+        {
+          "properties": {
+            "type": { "const": "run.changed" },
+            "window": false,
+            "stages": { "$ref": "#/$defs/RunSnapshot/properties/stages" },
+            "rejectedExpansion": { "$ref": "#/$defs/RejectedExpansion" },
+            "upsert": { "type": "array", "items": { "$ref": "#/$defs/RunEntity" } }
+          }
+        }
+      ]
+    },
+    "Current": {
+      "type": "object",
+      "required": ["type", "cursor", "confirmedAt"],
+      "properties": {
+        "type": { "const": "view.current" },
+        "cursor": { "$ref": "#/$defs/Cursor" },
+        "confirmedAt": { "$ref": "#/$defs/Instant" },
+        "revision": false,
+        "upsert": false,
+        "remove": false
+      }
+    },
+    "Reset": {
+      "type": "object",
+      "required": ["type", "reason"],
+      "properties": {
+        "type": { "const": "view.reset" },
+        "reason": { "enum": ["cursor_expired", "reauthorize", "resnapshot"] },
+        "cursor": false,
+        "upsert": false,
+        "remove": false
+      }
+    },
+    "Page": {
+      "type": "object",
+      "required": ["events", "next", "hasMore"],
+      "properties": {
+        "events": { "type": "array", "items": { "$ref": "#/$defs/Change" } },
+        "next": { "$ref": "#/$defs/Cursor" },
+        "hasMore": { "type": "boolean" },
+        "current": { "$ref": "#/$defs/Current" }
+      },
+      "if": { "properties": { "hasMore": { "const": true } } },
+      "then": { "properties": { "current": false, "events": { "type": "array", "minItems": 1 } } }
+    },
+    "Diagnosis": {
+      "type": "object",
+      "required": [
+        "runId",
+        "jobId",
+        "attemptId",
+        "jobLabel",
+        "jobState",
+        "attemptNumber",
+        "attemptOutcome",
+        "sourceCheck",
+        "decisionRevision",
+        "retryDeadline",
+        "failure",
+        "evidence",
+        "logCompleteness",
+        "waitingConsumers",
+        "truncated",
+        "allowedActions"
+      ],
+      "properties": {
+        "runId": { "$ref": "#/$defs/Id" },
+        "jobId": { "$ref": "#/$defs/Id" },
+        "attemptId": { "$ref": "#/$defs/Id" },
+        "jobLabel": { "type": "string" },
+        "jobState": { "const": "awaiting_retry" },
+        "attemptNumber": { "$ref": "#/$defs/Positive" },
+        "attemptOutcome": { "const": "failed" },
+        "sourceCheck": { "const": "pending" },
+        "decisionRevision": { "$ref": "#/$defs/Positive" },
+        "retryDeadline": { "$ref": "#/$defs/Instant" },
+        "failure": { "$ref": "#/$defs/Reason" },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind", "id", "message"],
+            "properties": {
+              "kind": { "const": "test" },
+              "id": { "$ref": "#/$defs/Id" },
+              "message": { "type": "string" },
+              "file": { "type": "string" },
+              "line": { "$ref": "#/$defs/Positive" }
+            }
+          }
+        },
+        "logCompleteness": { "enum": ["complete", "incomplete", "unknown"] },
+        "waitingConsumers": { "$ref": "#/$defs/Ids" },
+        "truncated": { "type": "boolean" },
+        "allowedActions": { "$ref": "#/$defs/Ids" }
+      }
+    },
+    "LogPage": {
+      "type": "object",
+      "required": ["attemptId", "after", "records", "next", "state"],
+      "properties": {
+        "attemptId": { "$ref": "#/$defs/Id" },
+        "after": { "anyOf": [{ "$ref": "#/$defs/Cursor" }, { "type": "null" }] },
+        "service": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+        "earlier": { "type": "boolean" },
+        "more": { "type": "boolean" },
+        "records": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["id", "stream", "text"],
+            "properties": {
+              "id": { "$ref": "#/$defs/Id" },
+              "stream": { "enum": ["stdout", "stderr"] },
+              "at": { "$ref": "#/$defs/Instant" },
+              "level": { "enum": ["info", "warn", "error"] },
+              "text": { "type": "string", "maxLength": 8192 }
+            }
+          }
+        },
+        "next": { "$ref": "#/$defs/Cursor" },
+        "state": { "enum": ["streaming", "complete", "incomplete"] }
+      }
+    },
+    "Queue": {
+      "type": "object",
+      "required": ["cursor", "items"],
+      "properties": {
+        "cursor": { "$ref": "#/$defs/Cursor" },
+        "items": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "required": [
+              "orgId",
+              "runId",
+              "number",
+              "jobId",
+              "label",
+              "reason",
+              "explanation",
+              "workerHeld"
+            ],
+            "properties": {
+              "orgId": { "$ref": "#/$defs/Id" },
+              "runId": { "$ref": "#/$defs/Id" },
+              "number": { "$ref": "#/$defs/Positive" },
+              "jobId": { "$ref": "#/$defs/Id" },
+              "label": { "type": "string" },
+              "reason": { "enum": ["capacity", "cleanup_pending", "stopping", "isolation_unavailable"] },
+              "explanation": { "type": "string" },
+              "workerHeld": { "type": "boolean" },
+              "ready": { "$ref": "#/$defs/Instant" },
+              "cpu": { "$ref": "#/$defs/Positive" },
+              "gib": { "$ref": "#/$defs/Positive" }
+            }
+          }
+        }
+      }
+    },
+    "Plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "orgId",
+        "runId",
+        "selection",
+        "planId",
+        "sourceRevision",
+        "definition",
+        "expiresAt",
+        "inheritedApprovals",
+        "jobs"
+      ],
+      "properties": {
+        "orgId": { "$ref": "#/$defs/Id" },
+        "runId": { "$ref": "#/$defs/Id" },
+        "selection": { "enum": ["failed", "all"] },
+        "planId": { "$ref": "#/$defs/Id" },
+        "definition": { "$ref": "#/$defs/Id" },
+        "sourceRevision": { "$ref": "#/$defs/Id" },
+        "expiresAt": { "$ref": "#/$defs/Instant" },
+        "inheritedApprovals": { "const": 0 },
+        "jobs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "label", "action", "reason"],
+            "properties": {
+              "id": { "$ref": "#/$defs/Id" },
+              "label": { "type": "string" },
+              "reason": { "type": "string" },
+              "action": { "enum": ["execute", "reuse", "blocked", "unknown"] }
+            }
+          }
+        }
+      }
+    },
+    "Lookup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["orgId", "runId", "target", "context", "key", "operation"],
+      "properties": {
+        "orgId": { "$ref": "#/$defs/Id" },
+        "runId": { "$ref": "#/$defs/Id" },
+        "target": { "$ref": "#/$defs/Id" },
+        "context": { "$ref": "#/$defs/Id" },
+        "key": { "$ref": "#/$defs/Id" },
+        "operation": { "enum": ["retry", "finishFailed", "cancel", "rerun"] }
+      }
+    },
+    "Cancel": {
+      "type": "object",
+      "required": ["context", "expectedControlRevision"],
+      "additionalProperties": false,
+      "properties": {
+        "context": { "$ref": "#/$defs/Id" },
+        "expectedControlRevision": { "$ref": "#/$defs/Positive" }
+      }
+    },
+    "Rerun": {
+      "type": "object",
+      "required": ["context", "selection", "planId"],
+      "additionalProperties": false,
+      "properties": {
+        "context": { "$ref": "#/$defs/Id" },
+        "selection": { "enum": ["failed", "all"] },
+        "planId": { "$ref": "#/$defs/Id" }
+      }
+    },
+    "Decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "expectedDecisionRevision"],
+      "properties": {
+        "context": { "$ref": "#/$defs/Id" },
+        "expectedDecisionRevision": { "$ref": "#/$defs/Positive" }
+      }
+    },
+    "Withdraw": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "expectedRevision", "bindingId", "slot"],
+      "properties": {
+        "context": { "$ref": "#/$defs/Id" },
+        "expectedRevision": { "$ref": "#/$defs/Positive" },
+        "bindingId": { "$ref": "#/$defs/Id" },
+        "slot": { "$ref": "#/$defs/Id" }
+      }
+    },
+    "DeliveryLookup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["orgId", "releaseId", "target", "context", "key", "operation"],
+      "properties": {
+        "orgId": { "$ref": "#/$defs/Id" },
+        "releaseId": { "$ref": "#/$defs/Id" },
+        "target": { "$ref": "#/$defs/Id" },
+        "context": { "$ref": "#/$defs/Id" },
+        "key": { "$ref": "#/$defs/Id" },
+        "operation": { "enum": ["vote", "withdraw", "observe"] }
+      }
+    },
+    "Vote": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "expectedRevision", "bindingId", "slot", "decision"],
+      "properties": {
+        "context": { "$ref": "#/$defs/Id" },
+        "expectedRevision": { "$ref": "#/$defs/Positive" },
+        "bindingId": { "$ref": "#/$defs/Id" },
+        "slot": { "$ref": "#/$defs/Id" },
+        "decision": { "enum": ["approve", "reject"] },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
+    "Observe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "expectedRevision"],
+      "properties": {
+        "context": { "$ref": "#/$defs/Id" },
+        "expectedRevision": { "$ref": "#/$defs/Positive" }
+      }
+    },
+    "Receipt": {
+      "type": "object",
+      "required": ["commandId", "result"],
+      "properties": { "commandId": { "$ref": "#/$defs/Id" } },
+      "oneOf": [
+        {
+          "required": ["runId", "controlRevision", "cleanup"],
+          "properties": {
+            "result": { "const": "stop_requested" },
+            "runId": { "$ref": "#/$defs/Id" },
+            "controlRevision": { "$ref": "#/$defs/Positive" },
+            "cleanup": { "const": "unconfirmed" }
+          }
+        },
+        {
+          "required": ["runId", "newRunId", "number", "inheritedApprovals"],
+          "properties": {
+            "result": { "const": "rerun_queued" },
+            "runId": { "$ref": "#/$defs/Id" },
+            "newRunId": { "$ref": "#/$defs/Id" },
+            "number": { "$ref": "#/$defs/Positive" },
+            "inheritedApprovals": { "const": 0 }
+          }
+        },
+        {
+          "required": ["jobId", "decisionRevision", "reservedAttemptNumber"],
+          "properties": {
+            "result": { "const": "retry_queued" },
+            "jobId": { "$ref": "#/$defs/Id" },
+            "decisionRevision": { "$ref": "#/$defs/Positive" },
+            "reservedAttemptNumber": { "$ref": "#/$defs/Positive" },
+            "attemptId": false
+          }
+        },
+        {
+          "required": ["jobId", "decisionRevision"],
+          "properties": {
+            "result": { "const": "failure_committed" },
+            "jobId": { "$ref": "#/$defs/Id" },
+            "decisionRevision": { "$ref": "#/$defs/Positive" },
+            "reservedAttemptNumber": false
+          }
+        },
+        {
+          "required": ["approvalId", "revision", "state"],
+          "properties": {
+            "result": { "const": "vote_withdrawn" },
+            "approvalId": { "$ref": "#/$defs/Id" },
+            "revision": { "$ref": "#/$defs/Positive" },
+            "state": { "const": "awaiting_approval" }
+          }
+        },
+        {
+          "required": ["approvalId", "revision", "state"],
+          "properties": {
+            "result": { "const": "vote_recorded" },
+            "approvalId": { "$ref": "#/$defs/Id" },
+            "revision": { "$ref": "#/$defs/Positive" },
+            "state": { "enum": ["awaiting_approval", "approved", "rejected"] }
+          }
+        },
+        {
+          "required": ["operationId", "revision"],
+          "properties": {
+            "result": { "const": "observation_queued" },
+            "operationId": { "$ref": "#/$defs/Id" },
+            "revision": { "$ref": "#/$defs/Positive" }
+          }
+        }
+      ]
+    },
+    "Problem": {
+      "type": "object",
+      "required": ["type", "title", "status", "code", "requestId"],
+      "properties": {
+        "type": { "type": "string", "format": "uri-reference" },
+        "title": { "type": "string" },
+        "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+        "code": { "$ref": "#/$defs/Id" },
+        "requestId": { "$ref": "#/$defs/Id" },
+        "currentDecisionRevision": { "$ref": "#/$defs/Positive" },
+        "recovery": { "type": "string" }
+      }
+    }
+  }
+}

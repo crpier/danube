@@ -1,0 +1,204 @@
+namespace flow
+
+/// Claim means the owner verified the deployment and fenced this session.
+/// Confirm means uninterrupted custody through all tests and checked cleanup.
+/// Discard proves cleanup alone, including after an uncertain initial claim.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum SuiteAction { Claim, Confirm, Discard }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SuiteRelease { pub action: SuiteAction, pub signature: str }
+
+/// One accepted job for an independent target owner. Its canonical bytes
+/// are covered by proof.evidence. Only the matching ordered proof list can
+/// subsequently be confirmed at the controller.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShardSample { pub shard: Shard, pub proof: CandidateEvidence, pub job: Job }
+
+/// Reconstruct the next receipt from the pinned candidate and actual job.
+/// The owner separately checks the target response and reviewed recipe.
+/// No retry adjudication or claim verification is delegated to a sample.
+pub fn observed_shard(current: SuiteRecord, components: Vec<Import>, sample: ShardSample) -> Option<SuiteRecord> {
+    let index = current.results.len()
+    if !valid_suite(current) || current.state != .Active || current.pending || current.claim.is_empty() ||
+        current.suite.retry.is_some() || sample.shard != shard_at(current,index) ||
+        !matches_candidate(components,current.suite.candidate) { return .None }
+    let job = sample.job
+    let report = job.report ?? return .None
+    if !valid_report(report) || !passed(report) || job.retry.is_some() || job.failure.is_some() ||
+        job.reuse.is_some() || !job.dependencies.is_empty() || job.imports.len() != components.len() { return .None }
+    let checked = tested_job(current.suite.candidate,components,sample.proof.run,sample.proof.source,job) ?? return .None
+    let proof = shard_job(current,index,job,checked) ?? return .None
+    if proof != sample.proof { return .None }
+    let next = current.clone()
+    next.results.push(proof)
+    if next.results.len() == next.suite.count { next.state = .Closing }
+    if !valid_suite(next) { return .None }
+    .Some(next)
+}
+
+@derive(std.Json)
+priv struct SuitePacket {
+    action: SuiteAction, session: str, suite: Suite,
+    @std.Json(omit_empty) completion: str = "",
+}
+
+@derive(std.Json)
+priv struct SuiteCompletion {
+    claim: str, results: Vec<CandidateEvidence>, run: str,
+}
+
+/// Hash the ordered receipts so even the 80-shard packet fits the SSH
+/// verifier. A later invalidation preserves the original signed statements.
+pub fn suite_packet(record: SuiteRecord, action: SuiteAction) -> str {
+    let packet = SuitePacket { action,session:record.session.clone(),suite:record.suite.clone() }
+    if action != .Claim {
+        let completion = SuiteCompletion { claim:record.claim.clone(),results:record.results.clone(),run:record.run.clone() }
+        packet.completion = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(completion))))
+    }
+    "${std.json.encode(packet)}\n"
+}
+
+pub fn suite_reserved(record: SuiteRecord) -> bool {
+    record.pending || record.state == .Active || (!record.suite.observer.is_empty() && record.release.is_none())
+}
+
+priv fn observation_signature(text: str) -> bool {
+    text.len() <= 1024 && text.starts_with("-----BEGIN SSH SIGNATURE-----\n") &&
+        text.ends_with("-----END SSH SIGNATURE-----\n")
+}
+
+priv fn valid_suite_custody(record: SuiteRecord) -> bool {
+    if record.suite.observer.is_empty() {
+        return record.claim.is_empty() && record.release.is_none() && record.state != .Closing
+    }
+    if !reviewer_key(record.suite.observer) { return false }
+    if record.claim.is_empty() {
+        if record.pending || !record.results.is_empty() || !record.run.is_empty() || record.state == .Failed { return false }
+    } else if !observation_signature(record.claim) { return false }
+    let .Some(proof) = record.release else { return record.state != .Passed }
+    if record.pending || !observation_signature(proof.signature) { return false }
+    match proof.action {
+        .Claim => false,
+        .Confirm => record.results.len() == record.suite.count && (record.state == .Passed || record.state == .Invalidated),
+        .Discard => record.state == .Failed || record.state == .Expired || record.state == .Invalidated,
+    }
+}
+
+pub fn suite_action_allowed(record: SuiteRecord, action: SuiteAction, now: i64) -> bool {
+    if record.suite.observer.is_empty() || record.pending || record.release.is_some() { return false }
+    match action {
+        .Claim => record.state == .Active && record.claim.is_empty() && suite_live(record.suite,now),
+        .Confirm => record.state == .Closing && suite_live(record.suite,now),
+        .Discard => record.state == .Failed || record.state == .Expired || record.state == .Invalidated,
+    }
+}
+
+/// The caller verifies the exact packet under the pinned key before applying.
+pub fn attest_suite(record: SuiteRecord, action: SuiteAction, signature: str, now: i64) -> Option<SuiteRecord> {
+    if !suite_action_allowed(record,action,now) { return .None }
+    let next = record.clone()
+    if action == .Claim { next.claim = signature.clone() }
+    else {
+        next.release = .Some(SuiteRelease { action,signature:signature.clone() })
+        if action == .Confirm { next.state = .Passed }
+    }
+    if !valid_suite(next) { return .None }
+    .Some(next)
+}
+
+test "detached shard observations must reproduce the exact next job and candidate receipt" {
+    let id = std.text.repeat("c",64)
+    let entries: Vec<Import> = [Import { alias:"prices",run:"build",source:id.clone(),job:"pack",attempt:"build-one",
+        slot:"file",artifact:Artifact { bytes:12,digest:id.clone() } }]
+    let .Some(value) = candidate(entries) else { assert false; return }
+    let suite = Suite {
+        target:"catalog",generation:"g1",candidate:candidate_id(value),template:id.clone(),count:1,nonce:"unique",
+        opened:"2026-01-01T00:00:00Z",expires:"2026-01-01T08:00:00Z",
+        observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+    }
+    let current = SuiteRecord { suite:suite.clone(),session:suite_id(suite),state:.Active,
+        claim:"-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n" }
+    let policy = Testing { role:.Required,format:.Json,inventory:.Some(["price","shard-1"]) }
+    let report = Report { code:0,stdout:"sku-1\t10\n",stderr:"",image:id.clone(),
+        tests:.Some(Tests { policy:policy.clone(),coverage:.Complete,cases:[
+            Case { name:"price",result:.Passed },Case { name:"shard-1",result:.Passed }] }) }
+    let job = Job { id:"lookup",label:"Price",recipe:id.clone(),dependencies:[],imports:["prices"],
+        testing:.Some(policy),phase:.Finished { outcome:.Succeeded,attempt:"a" },report:.Some(report.clone()) }
+    let proof = CandidateEvidence { candidate:suite.candidate.clone(),run:"run",source:id.clone(),job:"lookup",
+        attempt:"a",recipe:id.clone(),evidence:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(job)))),
+        passed:2,skipped:0,retried:false }
+    let sample = ShardSample { shard:shard_at(current,0),proof:proof.clone(),job }
+    let .Some(done) = observed_shard(current,entries,sample) else { assert false; return }
+    assert done.state == .Closing && done.results == [proof] && current.results.is_empty()
+    assert observed_shard(done,entries,sample).is_none()
+    let changed = sample.clone()
+    changed.proof.attempt = "b"
+    assert observed_shard(current,entries,changed).is_none()
+    changed = sample.clone()
+    changed.shard.generation = "g2"
+    assert observed_shard(current,entries,changed).is_none()
+    changed = sample.clone()
+    report.stdout = "sku-1\t11\n"
+    changed.job.report = .Some(report)
+    assert observed_shard(current,entries,changed).is_none()
+    entries[0].attempt = "build-two"
+    assert observed_shard(current,entries,sample).is_none()
+}
+
+test "observed sessions retain the target through lost claims, expiry and checked cleanup" {
+    let suite = Suite {
+        target:"qa",generation:"g1",candidate:std.text.repeat("c",64),template:std.text.repeat("d",64),
+        count:1,nonce:"unique",opened:"2026-01-01T00:00:00Z",expires:"2026-01-01T08:00:00Z",
+        observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+    }
+    let record = SuiteRecord { suite:suite.clone(),session:suite_id(suite),state:.Active }
+    let t = std.time.parse_rfc3339(suite.expires)?.ns
+    let sig = "-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n"
+    assert valid_suite(record) && suite_reserved(record)
+    assert !suite_action_allowed(record,.Claim,t)
+    assert !suite_action_allowed(record,.Discard,t)
+    let original = suite_packet(record,.Claim)
+    record.pending = true
+    assert !valid_suite(record)
+    record.pending = false
+    let .Some(claimed) = attest_suite(record,.Claim,sig,t-1) else { assert false; return }
+    assert suite_packet(claimed,.Claim) == original && !suite_action_allowed(claimed,.Claim,t-1)
+    record.state = .Expired
+    assert suite_reserved(record)
+    let .Some(clean) = attest_suite(record,.Discard,sig,t) else { assert false; return }
+    assert !suite_reserved(clean) && !suite_action_allowed(clean,.Confirm,t-1)
+    claimed.state = .Closing
+    assert !valid_suite(claimed)
+    claimed.results = [CandidateEvidence {
+        candidate:suite.candidate.clone(),run:"one",source:std.text.repeat("e",64),job:"test",
+        recipe:std.text.repeat("a",64),attempt:"first",evidence:std.text.repeat("b",64),
+        passed:1,skipped:0,retried:false,
+    }]
+    assert valid_suite(claimed) && suite_reserved(claimed)
+    assert !suite_action_allowed(claimed,.Confirm,t)
+    let .Some(passed) = attest_suite(claimed,.Confirm,sig,t-1) else { assert false; return }
+    assert !suite_reserved(passed) && passed.state == .Passed
+    let receipt = suite_packet(passed,.Confirm)
+    passed.state = .Invalidated
+    assert valid_suite(passed) && suite_packet(passed,.Confirm) == receipt
+    passed.results[0].attempt = "replacement"
+    assert suite_packet(passed,.Confirm) != receipt && suite_packet(passed,.Claim) == original
+    passed.state = .Passed
+    passed.results[0].retried = true
+    assert !valid_suite(passed)
+    passed.suite.retry = .Some(Retry { seconds:60 })
+    passed.session = suite_id(passed.suite)
+    assert valid_suite(passed)
+    let rule = Acceptance { target:"qa",generation:"g1",count:1,max_age:600,
+        template:suite.template.clone(),observer:suite.observer.clone(),
+        revision:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(passed)))) }
+    assert !satisfies(rule,passed,suite.candidate)
+    rule.allow_retried = .Some(true)
+    assert satisfies(rule,passed,suite.candidate)
+    rule.observer = ""
+    assert !valid_acceptance(rule)
+}

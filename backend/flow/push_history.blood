@@ -1,0 +1,305 @@
+namespace flow
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PushHistoryQuery {
+    pub registration: str, pub activation: str,
+    @std.Json(omit_empty) pub before: str = "",
+    @std.Json(omit_empty) pub deliveries: Vec<str> = [],
+}
+
+pub fn valid_push_history_query(q: PushHistoryQuery) -> bool {
+    if !token(q.registration) || !digest(q.activation) || q.deliveries.len() > 16 { return false }
+    if !q.before.is_empty() { return q.deliveries.is_empty() && push_id(q.before) }
+    for i in 0..q.deliveries.len() {
+        if !push_id(q.deliveries[i]) { return false }
+        for j in 0..i { if q.deliveries[i] == q.deliveries[j] { return false } }
+    }
+    true
+}
+
+/// Matched and Moved come from immutable routing receipts. The other
+/// variants describe why an unrouted event is or isn't in the live queue.
+@derive(Eq, Show, std.Json)
+@std.Json(tag:"kind", rename_all:"snake_case", deny_unknown_fields)
+pub enum PushOutcome {
+    Pending, Paused, Replaced, Restored,
+    TagObserved { approved: GitTag },
+    Moved { observed: str },
+    Matched { observed: str, run: str },
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PushRecord { pub push: Push, pub outcome: PushOutcome }
+
+/// This is the latest notice for the ref. It may describe a different
+/// object, or even a deletion; it never attests to a check on the commit.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TagCoverage { pub approved: GitTag, pub latest: Option<PushRecord> = .None }
+
+/// An exact original check can exist without any webhook. An archived run
+/// may also be the only known check for the current SHA after a restore.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckCoverage {
+    pub verdict: ValidationVerdict, pub archived: bool,
+    pub latest: Option<PushRecord> = .None,
+    pub report: Option<CheckReceipt> = .None,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub tag: Option<TagCoverage> = .None,
+    @std.Json(omit_empty) pub tracked: Option<Delivery> = .None,
+}
+
+pub fn tip_subject(q: ValidationSubject) -> bool {
+    q.merge_group.is_empty() && valid_event(validation_event(q)) &&
+        q.commit != std.text.repeat("0",q.commit.len())
+}
+
+/// A 40-character object ID can belong to any of the transports. Only
+/// the checked registration determines whether webhook evidence applies.
+pub fn valid_coverage(q: ValidationSubject, coverage: CheckCoverage, github: bool) -> bool {
+    let v = coverage.verdict
+    if !tip_subject(q) || !valid_verdict(q,v) ||
+        (!coverage.generation.is_empty() && !digest(coverage.generation)) ||
+        (coverage.archived && (v.run.is_none() || v.state == .Pending || coverage.generation.is_empty())) { return false }
+    if github && !check_subject(q) { return false }
+    if !github && (coverage.report.is_some() || coverage.latest.is_some() ||
+        (coverage.tag is .Some(tag) && tag.latest.is_some())) { return false }
+    if coverage.tracked is .Some(d) {
+        let .Some(t) = d.event.tip else { return false }
+        if coverage.archived || coverage.tag.is_some() || t.intake.is_some() != github ||
+            delivery_reason(d).is_none() || t.generation != coverage.generation ||
+            d.event.id.registration != q.registration || d.event.activation != q.activation ||
+            d.event.subject != q.commit || (!path_filtered(d.event) && d.run != v.run) { return false }
+    }
+    if coverage.tag is .Some(t) {
+        if coverage.report.is_some() || coverage.latest.is_some() || !valid_git_tag(t.approved) ||
+            t.approved.commit != q.commit { return false }
+        let .Some(record) = t.latest else { return true }
+        let .TagObserved { approved } = record.outcome else { return false }
+        let .Some(notice) = record.push.tag else { return false }
+        return valid_push(record.push) && approved == t.approved && notice.reference == approved.reference &&
+            record.push.generation == coverage.generation && record.push.event.id.registration == q.registration &&
+            record.push.event.activation == q.activation
+    }
+    if coverage.report is .Some(r) && (coverage.archived || !valid_check_receipt(r) ||
+        r.verdict != v || r.generation != coverage.generation) { return false }
+    let .Some(item) = coverage.latest else { return true }
+    let push = item.push
+    if !valid_push(push) || push.tag.is_some() || push.generation != coverage.generation ||
+        push.event.id.registration != q.registration || push.event.activation != q.activation ||
+        push.event.subject != q.commit || !push.event.merge_group.is_empty() { return false }
+    match item.outcome {
+        .Pending => true,
+        .Moved { observed } => github_sha(observed) && observed != q.commit,
+        .Matched { observed,run } => github_sha(observed) && v.run == .Some(run.clone()),
+        _ => false,
+    }
+}
+
+test "a SHA-256 Git tip can have an archived verdict without any GitHub evidence" {
+    let q = ValidationSubject { registration:"api",activation:std.text.repeat("c",64),commit:std.text.repeat("a",64) }
+    let v = ValidationVerdict { subject:q.clone(),definition:std.text.repeat("d",40),state:.Succeeded,
+        run:.Some("run"),revision:4,source:std.text.repeat("e",64) }
+    let view = CheckCoverage { verdict:v,archived:true,generation:std.text.repeat("d",64) }
+    assert valid_coverage(q,view,false) && !valid_coverage(q,view,true)
+    view.tag = .Some(TagCoverage { approved:GitTag { reference:"refs/tags/v1",commit:q.commit.clone(),object:q.commit.clone() } })
+    assert valid_coverage(q,view,false)
+    q.merge_group = "other"
+    assert !tip_subject(q)
+    q.merge_group = ""
+    q.commit = std.text.repeat("0",64)
+    assert !tip_subject(q)
+}
+
+test "tracked coverage requires a committed observation for this transport and exact validation" {
+    let q = ValidationSubject { registration:"api",activation:std.text.repeat("c",64),commit:std.text.repeat("a",40) }
+    let v = ValidationVerdict { subject:q.clone(),definition:std.text.repeat("d",40),state:.Succeeded,
+        run:.Some("run"),revision:4,source:std.text.repeat("e",64) }
+    let event = validation_event(q)
+    event.id.delivery = tip_id(q.activation,1)
+    let t = TipChange { sequence:1,previous:"",generation:"",resumes:0,decided:"2026-12-23T00:00:00Z",intake:.Some("") }
+    event.tip = .Some(t.clone())
+    let d = Delivery { event,observed:q.commit.clone(),run:v.run.clone() }
+    let view = CheckCoverage { verdict:v,archived:false,tracked:.Some(d.clone()) }
+    assert valid_coverage(q,view,true) && !valid_coverage(q,view,false)
+    view.generation = std.text.repeat("d",64)
+    assert !valid_coverage(q,view,true)
+    t.generation = view.generation.clone()
+    d.event.tip = .Some(t.clone())
+    view.tracked = .Some(d.clone())
+    assert valid_coverage(q,view,true)
+    view.archived = true
+    assert !valid_coverage(q,view,true)
+    view.archived = false
+    d.run = .Some("other")
+    view.tracked = .Some(d.clone())
+    assert !valid_coverage(q,view,true)
+    d.run = .Some("run")
+    t.intake = .None
+    d.event.tip = .Some(t.clone())
+    view.tracked = .Some(d.clone())
+    assert !valid_coverage(q,view,true) && valid_coverage(q,view,false)
+    t.intake = .Some("github-invalid")
+    d.event.tip = .Some(t)
+    assert !valid_event(d.event)
+}
+
+test "tip coverage keeps event, run and reporting evidence on one subject and generation" {
+    let q = ValidationSubject { registration:"api",activation:std.text.repeat("c",64),commit:std.text.repeat("a",40) }
+    let v = ValidationVerdict { subject:q.clone(),definition:std.text.repeat("d",40),state:.Succeeded,
+        run:.Some("run"),revision:4,source:std.text.repeat("e",64) }
+    let event = validation_event(q)
+    event.id.delivery = "github-00000000-0000-0000-0000-000000000001"
+    let push = Push { event,payload:std.text.repeat("d",64),before:std.text.repeat("0",40),
+        received:"2026-12-23T00:00:00Z",created:true,forced:false }
+    let item = PushRecord { push,outcome:.Matched { observed:q.commit.clone(),run:"run" } }
+    let view = CheckCoverage { verdict:v.clone(),archived:false,latest:.Some(item.clone()) }
+    assert valid_coverage(q,view,true) && !valid_coverage(q,view,false)
+    item.outcome = .Matched { observed:q.commit.clone(),run:"other" }
+    view.latest = .Some(item.clone())
+    assert !valid_coverage(q,view,true)
+    item.outcome = .Pending
+    view.latest = .Some(item.clone())
+    assert valid_coverage(q,view,true)
+    view.generation = std.text.repeat("b",64)
+    assert !valid_coverage(q,view,true)
+    view.latest = .None
+    view.archived = true
+    assert valid_coverage(q,view,true)
+    view.verdict.state = .Pending
+    assert !valid_coverage(q,view,true)
+    view.verdict.state = .Succeeded
+    view.report = .Some(CheckReceipt { verdict:v.clone(),generation:view.generation.clone(),
+        external_id:check_correlation(v,view.generation),phase:.Unknown })
+    assert !valid_coverage(q,view,true)
+    view.archived = false
+    assert valid_coverage(q,view,true)
+    view.verdict.revision = 5
+    assert !valid_coverage(q,view,true)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PushHistory {
+    pub items: Vec<PushRecord>,
+    @std.Json(omit_empty) pub before: str = "",
+    @std.Json(omit_empty) pub generation: str = "",
+}
+
+pub fn valid_push_history(q: PushHistoryQuery, page: PushHistory) -> bool {
+    if !valid_push_history_query(q) || page.items.len() > 16 { return false }
+    if !page.generation.is_empty() && (q.deliveries.is_empty() || !digest(page.generation)) { return false }
+    if !q.deliveries.is_empty() && !page.before.is_empty() { return false }
+    if !page.before.is_empty() && (page.items.len() != 16 || page.items[15].push.event.id.delivery != page.before) {
+        return false
+    }
+    for i in 0..page.items.len() {
+        let push = page.items[i].push
+        let event = push.event
+        if !valid_push(push) || event.id.registration != q.registration || event.activation != q.activation ||
+            event.id.delivery == q.before { return false }
+        if page.items[i].outcome is .TagObserved { approved } {
+            let .Some(tag) = push.tag else { return false }
+            if !valid_git_tag(approved) || !github_sha(approved.object) || approved.reference != tag.reference { return false }
+        } else if push.tag.is_some() { return false }
+        if !q.deliveries.is_empty() {
+            if !q.deliveries.contains(event.id.delivery) { return false }
+            let archived = push.generation != page.generation
+            if archived && page.generation.is_empty() { return false }
+            match page.items[i].outcome {
+                .Pending | .Paused | .Replaced => { if archived { return false } },
+                .Restored => { if !archived { return false } },
+                _ => {},
+            }
+        }
+        for j in 0..i { if page.items[j].push.event.id == event.id { return false } }
+        match page.items[i].outcome {
+            .Matched { observed,run } => { if !github_sha(observed) || !token(run) { return false } },
+            .Moved { observed } => { if !github_sha(observed) || observed == event.subject { return false } },
+            _ => {},
+        }
+    }
+    true
+}
+
+test "tag observations carry the reviewed pin even when the reported object differs" {
+    let q = PushHistoryQuery { registration:"api",activation:std.text.repeat("c",64) }
+    let id = DeliveryId { registration:"api",delivery:"github-00000000-0000-0000-0000-000000000001" }
+    let event = SourceEvent { id,activation:q.activation.clone(),subject:std.text.repeat("a",40) }
+    let tag = TagNotice { reference:"refs/tags/release/v1",action:.Updated }
+    let push = Push { event,payload:std.text.repeat("d",64),before:std.text.repeat("b",40),
+        received:"2026-12-23T00:00:00Z",created:false,forced:true,tag:.Some(tag.clone()) }
+    let approved = GitTag { reference:tag.reference.clone(),object:push.before.clone(),commit:std.text.repeat("c",40) }
+    let page = PushHistory { items:[PushRecord { push,outcome:.Pending }] }
+    assert !valid_push_history(q,page)
+    page.items[0].outcome = .TagObserved { approved:approved.clone() }
+    assert valid_push_history(q,page)
+    let subject = ValidationSubject { registration:q.registration.clone(),activation:q.activation.clone(),commit:approved.commit.clone() }
+    let verdict = ValidationVerdict { subject:subject.clone(),definition:approved.commit.clone(),state:.Missing }
+    let view = CheckCoverage { verdict,archived:false,tag:.Some(TagCoverage { approved:approved.clone(),
+        latest:.Some(page.items[0].clone()) }) }
+    assert valid_coverage(subject,view,true)
+    view.latest = .Some(page.items[0].clone())
+    assert !valid_coverage(subject,view,true)
+    view.latest = .None
+    view.generation = std.text.repeat("e",64)
+    assert !valid_coverage(subject,view,true)
+    view.generation = ""
+    let other = approved.clone()
+    other.object = approved.commit.clone()
+    view.tag = .Some(TagCoverage { approved:other,latest:.Some(page.items[0].clone()) })
+    assert !valid_coverage(subject,view,true)
+    approved.reference = "refs/tags/release/v2"
+    page.items[0].outcome = .TagObserved { approved }
+    assert !valid_push_history(q,page)
+    page.items[0].push.tag = .None
+    assert !valid_push_history(q,page)
+}
+
+test "push history distinguishes a moved ref with and without a matching earlier check" {
+    let q = PushHistoryQuery { registration:"api",activation:std.text.repeat("c",64) }
+    let id = DeliveryId { registration:"api",delivery:"github-00000000-0000-0000-0000-000000000001" }
+    let event = SourceEvent { id,activation:q.activation.clone(),subject:std.text.repeat("a",40) }
+    let push = Push { event:event.clone(),payload:std.text.repeat("d",64),before:std.text.repeat("0",40),
+        received:"2026-12-23T00:00:00Z",created:true,forced:false }
+    let item = PushRecord { push,outcome:.Moved { observed:std.text.repeat("b",40) } }
+    let page = PushHistory { items:[item.clone()] }
+    assert valid_push_history(q,page)
+    page.items[0].outcome = .Moved { observed:event.subject.clone() }
+    assert !valid_push_history(q,page)
+    page.items[0].outcome = .Matched { observed:std.text.repeat("b",40),run:"original" }
+    assert valid_push_history(q,page)
+    q.before = event.id.delivery.clone()
+    assert !valid_push_history(q,page)
+    q.before = ""
+    page.before = event.id.delivery.clone()
+    assert !valid_push_history(q,page)
+    page.before = ""
+    page.items.push(item)
+    assert !valid_push_history(q,page)
+}
+
+test "a delivery lookup excludes other events and distinguishes archived intake" {
+    let delivery = "github-00000000-0000-0000-0000-000000000001"
+    let q = PushHistoryQuery { registration:"api",activation:std.text.repeat("c",64),deliveries:[delivery.clone()] }
+    let event = SourceEvent { id:DeliveryId { registration:"api",delivery:delivery.clone() },
+        activation:q.activation.clone(),subject:std.text.repeat("a",40) }
+    let push = Push { event,payload:std.text.repeat("d",64),before:std.text.repeat("0",40),
+        received:"2026-12-23T00:00:00Z",created:true,forced:false }
+    let page = PushHistory { items:[PushRecord { push,outcome:.Pending }] }
+    assert valid_push_history(q,page)
+    page.generation = std.text.repeat("e",64)
+    assert !valid_push_history(q,page)
+    page.items[0].outcome = .Restored
+    assert valid_push_history(q,page)
+    q.before = delivery.clone()
+    assert !valid_push_history_query(q)
+    q.before = ""
+    q.deliveries.push(delivery)
+    assert !valid_push_history_query(q)
+    q.deliveries = ["github-00000000-0000-0000-0000-000000000002"]
+    assert !valid_push_history(q,page)
+}

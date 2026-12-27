@@ -1,0 +1,167 @@
+namespace controller
+
+@derive(Copy, Eq)
+priv enum BootRead { Budget, Verify, Compare }
+
+priv struct BootHistory {
+    decisive: Option<ProbeRecord> = .None,
+    starts: Vec<flow.PreparationCharge> = [],
+    checksums: str = "",
+    skipped: Vec<JournalHead> = [],
+}
+
+/// Derive attribution independently of the observer's statement. The
+/// current route can differ from an older reservation's approved project.
+priv fn boot_charge(tx: sql.Tx, fleet: flow.Fleet, o: flow.ProbeOffer, route: flow.GuestRoute)
+    -> (flow.PreparationCharge,bool) needs { sql.Db } fails { sql.Error } {
+    let .Some(work) = o.id.work else { fail sql.Error.Decode }
+    let .Some(run) = load(tx,work.run)? else { fail sql.Error.Decode }
+    let .Some(prior) = flow.guest_route_at(fleet,o.policy,run.graph.worker) else { fail sql.Error.Decode }
+    let .Some(target) = flow.guest_placement(prior) else { fail sql.Error.Decode }
+    let .Some(policy) = o.boot_policy else { fail sql.Error.Decode }
+    let .Some(usage) = policy.preparations else { fail sql.Error.Decode }
+    if policy.qualification != prior.qualification || !matches_guest_job(target,o.id,run,fleet.generation) ||
+        prior.preparations != route.preparations || prior.preparations != .Some(usage.limit.clone()) ||
+        prior.project_preparations.is_some() != policy.project_preparations.is_some() { fail sql.Error.Decode }
+    if policy.project_preparations is .Some(u) && prior.project_preparations != .Some(u.limit.clone()) {
+        fail sql.Error.Decode
+    }
+    (flow.preparation_charge(prior,instant(o.reserved)?),prior == route)
+}
+
+/// A replacement resets the failure streak. With a fleet limit, keep
+/// looking back for charged starts until the first covered qualification.
+/// Other active projects count toward the fleet window. Only a job on
+/// this qualification can reset or extend its consecutive failure streak.
+priv fn boot_history(tx: sql.Tx, fleet: flow.Fleet, route: flow.GuestRoute, mode: BootRead) -> BootHistory
+    needs { sql.Db } fails { sql.Error } {
+    let history = BootHistory {}
+    let needed = match route.preparations { .Some(limit) => limit.count, .None => 0u64 }
+    let project_needed = 0u64
+    let project_origin = ""
+    if route.project_preparations is .Some(p) {
+        project_needed = p.count
+        for event in fleet.history {
+            if event.change is .Allow { target, .. } && target.guest is .Some(g) &&
+                g.project_preparations == route.project_preparations {
+                project_origin = g.qualification.clone()
+                break
+            }
+        }
+        if project_origin.is_empty() { fail sql.Error.Decode }
+    }
+    let domain = route.qualification
+    let current = tx.scalar<i64>(sql"SELECT seq FROM guest_probes WHERE domain=$domain")?
+    let first = current
+    if route.preparations is .Some(limit) && limit.scope == .Some(.Fleet) {
+        let .Some(origin) = flow.first_metered_route(fleet) else { fail sql.Error.Decode }
+        let initial = origin.qualification
+        first = tx.scalar<i64>(sql"SELECT seq FROM guest_probes WHERE domain=$initial")?
+    }
+    let end = tx.scalar<i64>(sql"SELECT max(seq) FROM guest_probes")?
+    if first < 1 || first > current || current > end || end > MAX_PROBES { fail sql.Error.Decode }
+    let after_qualification = true
+    while end > first {
+        let start = if end-first > 8 { end-8 } else { first }
+        let rows = tx.query_as<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE seq>$start AND seq<=$end ORDER BY seq DESC")?
+        if rows.len().to_i64() != end-start { fail sql.Error.Decode }
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let record = decode_probe(row)?
+            let o = record.offer
+            if o.id.generation != fleet.generation { fail sql.Error.Decode }
+            if row.domain == domain { after_qualification = false }
+            if row.domain == project_origin { project_needed = 0 }
+            let on_route = after_qualification
+            let charging = history.starts.len() < needed || project_needed > 0
+            if o.id.work.is_some() && (charging || (after_qualification && route.project_preparations.is_some())) {
+                let (charge,same) = boot_charge(tx,fleet,o,route)?
+                if same && !after_qualification { fail sql.Error.Decode }
+                on_route = same
+                if charging {
+                    if project_needed > 0 && route.project_preparations is .Some(p) && charge.project == p.project {
+                        project_needed -= 1
+                    }
+                    history.starts.push(charge)
+                }
+            }
+            let complete = history.starts.len() >= needed && project_needed == 0
+            if o.retired.is_empty() { continue }
+            if record.retirement.is_empty() { fail sql.Error.Decode }
+            let seq = end-i.to_i64()
+            if mode != .Budget {
+                history.checksums = sha("danube-boot-suffix-v1:$seq:${history.checksums}:${row.checksum}")
+            }
+            if on_route && o.id.work.is_some() {
+                if (o.boot_policy is .Some(policy) && policy.qualification != domain) ||
+                    o.id.profile != route.profile || o.id.scope != .Some(route.scope.clone()) { fail sql.Error.Decode }
+                if o.cancelled.is_empty() && history.decisive.is_none() {
+                    history.decisive = .Some(record)
+                    if complete { return history }
+                    continue
+                }
+            }
+            if mode == .Verify { history.skipped.push(JournalHead { seq,checksum:row.checksum.clone() }) }
+            if (!after_qualification || history.decisive.is_some()) && complete { return history }
+        }
+        end = start
+    }
+    history
+}
+
+/// A skipped cancellation or independent probe must itself have a
+/// signed retirement. Bind the entire suffix to the reservation writer.
+priv fn verified_boot(w: flow.GuestJob) -> str needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let found = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,w.run)? else { return Option.None }
+        let .Some(route) = run.graph.guest else { return Option.None }
+        let fleet = current_fleet(tx)?
+        if !placement_allowed(tx,fleet,run)? { return Option.None }
+        Option.Some(boot_history(tx,fleet,route,.Verify)?)
+    }?
+    let .Some(history) = found else { return "" }
+    // A long suffix of cancelled preparations can span many pages. Hold
+    // only its positions and checksums, and verify one packet at a time
+    // after releasing the SQL reader. The writer recomputes the suffix.
+    for skipped in history.skipped {
+        let seq = skipped.seq
+        let row = sql.tx { mut tx: sql.Tx =>
+            tx.query_one<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE seq=$seq AND held=0")?
+        }?
+        if row.checksum != skipped.checksum { fail sql.Error.Decode }
+        let record = decode_probe(row)?
+        if !AttemptVerifier.accepts(guest_cleanup(record.offer,record.retirement)) { fail sql.Error.Decode }
+    }
+    if history.decisive is .Some(record) {
+        check_observations(record)?
+        if !AttemptVerifier.accepts(guest_cleanup(record.offer,record.retirement)) { fail sql.Error.Decode }
+    }
+    sha(history.checksums)
+}
+
+priv fn boot_policy(tx: sql.Tx, fleet: flow.Fleet, w: flow.GuestJob, expected: str, now: i64) -> Option<flow.GuestBoot>
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(run) = load(tx,w.run)? else { return .None }
+    let .Some(route) = run.graph.guest else { return .None }
+    let failures: Option<flow.BootFailures> = .None
+    let history = boot_history(tx,fleet,route,.Compare)?
+    if sha(history.checksums) != expected { return .None }
+    if history.decisive is .Some(record) { failures = flow.boot_failures(record.offer) }
+    flow.authorize_boot(route,failures,history.starts,now)
+}
+
+/// A run cancellation before assignment is also a cancellation of its
+/// held preparation. The observer signs this change at retirement.
+priv fn cancel_preparation(tx: sql.Tx, run: str, now: str) needs { sql.Db } fails { sql.Error } {
+    let .Some(record) = held_probe(tx)? else { return }
+    let o = record.offer
+    let .Some(w) = o.id.work else { return }
+    if w.run != run || !o.cancelled.is_empty() || !o.attempt.is_empty() { return }
+    record.offer = flow.change_offer(o,.Cancel { id:o.id.clone() },now,o.policy,"") ?? fail sql.Error.Decode
+    let body = std.json.encode(record)
+    let checksum = sha(body)
+    let domain = record.offer.id.domain
+    if tx.exec(sql"UPDATE guest_probes SET body=$body,checksum=$checksum WHERE domain=$domain AND held=1")? != 1 {
+        fail sql.Error.Decode
+    }
+}

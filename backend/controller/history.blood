@@ -1,0 +1,331 @@
+namespace controller
+
+priv fn target_run(cmd: flow.Command) -> str {
+    match cmd {
+        .Expand { run, .. } | .Reject { run, .. } | .Assign { run, .. } | .Bind { run, .. } | .Cancel { run, .. } |
+        .Decide { run, .. } | .ReplaceUnstarted { run, .. } | .Retire { run, .. } |
+        .Complete { run, .. } | .Report { run, .. } => run.clone(),
+        .Start { .. } | .Submit { .. } | .Rerun { .. } => "",
+    }
+}
+
+priv fn transition_attempt(cmd: flow.Command, fresh: str) -> Option<str> {
+    match cmd {
+        .Assign { .. } => .Some(fresh.clone()),
+        .Bind { attempt, .. } | .Decide { attempt, .. } | .ReplaceUnstarted { attempt, .. } |
+        .Retire { attempt, .. } | .Complete { attempt, .. } | .Report { attempt, .. } => .Some(attempt.clone()),
+        _ => .None,
+    }
+}
+
+/// Shared by the writer and the independent history check. Recovery supplies
+/// the committed assignment ID and wall time, never fresh ones.
+priv fn transition(current: Run, cmd: flow.Command, worker: bool, fresh: str, now: str) -> Option<flow.Graph> {
+    let previous = current.revision
+    match cmd {
+        .Expand { source, revision, batch, .. } => {
+            if source != current.source || revision != previous { return .None }
+            flow.expand(current.graph, revision, batch)
+        },
+        .Reject { source, revision, evidence, reason, .. } => {
+            if !worker || source != current.source || revision != previous { return .None }
+            flow.reject_pass(current.graph, revision, evidence, reason)
+        },
+        .Assign { job, revision, .. } => {
+            if previous == 1 && current.graph.queue_seconds is .Some(seconds) {
+                let end = flow.queue_deadline(current.started,seconds) ?? return .None
+                let assigned = instant(now) ?? return .None
+                if assigned < (instant(current.started) ?? return .None) || assigned >= (instant(end) ?? return .None) {
+                    return .None
+                }
+            }
+            progress(current, .Assign { job: job.clone(), revision }, fresh, now, .None)
+        },
+        .Bind { attempt, container, .. } => flow.bind(current.graph, previous, attempt, container),
+        .Cancel { replacement, .. } => {
+            let .Some(next) = flow.cancel_at(current.graph,previous,current.started,now) else { return .None }
+            if !replacement.is_empty() {
+                if previous != 1 || !flow.replaces_queued(current.graph) ||
+                    (instant(now) ?? return .None) < (instant(current.started) ?? return .None) { return .None }
+                if next.queue_expired.is_empty() { next.superseded_by = replacement.clone() }
+            }
+            .Some(next)
+        },
+        .Decide { job, attempt, decision, choice, qa, .. } => {
+            if qa.is_some() != (current.graph.shard.is_some() && choice == .Retry) { return .None }
+            if qa is .Some(approval) {
+                let at = std.time.parse_rfc3339(now) ?? return .None
+                let .Some(first) = current.graph.stages[0].jobs[0].failure else { return .None }
+                let done = std.time.parse_rfc3339(first.finished) ?? return .None
+                if at.ns < done.ns || !flow.suite_live(approval.suite,at.ns) { return .None }
+            }
+            flow.decide(current.graph, previous, job, attempt, decision, choice, now)
+        },
+        .ReplaceUnstarted { attempt, container, .. } => flow.replace_unstarted(current.graph, previous, attempt, container, now),
+        .Retire { attempt, container, reboot, .. } => flow.retire(current.graph, previous, attempt, container, now, reboot),
+        .Complete { job, attempt, outcome, .. } => {
+            if worker { return .None }
+            progress(current, .Complete { job: job.clone(), attempt: attempt.clone(), outcome }, fresh, now, .None)
+        },
+        .Report { job, attempt, result, .. } => {
+            if !worker { return .None }
+            if result.execution is .Some(e) && !e.expired {
+                let end = std.time.parse_rfc3339(e.finished) ?? return .None
+                let receipt = std.time.parse_rfc3339(now) ?? return .None
+                if end.ns > receipt.ns { return .None }
+            }
+            let outcome = if flow.passed(result) { flow.Outcome.Succeeded } else { flow.Outcome.Failed }
+            let action = flow.Action.Complete { job: job.clone(), attempt: attempt.clone(), outcome }
+            progress(current, action, fresh, now, .Some(result.clone()))
+        },
+        _ => .None,
+    }
+}
+
+@derive(sql.Row, std.Json)
+priv struct Recorded {
+    sequence: i64, revision: i64, request_key: str, command: str, attempt: Option<str>, recorded: str,
+}
+
+priv fn decode_record(row: Recorded) -> flow.Command fails { sql.Error } {
+    let cmd = std.json.decode<flow.Command>(row.command) ?? fail sql.Error.Decode
+    if !flow.valid_command(cmd) || flow.request_key(cmd) != row.request_key { fail sql.Error.Decode }
+    cmd
+}
+
+/// The request key and the serialized command can agree while both
+/// disagree with the original trigger. Derive its identity independently.
+priv fn submission_key(graph: flow.Graph, key: str) -> bool {
+    if graph.shard is .Some(shard) { return key == flow.shard_key(shard) }
+    let .Some(c) = graph.checkout else { return true }
+    if !graph.supervised || !graph.parent.is_empty() { return false }
+    if !c.intended.is_empty() { return key == flow.tick_key(c.activation,c.intended) }
+    let event = flow.SourceEvent { id:flow.DeliveryId { registration:c.registration.clone(),delivery:"poll" },
+        activation:c.activation.clone(),subject:c.subject.clone(),merge_group:c.merge_group.clone() }
+    key == flow.check_key(event)
+}
+
+/// Validate the materialized graph against its full bounded command stream.
+/// This reads no guest code, Casket state, live permissions or artifact bytes.
+/// The returned admission lets a source verdict also check the activation.
+priv fn reconstruct(tx: sql.Tx, run: Run) -> flow.Command needs { sql.Db } fails { sql.Error } {
+    replay_run(tx,run,false)?.admission
+}
+
+priv struct Reconstruction {
+    admission: flow.Command, shares: flow.ShareHistory, proofs: Vec<HostProof>, changes: Vec<Change>,
+    ready: Vec<flow.ReadyJob>, timing: Option<flow.RunTiming> = .None,
+    independent: bool,
+}
+
+/// A retired approval no longer appears in the live worker list. Keep the
+/// exact signed invitation that authorized this placement in the evidence
+/// for the run, once per approval even for many assignments and bindings.
+priv fn placement_proof(mut proofs: Vec<HostProof>, policy: flow.Fleet, target: flow.Placement, sequence: i64)
+    fails { sql.Error } {
+    if target.signature.is_empty() { return }
+    let i = policy.history.len()
+    while i > 0 {
+        i -= 1
+        let event = policy.history[i]
+        if event.after_transition >= sequence { continue }
+        let .Allow { target: accepted, .. } = event.change else { continue }
+        if accepted.pin != target.pin { continue }
+        if accepted != target || i == 0 { fail sql.Error.Decode }
+        let .Some(invite) = flow.worker_challenge(policy.history[i-1]) else { fail sql.Error.Decode }
+        let proof = HostProof { purpose: .Worker, key: invite.invitation.key.clone(),
+            packet: flow.worker_packet(invite), signature: target.signature.clone() }
+        if !proofs.contains(proof) { proofs.push(proof) }
+        return
+    }
+    fail sql.Error.Decode
+}
+
+priv fn replay_run(tx: sql.Tx, run: Run, check_access: bool) -> Reconstruction needs { sql.Db } fails { sql.Error } {
+    replay_projection(tx,run,check_access,.History)?
+}
+
+@derive(Copy)
+priv enum Projection { History, Events { after: i64, limit: u64 }, Queue, Timing }
+
+/// Render only requested revisions. Older stored browser projections
+/// may use a different contract; none are inputs to this reconstruction.
+priv fn replay_projection(tx: sql.Tx, run: Run, check_access: bool, projection: Projection)
+    -> Reconstruction needs { sql.Db } fails { sql.Error } {
+    let rows = journal_rows(tx,run)?
+    replay_records(tx,run,rows,policy_for_run(tx,run.number)?,report_boundary(tx)?,check_access,projection)?
+}
+
+priv fn independent_step(cmd: flow.Command) -> bool {
+    match cmd {
+        .Assign { turn:.None, .. } => true,
+        .Bind { .. } | .Report { .. } => !signed_command(cmd),
+        .Cancel { replacement, stop, .. } => replacement.is_empty() && stop.is_none(),
+        _ => false,
+    }
+}
+
+priv fn journal_rows(tx: sql.Tx, run: Run) -> Vec<Recorded> needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let rows = tx.query_as<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id ORDER BY revision LIMIT 65")?
+    if rows.is_empty() || rows.len() > 64 || rows.len().to_i64() != run.revision ||
+        rows[0].attempt.is_some() || rows[0].recorded != run.started { fail sql.Error.Decode }
+    let previous = 0i64
+    for i in 0..rows.len() {
+        if rows[i].revision != i.to_i64()+1 || rows[i].sequence <= previous { fail sql.Error.Decode }
+        previous = rows[i].sequence
+    }
+    rows
+}
+
+priv fn replay_records(tx: sql.Tx, run: Run, rows: [Recorded], policy: flow.Fleet, legacy: i64,
+    check_access: bool, projection: Projection) -> Reconstruction needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let admission = decode_record(rows[0])?
+    let initial = match admission {
+        .Start { source, .. } => {
+            if source != run.source { fail sql.Error.Decode }
+            flow.example()
+        },
+        .Submit { graph, source, key } => {
+            if source != run.source || !submission_key(graph,key) { fail sql.Error.Decode }
+            if graph.checkout is .Some(c) {
+                if !c.intended.is_empty() {
+                    let row = tx.query_one<StoredOccurrence>(sql"SELECT rowid AS sequence, registration, instant, record, run FROM occurrences WHERE run=$id")?
+                    let _ = checked_occurrence(tx,row)?
+                }
+                if !c.queue_base.is_empty() && !group_receipt(tx,run)? { fail sql.Error.Decode }
+            }
+            graph.clone()
+        },
+        .Rerun { parent, revision, source, selected, supervised, .. } => {
+            let .Some(prior) = load(tx, parent)? else { fail sql.Error.Decode }
+            if source != run.source || prior.source != source || prior.revision != revision ||
+                prior.number >= run.number || flow.conclusion(prior.graph).is_none() { fail sql.Error.Decode }
+            flow.rerun(parent, prior.graph, selected, supervised) ?? fail sql.Error.Decode
+        },
+        _ => fail sql.Error.Decode,
+    }
+    let worker = !(admission is .Start { .. })
+    if !flow.trial_period(policy,initial) { fail sql.Error.Decode }
+    let proofs: Vec<HostProof> = []
+    let reservations = 0i64
+    let original = flow.placement_at(policy,initial,rows[0].sequence)
+    if policy.generation.is_empty() && !flow.permits_graph(policy,initial) { fail sql.Error.Decode }
+    if rows[0].sequence < 1 || (!policy.generation.is_empty() && original.is_none()) { fail sql.Error.Decode }
+    let guest = false
+    let domain: Option<flow.GuestTiming> = .None
+    if original is .Some(target) {
+        placement_proof(mut proofs,policy,target,rows[0].sequence)?
+        if target.guest.is_some() {
+            if !guest_source_at(tx,initial,policy,rows[0].sequence)? { fail sql.Error.Decode }
+            domain = guest_history(tx,run,rows,target,policy.generation,mut proofs,projection is .Timing)?
+            guest = true
+        }
+    }
+    let current = Run { id: id.clone(), number: run.number, source: run.source.clone(),
+        started: run.started.clone(), revision: 1, graph: initial }
+    let changes: Vec<Change> = []
+    let ready: Vec<flow.ReadyJob> = []
+    let jobs: Vec<flow.JobTiming> = []
+    let expansions: Vec<u64> = []
+    if projection is .Timing { timing_boundary(mut jobs,current)? }
+    if projection is .Queue { ready = queued_since(current.graph,ready.view_of(),rows[0].sequence) }
+    if projection is .Events { after:0, .. } { changes.push(change(current)) }
+    let cursor = if check_access { check_revision_access(tx,current,0)? } else { -1i64 }
+    let independent = !check_access && projection is .History && policy.generation.is_empty() &&
+        rows[0].sequence > legacy && admission is .Submit { .. } &&
+        flow.branch_validator(current.graph).is_some() && current.graph.imports.is_empty() &&
+        current.graph.worker.is_empty() && current.graph.guest.is_none()
+    for i in 1..rows.len() {
+        let row = rows[i]
+        let cmd = decode_record(row)?
+        if independent && !independent_step(cmd) { independent = false }
+        if cmd is .Cancel { replacement, .. } && !replacement.is_empty() {
+            check_replacement(tx,current,row,replacement)?
+        }
+        if cmd is .Cancel { stop:.Some(seal), .. } {
+            proofs.push(stop_proof(tx,current,row,seal)?)
+        }
+        if cmd is .Decide { qa:.Some(approval), .. } {
+            let proof = shard_retry_proof(current,approval) ?? fail sql.Error.Decode
+            proofs.push(proof)
+            match shard_cleanup(tx,policy,current,row.sequence)? {
+                .Invalid => fail sql.Error.Decode,
+                .Signed(seal) => proofs.push(seal.clone()),
+                .Unsigned => (),
+            }
+        }
+        if cmd is .Decide { delegation, endorsement, .. } && !delegation.is_empty() {
+            let permission = check_retry_history(tx,row,delegation)?
+            let scope = permission.scope
+            if !retry_open(current,scope,row.recorded) { fail sql.Error.Decode }
+            if endorsement is .Some(seal) {
+                proofs.push(retry_proof(tx,current,permission,seal,row.recorded)?)
+            }
+            match retry_evidence(tx,policy,current,scope,row.sequence)? {
+                .Invalid => fail sql.Error.Decode,
+                .Signed(proof) => proofs.push(proof.clone()),
+                .Unsigned => (),
+            }
+        }
+        if cmd is .Retire { reboot:.Some(_), .. } ||
+            ((cmd is .Report { .. } || cmd is .Bind { .. }) && (row.sequence > legacy || signed_command(cmd))) {
+            let expected = attempt_proof(tx,policy,current,cmd)?
+            if cmd is .Report { result, .. } && result.memory.is_none() { fail sql.Error.Decode }
+            match expected {
+                .Invalid => fail sql.Error.Decode,
+                .Signed(proof) => proofs.push(proof.clone()),
+                .Unsigned => (),
+            }
+        }
+        check_release(tx,current,policy,row.sequence-1)?
+        if (cmd is .Assign { .. } || cmd is .Bind { .. }) && original is .Some(grant) {
+            let .Some(target) = flow.placement_at(policy,current.graph,row.sequence) else { fail sql.Error.Decode }
+            if !flow.preserves_placement(grant,target,current.graph) { fail sql.Error.Decode }
+            placement_proof(mut proofs,policy,target,row.sequence)?
+        }
+        if cmd is .Assign { turn:.Some(turn), .. } && !matches_turn(tx,policy,current.graph,turn,row.sequence)? {
+            fail sql.Error.Decode
+        }
+        if cmd is .Assign { .. } && !policy.generation.is_empty() {
+            check_reservation(tx,run,policy,row.attempt ?? "",row.revision,row.sequence)?
+            reservations += 1
+        }
+        let fresh = row.attempt ?? ""
+        if row.revision != current.revision + 1 || target_run(cmd) != id ||
+            transition_attempt(cmd, fresh) != row.attempt { fail sql.Error.Decode }
+        let .Some(next) = transition(current, cmd, worker && !(guest && cmd is .Complete { .. }), fresh, row.recorded) else { fail sql.Error.Decode }
+        if !flow.valid(next, row.revision) { fail sql.Error.Decode }
+        current.graph = next
+        current.revision = row.revision
+        if projection is .Timing {
+            if cmd is .Expand { .. } { expansions.push(row.revision.to_u64()) }
+            if cmd is .Report { job,attempt,result,.. } && result.native is .Some(usage) {
+                record_native_usage(mut jobs,job,attempt,usage)?
+            }
+            timing_boundary(mut jobs,current)?
+        }
+        if projection is .Queue { ready = queued_since(current.graph,ready.view_of(),row.sequence) }
+        if projection is .Events { after,limit } && changes.len() < limit && row.revision > after {
+            changes.push(change(current))
+        }
+        if cursor >= 0 { cursor = check_revision_access(tx,current,cursor)? }
+    }
+    reservation_count(tx,id,reservations)?
+    if cursor >= 0 || current.graph != run.graph { fail sql.Error.Decode }
+    let shares = share_timeline(tx,run,rows)?
+    let result = Reconstruction { admission, shares, proofs, changes, ready, independent }
+    if projection is .Timing {
+        let recorded: Vec<str> = []
+        for row in rows { recorded.push(row.recorded.clone()) }
+        let view = flow.RunTiming { run:id.clone(),revision:rows.len(),terminal:flow.conclusion(run.graph).is_some(),
+            recorded,jobs,guest:domain }
+        if !flow.measure_run(mut view) { fail sql.Error.Decode }
+        if !view.clock_regressed && flow.conclusion(run.graph) == .Some(.Succeeded) {
+            view.critical_path = .Some(flow.critical_path(view,run.graph,expansions.view_of()) ?? fail sql.Error.Decode)
+        }
+        result.timing = .Some(view)
+    }
+    result
+}

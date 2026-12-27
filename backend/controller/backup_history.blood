@@ -1,0 +1,253 @@
+namespace controller
+
+@derive(Copy, Eq)
+priv enum BackupMode { Stopped, Memory, Pinned, Live }
+
+priv fn pins_artifacts(mode: BackupMode) -> bool { mode == .Pinned || mode == .Live }
+
+priv struct BackupOptions {
+    mode: BackupMode = .Stopped,
+    history: bool = false, source: ArchiveRead = ArchiveRead {},
+}
+
+/// Require an explicit first observation. A missing prior path or digest
+/// must not silently start a new chain.
+priv fn backup_options(args: [str]) -> Option<BackupOptions> {
+    if args.len() < 2 || args[0] != "backup" || !args[1].starts_with("/") { return .None }
+    let opt = BackupOptions {}
+    let i = 2u64
+    if args.len() > i && args[i] == "--live" {
+        opt.mode = .Live
+        i += 1
+    } else if args.len() > i && args[i] == "--early-resume" {
+        opt.mode = .Memory
+        i += 1
+        if args.len() > i && args[i] == "--pin-artifacts" {
+            opt.mode = .Pinned
+            i += 1
+        }
+    }
+    if args.len() == i { return .Some(opt) }
+    opt.history = true
+    if args[i] == "--history" && args.len() == i+2 && args[i+1] == "new" { return .Some(opt) }
+    opt.source = history_source(args[i..args.len()]) ?? return .None
+    .Some(opt)
+}
+
+/// Carry the exact audit bytes, including their newline. Decoding and
+/// reserializing an embedded JSON object could change its digest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BackupReceipt {
+    manifest: str, previous: str, history: str, record: str,
+    @std.Json(omit_empty) parent: str = "",
+}
+
+priv fn print_backup(opt: BackupOptions, trusted: BackupEvidence, observation: str, manifest: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if opt.history {
+        let result = BackupReceipt { manifest:manifest.clone(),previous:trusted.history.clone(),
+            history:sha(observation),record:observation.clone(),
+            parent:if receipt_source(opt.source) { opt.source.digest.clone() } else { "" } }
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    } else { std.sys.Stdio.write_out("$manifest\n")? }
+}
+
+/// One trusted file binds the archive choice to the observation. Never
+/// accept a separate manifest or a replacement history in receipt mode.
+priv struct ArchiveRead {
+    manifest: str = "", receipt: str = "", digest: str = "", prior: str = "",
+    max_age: str = "86400", witness: str = "", expected: str = "", head: str = "",
+}
+
+priv fn history_source(args: [str]) -> Option<ArchiveRead> {
+    if args.len() != 3 || !args[1].starts_with("/") || !flow.digest(args[2]) { return .None }
+    let opt = ArchiveRead { digest:args[2].clone() }
+    match args[0] {
+        "--history" => opt.prior = args[1].clone(),
+        "--receipt" => opt.receipt = args[1].clone(),
+        "--witness-head" => opt.head = args[1].clone(),
+        _ => return .None,
+    }
+    .Some(opt)
+}
+
+priv fn audit_options(args: [str]) -> Option<ArchiveRead> {
+    if args.len() < 2 || args[0] != "audit" { return .None }
+    if args.len() == 2 && args[1] == "--history" { return .Some(ArchiveRead {}) }
+    history_source(args[1..args.len()])
+}
+
+priv fn receipt_source(opt: ArchiveRead) -> bool {
+    !opt.receipt.is_empty() || !opt.head.is_empty()
+}
+
+priv fn archive_read(args: [str]) -> Option<ArchiveRead> {
+    if args.len() < 3 || (args[0] != "restore" && args[0] != "rehearse-restore" && args[0] != "inspect-backup") ||
+        !args[1].starts_with("/") { return .None }
+    let opt = ArchiveRead {}
+    let i = 3u64
+    if args[2] == "--receipt" || args[2] == "--witness-head" {
+        if args.len() < 5 { return .None }
+        opt = history_source(args[2..5]) ?? return .None
+        i = 5
+    } else {
+        if !flow.digest(args[2]) { return .None }
+        opt.manifest = args[2].clone()
+    }
+    if args.len() >= i+2 && args[i] == "--max-age" {
+        opt.max_age = args[i+1].clone()
+        i += 2
+    }
+    if args.len() == i { return .Some(opt) }
+    if !opt.head.is_empty() || args[0] == "inspect-backup" || args.len() != i+3 || !args[i+1].starts_with("/") { return .None }
+    if !opt.receipt.is_empty() {
+        if args[i] != "--witness" || (args[i+2] != "new" && !flow.digest(args[i+2])) { return .None }
+        opt.witness = args[i+1].clone()
+        opt.expected = args[i+2].clone()
+        return .Some(opt)
+    }
+    if args[i] != "--history" || !flow.digest(args[i+2]) { return .None }
+    opt.prior = args[i+1].clone()
+    opt.digest = args[i+2].clone()
+    .Some(opt)
+}
+
+priv struct BackupEvidence {
+    manifest: str = "", history: str = "", pin: Option<HistoryPin> = .None,
+    previous: str = "", parent: str = "", witness_head: str = "",
+}
+
+/// Keep the outer file digest distinct from the embedded observation.
+/// Only matching archive reads require equality. New captures and audits
+/// permit later decisions after the trusted prefix.
+priv fn backup_evidence(input: ArchiveRead) -> BackupEvidence needs { std.sys.Fs } fails { BackupError } {
+    // The caller holds the witness reader until the command finishes.
+    if !input.head.is_empty() {
+        let (head,tip) = witness_tip(input.head)?
+        if head.receipt != input.digest { fail refuse("Witness head differs from trusted digest") }
+        tip.witness_head = head.receipt
+        return tip
+    }
+    if !input.receipt.is_empty() { return read_receipt(input.receipt,input.digest)? }
+    let result = BackupEvidence { manifest:input.manifest.clone() }
+    if !input.prior.is_empty() {
+        result.pin = .Some(read_pin(input.prior,input.digest)?)
+        result.history = input.digest.clone()
+    }
+    result
+}
+
+test "a witnessed recovery point needs an independent digest and excludes separate history or append" {
+    let id = std.text.repeat("c",64)
+    for action in ["restore","rehearse-restore","inspect-backup"] {
+        assert archive_read([action.clone(),"/copy","--witness-head","/ledger",id.clone(),"--max-age","90"]) is
+            .Some(ArchiveRead { head:"/ledger",max_age:"90", .. })
+        assert archive_read([action.clone(),"/copy","--witness-head","/ledger"]).is_none()
+        assert archive_read([action.clone(),"/copy","--witness-head","/ledger","new"]).is_none()
+        assert archive_read([action.clone(),"/copy","--witness-head","relative",id.clone()]).is_none()
+        assert archive_read([action.clone(),"/copy","--witness-head","/ledger",id.clone(),"--history","/pin",id.clone()]).is_none()
+        assert archive_read([action.clone(),"/copy","--witness-head","/ledger",id.clone(),"--witness","/other","new"]).is_none()
+    }
+}
+
+priv fn decode_receipt(text: str) -> BackupEvidence fails { BackupError } {
+    let r = std.json.decode<BackupReceipt>(text) ?? fail refuse("Invalid backup receipt")
+    if !flow.digest(r.manifest) || (!r.previous.is_empty() && !flow.digest(r.previous)) ||
+        (!r.parent.is_empty() && (r.previous.is_empty() || !flow.digest(r.parent))) ||
+        r.history != sha(r.record) || "${std.json.encode(r)}\n" != text { fail refuse("Invalid backup receipt") }
+    let pin = decode_pin(r.record)?
+    if pin.format != "danube-history-v5" { fail refuse("Unsupported backup receipt history") }
+    BackupEvidence { manifest:r.manifest,history:r.history,pin:.Some(pin),previous:r.previous,parent:r.parent }
+}
+
+priv fn receipt_text(path: str, digest: str) -> str needs { std.sys.Fs } fails { BackupError } {
+    // At most twice the canonical record size after JSON escaping plus
+    // the three digests and their field names.
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,2097664) ?? fail refuse("Cannot read backup receipt")
+    if sha(bytes.view_of()) != digest { fail refuse("Backup receipt digest mismatch") }
+    bytes.into_str() ?? fail refuse("Invalid backup receipt encoding")
+}
+
+priv fn read_receipt(path: str, digest: str) -> BackupEvidence needs { std.sys.Fs } fails { BackupError } {
+    decode_receipt(receipt_text(path,digest)?)?
+}
+
+/// Keep all on-disk recovery fences in place. Undo just those changes
+/// in the comparison copy to reconstruct the exact pre-restore record.
+priv struct RestoreFences {
+    active: std.Set<str>, open: std.Set<str>,
+    registrations: u64 = 0, reviews: u64 = 0, suites: u64 = 0, roster: bool = false,
+}
+
+priv fn check_capture(pin: HistoryPin, fences: RestoreFences, expected: str, legacy_suites: bool = false) fails { BackupError } {
+    let copy = pin.clone()
+    let sources = copy.sources ?? fail refuse("Missing source history")
+    for i in 0..sources.activations.len() {
+        let period = flow.parse_period(sources.periods[i]) ?? fail refuse("Invalid registration period")
+        if period % 2 == 0 { fail refuse("Unpaused recovery registration") }
+        if fences.active.contains(sources.activations[i]) { sources.periods[i] = "${period-1}" }
+    }
+    copy.sources = .Some(sources)
+    let releases = copy.releases ?? fail refuse("Missing release history")
+    for i in 0..releases.reviews.len() {
+        if !releases.reviews[i].closed { fail refuse("Open recovery review") }
+        if fences.open.contains(releases.reviews[i].revision) { releases.reviews[i].closed = false }
+    }
+    copy.releases = .Some(releases)
+    if capture_digest(move copy,legacy_suites)? != expected { fail refuse("Backup receipt differs from archived history") }
+}
+
+/// Only an independently pinned receipt can select the older v5 encoding.
+priv fn capture_digest(move pin: HistoryPin, legacy_suites: bool) -> str fails { BackupError } {
+    if legacy_suites {
+        let releases = pin.releases ?? fail refuse("Missing release history")
+        releases.suites = .None
+        pin.releases = .Some(releases)
+    }
+    sha(pin_text(pin)?)
+}
+
+priv fn pin_text(pin: HistoryPin) -> str fails { BackupError } {
+    let text = "${std.json.encode(pin)}\n"
+    if text.len() > 1048576 { fail refuse("History record exceeds 1 MiB") }
+    text
+}
+
+test "backup history is explicit and never downgrades a malformed continuation" {
+    let digest = std.text.repeat("a",64)
+    assert backup_options(["backup","/archive"]) is .Some(BackupOptions { mode:.Stopped,history:false,.. })
+    assert backup_options(["backup","/archive","--early-resume","--history","new"]) is .Some(BackupOptions { mode:.Memory,history:true,.. })
+    assert backup_options(["backup","/archive","--early-resume","--pin-artifacts","--history","new"]) is
+        .Some(BackupOptions { mode:.Pinned,history:true,.. })
+    assert backup_options(["backup","/archive","--pin-artifacts"]).is_none()
+    assert backup_options(["backup","/archive","--live","--history","new"]) is
+        .Some(BackupOptions { mode:.Live,history:true,.. })
+    assert backup_options(["backup","/archive","--live","--pin-artifacts"]).is_none()
+    assert backup_options(["backup","/archive","--early-resume","--live"]).is_none()
+    assert backup_options(["backup","/archive","--early-resume","--pin-artifacts","--pin-artifacts"]).is_none()
+    let .Some(opt) = backup_options(["backup","/archive","--history","/pin",digest.clone()]) else { assert false; return }
+    assert opt.history && opt.mode == .Stopped && opt.source.digest == digest && opt.source.prior == "/pin"
+    assert backup_options(["backup","/archive","--history"]).is_none()
+    assert backup_options(["backup","/archive","--history","/pin"]).is_none()
+    assert backup_options(["backup","/archive","--history","new",digest.clone()]).is_none()
+    assert backup_options(["backup","/archive","--early-resume","--history","/pin","x"]).is_none()
+    assert backup_options(["backup","/archive","--history","new","--early-resume"]).is_none()
+    assert backup_options(["backup","relative","--history","new"]).is_none()
+    assert backup_options(["backup","/archive","--receipt","new"]).is_none()
+    assert backup_options(["backup","/archive","--receipt","/receipt",digest.clone()]) is
+        .Some(BackupOptions { source:ArchiveRead { receipt:"/receipt",.. },history:true,.. })
+    assert backup_options(["backup","/archive","--early-resume","--witness-head","/ledger",digest.clone()]) is
+        .Some(BackupOptions { source:ArchiveRead { head:"/ledger",.. },mode:.Memory,history:true,.. })
+    assert audit_options(["audit","--witness-head","/ledger",digest.clone()]) is .Some(ArchiveRead { head:"/ledger",.. })
+    assert audit_options(["audit","--witness-head","/ledger","new"]).is_none()
+    assert audit_options(["audit","--receipt"]).is_none()
+    assert backup_options(["backup","/archive","--witness-head","/ledger",digest.clone(),"--early-resume"]).is_none()
+    assert archive_read(["restore","/archive","--receipt","/receipt",digest.clone(),"--max-age","60"]) is .Some(ArchiveRead { max_age:"60", .. })
+    assert archive_read(["restore","/archive","--receipt","/receipt",digest.clone(),"--history","/pin",digest.clone()]).is_none()
+    assert archive_read(["inspect-backup","/archive","--receipt","relative",digest.clone()]).is_none()
+    assert archive_read(["restore","/archive",digest.clone(),"--receipt","/receipt",digest.clone()]).is_none()
+    assert archive_read(["restore","/archive","--receipt","/receipt",digest.clone(),"--witness","/store","new"]) is .Some(ArchiveRead { expected:"new", .. })
+    assert archive_read(["restore","/archive",digest.clone(),"--witness","/store","new"]).is_none()
+    assert archive_read(["inspect-backup","/archive","--receipt","/receipt",digest.clone(),"--witness","/store","new"]).is_none()
+}

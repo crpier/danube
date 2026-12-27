@@ -1,0 +1,317 @@
+namespace local
+
+/// Development transport only. No credentials, redirects, provider
+/// discovery, mutable image tags or arbitrary URLs.
+priv fn service_base(s: flow.TestService, target: str) -> str needs { std.sys.Env } fails { Problem } {
+    let path = flow.service_path(s,target)
+    if std.sys.Env.var("DANUBE_TEST_SERVICE") != .Some(path.clone()) {
+        fail problem("Expected DANUBE_TEST_SERVICE matching the reviewed loopback service")
+    }
+    "http://$path"
+}
+
+priv fn service_request(move req: http.ClientRequest) -> http.ClientResponse
+    needs { http.Client } fails { Problem } {
+    req.timeout = http.ClientTimeout { total_ms:flow.UPLOAD_TIMEOUT_MS.to_u64() }
+    req.max_response_bytes = 16384
+    http.Client.execute(req) ?? fail problem("Service response unavailable; check rollout history before recovery")
+}
+
+priv fn service_read(url: str, s: flow.TestService, p: flow.Publication, phase: flow.ServicePhase, parent: str)
+    -> (str,flow.ServiceProof) needs { http.Client, std.sys.Random, flow.ReviewWitness } fails { Problem } {
+    if s.observer.is_empty() { fail problem("Service observation requires a pinned observer") }
+    let bytes = std.sys.Random.bytes(32) ?? fail problem("Cannot allocate service challenge")
+    let nonce = ""
+    std.enc.push_hex(mut nonce,bytes,32)
+    let label = match phase {
+        .Baseline => "baseline", .Operation => "operation", .Current => "current", .Inspection => "inspection",
+    }
+    let error = "Cannot construct service challenge"
+    let get = http.ClientRequest.get(url)
+    let operation = get.with_header("Danube-Operation",p.revision) ?? fail problem(error)
+    let read = operation.with_header("Danube-Phase",label) ?? fail problem(error)
+    let bound = read.with_header("Danube-Parent",parent) ?? fail problem(error)
+    let req = bound.with_header("Danube-Nonce",nonce) ?? fail problem(error)
+    if phase == .Baseline || phase == .Inspection {
+        if s.dependency is .Some(dep) {
+            req = req.with_header("Danube-Dependency",dep.outcome.operation) ?? fail problem(error)
+        }
+    }
+    let reply = service_request(move req)?
+    if reply.status != 200 || reply.headers.get_all("Content-Type") != ["application/json"] {
+        fail problem("Unavailable service observation")
+    }
+    let raw = reply.text() ?? fail problem("Invalid service observation")
+    let signatures = reply.headers.get_all("Danube-Signature")
+    let invalid = "Invalid service observation signature"
+    if signatures.len() != 1 || signatures[0].len() > 1368 { fail problem(invalid) }
+    let data = std.enc.base64_decode_vec(signatures[0],.Standard) ?? fail problem(invalid)
+    if std.enc.base64_str(data,.Standard) != signatures[0] { fail problem(invalid) }
+    let proof = flow.ServiceProof { nonce,signature:data.into_str() ?? fail problem(invalid) }
+    if !flow.service_observed(s,p,phase,parent,proof,raw) { fail problem(invalid) }
+    (raw,proof)
+}
+
+priv fn read_rollout(record: flow.Publication) -> Option<flow.Rollout> needs { Channel, std.sys.Fs } fails { Problem } {
+    let dir = "${Channel.storage()?}/rollouts"
+    if !(std.sys.Fs.exists(dir) ?? fail problem("Cannot inspect rollout directory")) { return .None }
+    private_dir(dir,false)?
+    let path = "$dir/${record.revision}"
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(err) => {
+            if err.kind is .NotFound { return .None }
+            fail problem("Cannot inspect rollout")
+        },
+        .Ok(info) => if !(info.kind is .File) { fail problem("Expected a regular rollout record") },
+    }
+    let r = flow.rollout_record(read_file(path,32768)?) ?? fail problem("Invalid rollout history")
+    if r.decision.publication != record { fail problem("Rollout publication mismatch") }
+    .Some(r)
+}
+
+priv fn last_decision(record: flow.Publication) -> i64 needs { Channel, std.sys.Fs } fails { Problem } {
+    let .Some(r) = read_rollout(record)? else { return flow.last_issue(record) }
+    review_time(r.decision.issued)?
+}
+
+priv fn store_rollout(path: str, r: flow.Rollout) needs { std.sys.Fs } fails { Problem } {
+    let raw = flow.rollout_text(r)
+    if !flow.valid_rollout(r) || raw.len() > 32768 { fail problem("Invalid rollout evidence") }
+    std.sys.Fs.write_durable(path,raw,.Stable) ?? fail problem("Cannot record rollout")
+}
+
+/// Two different targets can finish preflight together. Reserve the last
+/// inventory slot under a short lock, without serializing network traffic.
+priv fn commit_rollout(path: str, r: flow.Rollout) needs { Channel, std.sys.Fs } fails { Problem } {
+    let lock = exclusive("rollout-inventory")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = Channel.storage()?
+    let files = std.sys.Fs.list_lossless("$root/rollouts") ?? fail problem("Cannot inspect rollouts")
+    if !files.invalid.is_empty() || files.entries.len() >= 1024 { fail problem("Invalid or full rollout inventory") }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail problem("Cannot sync rollout directory")
+    store_rollout(path,r)?
+}
+
+priv fn rollout_parent(s: flow.TestService, target: str, owner: Option<flow.OrganizationId>, opened: i64)
+    -> flow.Rollout needs { Channel, std.sys.Fs, flow.ReviewWitness } fails { Problem } {
+    let after = s.after ?? fail problem("New service review required with the last verified outcome")
+    let p = publication_record(after.operation)? ?? fail problem("Missing prior service publication")
+    let r = read_rollout(p)? ?? fail problem("Missing prior service rollout")
+    if !flow.follows_rollout(s,target,owner,opened,r) { fail problem("Prior service outcome differs from review") }
+    // The journal checksum alone cannot select the verification key or
+    // downgrade an observer-pinned decision to the legacy unsigned format.
+    let review = prior_review(objects(false)?,p.revision,target,review_time(r.decision.issued)?)?
+    if review.policy.test_service != .Some(r.decision.service.clone()) || review.policy.organization != owner {
+        fail problem("Prior service policy differs from review")
+    }
+    if r.decision.service.after is .Some(previous) && review_time(previous.observed)? > review_time(review.opened)? {
+        fail problem("Prior service review predates its predecessor")
+    }
+    if !flow.attested_rollout(r) { fail problem("Invalid prior service observation signature") }
+    r
+}
+
+priv fn reviewed_dependency(policy: flow.ReviewPolicy, s: flow.TestService, opened: i64)
+    needs { Channel, std.sys.Fs, flow.ReviewWitness } fails { Problem } {
+    let .Some(dep) = s.dependency else { return }
+    let prior = rollout_parent(flow.dependency_service(s,dep),dep.service,policy.organization,opened)?
+    if !flow.dependency_matches(policy,opened,prior) { fail problem("Service dependency differs from review") }
+    published_revision(prior.decision.publication)?
+}
+
+/// All operations on a service use the review lock for that service.
+/// Check the exact signed chain, including ties in the wall clock.
+priv fn rollout_available(dir: str, target: str, owner: Option<flow.OrganizationId>, s: flow.TestService, opened: i64,
+    checked: Option<i64> = .None)
+    needs { Channel, std.sys.Fs, flow.ReviewWitness } fails { Problem } {
+    let listing = std.sys.Fs.list_lossless(dir) ?? fail problem("Cannot inspect rollouts")
+    if !listing.invalid.is_empty() || listing.entries.len() >= 1024 { fail problem("Invalid or full rollout inventory") }
+    let chain: std.Set<str> = std.Set.new()
+    for entry in listing.entries {
+        if !flow.digest(entry.name) { fail problem("Invalid rollout name") }
+        let r = flow.rollout_record(read_file("$dir/${entry.name}",32768)?) ?? fail problem("Invalid rollout history")
+        if r.decision.publication.revision != entry.name { fail problem("Invalid rollout identity") }
+        if r.decision.publication.target != target {
+            // Ballots may overlap; the next issue cannot predate an
+            // already committed use of this service's last outcome.
+            if checked is .Some(at) {
+                if r.decision.service.dependency is .Some(dep) {
+                    if dep.service == target && review_time(r.decision.issued)? > at {
+                        fail problem("Rollout clock predates dependent update")
+                    }
+                }
+            }
+            continue
+        }
+        if r.receipt.is_none() { fail problem("Unresolved rollout ${entry.name}; use --observe") }
+        let _ = chain.insert_str_view(entry.name)
+    }
+    let next = s.clone()
+    let until = opened
+    while next.after is .Some(after) {
+        if !chain.remove(after.operation) { fail problem("Missing prior service rollout") }
+        let prior = rollout_parent(next,target,owner,until)?
+        if next.after == s.after { published_revision(prior.decision.publication)? }
+        until = review_time(prior.decision.issued)?
+        next = prior.decision.service.clone()
+    }
+    if !chain.is_empty() { fail problem("New service review required with the last verified outcome") }
+}
+
+priv fn show_rollout(r: flow.Rollout) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? fail problem("Cannot print rollout")
+    let .Some(done) = r.receipt else { return 3 }
+    if done.deployment.state == .Succeeded { 0 } else { 1 }
+}
+
+priv fn service_views(s: flow.TestService, raw: str) -> (flow.ServiceView,Option<flow.ServiceView>) fails { Problem } {
+    if s.dependency.is_some() {
+        let pair = std.json.decode<flow.ServicePair>(raw) ?? fail problem("Expected a joint service baseline or inspection")
+        if std.json.encode(pair) != raw { fail problem("Invalid joint service observation") }
+        return (pair.service,.Some(pair.dependency))
+    }
+    let single = std.json.decode<flow.ServiceView>(raw) ?? fail problem("Invalid service observation")
+    if std.json.encode(single) != raw { fail problem("Invalid service observation") }
+    (single,.None)
+}
+
+@derive(std.Json)
+priv struct ServiceInspection {
+    endpoint: str, outcome: flow.ServiceOutcome, proof: flow.ServiceProof,
+    service: flow.ServiceView, service_matches: bool,
+    @std.Json(omit_empty) dependency: Option<flow.ServiceView> = .None,
+    @std.Json(omit_empty) dependency_matches: Option<bool> = .None,
+}
+
+/// Read under a fresh challenge bound to the finished receipt. A later
+/// sample can diagnose drift but can never alter or complete a decision.
+priv fn inspect_rollout(r: flow.Rollout) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Random, flow.ReviewWitness, std.sys.Stdio } fails { Problem } {
+    let outcome = flow.service_outcome(r) ?? fail problem("No verified service outcome; use --observe")
+    let s = r.decision.service
+    let p = r.decision.publication
+    let base = service_base(s,p.target)?
+    let (raw,proof) = service_read(base,s,p,.Inspection,outcome.receipt)?
+    let (service,dependency) = service_views(s,raw)?
+    if !flow.service_sample(s,p.target,service) { fail problem("Invalid service inspection") }
+    let matches = flow.serving(s,p.target,service,outcome.revision,outcome.manifest)
+    let upstream: Option<bool> = .None
+    if s.dependency is .Some(dep) {
+        let .Some(view) = dependency else { fail problem("Missing dependency inspection") }
+        if !flow.service_sample(flow.dependency_service(s,dep),dep.service,view) {
+            fail problem("Invalid dependency inspection")
+        }
+        upstream = .Some(flow.dependency_serving(s,dependency))
+    }
+    let ok = matches && upstream != .Some(false) && outcome.state == .Succeeded
+    let report = ServiceInspection { endpoint:flow.service_path(s,p.target),outcome,proof,service,
+        service_matches:matches,dependency,dependency_matches:upstream }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot print service inspection")
+    if ok { 0 } else { 1 }
+}
+
+priv fn observe_rollout(path: str, mut r: flow.Rollout) -> u8
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, flow.ReviewWitness } fails { Problem } {
+    if r.receipt.is_some() { return show_rollout(r)? }
+    let s = r.decision.service
+    let p = r.decision.publication
+    let base = service_base(s,p.target)?
+    let (raw,op) = service_read("$base/operations/${p.revision}",s,p,.Operation,flow.rollout_digest(r.decision))?
+    let d = std.json.decode<flow.Deployment>(raw) ?? fail problem("Invalid deployment observation")
+    if raw != std.json.encode(d) || d.request != flow.service_update(s,p) { fail problem("Unexpected service operation") }
+    if d.state == .Pending { return show_rollout(r)? }
+    if !flow.resolved(s,p,d) { fail problem("Unverified serving tasks, traffic or deployment") }
+    // The operation may have succeeded long ago and since been replaced.
+    // Require the current service endpoint to agree on the whole sample.
+    let (view,current) = service_read(base,s,p,.Current,flow.operation_parent(op))?
+    if view != std.json.encode(d.current) {
+        fail problem("Current service differs from deployment history")
+    }
+    r.receipt = .Some(flow.RolloutReceipt { observed:std.time.format_rfc3339(std.sys.Clock.wall()),deployment:d,
+        operation:.Some(op),current:.Some(current) })
+    store_rollout(path,r)?
+    show_rollout(r)?
+}
+
+/// The service must atomically compare the signed baseline and enforce
+/// operation uniqueness. A GET before a POST cannot provide that fence.
+priv fn issue_rollout(path: str, base: str, review: flow.Review, state: flow.Reviewed, timing: ReviewTiming,
+    move decision: flow.RolloutDecision, roster: str) -> flow.Rollout
+    needs { Channel, flow.ReviewWitness, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { Problem } {
+    let sources = state_lock("source-policy",false)?
+    defer std.sys.Fs.close_quiet(move sources)
+    if !current_sources(review.policy.sources)? { fail problem("Candidate validation superseded before rollout") }
+    let guard = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    require_roster(roster)?
+    let at = write_time(review,timing)?
+    decision.issued = at.clone()
+    let r = flow.Rollout { decision }
+    let p = r.decision.publication
+    try { flow.check_rollout(r,p,review,state)? } catch { e => fail problem(e.message) }
+    let req = http.ClientRequest.post("$base/operations").with_json(flow.service_update(r.decision.service,p))
+    commit_rollout(path,r)?
+    let _ = write_time(review,ReviewTiming { checked_at:review_time(at)?,deadline:timing.deadline })?
+    let reply = service_request(move req)?
+    if reply.status != 202 { fail problem("Unconfirmed service update; use --observe") }
+    r
+}
+
+priv fn service_rollout(args: [str], review: flow.Review, state: flow.Reviewed, record: flow.Publication,
+    names: [str], timing: ReviewTiming, roster: str) -> u8
+    needs { Channel, flow.ReviewWitness, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process,
+        std.sys.Random, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let s = review.policy.test_service ?? fail problem("Expected a reviewed test service")
+    if !record.verified_once { fail problem("Rollout requires verified publication") }
+    let root = Channel.storage()?
+    let dir = "$root/rollouts"
+    let path = "$dir/${record.revision}"
+    if read_rollout(record)? is .Some(r) {
+        try { flow.check_rollout(r,record,review,state)? } catch { e => fail problem(e.message) }
+        if args.len() == 5 && args[4] == "--current" { return inspect_rollout(r)? }
+        if args.len() == 5 && args[4] == "--outcome" {
+            let outcome = flow.service_outcome(r) ?? fail problem("No verified service outcome")
+            std.sys.Stdio.write_out("${std.json.encode(outcome)}\n") ?? fail problem("Cannot print service outcome")
+            return 0
+        }
+        if args.len() == 5 && args[4] == "--history" { return show_rollout(r)? }
+        return observe_rollout(path,mut r)?
+    }
+    if args.len() != 4 { fail problem("No recorded rollout") }
+    if s.observer.is_empty() { fail problem("Rollout requires a pinned observer") }
+    let t = record.transfer ?? fail problem("Missing publication handoff")
+    if t.roster != roster { fail problem("Rollout requires the original publication roster") }
+    let base = service_base(s,record.target)?
+    private_dir(dir,true)?
+    let opened = review_time(review.opened)?
+    rollout_available(dir,record.target,review.policy.organization,s,opened,.Some(timing.checked_at))?
+    let r = if s.dependency is .Some(dep) {
+        // Never wait on a second review lock. A new upstream issue must
+        // not intervene between the chain check and the sole POST.
+        let lock = state_lock("review-${dep.service}",false)?
+        defer std.sys.Fs.close_quiet(move lock)
+        rollout_available(dir,dep.service,review.policy.organization,flow.dependency_service(s,dep),opened)?
+        preflight_rollout(path,base,review,state,record,names,timing,roster,s)?
+    } else { preflight_rollout(path,base,review,state,record,names,timing,roster,s)? }
+    observe_rollout(path,mut r)?
+}
+
+priv fn preflight_rollout(path: str, base: str, review: flow.Review, state: flow.Reviewed, record: flow.Publication,
+    names: [str], timing: ReviewTiming, roster: str, s: flow.TestService) -> flow.Rollout
+    needs { Channel, flow.ReviewWitness, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process,
+        std.sys.Random, std.sys.Env } fails { Problem } {
+    let _ = write_time(review,timing)?
+    verify_prerequisite(review.policy)?
+    let inventory = observe_registry(registry_destination(record.registry)?,names,record)?
+    if !inventory.missing.is_empty() { fail problem("Incomplete image at rollout") }
+    let (raw,proof) = service_read(base,s,record,.Baseline,flow.service_parent(flow.service_update(s,record)))?
+    let (view,dependency) = service_views(s,raw)?
+    if !flow.dependency_serving(s,dependency) { fail problem("Service dependency differs from review") }
+    if !flow.serving(s,record.target,view,s.previous,s.previous_manifest) {
+        fail problem("Service baseline differs from review")
+    }
+    let decision = flow.RolloutDecision { publication:record.clone(),service:s.clone(),baseline:view,
+        issued:"",preflight:.Some(proof),dependency }
+    issue_rollout(path,base,review,state,timing,move decision,roster)?
+}

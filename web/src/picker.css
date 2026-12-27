@@ -1,0 +1,102 @@
+/* Keep the form control, keyboard navigation and typeahead. Opt both
+   surfaces into the customizable picker, leaving OS high contrast alone. */
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  @media (forced-colors: none) {
+    select,
+    select::picker(select) {
+      appearance: base-select;
+    }
+    select {
+      align-items: center;
+      gap: 12px;
+      cursor: pointer;
+      max-width: 100%;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    select:disabled {
+      cursor: default;
+    }
+    select::picker-icon {
+      content: "";
+      width: 8px;
+      height: 8px;
+      flex: none;
+      margin: 0 4px 4px auto;
+      border: solid var(--accent);
+      border-width: 0 2px 2px 0;
+      transform: rotate(45deg);
+    }
+    select:open::picker-icon {
+      transform: rotate(225deg);
+      margin-block: 4px 0;
+    }
+    select::picker(select) {
+      font: inherit;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 5px;
+      margin-block: 5px;
+      min-inline-size: min(12rem, 92vw);
+      max-inline-size: min(36rem, 94vw);
+      max-block-size: min(24rem, 55dvh);
+      overflow: auto;
+      overscroll-behavior: contain;
+      box-shadow: 0 12px 32px #0003;
+    }
+    select option {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-height: 36px;
+      padding: 7px 12px;
+      border-radius: 7px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      cursor: pointer;
+    }
+    select option::checkmark {
+      order: 1;
+      margin-inline-start: auto;
+      color: var(--accent);
+    }
+    select option:checked {
+      background: var(--tint);
+      font-weight: 600;
+    }
+    select option:enabled:hover {
+      background: var(--faint);
+    }
+    select option:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: -2px;
+    }
+    select option:disabled {
+      color: var(--sub);
+      cursor: default;
+    }
+    .blood select::picker-icon {
+      border-color: #cea578;
+      border-radius: 0 0 5px 0;
+    }
+    .blood select::picker(select) {
+      background: var(--faint);
+      border-radius: 8px;
+    }
+    .blood select option {
+      border-radius: 4px;
+    }
+    .blood select option:checked {
+      background: var(--chosen);
+      color: var(--chosen-ink);
+    }
+    .blood select option::checkmark {
+      color: #edcaa4;
+    }
+    .blood select option:enabled:not(:checked):hover {
+      background: #272325;
+    }
+  }
+}

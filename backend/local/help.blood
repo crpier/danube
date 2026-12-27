@@ -1,0 +1,330 @@
+namespace local
+
+priv const OVERVIEW: str = r#"Danube — run Blood pipelines locally or on a CI server
+Usage: danube COMMAND [OPTIONS]
+
+From the repository root (default: danube/pipelines/check.blood):
+  discover                  List pipeline files at HEAD without compiling
+  tasks [--pipeline NAME]   Show initial tasks, prerequisites and input paths
+  inputs                    Review paths and their digest before granting access
+  check [TASK ...]          Run checks; add --plan to preview the selection
+  run TASK ...              Run named tasks and their prerequisites
+  resume RUN                Continue a retained run
+
+On the server:
+  connect --repository      Review and enroll a Git repository
+  activate / poll           Pin a definition and watch a branch
+  supervise [--once]        Execute queued runs
+  doctor [--worker]         Inspect the controller and optional worker
+
+Inspect a run:
+  runs [--active]           List recent run IDs, pipelines and outcomes
+  status RUN                Show jobs and attempts
+  diagnose RUN [JOB]        Explain failures and available actions
+  logs ATTEMPT              Read output from one attempt
+  tests RUN JOB             Read test reports
+  provenance                Inspect, sign and verify a local Git component
+  pack / verify-image       Build or check a pinned scratch OCI layout
+  smoke                     Preview and run its /app on a cooperative worker
+  review rollout            Check a reviewed development service
+  view [RUN]                Print a private viewer link (live server only)
+  checks                    Read a signed Git check or sign a browser request
+  roster first-reader       Draft the first person's check access for review
+
+Guides: danube help start | check | git | logs | retry | checks | roster
+See README.md in the installation for other commands and operator setup.
+"#
+
+priv const START_HELP: str = r#"First run with a trusted WITH_TOOLS=1 WITH_WORKER=1 bundle
+
+Set DANUBE_BACKEND to its absolute path and put it on PATH. Use a fresh
+private directory on a compatible Linux host with a systemd user manager.
+
+  mkdir -p "$HOME/.local/state"
+  mkdir -m 0700 "$HOME/.local/state/danube-workers"
+  export DANUBE_NATIVE_DIR="$HOME/.local/state/danube-workers/local"
+  danube worker-install "$DANUBE_NATIVE_DIR"
+  cd "$DANUBE_BACKEND/example"
+  danube tasks
+  danube check --input version --retain
+  danube doctor --worker
+
+Expect 1.2.3 followed by Building 1.2.3. With an expanded worker kit,
+append --runtime python, blood-locked or blood-static to worker-install to
+include that runtime. Select its DANUBE_IMAGE separately for jobs.
+Keep the worker private and use it only for trusted jobs.
+"#
+
+priv const CHECK_HELP: str = r#"Usage: danube check [TASK ...] [OPTIONS] | danube run TASK ... [OPTIONS]
+
+  --pipeline NAME       Select danube/pipelines/NAME.blood (default: check)
+  --library NAME        Include a reviewed helper from danube/lib/
+  --input FILE          Allow an individual relative file
+  --tree DIR            Allow a small directory
+  --project-tree DIR    Allow a larger project directory (build budget)
+  --binary-tree DIR     Allow raw files in one project directory (build budget)
+  --project-inputs HEX  Use the reviewed path digest from danube inputs
+  --plan                Explain selected jobs and print the source digest
+  --expect SOURCE       Refuse a snapshot that differs from the preview
+  --retain              Keep the snapshot for resume and retry
+  --enqueue             Retain and queue for a supervisor instead of running here
+
+Choose named tasks, all tasks (default), or one affected scope:
+  --changed             Worktree changes since HEAD, including untracked files
+  --staged              Changes in the Git index, using staged contents
+  --since REF           Worktree changes since the merge base with REF
+Use --commit FULL_SHA for all or named tasks at an exact commit.
+
+Before granting access, use danube tasks and danube inputs. Both accept
+--pipeline, --library and either --staged or --commit. A non-null waiting
+task means later stages depend on its result. Named selection stops after
+the requested tasks and their prerequisites. Use check for dynamic expansion.
+"#
+
+priv const GIT_HELP: str = r#"Track a local Git branch from its repository root on the server
+
+  danube discover
+  danube connect --repository PROJECT BRANCH --plan
+  danube connect --repository PROJECT BRANCH --expect ID
+  danube activate NAME --connection PROJECT --input FILE --plan
+  danube activate NAME --connection PROJECT --input FILE --expect ACTIVATION
+  danube poll NAME --track ACTIVATION --interval 5
+
+Review the connection id, then after.activation in the separate previews.
+Replace --input FILE with the exact grants for this pipeline on both lines.
+Connection alone starts no work. Keep danube supervise running separately.
+Inspect the binding with danube registration NAME. See README.md for
+controller startup, worker approval and service configuration.
+
+For a remote branch, start in a dedicated mirror of the same Git format:
+  danube activate NAME COMMIT BRANCH --definitions /reviewed/repo \
+    --git-url HTTPS_URL [--git-basic sha256//BASE64] --input FILE --plan
+  Repeat with --expect ACTIVATION instead of --plan.
+  danube poll NAME --tip ACTIVATION
+  danube poll NAME --fetch ACTIVATION
+
+For --git-basic, verify the TLS public key pin independently. Install
+a read credential before polling. Keep tokens out of URLs and arguments.
+Set DANUBE_GIT_WRAP_KEY on the controller and polling CLI to a private
+file outside state (32 random bytes as 64 lowercase hex characters).
+Set DANUBE_GIT_HISTORY to the same dedicated mode-0700 directory on both,
+outside state and separate from the key. Keep history across rotations.
+  danube git-credential NAME ACTIVATION --install /private/read.json
+  danube git-credential NAME ACTIVATION --status
+  danube git-credential NAME ACTIVATION --history [--expect HEAD]
+  danube git-credential NAME ACTIVATION --install /private/next.json --replace REVISION
+  danube git-credential NAME ACTIVATION --rewrap REVISION --to /private/next-key
+  danube git-credential NAME ACTIVATION --remove REVISION
+Keep each history head independently to check the prefix during recovery.
+Rewrap preserves token and expiry. Switch clients and controller to the
+new DANUBE_GIT_WRAP_KEY after rewrapping every active credential.
+Use --install - to read JSON from a pipe. Use mode 0400 or 0600 for
+private files. JSON fields: activation, url,
+username, token and expires (Unix seconds, up to 24 hours ahead).
+Remove plaintext input after import and revoke old tokens at the Git server.
+"#
+
+priv const RUNS_HELP: str = r#"Usage: danube runs [--active] [--before NUMBER]
+       danube runs --number NUMBER
+
+List up to 32 runs, newest first. To continue, pass next to --before
+and repeat --active if used. The active count covers the installation.
+An exact number returns one run or an empty list. Use the id with
+danube status RUN or danube diagnose RUN to inspect a result.
+"#
+
+priv const LOG_HELP: str = r#"Usage: danube logs ATTEMPT [--tail LINES | --service | --follow]
+  danube logs ATTEMPT --follow [--cursors | --after CURSOR]
+  danube logs --pipeline RUN
+  danube logs --search RUN TEXT [--job JOB] [--stream stdout|stderr|service]
+  danube logs --page RUN JOB ATTEMPT [--head | --around RECORD | --after CURSOR]
+
+Find a run with danube runs [--active] [--before NUMBER] or danube runs
+--number NUMBER. Use the returned id with danube status RUN to list
+attempt IDs. Use danube diagnose RUN JOB to
+identify the failing attempt and danube tests RUN JOB for its report.
+Live output is provisional. The sealed attempt log is the final record.
+"#
+
+priv const RETRY_HELP: str = r#"Usage: danube retry RUN JOB ATTEMPT DECISION
+       danube finish RUN JOB ATTEMPT DECISION
+
+Read danube diagnose RUN JOB for available actions and the current window.
+Use window.attempt and window.decision before the deadline. Retry uses the
+original inputs. Finish closes the window and accepts the failure.
+For a retained foreground run, continue with danube resume RUN.
+For a queued run, keep the supervisor running.
+
+After finalization, preview a linked run with danube rerun RUN --plan.
+To test a source fix, start a new check against the corrected revision.
+"#
+
+priv const READER_HELP: str = r#"First reader on a fresh installation (operator)
+
+  danube roster first-reader ORG PERSON /private/signing.pub NAME ACTIVATION \
+    --job JOB --tests --logs > /private/members.json
+  danube roster set new /private/members.json --plan
+  danube roster set new /private/members.json --expect DIGEST
+
+Verify identity, organization, registration and key independently. The draft
+alone grants nothing. Omit the entire --job clause for verdict-only access.
+Add --diagnosis for exit codes, failure reasons, service and memory state.
+Add --listed to include this job's status and attempt IDs in checks --jobs.
+Add --artifact only to share the entire output of this producer across
+successful validations, including every member and future matching builds.
+Only on an ordinary branch, add --activity before --job to list the
+registration and disclose future commit IDs and verdicts to this reader.
+Review the draft and plan before applying its exact digest. Then enroll
+a separate login key using login invite, accept and enroll. See README.md
+for guarded setup, existing rosters and the HTTPS inspection listener.
+After enrollment, export a public selection for the reader:
+  danube login welcome PERSON ORG ORIGIN [--inspect-latest] [REGISTRATION ...] > welcome.json
+Only include listed branches with independent latest-result grants.
+--inspect-latest requests currently listed jobs on those tips, never history.
+"#
+
+priv const CHECKS_HELP: str = r#"Read a Git check with an enrolled login key
+
+  danube checks PORT PERSON NAME ACTIVATION COMMIT --organization ORG --key /private/login
+  danube checks PORT PERSON --directory --organization ORG --installation ID --key /private/login
+  danube checks PORT PERSON NAME ACTIVATION --latest --organization ORG \
+    --installation ID --key /private/login
+  danube checks auto PERSON NAME ACTIVATION --latest --organization ORG \
+    --ssh /private/reader --key /private/login
+  danube checks auto PERSON NAME ACTIVATION COMMIT --organization ORG \
+    --ssh /private/reader --key /private/login --wait 60
+  danube checks PORT PERSON NAME ACTIVATION COMMIT --organization ORG \
+    --installation ID --key /private/login --job JOB logs ATTEMPT --all
+
+Save a verdict as JSON to fill the Git fields in the inspection page.
+On an activity-enabled page, use directory JSON to choose more branches.
+Verify the installation ID independently. Only SSH can use auto.
+For a single exact verdict, --wait SECONDS waits up to 240 seconds while
+missing or pending. Exit 0 means success, 1 failed or cancelled, 2 error,
+3 unresolved or archived. The CLI prints one JSON result on a clean read.
+Append --jobs to a pinned exact commit command to list authorized jobs,
+their states and attempt IDs. Each job requires a listing grant.
+For a job read append --job JOB status, diagnose, tests ATTEMPT or logs
+ATTEMPT to the exact commit command. Diagnose requires a separate grant.
+Logs default to the last 50 records. Use --all alone for the complete
+committed streams as JSON. Pin the installation or use a pinned SSH reader.
+
+With a separate artifact grant, append these to a pinned commit command:
+  --job JOB artifact
+  --job JOB artifact ATTEMPT --sha256 DIGEST --out FILE
+  --job JOB artifact ATTEMPT --sha256 DIGEST --member NAME MEMBER_DIGEST --out FILE
+Review the receipt first. Use a new filename in a private working directory.
+Successful downloads create a non-executable file and print nothing.
+
+Paste a fresh challenge into the waiting prompt (not a shell):
+  danube checks sign-browser ORIGIN INSTALLATION PERSON - --review --key /private/login
+Or use a private directory:
+  danube checks sign-browser ORIGIN INSTALLATION PERSON /private/challenge.json \
+    --review --key /private/login > /private/response.json
+Or preview and confirm in separate steps:
+  danube checks sign-browser ORIGIN INSTALLATION PERSON /private/challenge.json --plan
+  danube checks sign-browser ORIGIN INSTALLATION PERSON /private/challenge.json \
+    --expect DIGEST --key /private/login > /private/response.json
+
+Confirm the origin and installation independently. Review every field in
+the plan before entering its digest. Select only the signed response in
+the same browser within 30 seconds. Keep the private key off the page.
+"#
+
+priv const IMAGE_HELP: str = r#"Test a trusted standalone Linux AMD64 executable from a successful job
+
+  danube pack RUN JOB SHA256 app-image
+  danube verify-image RUN JOB SHA256 app-image
+  danube smoke ALIAS RUN JOB SHA256 app-image --plan
+  danube smoke ALIAS RUN JOB SHA256 app-image --expect SOURCE [--enqueue [--key TOKEN]]
+  danube candidate smoke CANDIDATE SMOKE_RUN probe --expect-stdout SHA256
+
+Use the raw artifact digest from status. Choose a new directory for pack.
+Compare the preview's imports and images to the original receipt before
+confirming its source digest. Use the same alias as the release candidate.
+Smoke compiles a fixed Blood pipeline and retains the run. The job is probe.
+For queued work run danube supervise --once on the selected route. Use an
+artifact input budget over 32 KiB; bulk-build accepts up to 32 MiB.
+For image review, supply the independently expected SHA-256 of exact
+stdout bytes, including any final newline. Omitting it only inspects the run.
+This command runs cooperative code and cannot approve publication.
+"#
+
+priv const PROVENANCE_HELP: str = r#"Local Git build provenance (unqualified builder)
+
+  danube candidate sources CANDIDATE
+  danube provenance statement CANDIDATE ALIAS
+  danube provenance export CANDIDATE ALIAS --out-dir evidence
+
+Copy the new evidence directory privately, preserving permissions. It
+includes all candidate receipts and only the selected artifact. Confirm
+the pins and service public key independently on the offline machine:
+  danube provenance sign CANDIDATE ALIAS ACTIVATION COMMIT \
+    /private/evidence /private/service.pub --plan
+Review the entire statement and any file set member digests. The signature
+covers the collected artifact as a whole. To sign, replace --plan with
+--expect DIGEST --key /private/service.
+Save stdout as the detached signature. Return only that signature.
+
+On the controller:
+  danube provenance verify CANDIDATE ALIAS ROSTER SERVICE \
+    evidence/statement.json signature evidence/artifact.bin [--minimum unqualified|l2|l3]
+
+Never put signing keys on a worker. Local verification cannot satisfy SLSA L2 or L3.
+"#
+
+priv const ROLLOUT_HELP: str = r#"Inspect a development service rollout
+
+  danube review rollout TARGET REVISION --history
+  danube review rollout TARGET REVISION --outcome
+  danube review rollout TARGET REVISION --observe
+  danube review rollout TARGET REVISION --current
+
+History and outcome read local evidence. Set DANUBE_TEST_SERVICE to the
+reviewed loopback endpoint for signed reads. Use --observe to resolve an
+outstanding issue. Use --current for a fresh read after completion.
+Exit 0 for --current requires a successful deployment with all reviewed
+services still matching. Exit 1 reports drift or an unsuccessful deployment.
+Exit 2 means the observation could not be verified.
+
+Omitting the flag can issue an update. See README.md before doing so.
+"#
+
+priv fn help_page(topic: str) -> str fails { Problem } {
+    match topic {
+        "" => OVERVIEW,
+        "start" | "worker-install" | "doctor" => START_HELP,
+        "check" | "run" | "inputs" | "tasks" | "resume" => CHECK_HELP,
+        "git" | "git-credential" | "discover" | "connect" | "activate" | "poll" | "supervise" => GIT_HELP,
+        "runs" => RUNS_HELP,
+        "checks" => CHECKS_HELP,
+        "roster" => READER_HELP,
+        "provenance" => PROVENANCE_HELP,
+        "review" | "rollout" => ROLLOUT_HELP,
+        "pack" | "verify-image" | "smoke" => IMAGE_HELP,
+        "logs" | "status" | "diagnose" | "tests" | "view" => LOG_HELP,
+        "retry" | "finish" | "rerun" => RETRY_HELP,
+        _ => fail problem("Unknown help topic. Try: danube help start | check | git | logs | retry | checks | roster"),
+    }
+}
+
+/// Never inspect the controller connection or run a command to obtain help.
+priv fn help_request(args: [str]) -> bool {
+    !args.is_empty() && (args[0] == "help" || args[0] == "--help" || args[0] == "-h" ||
+        (args.len() == 2 && (args[1] == "--help" || args[1] == "-h")))
+}
+
+priv fn show_help(args: [str]) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    if args.len() > 2 { fail problem("Usage: danube help [TOPIC]") }
+    let topic = if args.len() == 1 { "" } else if args[1] == "--help" || args[1] == "-h" { args[0] } else { args[1] }
+    std.sys.Stdio.write_out(help_page(topic)?) ?? fail problem("Cannot print help")
+    0
+}
+
+test "help recognizes only a standalone request or a sole command flag" {
+    assert help_request(["--help"]) && help_request(["help","run"]) && help_request(["check","-h"])
+    assert !help_request([]) && !help_request(["check","--since","--help"])
+    assert !help_request(["logs","--search","run","--help"])
+    assert help_page("run")? == help_page("check")?
+    assert (try help_page("unknown")).is_err()
+}

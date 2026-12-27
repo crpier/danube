@@ -1,0 +1,72 @@
+namespace local
+
+priv const SMOKE_USAGE: str = "Usage: danube smoke ALIAS RUN JOB SHA256 DIRECTORY (--plan | --expect SOURCE [--enqueue [--key TOKEN]])"
+
+/// This command can select exactly one executable. No project pipeline,
+/// extra file access, helper, service or guest placement is implicit.
+priv fn smoke_options(args: [str]) -> Options fails { Problem } {
+    let plan = args.len() == 7 && args[6] == "--plan"
+    let queued = (args.len() == 9 || args.len() == 11) && args[8] == "--enqueue"
+    if (!plan && !((args.len() == 8 || queued) && args[6] == "--expect" && flow.digest(args[7]))) ||
+        !flow.token(args[1]) || !flow.token(args[2]) || !flow.token(args[3]) || !flow.digest(args[4]) ||
+        !ci.file_path(args[5]) || args[5].contains("/") { fail problem(SMOKE_USAGE) }
+    let grant = Grant { alias:args[1].clone(),run:args[2].clone(),job:args[3].clone(),
+        digest:args[4].clone(),layout:args[5].clone() }
+    let options = Options { grants:[grant],explain:plan,retain:!plan,enqueue:queued,
+        expect:if plan { "" } else { args[7].clone() } }
+    if args.len() == 11 {
+        if args[9] != "--key" || !flow.token(args[10]) || args[10].len() > 90 { fail problem(SMOKE_USAGE) }
+        options.key = "queue-${args[10]}"
+    }
+    options
+}
+
+/// Derive pins from custody and the whole layout. Normal input capture
+/// checks them again after compilation, including on --expect.
+priv fn smoke_image(grant: Grant) -> flow.Scratch needs { Channel, std.sys.Fs } fails { Problem } {
+    let entry = resolve_grant(grant)?
+    if !entry.members.is_empty() { fail problem("Scratch images require a single executable blob") }
+    let bytes = receipt_bytes(entry.artifact)?
+    let packed = check_scratch("./${grant.layout}",entry,bytes.view_of())?
+    flow.Scratch { manifest:packed.manifest,index:packed.index }
+}
+
+/// Only restricted token and digest literals can reach the source.
+/// Compile and retain a normal Blood module for verification and replay.
+priv fn smoke_source(alias: str, image: flow.Scratch) -> str fails { Problem } {
+    if !flow.token(alias) || !flow.valid_scratch(image) { fail problem("Invalid smoke image pins") }
+    let source = "namespace pipeline\npub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {\n"
+    source.push("    let probe = ci.scratch_check(\"probe\",\"Run /app\",ci.imported(\"$alias\"),\"${image.manifest}\",\"${image.index}\")\n")
+    source.push("    plan.stages.push(ci.Stage { label:\"Smoke\",tasks:[probe] })\n}\n")
+    source
+}
+
+priv fn smoke_plan(alias: str, image: flow.Scratch) -> ci.Plan {
+    let task = ci.scratch_check("probe","Run /app",ci.imported(alias),image.manifest,image.index)
+    ci.Plan { stages:[ci.Stage { label:"Smoke",tasks:[task] }] }
+}
+
+test "smoke requires an exact import and a review before execution" {
+    let args: Vec<str> = ["smoke","binary","run","pack",IMAGE,"layout","--plan"]
+    let preview = smoke_options(args)?
+    assert preview.explain && !preview.retain && !preview.enqueue && preview.expect.is_empty()
+    assert (try smoke_options(args[0..6])).is_err()
+    assert (try smoke_options([])).is_err()
+    args[6] = "--expect"
+    args.push(PYTHON.clone())
+    let direct = smoke_options(args)?
+    assert !direct.explain && direct.retain && !direct.enqueue && direct.expect == PYTHON
+    args.push("--enqueue")
+    args.push("--key")
+    args.push("probe-1")
+    let queued = smoke_options(args)?
+    assert queued.retain && queued.enqueue && queued.key == "queue-probe-1"
+    args[9] = "--input"
+    assert (try smoke_options(args)).is_err()
+    args[5] = "../layout"
+    assert (try smoke_options(args[0..8])).is_err()
+    let image = flow.Scratch { manifest:"sha256:$IMAGE",index:"sha256:$PYTHON" }
+    assert (try smoke_source("app\"",image)).is_err()
+    image.index = "latest"
+    assert (try smoke_source("app",image)).is_err()
+}

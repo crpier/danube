@@ -1,0 +1,27 @@
+namespace report
+
+/// Only normalized cases leave this process. No report-supplied path is
+/// ever opened. Empty output means the document could not be accepted.
+priv fn parse() -> u8 needs { std.sys.Stdio } {
+    let data = std.sys.Stdio.read_all_bytes(16392) ?? return 1
+    let text = data.into_str() ?? return 1
+    let parts = std.text.split_once(text, "\n") ?? return 1
+    if parts.after.len() > 16384 { return 1 }
+    let cases = if parts.before == "junit" {
+        let .Some(rows) = junit(parts.after) else { return 1 }
+        rows
+    } else if parts.before == "json" {
+        std.json.decode<Vec<flow.Case>>(parts.after) ?? return 1
+    } else { return 1 }
+    if !flow.valid_cases(cases) { return 1 }
+    std.sys.Stdio.write_out(std.json.encode(cases)) ?? return 2
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let result = parse()
+        if result == 1 { return 3 }
+        result
+    }
+}

@@ -1,0 +1,96 @@
+namespace flow
+
+/// Separate from the login signature. The member approves one exact
+/// retry invitation in the context of one signed single-job session.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BrowserRetry { pub login: CheckLogin, pub scope: str, pub invitation: Invitation }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SignedBrowserRetry { pub request: BrowserRetry, pub signature: str }
+
+/// Shared by the online decision and durable replay. The member endorsement
+/// covers the complete login, including any explicit inspection opt-in.
+pub fn retry_context(login: CheckLogin, job: str) -> bool {
+    if !valid_check_login(login) || !login.follow.is_empty() || login.browser.is_empty() { return false }
+    let access = if login.invited_retry == .Some(true) { DiagnosticAccess.Inspection } else { DiagnosticAccess.Status }
+    login.diagnostic == .Some(DiagnosticRequest { job:job.clone(),access })
+}
+
+pub fn browser_order(q: BrowserRetry) -> Option<RetryOrder> {
+    let login = q.login
+    let who = q.invitation.permission.recipient ?? return .None
+    let scope = q.invitation.permission.scope
+    let installation = login.installation ?? return .None
+    if !retry_context(login,scope.job) || !digest(q.scope) || login.person != who.member ||
+        login.organization != scope.organization { return .None }
+    let order = RetryOrder { installation:installation.clone(),invitation:q.invitation.clone() }
+    if !valid_retry_order(order) { return .None }
+    .Some(order)
+}
+
+pub fn check_session_id(scope: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-check-revocation-v1:$scope")))
+}
+
+pub fn browser_retry_packet(q: BrowserRetry) -> str {
+    let installation = q.login.installation ?? return ""
+    retry_statement(installation,q.invitation.port,q.invitation.permission,check_session_id(q.scope),.Some(q.login.clone()))
+}
+
+pub fn browser_retry_digest(q: BrowserRetry) -> str {
+    let data = "danube-browser-retry-v2\n${std.json.encode(q)}\n"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+test "browser retry requires the same organization, person, status job and live scope coordinates" {
+    let id = std.text.repeat("c",64)
+    let org = OrganizationId { name:"north" }
+    let scope = Observation { run:"run",job:"suite",client:"review",seconds:60,
+        organization:.Some(org.clone()),retry:.Some(RetryGrant { attempt:"first",decision:4 }) }
+    let who = Recipient { member:"ada",kind:.Person,roster:id.clone() }
+    let invitation = Invitation { purpose:invitation_purpose(scope),port:47000,challenge:id.clone(),
+        permission:Permission { id:invitation_id(id),scope,expires:"2026-12-01T00:01:00Z",
+            pending:true,recipient:.Some(who),rule:"one" } }
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",installation:.Some(InstallationId { id:id.clone() }),
+        check:.Some(ValidationSubject { registration:"verify",activation:id.clone(),commit:std.text.repeat("a",40) }),
+        organization:.Some(org),diagnostic:.Some(DiagnosticRequest { job:"suite",access:.Status }) }
+    let q = BrowserRetry { login:login.clone(),scope:id,invitation }
+    let .Some(order) = browser_order(q) else { assert false; return }
+    let selected = q.clone()
+    selected.login.follow = [BranchValidator { registration:"verify",activation:std.text.repeat("c",64) }]
+    assert valid_check_login(selected.login) && browser_order(selected).is_none()
+    let digest = browser_retry_digest(q)
+    assert digest != retry_digest(order)
+    q.scope = std.text.repeat("d",64)
+    assert browser_retry_digest(q) != digest
+    let packet = browser_retry_packet(q)
+    assert packet.contains(check_session_id(q.scope)) && !packet.contains(q.scope)
+    assert !packet.contains("\"challenge\"") && packet.contains("\"login\"")
+    assert packet != retry_packet(order)
+    q.login.diagnostic = .Some(DiagnosticRequest { job:"suite",access:.Logs })
+    assert browser_order(q).is_none()
+    q.login.diagnostic = .Some(DiagnosticRequest { job:"suite",access:.Inspection })
+    assert valid_check_login(q.login) && browser_order(q).is_none()
+    q.login.invited_retry = .Some(true)
+    assert browser_order(q).is_some()
+    let approved = browser_retry_packet(q)
+    assert approved.contains("invited_retry") && approved != packet
+    q.login.invited_retry = .Some(false)
+    assert !valid_check_login(q.login) && browser_order(q).is_none()
+    q.login.invited_retry = .None
+    q.login.diagnostic = .Some(DiagnosticRequest { job:"suite",access:.DetailedInspection })
+    assert valid_check_login(q.login) && browser_order(q).is_none()
+    q.login.diagnostic = .Some(DiagnosticRequest { job:"other",access:.Status })
+    assert browser_order(q).is_none()
+    q.login = login.clone()
+    q.login.organization = .Some(OrganizationId { name:"south" })
+    assert browser_order(q).is_none()
+    q.login = login.clone()
+    q.login.person = "zoe"
+    assert browser_order(q).is_none()
+    q.login = login
+    q.login.browser = ""
+    assert browser_order(q).is_none()
+}

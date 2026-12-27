@@ -1,0 +1,49 @@
+namespace local
+
+priv const CHECK_ARTIFACT_USAGE: str = "Usage: --job JOB artifact [ATTEMPT --sha256 DIGEST [--member NAME MEMBER_DIGEST] --out FILE]"
+
+priv fn check_selection(args: [str]) -> GrantRead fails { Problem } {
+    if args.is_empty() || args[0] != "artifact" { fail problem(CHECK_ARTIFACT_USAGE) }
+    if args.len() == 1 { return .CheckArtifact { pin:.None,output:"" } }
+    let member = args.len() == 9
+    let end = if member { 7u64 } else { 4u64 }
+    if args.len() != end+2 || !flow.token(args[1]) || args[2] != "--sha256" || !flow.digest(args[3]) ||
+        args[end] != "--out" || !ci.file_path(args[end+1]) || args[end+1].contains("/") { fail problem(CHECK_ARTIFACT_USAGE) }
+    let pin = flow.ArtifactGrant { attempt:args[1].clone(),digest:args[3].clone() }
+    if member {
+        if args[4] != "--member" || !ci.file_path(args[5]) || !flow.digest(args[6]) { fail problem(CHECK_ARTIFACT_USAGE) }
+        pin.member = .Some(flow.ArtifactMember { name:args[5].clone(),digest:args[6].clone() })
+    }
+    .CheckArtifact { pin:.Some(pin),output:args[end+1].clone() }
+}
+
+/// Keep the filename on the client. Verify every byte before staging,
+/// including for SSH, where the final frame is binary through clean EOF.
+priv fn print_check_job(run: str, job: str, read: GrantRead, reply: http.ClientResponse) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, ImageExport } fails { Problem } {
+    let .CheckArtifact { pin,output } = read else { return print_job_read(run,job,read,reply)? }
+    let .Some(grant) = pin else {
+        let value = reply.json<flow.CheckArtifact>() ?? fail problem("Invalid artifact receipt")
+        if !flow.matches_check_artifact(run,job,value) { fail problem("Unexpected artifact receipt") }
+        std.sys.Stdio.write_out("${std.json.encode(value)}\n") ?? fail problem("Cannot write artifact receipt")
+        return 0
+    }
+    let digest = flow.download_digest(grant)
+    if !ci.file_path(output) || output.contains("/") || reply.bytes().len() > flow.ARTIFACT_LIMIT ||
+        hash(reply.bytes()) != digest { fail problem("Artifact differs from signed selection") }
+    let dir = stage_layout(".")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    export_member("$dir/data",reply.bytes(),false)?
+    if !publish_new("$dir/data","./$output")? { fail problem("Cannot publish artifact; expected a new file") }
+    sync_layout_dir(".")?
+    0
+}
+
+test "a signed artifact download requires a pinned attempt and a new local filename" {
+    assert check_selection(["artifact"])? is .CheckArtifact { pin:.None,.. }
+    assert check_selection(["artifact","a","--sha256",IMAGE,"--out","app"])? is .CheckArtifact { pin:.Some(_),.. }
+    assert check_selection(["artifact","a","--sha256",IMAGE,"--member","bin/app",PYTHON,"--out","app"])? is .CheckArtifact { pin:.Some(_),.. }
+    assert (try check_selection(["artifact","a","--out","app"])).is_err()
+    assert (try check_selection(["artifact","a","--sha256",IMAGE,"--out","dir/app"])).is_err()
+    assert (try check_selection(["artifact","a","--sha256",IMAGE,"--member","bin/app","--out","app"])).is_err()
+}

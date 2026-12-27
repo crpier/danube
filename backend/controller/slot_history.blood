@@ -1,0 +1,42 @@
+namespace controller
+
+priv fn approved_pin(fleet: flow.Fleet, pin: str) -> bool {
+    for target in fleet.allowed { if target.pin == pin { return true } }
+    false
+}
+
+/// An enrollment can hold two slots, even after withdrawal. Read both
+/// under one SQL snapshot, then verify the signed attempts outside SQL.
+priv fn worker_reservations(pin: str) -> flow.Reply
+    needs { sql.Db, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let checked = sql.tx { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        let known = for event in fleet.history {
+            if event.change is .Allow { target, .. } && target.pin == pin { break true }
+        } else { false }
+        let rows = tx.query_as<Occupant>(sql"SELECT pin,run,attempt,reserved FROM reservations WHERE pin=$pin AND released=0 ORDER BY reserved LIMIT 3")?
+        if !known && rows.is_empty() { return Option.None }
+        if !known || rows.len() > 2 { fail sql.Error.Decode }
+        let restored = read_recovery(tx)?
+        let now = std.sys.Clock.wall().ns
+        let view = flow.WorkerReservations { pin:pin.clone(),generation:fleet.generation.clone(),
+            revision:fleet.revision,approved:approved_pin(fleet,pin),observed:utc(now) }
+        let proofs: Vec<HostProof> = []
+        for row in rows {
+            let .Some(run) = load(tx,row.run)? else { fail sql.Error.Decode }
+            if run.graph.worker != pin || archived_run(restored,run.number)?.is_some() { fail sql.Error.Decode }
+            let grant = flow.placement_at(fleet,run.graph,row.reserved) ?? fail sql.Error.Decode
+            let phase = flow.holder_phase(run.graph,row.attempt) ?? fail sql.Error.Decode
+            let replay = replay_projection(tx,run,false,.Timing)?
+            let .Some(timing) = replay.timing else { fail sql.Error.Decode }
+            let item = flow.slot_history(timing,row.attempt,phase,grant,now) ?? fail sql.Error.Decode
+            view.held.push(item)
+            for proof in replay.proofs { proofs.push(proof.clone()) }
+        }
+        Option.Some((view,proofs))
+    }?
+    let .Some((view,proofs)) = checked else { return .Missing }
+    verify_attempts(proofs)?
+    if !flow.valid_worker_reservations(pin,view) { fail sql.Error.Decode }
+    .Reservations(view.clone())
+}

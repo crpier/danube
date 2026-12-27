@@ -1,0 +1,91 @@
+namespace local
+
+/// The server marks only contention before inventory and before any
+/// mutation. Never repeat an ambiguous request or refresh a stale guard.
+priv fn wait_inventory(state: str, expected: flow.Connection, request: http.ClientRequest, seconds: u64)
+    -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let deadline = seconds*1_000_000_000
+    loop {
+        let response = http.Client.execute(request) ?? fail problem("Inventory response lost; verify custody before retrying")
+        if response.status != 409 || response.headers.get_all("Danube-Inventory") != ["busy"] { return response }
+        let now = std.sys.Clock.now()
+        if now < start || now-start >= deadline { fail problem("Inventory wait expired") }
+        std.sys.Clock.sleep(std.time.millis(100))
+        let current = connection(state)?
+        if current.port != expected.port || current.worker != expected.worker {
+            fail problem("Controller changed during inventory wait")
+        }
+        let retry = std.sys.Clock.now()
+        if retry < now || retry-start >= deadline { fail problem("Inventory wait expired") }
+    }
+}
+
+priv fn inventory_options(args: [str]) -> Option<(u64,u64)> {
+    let n = args.len()
+    if n < 3 || args[n-2] != "--wait" { return .Some((n,0)) }
+    let seconds = std.num.parse_u64(args[n-1]) ?? return .None
+    if seconds < 1 || seconds > 60 || "$seconds" != args[n-1] { return .None }
+    .Some((n-2,seconds))
+}
+
+test "inventory waits are explicit, bounded and leave the guard intact" {
+    assert inventory_options(["prune-artifact","digest"]) == .Some((2,0))
+    assert inventory_options(["prune-artifact","digest","--expect","generation","--wait","60"]) == .Some((4,60))
+    for bad in ["0","-1","01","61","18446744073709551616"] {
+        assert inventory_options(["prune-artifact","digest","--wait",bad.clone()]).is_none()
+    }
+}
+
+priv fn prune_artifact(command: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube prune-artifact SHA256 [--expect GENERATION] [--wait SECONDS]"
+    let (end,seconds) = inventory_options(command) ?? fail problem(usage)
+    let args = command[0..end]
+    if args.len() != 2 && (args.len() != 4 || args[2] != "--expect") { fail problem(usage) }
+    let q = flow.PruneRequest { digest:args[1].clone(),expect:if args.len() == 4 { .Some(args[3].clone()) } else { .None } }
+    if !flow.valid_prune(q) { fail problem(usage) }
+    let .PrunePlan(plan) = Channel.request(.PruneArtifact(q.clone()),seconds)? else {
+        fail problem("Cannot prune artifact; check active work and live receipts, then repeat the preview")
+    }
+    if !flow.valid_prune_plan(q,plan) { fail problem("Unexpected prune inventory") }
+    std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print prune inventory")
+    0
+}
+
+priv fn expire_artifact(command: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube expire-artifact RUN JOB SHA256 REVISION REASON [--elapsed COUNT] [--recovery GENERATION] [--wait SECONDS]"
+    let (end,seconds) = inventory_options(command) ?? fail problem(usage)
+    let args = command[0..end]
+    let .Some(opts) = flow.retention_options(args) else { fail problem(usage) }
+    let revision = std.num.parse_u64(args[4]) ?? fail problem(usage)
+    let q = flow.ExpireArtifact { run:args[1].clone(),job:args[2].clone(),digest:args[3].clone(),
+        revision,reason:args[5].clone(),generation:opts.generation,elapsed:opts.elapsed }
+    if "$revision" != args[4] || !flow.valid_expiry(q) { fail problem(usage) }
+    let .Holds(view) = Channel.request(.ExpireArtifact(q.clone()),seconds)? else {
+        fail problem("Cannot expire artifact; check holds, consumers, recovery generation and maintenance access, or inspect with offline retention")
+    }
+    if !flow.expired_receipt(q,view) { fail problem("Unexpected expiry receipt") }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print expiry receipt")
+    0
+}
+
+priv fn artifact_holds(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube holds RUN JOB [add|remove SHA256 REVISION REASON [--until UTC] [--recovery GENERATION]]"
+    if args.len() != 3 && args.len() < 7 { fail problem(usage) }
+    let q = flow.HoldRequest { run:args[1].clone(),job:args[2].clone() }
+    if args.len() > 3 {
+        let action: flow.HoldAction = match args[3] { "add" => .Add, "remove" => .Remove, _ => fail problem(usage) }
+        let .Some(opts) = flow.retention_options(args) else { fail problem(usage) }
+        let revision = std.num.parse_u64(args[5]) ?? fail problem(usage)
+        if "$revision" != args[5] { fail problem(usage) }
+        q.change = .Some(flow.HoldChange { action,digest:args[4].clone(),revision,reason:args[6].clone(),
+            generation:opts.generation,until:opts.until })
+    }
+    if !flow.valid_hold_request(q) { fail problem(usage) }
+    let .Holds(view) = Channel.call(.Holds(q.clone()))? else {
+        fail problem("Cannot verify artifact holds; check the direct producer, digest, revision, reason and recovery generation")
+    }
+    if !flow.valid_holds(q,view) { fail problem("Unexpected hold receipt") }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print hold receipt")
+    0
+}

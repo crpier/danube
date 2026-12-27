@@ -1,0 +1,68 @@
+namespace flow
+
+/// A read-only installation for one client. Project only this member's
+/// direct grants; team grants and retry authority never apply to services.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceRequest {
+    pub installation: InstallationId, pub generation: str, pub roster: str, pub observed: str,
+    pub organization: OrganizationId, pub member: str, pub client: str, pub key: str, pub expires: str,
+    pub owner: TeamSigner, pub rules: Vec<ObserverRule>,
+}
+
+pub fn service_packet(q: ServiceRequest) -> str { "danube-job-service-v1\n${std.json.encode(q)}\n" }
+
+pub fn valid_service_request(q: ServiceRequest) -> bool {
+    if !digest(q.installation.id) || !digest(q.roster) || (!q.generation.is_empty() && !digest(q.generation)) ||
+        !token(q.member) || !token(q.organization.name) || !token(q.client) || !reviewer_key(q.key) ||
+        !valid_owner(q.owner) || q.owner.key == q.key || q.owner.person.name == q.member || q.rules.len() > 64 {
+        return false
+    }
+    let .Some(end) = roster_deadline(Roster { observed:q.observed.clone(),members:[] }) else { return false }
+    let expiry = std.time.parse_rfc3339(q.expires) ?? return false
+    if std.time.format_rfc3339(expiry) != q.expires || expiry.ns <= end-86_400_000_000_000 ||
+        expiry.ns-end >= 2_592_000_000_000_000 { return false }
+    let seen: std.Set<str> = std.Set.new()
+    for rule in q.rules {
+        let .Member { id } = rule.subject else { return false }
+        if id != q.member || rule.client != q.client || rule.organization != .Some(q.organization.clone()) ||
+            rule.retry.is_some() || !valid_observer_rule(rule) || !seen.insert_str_view(rule.id) { return false }
+    }
+    service_packet(q).len() <= 16384
+}
+
+pub fn service_request(site: InstallationId, generation: str, previous: str, roster: Roster,
+    name: str, person: PersonId) -> Option<ServiceRequest> {
+    let .Some(who) = member(roster,name) else { return .None }
+    let .Some(service) = who.job_service else { return .None }
+    if !who.active || who.kind != .Service || service.management != .Some(.Team) { return .None }
+    let .Some(owner) = team_signer(roster,service.organization,service.owner,person) else { return .None }
+    let rules: Vec<ObserverRule> = []
+    for rule in roster.observers {
+        if rule.subject is .Member { id } && id == name { rules.push(rule.clone()) }
+    }
+    let q = ServiceRequest { installation:site.clone(),generation:generation.clone(),roster:previous.clone(),
+        observed:roster.observed.clone(),organization:service.organization.clone(),member:name.clone(),
+        client:service.client.clone(),key:who.key.clone(),expires:service.expires.clone(),owner,rules }
+    if !valid_service_request(q) { return .None }
+    .Some(q)
+}
+
+pub fn service_predecessor(prior: RosterRecord, q: ServiceRequest) -> bool {
+    prior.installation == .Some(q.installation.clone()) && prior.generation == q.generation &&
+        team_signer(prior.roster,q.organization,q.owner.team,q.owner.person) == .Some(q.owner.clone())
+}
+
+pub fn approved_service(record: RosterRecord, who: Member) -> Option<ServiceRequest> {
+    let .Some(site) = record.installation else { return .None }
+    let .Some(service) = who.job_service else { return .None }
+    let .Some(proof) = service.approval else { return .None }
+    if !current_approval(record,proof) { return .None }
+    service_request(site,record.generation,proof.roster,record.roster,who.id,proof.person)
+}
+
+priv fn valid_service_approval(record: RosterRecord, who: Member) -> bool {
+    let .Some(service) = who.job_service else { return true }
+    if service.management.is_none() || !who.active { return service.approval.is_none() }
+    approved_service(record,who).is_some()
+}

@@ -1,0 +1,51 @@
+namespace local
+
+/// A producer has no state access. An operator can prepare the exact
+/// packet for it or relay a canonical packet it generated independently.
+priv fn external_check(args: [str], path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let name = args[1]
+    if args[0] == "request-check" {
+        if args.len() != 5 { fail problem("Usage: danube request-check NAME ID ACTIVATION COMMIT") }
+        let head = pointer(path)?
+        let period = flow.reading_period(head,args[3]) ?? fail problem("Expected the current active registration")
+        let reg = registered(name,head.activation)?
+        if reg.event_key.is_empty() { fail problem("No external event key approved") }
+        if reg.connection_generation != current_generation()? { fail problem("Reapprove the event key after restore") }
+        let q = flow.ExternalRequest { registration:name.clone(),activation:args[3].clone(),
+            subject:args[4].clone(),id:args[2].clone(),issued:std.time.format_rfc3339(std.sys.Clock.wall()),
+            resumes:period,generation:reg.connection_generation.clone() }
+        if !flow.valid_external_request(q) { fail problem("Expected a request ID and full Git commit") }
+        let (tip,entry) = inspect_entry(reg)?
+        if !entry.interrupted.is_empty() || tip != q.subject { fail problem("Expected the current connected branch commit and entry") }
+        std.sys.Stdio.write_out(flow.external_packet(q)) ?? fail problem("Cannot write external check request")
+        return 0
+    }
+    if args.len() != 4 { fail problem("Usage: danube deliver-check NAME REQUEST SIGNATURE") }
+    let packet = read_file(args[2],1024)?
+    let q = std.json.decode<flow.ExternalRequest>(packet) ?? fail problem("Invalid external check request")
+    let signature = read_file(args[3],1024)?
+    let event = flow.requested_event(q,signature)
+    if q.registration != name || packet != flow.external_packet(q) || !flow.valid_event(event) {
+        fail problem("Invalid external check request or signature")
+    }
+    if !before_first_submission()? {
+        let prior = Channel.call(.Delivery(event.id.clone()))?
+        if prior is .Delivery(saved) {
+            if !flow.same_delivery(saved,event) { fail problem("External check delivery conflict") }
+            return print_delivery(saved)?
+        }
+        if !(prior is .Missing) { fail problem("Cannot confirm previous external check") }
+    }
+    let head = pointer(path)?
+    let reg = registered(name,head.activation)?
+    if flow.reading_period(head,q.activation) != .Some(q.resumes) || q.generation != reg.connection_generation ||
+        reg.event_key.is_empty() || q.generation != current_generation()? || !flow.check_window(q,std.sys.Clock.wall().ns) {
+        fail problem("Inactive or stale external check request")
+    }
+    let dir = verification_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let signer = signatures.Signer { id:"producer",key:reg.event_key.clone() }
+    if !signatures.verify(dir,.ExternalCheck,signer,packet,signature) { fail problem("Invalid external check signature") }
+    poll(name,path,.Delivery(event))?
+}

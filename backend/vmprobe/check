@@ -1,0 +1,26 @@
+test "$(id -u)" = 65534
+test "$(id -g)" = 65534
+test ! -e /agent
+test ! -e /seed/input
+test ! -x /input
+test ! -e /out/response
+test ! -e /tmp/fixture.db
+test -z "$(ls /dev/vport* 2>/dev/null || true)"
+grep -q '^CapBnd:[[:space:]]*0000000000000000$' /proc/self/status
+grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
+grep -q '^tmpfs /tmp tmpfs rw,nosuid,nodev,noexec,' /proc/mounts
+/usr/bin/danube-guest-db &
+service=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    if nc -w 1 127.0.0.1 8080 </dev/null >/tmp/status 2>/dev/null; then break; fi
+    kill -0 "$service"
+    sleep 0.1
+done
+printf 'ready\n' | cmp - /tmp/status
+test -s /tmp/fixture.db
+printf '%064d' 0 | tr 0 '?' | nc -w 1 127.0.0.1 8080 >/tmp/miss
+printf 'missing\n' | cmp - /tmp/miss
+head -c 64 /input | nc -w 1 127.0.0.1 8080 >/out/response
+wait "$service"
+cmp /input /out/response
+printf 'sqlite verified\n'

@@ -1,0 +1,54 @@
+namespace controller
+
+/// Never expose the run's revision clock to a job reader. In particular
+/// an open interval must not disclose the last transition of a sibling.
+@derive(std.Json)
+priv struct ObservedInterval {
+    phase: flow.TimingPhase, since: str, elapsed_ms: Option<i64>,
+    @std.Json(omit_empty) attempt: str = "",
+}
+
+@derive(std.Json)
+priv struct ObservedTimings {
+    run: str, job: str, clock_regressed: bool, steps: Vec<ObservedInterval> = [],
+    estimate: Option<flow.JobEstimate> = .None,
+}
+
+priv fn job_intervals(view: flow.RunTiming, job: str) -> Option<ObservedTimings> {
+    for row in view.jobs {
+        if row.job != job { continue }
+        let result = ObservedTimings { run:view.run.clone(),job:job.clone(),clock_regressed:view.clock_regressed }
+        for i in 0..row.steps.len() {
+            let step = row.steps[i]
+            result.steps.push(ObservedInterval { phase:step.phase,since:view.recorded[step.from-1].clone(),
+                attempt:step.attempt.clone(),elapsed_ms:if i+1 == row.steps.len() { .None } else { step.elapsed_ms } })
+        }
+        return .Some(result)
+    }
+    .None
+}
+
+priv fn browser_timings(reader: SignedCheck, request: flow.DiagnosticRequest, run: Run, recipe: str, view: flow.RunTiming)
+    -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let denied = http.Response.status(403)
+    let unavailable = http.Response.status(409)
+    if reader.login.browser.is_empty() || request.access != .Timings { return denied }
+    let .Some(subject) = reader.login.check else { return denied }
+    if timing_scope(run).is_none() { return denied }
+    if view.run != run.id || view.revision != run.revision.to_u64() { return unavailable }
+    let result = job_intervals(view,request.job) ?? return denied
+    if request.baseline.is_empty() { return http.Response.json(200,result) }
+    let cutoff = sql.scalar<i64>("SELECT rowid FROM transitions WHERE run=? AND revision=1",[sql.text(run.id)])?
+    let recent: Vec<DurationSample> = []
+    for commit in request.baseline {
+        let prior = subject.clone()
+        prior.commit = commit.clone()
+        let .Some(loaded) = comparison_sample(run,prior,request,recipe,cutoff)? else { return unavailable }
+        let old = loaded.run ?? return unavailable
+        let history = loaded.timing ?? return unavailable
+        if history.run != old.id || !history.terminal || history.revision != old.revision.to_u64() { return unavailable }
+        sample_attempts(mut recent,run,old,history)?
+    }
+    result.estimate = job_estimate(request.job,recent.view_of())
+    http.Response.json(200,result)
+}

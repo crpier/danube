@@ -1,0 +1,28 @@
+namespace pipeline
+
+/// Build one development binary per attempt. Only the pinned compiler
+/// and linker run here; the resulting programs leave as inert artifacts.
+priv fn binary(name: str, package: str) -> ci.Task {
+    let script = r#"cd backend
+        mkdir -p "$HOME/.cache/blood"
+        ln -s /usr/blood/std-store/k2-std "$HOME/.cache/blood/k2-std"
+        blood build --dev -o "$DANUBE_ARTIFACT" "#
+    script.push("${package}.main")
+    ci.Task {
+        id:name.clone(), label:"Build $name", runtime:.Some(.Blood0023Native),
+        files:["backend/workspace.blood","backend/package.lock"],
+        trees:["backend/flow","backend/controller","backend/sdk","backend/snapshots","backend/planning",
+            "backend/local","backend/example/danube","backend/guest","backend/fanout","backend/compiler/bridge",
+            "backend/evaluator","backend/checks/slow","backend/checks/observer","backend/checks/qaowner",
+            "backend/vmprobe","backend/guestdb","backend/report","backend/signatures","backend/githubapp",
+            "backend/gittransport","backend/statefiles"],
+        script, artifact:name.clone(), stdout:ci.log_only(),
+    }
+}
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    plan.stages.push(ci.Stage { label:"Build",tasks:[
+        binary("danube","local"), binary("danube-controller","controller"),
+        binary("danube-evaluate","evaluator"), binary("danube-report","report"),
+    ] })
+}

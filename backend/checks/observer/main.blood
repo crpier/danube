@@ -1,0 +1,37 @@
+namespace observer
+
+/// Test substitute for the native evaluator. Inspect what the process
+/// itself can see, before any Wasm restrictions take effect.
+priv fn inventory(dir: str, expected: [str]) -> bool needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list_lossless(dir) ?? return false
+    if !listing.invalid.is_empty() || listing.entries.len() != expected.len() { return false }
+    for item in listing.entries {
+        let found = for name in expected { if name == item.name { break true } } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn isolated() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if std.os.args() != ["/module"] || std.sys.Env.var("LD_LIBRARY_PATH") != .Some("/lib") { return false }
+    if std.sys.Env.var("RAYON_NUM_THREADS") != .Some("4") ||
+        std.sys.Env.var("MALLOC_ARENA_MAX") != .Some("2") { return false }
+    for name in ["DANUBE_STATE","DANUBE_EVALUATOR","DANUBE_PIPELINE","DANUBE_WASMTIME_LIB","HOME","PATH","PRIVATE"] {
+        if std.sys.Env.var(name).is_some() { return false }
+    }
+    let stdin = std.sys.Stdio.read_all_bytes(32) ?? return false
+    if !stdin.is_empty() || !inventory("/",["lib","lib64","module","evaluate"]) ||
+        !inventory("/lib64",["ld-linux-x86-64.so.2"]) ||
+        !inventory("/lib",["libc.so.6","libm.so.6","libgcc_s.so.1","libpthread.so.0","libdl.so.2","libwasmtime.so"]) {
+        return false
+    }
+    let input = std.sys.Fs.read_text("/module") ?? return false
+    input == "probe" && (try std.sys.Fs.create_dir_mode("/scratch",0o700)).is_err()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if isolated() { std.sys.Stdio.eprintln("Verified isolated evaluator inventory") }
+        1u8
+    }
+}

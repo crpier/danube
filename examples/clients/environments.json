@@ -1,0 +1,41 @@
+{
+  "kind": "client-scenario",
+  "version": 1,
+  "case": "Compare Store workloads, then follow an independent QA image transfer",
+  "sources": ["run-184.json", "artifacts.json", "access.json"],
+  "viewer": "pat",
+  "production": {
+    "policy": "policy3",
+    "branch": {"run": 182, "source": "fix/tax", "receipt": "api-preview", "result": "admission_denied", "workloadMessage": "Operation unavailable for this workload."},
+    "protected": {"run": 184, "receipts": ["api-v1", "web-v2"], "review": "p8", "deployment": "d9", "reviewTeam": "release-managers"}
+  },
+  "qa": {
+    "start": "2026-12-20T14:40:00Z",
+    "operation": "t21",
+    "source": "Store candidates",
+    "receipt": "api-v1",
+    "destination": "QA / store/api",
+    "binding": "qa-copy",
+    "revision": 7,
+    "owner": "platform",
+    "recipient": "QA image copier",
+    "observer": "QA registry observer",
+    "versions": ["v4", "v5"],
+    "lifetimeSeconds": {"session": 300, "registry": 900},
+    "scenarios": {
+      "queued": {"title": "Awaiting handoff", "events": []},
+      "blocked": {"title": "Export revoked", "events": ["withdraw"]},
+      "uncertain": {"title": "Copy reply lost", "events": ["issue", "send"]},
+      "revoked": {"title": "Access revoked", "events": ["issue", "send", "revoke"]},
+      "stale": {"title": "Authority stale", "events": ["stale"]}
+    },
+    "checks": [
+      {"events": ["rotate", "issue"], "issuedVersion": "v5"},
+      {"events": ["issue", "rotate"], "issuedVersion": "v4", "nextVersion": "v5"},
+      {"events": ["withdraw"], "cannot": ["issue", "send"]},
+      {"events": ["issue", "revoke"], "cannot": ["issue", "send"], "write": "none"},
+      {"events": ["issue", "send", "revoke", "sessionEnd"], "write": "unknown", "registry": "pending"},
+      {"events": ["issue", "send", "revoke", "sessionEnd", "registryEnd", "observe"], "write": "verified", "writes": 1, "deployments": 0}
+    ]
+  }
+}

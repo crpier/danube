@@ -1,0 +1,158 @@
+namespace flow
+
+test "sealed stdout needs an explicit recipe and cannot supply replay evidence" {
+    let id = std.text.repeat("d",64)
+    let graph = example()
+    let report = Report { image:id.clone(),code:0,stdout:"",stderr:"" }
+    assert std.json.encode(report) == "{\"image\":\"$id\",\"code\":0,\"stdout\":\"\",\"stderr\":\"\"}"
+    let task = graph.stages[0].jobs[0].clone()
+    assert !std.json.encode(task).contains("\"stdout\"")
+    report.stdout_log = id.clone()
+    assert !valid_report(report)
+    report.memory = .Some(.NoKill)
+    assert valid_report(report) && !matches_policy(task,report)
+    task.stdout = .Some(.Log)
+    graph.stages[0].jobs[0] = task.clone()
+    assert !admissible(graph)
+    task.recipe = id.clone()
+    assert matches_policy(task,report)
+    task.phase = .Finished { attempt:"a",outcome:.Succeeded }
+    task.report = .Some(report.clone())
+    graph.stages[0].jobs[0] = task
+    assert evidence(graph,"api").is_none()
+    report.stdout = "partial"
+    assert !valid_report(report)
+}
+
+test "bulk receipts require direct placement or signed execution and a matching bulk link" {
+    let id = std.text.repeat("d",64)
+    let file = Artifact { digest:id.clone(),bytes:ARTIFACT_LIMIT }
+    let result = Report { code:0,image:id.clone(),stdout:"",stderr:"",memory:.Some(.NoKill),artifact:.Some(file.clone()) }
+    assert valid_report(result)
+    result.execution = .Some(Execution { step:0,signature:"sig",finished:"2026-12-01T00:00:00Z",expired:false })
+    assert valid_report(result) && !linked_output(.Some(.BuildArtifacts),result)
+    assert !linked_output(.Some(.LargeBuild),result) && linked_output(.Some(.BulkBuild),result)
+    assert linked_pin(id,id,.Some(.BulkBuild)) != linked_pin(id,id,.Some(.LargeBuild))
+    let graph = example()
+    graph.stages[0].jobs[0].imports = ["data"]
+    graph.imports = [Import { alias:"data",run:"parent",source:id.clone(),job:"pack",attempt:"a",slot:"data",artifact:file }]
+    let open = Fleet { generation:"" }
+    assert bound_imports(graph) && permits_graph(open,graph)
+    graph.worker = id.clone()
+    graph.image = id.clone()
+    assert bound_imports(graph) && !permits_graph(open,graph)
+    assert artifact_limit(graph,result) == BUILD_ARTIFACT_LIMIT
+    result.signature = "-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n"
+    assert valid_report(result) && artifact_limit(graph,result) == ARTIFACT_LIMIT
+    let target = Placement { pin:id.clone(),image:id.clone(),slots:1 }
+    assert !allows(target,graph)
+    target.signature = "linked"
+    target.link_budget = .Some(.BuildArtifacts)
+    assert !allows(target,graph)
+    target.link_budget = .Some(.LargeBuild)
+    assert !allows(target,graph)
+    target.link_budget = .Some(.BulkBuild)
+    assert allows(target,graph)
+    result.artifact = .Some(Artifact { digest:id,bytes:ARTIFACT_LIMIT+1 })
+    assert !valid_report(result) && !linked_output(.Some(.BulkBuild),result)
+}
+
+test "large linked artifacts require the matching approval on inputs and results" {
+    let id = std.text.repeat("d",64)
+    let file = Artifact { digest:id.clone(),bytes:BUILD_ARTIFACT_LIMIT }
+    let result = Report { code:0,image:id.clone(),stdout:"",stderr:"",artifact:.Some(file.clone()) }
+    assert !valid_report(result)
+    result.memory = .Some(.NoKill)
+    assert valid_report(result)
+    result.execution = .Some(Execution { step:0,signature:"sig",finished:"2026-12-01T00:00:00Z",expired:false })
+    assert valid_report(result) && !linked_output(.None,result) && !linked_output(.Some(.Build),result)
+    assert linked_output(.Some(.BuildArtifacts),result)
+    let graph = example()
+    graph.stages[0].jobs[0].imports = ["data"]
+    let entry = Import { alias:"data",run:"parent",source:id.clone(),job:"pack",attempt:"a",slot:"data",artifact:file }
+    graph.imports = [entry.clone()]
+    assert bound_imports(graph) && !valid_guest_import(entry)
+    graph.worker = id.clone()
+    graph.image = id.clone()
+    let target = Placement { pin:id.clone(),image:id.clone(),slots:1 }
+    assert bound_imports(graph) && allows(target,graph)
+    target.signature = "linked"
+    assert !allows(target,graph)
+    target.link_budget = .Some(.Build)
+    assert !allows(target,graph)
+    target.link_budget = .Some(.BuildArtifacts)
+    assert allows(target,graph)
+    let duplicate = entry.clone()
+    duplicate.alias = "second"
+    graph.imports.push(duplicate)
+    graph.stages[0].jobs[0].imports.push("second")
+    assert bound_imports(graph) && !allows(target,graph)
+    graph.stages[0].jobs[0].imports = ["data"]
+    target.link_budget = .None
+    entry.artifact.bytes = 32768
+    graph.imports = [entry.clone()]
+    assert bound_imports(graph) && valid_guest_import(entry) && allows(target,graph)
+}
+
+test "reject cycles, duplicate nodes, missing prerequisites and impossible states" {
+    let graph = example()
+    assert valid(graph, 1)
+    graph.stages[0].jobs[0].dependencies = ["verify"]
+    assert !valid(graph, 1)
+    graph = example()
+    graph.stages[0].jobs[0].id = "web"
+    assert !valid(graph, 1)
+    graph = example()
+    graph.stages[1].jobs[0].dependencies = ["unknown"]
+    assert !valid(graph, 1)
+    graph = example()
+    graph.stages[1].jobs[0].phase = .Queued
+    assert !valid(graph, 1)
+}
+
+test "a blocked dependent does not stop independent work" {
+    let graph = example()
+    let .Some(a) = advance(graph, 1, .Assign { job: "api", revision: 1 }, "a") else { assert false; return }
+    let .Some(b) = advance(a, 2, .Complete { job: "api", attempt: "a", outcome: .Failed }, "") else { assert false; return }
+    assert b.stages[1].jobs[0].phase is .Blocked
+    assert b.stages[0].jobs[1].phase is .Queued
+    assert conclusion(b) is .None
+    let .Some(c) = advance(b, 3, .Assign { job: "web", revision: 3 }, "b") else { assert false; return }
+    let .Some(d) = advance(c, 4, .Complete { job: "web", attempt: "b", outcome: .Succeeded }, "") else { assert false; return }
+    assert conclusion(d) is .Some(.Failed)
+    assert advance(d, 5, .Assign { job: "verify", revision: 5 }, "c") is .None
+}
+
+test "both completion orders agree; only the assigned attempt can commit" {
+    let .Some(a) = advance(example(), 1, .Assign { job: "api", revision: 1 }, "a") else { assert false; return }
+    assert advance(a, 2, .Assign { job: "web", revision: 1 }, "b") is .None
+    assert advance(a, 2, .Assign { job: "web", revision: 2 }, "a") is .None
+    let .Some(b) = advance(a, 2, .Assign { job: "web", revision: 2 }, "b") else { assert false; return }
+    let api = Action.Complete { job: "api", attempt: "a", outcome: .Succeeded }
+    let web = Action.Complete { job: "web", attempt: "b", outcome: .Succeeded }
+    assert advance(b, 3, .Complete { job: "api", attempt: "b", outcome: .Succeeded }, "") is .None
+    let .Some(c) = advance(b, 3, api, "") else { assert false; return }
+    assert c.stages[1].jobs[0].phase is .Waiting
+    assert advance(c, 4, api, "") is .None
+    let .Some(d) = advance(b, 3, web, "") else { assert false; return }
+    let .Some(e) = advance(c, 4, web, "") else { assert false; return }
+    assert e.stages[1].jobs[0].phase is .Queued
+    assert advance(d, 4, api, "") == .Some(e)
+}
+
+test "reject forged admission data, oversized reports and inconsistent recovered results" {
+    let graph = example()
+    graph.stages[0].jobs[0].started = "earlier"
+    assert !admissible(graph)
+    graph = example()
+    let result = Report { image: std.text.repeat("f", 64), code: 1, stdout: "", stderr: std.text.repeat("x", 2048) }
+    assert valid_report(result)
+    graph.stages[0].jobs[0].report = .Some(result.clone())
+    assert !admissible(graph)
+    graph.stages[0].jobs[0].phase = .Finished { attempt: "a", outcome: .Succeeded }
+    assert !valid(graph, 3)
+    result.stdout = std.text.repeat("x", 2049)
+    assert !valid_report(result)
+    result.stdout = "nul\0"
+    assert !valid_report(result)
+}

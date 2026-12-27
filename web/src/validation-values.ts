@@ -1,0 +1,150 @@
+import { z } from "zod"
+
+export const digest = z.string().regex(/^[a-f0-9]{64}$/)
+export const commit = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
+export const token = z.string().regex(/^[a-z0-9][a-z0-9-]{0,95}$/)
+export const subject = z.strictObject({ registration: token, activation: digest, commit })
+export const verdict = z.strictObject({
+  subject,
+  definition: commit,
+  state: z.enum(["pending", "succeeded", "failed", "cancelled"]),
+  run: token,
+  revision: z.int().positive().max(64),
+  source: digest,
+})
+export const missing = z.strictObject({
+  subject,
+  definition: commit,
+  state: z.literal("missing"),
+  run: z.null(),
+  revision: z.literal(0),
+})
+export const status = z
+  .strictObject({
+    run: token,
+    job: token,
+    attempt: token.nullable(),
+    previous: token.nullable(),
+    state: z.enum([
+      "waiting",
+      "queued",
+      "preparing",
+      "running",
+      "stopping",
+      "awaiting_retry",
+      "finished",
+      "cancelled",
+      "blocked",
+      "reused",
+    ]),
+    outcome: z.enum(["succeeded", "failed", "cancelled"]).nullable(),
+  })
+  .refine(({ attempt, previous, state, outcome }) => {
+    if (previous && previous === attempt) return false
+    switch (state) {
+      case "finished":
+        return !!outcome && (!!attempt || (outcome === "failed" && !!previous))
+      case "reused":
+        return !attempt && !previous && outcome === "succeeded"
+      case "preparing":
+      case "running":
+      case "stopping":
+        return !!attempt && !outcome
+      case "awaiting_retry":
+        return !attempt && !!previous && !outcome
+      case "waiting":
+      case "blocked":
+        return !attempt && !previous && !outcome
+      default:
+        return !attempt && !outcome
+    }
+  })
+
+export const signedCheck = z
+  .strictObject({
+    verdict: z.union([verdict, missing]),
+    status: status.nullable(),
+    access: z.enum(["inspection", "detailed_inspection", "status"]).nullable(),
+    invited_retry: z.literal(true).optional(),
+  })
+  .refine(
+    (v) => (!v.invited_retry || v.access === "inspection") && (!v.status || v.status.run === v.verdict.run),
+  )
+export type SignedCheck = z.output<typeof signedCheck>
+
+export const report = z.strictObject({
+  coverage: z.enum(["complete", "invalid", "missing", "partial"]),
+  policy: z.object({ role: z.enum(["diagnostic", "required"]), format: z.enum(["junit", "json"]) }),
+  cases: z
+    .array(
+      z.strictObject({
+        name: z.string().max(192),
+        result: z.enum(["passed", "failed", "skipped"]),
+        message: z.string().max(512).optional(),
+        file: z.string().max(192).optional(),
+        line: z.int().positive().optional(),
+      }),
+    )
+    .max(32),
+})
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error("Unexpected branch snapshot")
+}
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+export const validator = subject.omit({ commit: true })
+export const organization = z.strictObject({ name: token })
+export const directory = z
+  .strictObject({ organization, registrations: z.array(validator).max(64) })
+  .refine(({ registrations }) =>
+    registrations.every((v, i) => !i || registrations[i - 1]!.registration < v.registration),
+  )
+export const activity = z.strictObject({
+  directory,
+  branches: z
+    .array(z.strictObject({ validator, latest: verdict.nullable() }))
+    .min(1)
+    .max(50),
+})
+export type Activity = z.output<typeof activity>
+export function validateActivity(
+  data: Activity,
+  login: { follow?: z.output<typeof validator>[] | undefined; organization: { name: string } },
+  previous?: Activity,
+) {
+  const { follow, organization } = login
+  check(follow && same(data.directory.organization, organization) && data.branches.length === follow.length)
+  for (const [i, { validator, latest }] of data.branches.entries()) {
+    check(same(validator, follow[i]))
+    if (latest) {
+      check(
+        latest.subject.registration === validator.registration &&
+          latest.subject.activation === validator.activation,
+      )
+    }
+    const old = previous?.branches[i]?.latest
+    if (!old || same(old, latest)) continue
+    check(latest)
+    if (old.run !== latest.run) {
+      check(old.subject.commit !== latest.subject.commit)
+    } else {
+      check(
+        old.state === "pending" &&
+          latest.revision > old.revision &&
+          same(old.subject, latest.subject) &&
+          latest.source === old.source &&
+          latest.definition === old.definition,
+      )
+    }
+  }
+}
+
+export const latestJobs = z
+  .strictObject({
+    run: token,
+    jobs: z.array(z.strictObject({ status, access: z.enum(["status", "inspection"]) })).max(16),
+  })
+  .refine(({ run, jobs }) =>
+    jobs.every(({ status: s }, i) => s.run === run && (!i || jobs[i - 1]!.status.job < s.job)),
+  )
+export type LatestJobs = z.output<typeof latestJobs>

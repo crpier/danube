@@ -1,0 +1,116 @@
+namespace flow
+
+/// One immutable, digest-addressed set of accepted producer receipts.
+/// Changing an origin changes the candidate even for identical bytes.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Candidate { pub format: str, pub components: Vec<Import> }
+
+pub fn candidate(entries: Vec<Import>) -> Option<Candidate> {
+    if entries.is_empty() || entries.len() > 8 { return .None }
+    let components = entries.clone()
+    components.sort_by(|a: Import, b: Import| -> std.Ordering { a.alias.cmp(b.alias) })
+    for i in 0..components.len() {
+        let current = components[i]
+        if !valid_import(current) { return .None }
+        for j in 0..i {
+            let earlier = components[j]
+            if earlier.alias == current.alias || earlier.attempt == current.attempt { return .None }
+        }
+    }
+    .Some(Candidate { format: "danube-candidate-1", components })
+}
+
+pub fn candidate_id(value: Candidate) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(value))))
+}
+
+pub fn matches_candidate(entries: Vec<Import>, id: str) -> bool {
+    let .Some(value) = candidate(entries) else { return false }
+    candidate_id(value) == id
+}
+
+/// Evidence for one cooperative test attempt. A side job, an assertion
+/// about another candidate or a reused result cannot stand in for it.
+@derive(Eq, Show, std.Json)
+pub struct CandidateEvidence {
+    pub candidate: str, pub run: str, pub source: str, pub job: str, pub recipe: str,
+    pub attempt: str, pub evidence: str, pub passed: u64, pub skipped: u64, pub retried: bool,
+}
+
+pub fn candidate_evidence(id: str, work: Work, job_id: str) -> Option<CandidateEvidence> {
+    if work.graph.shard.is_some() { return .None }
+    tested_candidate(id, work, job_id)
+}
+
+/// Additional evidence for exporting the tested executable image. Its
+/// single input must be the entire candidate, including the exact origin.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SmokeEvidence {
+    pub run: str, pub source: str, pub job: str, pub recipe: str, pub attempt: str,
+    pub evidence: str, pub image: Scratch, pub cwd: str,
+    @std.Json(omit_empty) pub stdout_sha256: str = "",
+}
+
+pub fn valid_smoke(proof: SmokeEvidence) -> bool {
+    token(proof.run) && digest(proof.source) && token(proof.job) && digest(proof.recipe) &&
+        token(proof.attempt) && digest(proof.evidence) && valid_scratch(proof.image) && proof.cwd == "/tmp" &&
+        (proof.stdout_sha256.is_empty() || digest(proof.stdout_sha256))
+}
+
+/// Keep unasserted receipts readable for inspection and reconciliation.
+/// A new executable release requires an independently supplied expectation.
+pub fn asserted_smoke(policy: ReviewPolicy) -> bool {
+    let .Some(proof) = policy.scratch else { return true }
+    digest(proof.stdout_sha256)
+}
+
+pub fn smoke_evidence(value: Candidate, work: Work, id: str, expected: str = "") -> Option<SmokeEvidence> {
+    let g = work.graph
+    if g.guest.is_some() || value.components.len() != 1 || g.imports != value.components || !g.parent.is_empty() ||
+        !needs_snapshot(g) || g.stages.len() != 1 || g.stages[0].jobs.len() != 1 ||
+        conclusion(g) != .Some(.Succeeded) { return .None }
+    let job = g.stages[0].jobs[0]
+    let .Some(image) = job.scratch else { return .None }
+    let .Finished { outcome: .Succeeded, attempt } = job.phase else { return .None }
+    let .Some(report) = job.report else { return .None }
+    if job.id != id || job.failure.is_some() || job.interrupted.is_some() || job.container.is_empty() ||
+        job.imports != [value.components[0].alias.clone()] || !matches_policy(job,report) ||
+        !passed(report) || report.memory != .Some(.NoKill) { return .None }
+    let .Some(mark) = evidence(g,id) else { return .None }
+    if !expected.is_empty() && (!report.stdout_log.is_empty() ||
+        std.enc.hex_32(std.crypto.sha256(report.stdout)) != expected) { return .None }
+    .Some(SmokeEvidence { run: work.id.clone(), source: work.source.clone(), job: id.clone(),
+        recipe: job.recipe.clone(), attempt: attempt.clone(), evidence: mark, image: image.clone(), cwd: "/tmp",
+        stdout_sha256:expected.clone() })
+}
+
+priv fn tested_candidate(id: str, work: Work, job_id: str) -> Option<CandidateEvidence> {
+    let graph = work.graph
+    if !digest(id) || graph.candidate != id || !matches_candidate(graph.imports, id) ||
+        conclusion(graph) != .Some(.Succeeded) { return .None }
+    let .Some(job) = producer(graph, job_id, graph.stages.len()) else { return .None }
+    tested_job(id,graph.imports,work.id,work.source,job)
+}
+
+/// Callers first bind all imports to the candidate. A detached job can
+/// reproduce a receipt but cannot establish a successful run on its own.
+priv fn tested_job(id: str, components: [Import], run: str, source: str, job: Job) -> Option<CandidateEvidence> {
+    let .Finished { outcome: .Succeeded, attempt } = job.phase else { return .None }
+    let .Some(report) = job.report else { return .None }
+    let .Some(tests) = report.tests else { return .None }
+    if tests.policy.role != .Required || !passing(tests) || !matches_policy(job, report) { return .None }
+    for entry in components {
+        let mounted = for alias in job.imports { if alias == entry.alias { break true } } else { false }
+        if !mounted { return .None }
+    }
+    let .Some(proof) = job_evidence(job) else { return .None }
+    let count = 0u64
+    for item in tests.cases { if item.result == .Passed { count += 1 } }
+    .Some(CandidateEvidence {
+        candidate: id.clone(), run: run.clone(), source: source.clone(), job: job.id.clone(),
+        recipe: job.recipe.clone(), attempt: attempt.clone(), evidence: proof, passed: count,
+        skipped: tests.cases.len() - count, retried: job.failure.is_some() || job.interrupted.is_some(),
+    })
+}

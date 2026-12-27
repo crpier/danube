@@ -1,0 +1,12 @@
+.blood/
+danube-controller
+/danube
+/danube-evaluate
+/danube-report
+/danube-vm-probe
+/danube-guest-db
+/check.wasm
+/slow.wasm
+/fanout.wasm
+danube.db*
+controller.lock

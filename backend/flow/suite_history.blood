@@ -1,0 +1,112 @@
+namespace flow
+
+/// Pin the progress record, including the accepted prefix and any pending
+/// run ID. A pending run may itself advance after this record was written.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SuiteQuery { pub target: str, pub revision: str, pub first: u64 = 1 }
+
+pub fn valid_suite_query(q: SuiteQuery) -> bool {
+    token(q.target) && digest(q.revision) && q.first > 0 && q.first <= 80
+}
+
+@derive(Copy,Eq,Show,std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ShardDisposition { Accepted, Rejected, Pending, Unstarted }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShardTests {
+    pub ordinal: u64, pub disposition: ShardDisposition, pub outcome: Option<Outcome> = .None,
+    pub history: Option<TestRun> = .None, pub archived: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SuitePage {
+    pub target: str, pub revision: str, pub session: str, pub candidate: str, pub generation: str,
+    pub job: str, pub state: SuiteState, pub count: u64, pub first: u64, pub next: Option<u64>,
+    pub items: Vec<ShardTests> = [],
+}
+
+pub fn suite_page(q: SuiteQuery, record: SuiteRecord, job: str) -> Option<SuitePage> {
+    let suite = record.suite
+    if !valid_suite_query(q) || q.target != suite.target || q.first > suite.count || !token(job) { return .None }
+    let next: Option<u64> = if q.first + 8 <= suite.count { .Some(q.first + 8) } else { .None }
+    .Some(SuitePage { target:q.target.clone(),revision:q.revision.clone(),first:q.first,next,
+        session:record.session.clone(),candidate:suite.candidate.clone(),generation:suite.generation.clone(),
+        job:job.clone(),state:record.state,count:suite.count })
+}
+
+pub fn suite_slot(record: SuiteRecord, ordinal: u64) -> (ShardDisposition,str) {
+    if ordinal > 0 && ordinal <= record.results.len() { return (.Accepted,record.results[ordinal-1].run.clone()) }
+    if ordinal == record.results.len()+1 {
+        if record.pending { return (.Pending,record.run.clone()) }
+        if !record.run.is_empty() { return (.Rejected,record.run.clone()) }
+    }
+    (.Unstarted,"")
+}
+
+@derive(std.Json)
+pub struct SuiteSummary {
+    pub accepted: u64 = 0, pub rejected: u64 = 0, pub unstarted: u64 = 0, pub pending: u64 = 0,
+    pub failed_shards: u64 = 0, pub cancelled: u64 = 0, pub archived: u64 = 0,
+    pub attempts: u64 = 0, pub retried: u64 = 0, pub complete: u64 = 0,
+    pub partial: u64 = 0, pub missing: u64 = 0, pub invalid: u64 = 0,
+    pub markers: u64 = 0, pub unexpected_markers: u64 = 0,
+    pub executions: u64 = 0, pub passed: u64 = 0, pub failed: u64 = 0, pub skipped: u64 = 0,
+    pub distinct_names: u64 = 0,
+}
+
+/// Count occurrences in report order across attempts. A repeated name
+/// is not evidence that two occurrences represent the same test.
+pub fn suite_summary(rows: [ShardTests]) -> SuiteSummary {
+    let s = SuiteSummary {}
+    let seen: std.Set<str> = std.Set.new()
+    for row in rows {
+        match row.disposition {
+            .Accepted => { s.accepted += 1 }, .Rejected => { s.rejected += 1 },
+            .Unstarted => { s.unstarted += 1 }, .Pending => { s.pending += 1 },
+        }
+        if row.archived { s.archived += 1 }
+        if row.outcome == .Some(.Failed) { s.failed_shards += 1 }
+        if row.outcome == .Some(.Cancelled) { s.cancelled += 1 }
+        let .Some(history) = row.history else { continue }
+        if history.attempts.len() > 1 { s.retried += 1 }
+        for attempt in history.attempts {
+            s.attempts += 1
+            match attempt.coverage {
+                .Complete => { s.complete += 1 }, .Partial => { s.partial += 1 },
+                .Missing => { s.missing += 1 }, .Invalid => { s.invalid += 1 },
+            }
+            for item in attempt.cases {
+                if item.name == "shard-${row.ordinal}" { s.markers += 1; continue }
+                if item.name.starts_with("shard-") { s.unexpected_markers += 1; continue }
+                if seen.insert_str_view(item.name) { s.distinct_names += 1 }
+                match item.result {
+                    .Failed => { s.failed += 1; s.executions += 1 },
+                    .Passed => { s.passed += 1; s.executions += 1 },
+                    .Skipped => { s.skipped += 1 },
+                }
+            }
+        }
+    }
+    s
+}
+
+test "suite case counts keep duplicate occurrences, attempts and unexpected markers separate" {
+    let attempt = TestAttempt { attempt:"one",code:1,passed:false,coverage:.Partial,cases:[
+        Case { name:"prefix",result:.Failed },Case { name:"prefix",result:.Skipped },
+        Case { name:"shard-2",result:.Passed }] }
+    let history = TestRun { run:"run",source:"source",revision:7,started:"time",phase:.Exhausted,
+        attempts:[attempt.clone()] }
+    attempt.attempt = "two"
+    attempt.cases = [Case { name:"prefix",result:.Passed },Case { name:"shard-1",result:.Passed }]
+    history.attempts.push(attempt)
+    let rows: Vec<ShardTests> = [ShardTests { ordinal:1,disposition:.Rejected,outcome:.Some(.Failed),history:.Some(history) },
+        ShardTests { ordinal:2,disposition:.Unstarted }]
+    let s = suite_summary(rows)
+    assert s.markers == 1 && s.unexpected_markers == 1 && s.distinct_names == 1 && s.executions == 2
+    assert s.failed == 1 && s.passed == 1 && s.skipped == 1 && s.attempts == 2 && s.retried == 1
+    assert s.rejected == 1 && s.failed_shards == 1 && s.unstarted == 1 && s.partial == 2
+}

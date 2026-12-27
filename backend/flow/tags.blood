@@ -1,0 +1,107 @@
+namespace flow
+
+/// A tag observation concerns a mutable registry name. It never changes
+/// the immutable publication or authorizes a write to that name.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TagState { Matched, Conflict, Missing, Unavailable, Invalid }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TagObservation {
+    pub name: str, pub state: TagState, pub at: str,
+    @std.Json(omit_empty) pub manifest: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TagSample { pub tags: Vec<TagObservation> }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TagHistory { pub publication: Publication, pub samples: Vec<TagSample> = [] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TagJournal { pub history: TagHistory, pub checksum: str }
+
+pub const MAX_TAG_SAMPLES: u64 = 128
+
+/// OCI tags are single ASCII path segments. Preserve case and require
+/// a unique order in both the signed policy and every recorded response.
+pub fn valid_tags(tags: [str]) -> bool {
+    if tags.is_empty() || tags.len() > 8 { return false }
+    for i in 0..tags.len() {
+        let name = tags[i]
+        if name.is_empty() || name.len() > 128 ||
+            (i > 0 && name.cmp(tags[i-1]) != .Greater) { return false }
+        for j in 0..name.len() {
+            let c = name.byte(j)
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '_' || (j > 0 && (c == '.' || c == '-'))) { return false }
+        }
+    }
+    true
+}
+
+pub fn tag_checksum(history: TagHistory) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(history))))
+}
+
+pub fn valid_tag_history(history: TagHistory, record: Publication, tags: [str]) -> bool {
+    if !valid_publication(record) || !record.verified_once || history.publication != record ||
+        !valid_tags(tags) || history.samples.is_empty() || history.samples.len() > MAX_TAG_SAMPLES { return false }
+    let last = last_issue(record)
+    for sample in history.samples {
+        if sample.tags.len() != tags.len() { return false }
+        for i in 0..tags.len() {
+            let item = sample.tags[i]
+            let stamp = std.time.parse_rfc3339(item.at) ?? return false
+            if stamp.ns <= 0 || stamp.ns < last || std.time.format_rfc3339(stamp) != item.at ||
+                item.name != tags[i] { return false }
+            last = stamp.ns
+            match item.state {
+                .Matched | .Conflict => {
+                    let id = std.text.strip_prefix(item.manifest,"sha256:") ?? return false
+                    if !digest(id) || (item.state == .Matched) != (id == record.manifest) { return false }
+                },
+                .Missing | .Unavailable | .Invalid => { if !item.manifest.is_empty() { return false } },
+            }
+        }
+    }
+    true
+}
+
+pub fn tag_history(raw: str, record: Publication, tags: [str]) -> Option<TagHistory> {
+    let journal = std.json.decode<TagJournal>(raw) ?? return .None
+    if !valid_tag_history(journal.history,record,tags) || tag_checksum(journal.history) != journal.checksum ||
+        std.json.encode(journal) != raw { return .None }
+    .Some(journal.history)
+}
+
+test "registry names are bounded and observations bind ordered names, chronology and publication" {
+    let tags = ["Beta","v1.0.0"]
+    assert valid_tags(tags) && valid_tags(["_a",std.text.repeat("b",128)])
+    for bad in ["","-x",".","..","/x","x?y","x:y","a%20","a b","a#b",std.text.repeat("a",129)] {
+        assert !valid_tags([bad.clone()])
+    }
+    assert !valid_tags(["a","a"]) && !valid_tags(["b","a"])
+    assert !valid_tags(["a","b","c","d","e","f","g","h","i"])
+    let record = Publication { target:"release",revision:std.text.repeat("a",64),candidate:std.text.repeat("b",64),
+        manifest:std.text.repeat("c",64),registry:TestRegistry {port:5000,repository:"app"},verified_once:true }
+    let history = TagHistory { publication:record.clone(), samples:[TagSample { tags:[
+        TagObservation {name:"Beta",state:.Matched,manifest:"sha256:${record.manifest}",at:"2026-12-01T00:00:00Z"},
+        TagObservation {name:"v1.0.0",state:.Missing,at:"2026-12-01T00:00:01Z"},
+    ] }] }
+    let raw = std.json.encode(TagJournal { checksum:tag_checksum(history),history:history.clone() })
+    assert tag_history(raw,record,tags) == .Some(history.clone())
+    assert tag_history(raw,record,["Beta","v2"]).is_none()
+    history.samples[0].tags[0].state = .Conflict
+    assert !valid_tag_history(history,record,tags)
+    history.samples[0].tags[0].manifest = "sha256:${record.candidate}"
+    assert valid_tag_history(history,record,tags)
+    history.samples[0].tags[1].at = "2026-11-30T00:00:00Z"
+    assert !valid_tag_history(history,record,tags)
+    record.verified_once = false
+    assert tag_history(raw,record,tags).is_none()
+}

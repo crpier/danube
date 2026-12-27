@@ -1,0 +1,251 @@
+namespace controller
+
+priv fn delegate_at(lease: Lease, tick: u64, wall: i64) -> Decision needs { sql.Db } fails { sql.Error } {
+    provide { RetryClock(tick,wall) } {
+        sql.tx_write { mut tx: sql.Tx => apply_retry(tx,lease,.Unsigned,.Bearer)? }?
+    }
+}
+
+test "a delegated retry and its audit event commit once or roll back together" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let graph = flow.example()
+        graph.supervised = true
+        retry_fixture(graph)?
+        let wall = instant(START_RETRY)?
+        let scope = flow.Observation { client:"agent", run:"r", job:"api", seconds:120,
+            retry:.Some(flow.RetryGrant { attempt:"a",decision:4 }) }
+        let grant = flow.Permission { scope, id:std.text.repeat("e",64), pending:true, rule:"one",
+            expires:utc(wall+120000000000), recipient:.Some(flow.Recipient {
+                member:"sam",kind:.Person,roster:std.text.repeat("a",64) }) }
+        record_access(grant,.Invite,"",START_RETRY)?
+        grant.pending = false
+        let lease = Lease { permission:grant.clone(),start:1,wall,duration:120000000000,bearer:access_id("test") }
+        // The missing claim fails the audit insert after the transition.
+        assert (try delegate_at(lease,1,wall)).is_err()
+        let .Some(before) = read_run("r")? else { assert false; return }
+        assert before.revision == 4 && before.graph.stages[0].jobs[0].phase == .AwaitingRetry
+        assert inbox(flow.InboxRequest {})?.items.len() == 1
+        record_access(grant,.Claim,"",START_RETRY)?
+        assert delegate_at(lease,1,instant(LIMIT_RETRY)?)? is .Conflict
+        assert delegate_at(lease,120000000001,wall)? is .Conflict
+        assert delegate_at(lease,2,wall)? is .Accepted { .. }
+        assert inbox(flow.InboxRequest {})?.items.is_empty()
+        assert delegate_at(lease,3,instant(LIMIT_RETRY)?)? is .Replayed(_)
+        assert delegate_at(lease,120000000001,wall)? is .Conflict
+        assert access_page("r",0)?.events.len() == 3
+        assert commit(decision("competing",.Retry),"",START_RETRY)? is .Conflict
+    }
+}
+
+priv fn order_at(lease: Lease, mode: RetryMode, wall: i64, interrupt: bool) -> Decision needs { sql.Db } fails { sql.Error } {
+    provide { RetryClock(2,wall) } {
+        sql.tx_write { mut tx: sql.Tx =>
+            let result = apply_retry(tx,lease,.Unsigned,mode)?
+            if interrupt && result is .Accepted { .. } { fail sql.Error.Internal }
+            result
+        }?
+    }
+}
+
+test "a signed decision commits the claim and retry together and recovery never admits a new decision" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let graph = flow.example()
+        graph.supervised = true
+        graph.checkout = .Some(flow.Checkout { registration:"verify",activation:std.text.repeat("c",64),branch:"main",
+            definition:std.text.repeat("a",40),subject:std.text.repeat("b",40) })
+        retry_fixture(graph)?
+        let wall = instant(START_RETRY)?
+        let scope = flow.Observation { client:"agent",run:"r",job:"api",seconds:120,
+            organization:.Some(flow.OrganizationId { name:"north" }),retry:.Some(flow.RetryGrant { attempt:"a",decision:4 }) }
+        let grant = flow.Permission { scope,id:std.text.repeat("e",64),pending:true,rule:"one",
+            expires:utc(wall+120000000000),recipient:.Some(flow.Recipient {
+                member:"sam",kind:.Person,roster:std.text.repeat("a",64) }) }
+        record_access(grant,.Invite,"",START_RETRY)?
+        grant.pending = false
+        let lease = Lease { permission:grant,start:1,wall,duration:120000000000 }
+        assert order_at(lease,.Signed,wall,false)? is .Conflict
+        assert order_at(lease,.Bearer,wall,false)? is .Conflict
+        lease.signed_retry = "invalid"
+        assert order_at(lease,.Signed,wall,false)? is .Conflict
+        lease.signed_retry = std.text.repeat("f",64)
+        assert order_at(lease,.Signed,wall,false)? is .Conflict
+        lease.endorsement = .Some(flow.RetrySignature { port:47000,
+            signature:"-----BEGIN SSH SIGNATURE-----\nfixture\n-----END SSH SIGNATURE-----\n" })
+        lease.bearer = access_id("test")
+        assert order_at(lease,.Signed,wall,false)? is .Conflict
+        assert order_at(lease,.Bearer,wall,false)? is .Conflict
+        lease.bearer = ""
+        assert order_at(lease,.Recover,wall,false)? is .Conflict
+        assert order_at(lease,.Signed,instant(LIMIT_RETRY)?,false)? is .Conflict
+        assert (try order_at(lease,.Signed,wall,true)) is .Err(sql.Error.Internal)
+        let .Some(before) = read_run("r")? else { assert false; return }
+        assert before.revision == 4 && access_page("r",0)?.events.len() == 1
+        assert order_at(lease,.Recover,wall,false)? is .Conflict
+        assert order_at(lease,.Signed,wall,false)? is .Accepted { .. }
+        assert order_at(lease,.Signed,wall,false)? is .Conflict
+        assert order_at(lease,.Recover,instant(LIMIT_RETRY)?,false)? is .Replayed(_)
+        assert order_at(lease,.Recover,wall+120000000000,false)? is .Conflict
+        let page = access_page("r",0)?
+        assert page.events.len() == 3 && page.events[1].action == .Claim && page.events[1].revision == 4
+        assert page.events[0].action == .Retry && page.events[0].revision == 5 && page.events[0].at == page.events[1].at
+        assert page.events[0].retry_method == .Some(.Signed) && page.events[1].retry_method.is_none()
+        provide { UnsignedFixtures } {
+            assert (try verified_access_page("r",0)) is .Err(sql.Error.Decode)
+            let .Some(older) = verified_access_page("r",3)? else { assert false; return }
+            assert older.events.len() == 2 && older.events[0].action == .Claim
+        }
+    }
+}
+
+test "a signed retry receipt expires on either clock and cannot be revived by a clock rollback" {
+    let scope = flow.Observation { client:"agent",run:"r",job:"api",seconds:1,
+        organization:.Some(flow.OrganizationId { name:"north" }),retry:.Some(flow.RetryGrant { attempt:"a",decision:4 }) }
+    let grant = flow.Permission { scope,id:std.text.repeat("e",64),expires:LIMIT_RETRY }
+    let proof = std.text.repeat("f",64)
+    let lease = Lease { permission:grant,start:5,wall:10,duration:100,signed_retry:proof.clone() }
+    let state: std.sync.Mutex<Permissions> = std.sync.Mutex.new(Permissions { leases:[lease.clone()] })
+    assert retry_replay(state,std.text.repeat("d",64),5,10).is_none()
+    assert retry_replay(state,proof,104,109).is_some()
+    assert retry_replay(state,proof,104,110).is_none()
+    assert retry_replay(state,proof,104,109).is_none()
+    let _ = std.sync.Mutex.into_inner<Permissions>(move state)
+    let next: std.sync.Mutex<Permissions> = std.sync.Mutex.new(Permissions { leases:[lease] })
+    assert retry_replay(next,proof,105,109).is_none()
+    assert retry_replay(next,proof,104,109).is_none()
+    let _ = std.sync.Mutex.into_inner<Permissions>(move next)
+}
+
+test "validation retry eligibility excludes trials, later passes, schedules, merge groups and reruns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let graph = flow.example()
+        graph.supervised = true
+        retry_fixture(graph)?
+        let .Some(trial) = read_run("r")? else { assert false; return }
+        let scope = flow.Observation { client:"agent",run:"r",job:"api",seconds:30,
+            retry:.Some(flow.RetryGrant { attempt:"a",decision:4 }),organization:.Some(flow.OrganizationId { name:"north" }) }
+        assert !retry_target(trial,scope)
+        let run = trial.clone()
+        let checkout = flow.Checkout { registration:"verify",activation:std.text.repeat("c",64),branch:"main",
+            definition:std.text.repeat("a",40),subject:std.text.repeat("b",40) }
+        run.graph.checkout = .Some(checkout.clone())
+        assert retry_open(run,scope,START_RETRY)
+        let enrolled = run.clone()
+        enrolled.graph.worker = std.text.repeat("d",64)
+        assert retry_open(enrolled,scope,START_RETRY)
+        enrolled.graph.checkout = .None
+        let unscoped = scope.clone()
+        unscoped.organization = .None
+        assert !retry_target(enrolled,unscoped)
+        let local = scope.clone()
+        local.organization = .None
+        assert !retry_target(run,local)
+        let inherited = run.clone()
+        inherited.graph.parent = "prior"
+        assert !retry_target(inherited,scope)
+        let later = run.clone()
+        later.graph.stages.insert(0,flow.Stage { label:"First",jobs:[] })?
+        later.graph.passes = [flow.Pass { through:1,waiting:.None,evidence:.None }]
+        assert !retry_target(later,scope)
+        checkout.merge_group = "group"
+        run.graph.checkout = .Some(checkout.clone())
+        assert !retry_target(run,scope)
+        checkout.merge_group = ""
+        checkout.intended = "2026-12-23T00:00:00Z"
+        run.graph.checkout = .Some(checkout)
+        assert !retry_target(run,scope)
+    }
+}
+
+test "delegation follows a continuous scoped approval up to the exact decision sequence" {
+    let pin = std.text.repeat("a",64)
+    let generation = std.text.repeat("b",64)
+    let image = std.text.repeat("c",64)
+    let activation = std.text.repeat("d",64)
+    let graph = flow.example()
+    graph.supervised = true
+    graph.worker = pin.clone()
+    graph.image = image.clone()
+    graph.checkout = .Some(flow.Checkout { registration:"verify",activation:activation.clone(),
+        branch:"main",definition:std.text.repeat("e",40),subject:std.text.repeat("f",40) })
+    let fleet = flow.Fleet { generation:generation.clone() }
+    let target = flow.Placement { pin:pin.clone(),image,slots:1,enrollment:std.text.repeat("e",64),
+        daemon:std.text.repeat("f",64) }
+    assert flow.change_workers(mut fleet,.Allow { generation:generation.clone(),revision:0,target:target.clone() },START_RETRY,0)
+    assert !retry_placement(fleet,graph,1,5)
+    assert flow.change_workers(mut fleet,.Withdraw { generation:generation.clone(),revision:1,pin:pin.clone() },START_RETRY,5)
+    target.validation = .Some(flow.BranchValidator { registration:"verify",activation })
+    assert flow.change_workers(mut fleet,.Allow { generation:generation.clone(),revision:2,target:target.clone() },START_RETRY,5)
+    assert !retry_placement(fleet,graph,1,10)
+    assert retry_placement(fleet,graph,6,10)
+    assert flow.change_workers(mut fleet,.Withdraw { generation:generation.clone(),revision:3,pin },START_RETRY,10)
+    assert flow.change_workers(mut fleet,.Allow { generation,revision:4,target },START_RETRY,10)
+    assert retry_placement(fleet,graph,6,10)
+    assert !retry_placement(fleet,graph,6,11)
+    assert retry_placement(fleet,graph,11,15)
+}
+
+test "losing the final observer read blocks startup and cannot be masked by a later grant" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        pending_retry()?
+        let scope = flow.Observation { client:"agent",run:"r",job:"api",seconds:60 }
+        let p = flow.Permission { id:std.text.repeat("e",64),scope,expires:LIMIT_RETRY }
+        record_access(p,.Issue,"",START_RETRY)?
+        for _ in 0..34 { record_access(p,.Status,"",START_RETRY)? }
+        let complete = sql.tx { mut tx: sql.Tx => access_chain(tx)? }?
+        assert complete.seq == 35 && complete == sql.tx { mut tx: sql.Tx => access_tail(tx)? }?
+        verify()?
+        sql.exec_script("DELETE FROM access_events WHERE seq=35")?
+        assert (try verify()).is_err()
+        assert (try record_access(p,.Status,"",START_RETRY)).is_err()
+        assert sql.scalar<i64>("SELECT count(*) FROM access_events",[])? == 34
+    }
+}
+
+test "failed access history writes cannot advance a grant or change run history" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        pending_retry()?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let scope = flow.Observation { client: "agent", run: "r", job: run.graph.stages[0].jobs[0].id.clone(), seconds: 60 }
+        let p = flow.Permission { id: std.text.repeat("e",64), scope, expires: LIMIT_RETRY }
+        let now = START_RETRY
+        let early = p.clone()
+        early.expires = utc(instant(LIMIT_RETRY)?-1)
+        assert (try record_access(early,.Issue,"",utc(instant(now)?-1))).is_err()
+        assert (try record_access(p,.Status,"",now)).is_err()
+        record_access(p,.Issue,"",now)?
+        record_access(p,.Status,"",now)?
+        assert (try record_access(p,.Diagnosis,"",now)).is_err()
+        assert (try record_access(p,.Logs,"attempt",now)).is_err()
+        record_access(p,.Revoke,"",now)?
+        assert (try record_access(p,.Status,"",now)).is_err()
+        assert access_page("r",0)?.events.len() == 3
+        let totals = AccessTotals {}
+        for event in access_page("r",0)?.events { count_authorization(mut totals,event.action) }
+        assert totals.events == 3 && totals.issued == 1 && totals.reads == 1 && totals.revocations == 1
+        assert totals.invitations == 0 && totals.claims == 0 && totals.retries == 0
+        let .Some(after) = read_run("r")? else { assert false; return }
+        assert after.revision == run.revision
+        sql.exec_script("DROP TABLE access_events")?
+        assert (try record_access(p,.Issue,"",now)).is_err()
+    }
+}
+
+test "a diagnosis read must commit under its grant without a caller-selected attempt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        pending_retry()?
+        let scope = flow.Observation { client:"agent",run:"r",job:"api",seconds:60,diagnosis:.Some(true) }
+        let p = flow.Permission { id:std.text.repeat("e",64),scope,expires:LIMIT_RETRY }
+        record_access(p,.Issue,"",START_RETRY)?
+        assert (try record_access(p,.Diagnosis,"attempt",START_RETRY)).is_err()
+        sql.exec_script("CREATE TRIGGER refuse_read BEFORE UPDATE ON access_head BEGIN SELECT RAISE(ABORT,'full'); END;")?
+        assert (try record_access(p,.Diagnosis,"",START_RETRY)).is_err()
+        assert access_page("r",0)?.events.len() == 1
+        sql.exec_script("DROP TRIGGER refuse_read")?
+        record_access(p,.Diagnosis,"",START_RETRY)?
+        assert access_page("r",0)?.events[0].action == .Diagnosis
+        verify()?
+    }
+}

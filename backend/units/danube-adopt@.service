@@ -1,0 +1,26 @@
+[Unit]
+Description=Danube signed fast-forward replacement for %i
+After=danube-controller.service
+BindsTo=danube-controller.service
+PartOf=danube-controller.service
+StartLimitIntervalSec=1h
+StartLimitBurst=30
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/danube/git/%i
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_STATE=%h/.local/state/danube DANUBE_PORT=auto
+Environment=DANUBE_BACKEND=%h/.local/opt/danube DANUBE_EVALUATOR=%h/.local/opt/danube/danube-evaluate
+EnvironmentFile=%h/.config/danube/adopt-%i.env
+UnsetEnvironment=DANUBE_PIPELINE
+ExecStart=%h/.local/opt/danube/danube replace %i ${DANUBE_PRIOR} --connection ${DANUBE_PROJECT} --from-trial ${DANUBE_TRIAL} --fast-forward --review ${DANUBE_SIGNATURE} --expect ${DANUBE_EXPECT}
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=60s
+StandardOutput=null
+
+[Install]
+WantedBy=default.target

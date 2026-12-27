@@ -1,0 +1,195 @@
+namespace local
+
+/// Casket emits optional service and test lines, the SHA-256 line, a
+/// single base64 line and then task stdout. A failed command omits the
+/// product entirely. Keep the existing wire format for both cases.
+priv const CAPTURE_QUANTUM: u64 = 262144
+priv fn capture_overhead(limit: u64) -> u64 { 24576 + limit + 4 }
+
+priv struct ProductCapture {
+    scratch: str, headers: u64, prefix: str = "", digest: str = "",
+    sizes: Vec<u64> = [], bytes: u64 = 0, limit: u64 = flow.LARGE_ARTIFACT_LIMIT,
+    log_limit: u64 = flow.LOG_LIMIT,
+}
+
+priv fn capture_enabled(s: Sandbox) -> bool {
+    if !s.assignment.exporting || !s.assignment.header.is_empty() ||
+        s.assignment.task is .Some(ci.Task { scratch:.Some(_), .. }) { return false }
+    match s.budget {
+        .Some(.LargeBuild) | .Some(.BulkBuild) => s.worker.is_empty() && s.leased.is_none(),
+        .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) => flow.digest(s.worker) && s.leased == .Some(true) && s.assignment.task.is_some(),
+        _ => false,
+    }
+}
+
+priv fn capture_config(s: Sandbox, scratch: str) -> ProductCapture {
+    let headers = 0u64
+    if s.assignment.testing.is_some() { headers += 1 }
+    if s.assignment.service.is_some() { headers += 1 }
+    let limits = worker_limits(s.budget,s.image)
+    ProductCapture { scratch:if capture_enabled(s) { scratch.clone() } else { "" },headers,
+        limit:limits.artifact_bytes,log_limit:limits.stderr_bytes }
+}
+
+priv fn capture_header(mut state: ProductCapture, data: [u8]) -> u64 fails { Problem } {
+    let start = 0u64
+    for _ in 0..state.headers {
+        while start < data.len() && start < 24576 && data[start] != 10 { start += 1 }
+        if start >= data.len() || start >= 24576 { fail problem("Missing native product preamble") }
+        start += 1
+    }
+    if start+65 > 24576 || start+65 > data.len() || data[start+64] != 10 { fail problem("Missing native product digest") }
+    state.prefix = std.bytes.to_str(data[0..start]) ?? fail problem("Invalid native product preamble")
+    if state.prefix.contains("\0") { fail problem("Invalid native product preamble") }
+    state.digest = std.bytes.to_str(data[start..start+64]) ?? fail problem("Invalid native product digest")
+    if !flow.digest(state.digest) { fail problem("Invalid native product digest") }
+    start+65
+}
+
+/// Only private, per-unit tmpfs is written while the lease watchdog runs.
+/// Each nonfinal slice ends on a base64 quantum and cannot contain padding.
+priv fn capture_slice(mut state: ProductCapture, text: str, final: bool) needs { std.sys.Fs } fails { Problem } {
+    if final && text.is_empty() { return }
+    let data = std.enc.base64_decode_vec(text,.Standard) ?? fail problem("Invalid native product encoding")
+    let size = data.len()
+    if (!final && size != CAPTURE_QUANTUM/4*3) || state.bytes > state.limit || size > state.limit-state.bytes {
+        fail problem("Invalid native product length")
+    }
+    std.sys.Fs.write("${state.scratch}/slice-${state.sizes.len()}",data) ?? fail problem("Cannot capture native product")
+    state.sizes.push(size)
+    state.bytes += size
+}
+
+/// Wait until even the largest possible diagnostic and all the headers
+/// leave at least one full, nonfinal slice. Small or failed jobs keep
+/// their original inline exit. No UTF-8 conversion of partial diagnostics.
+priv fn drain_capture(mut state: ProductCapture, mut stdout: std.bytes.Bytes) needs { std.sys.Fs } fails { Problem } {
+    if state.scratch.is_empty() { return }
+    while stdout.len() > CAPTURE_QUANTUM+capture_overhead(state.log_limit) {
+        let offset = if state.sizes.is_empty() { capture_header(mut state,stdout.view_of())? } else { 0u64 }
+        let text = std.bytes.to_str(stdout.view_of()[offset..offset+CAPTURE_QUANTUM]) ?? fail problem("Invalid native product")
+        capture_slice(mut state,text,false)?
+        let remaining = std.bytes.Bytes.new()
+        remaining.push_bytes(stdout.view_of()[offset+CAPTURE_QUANTUM..])
+        stdout.clear()
+        stdout.push_bytes(remaining.view_of())
+    }
+}
+
+priv fn end_capture(mut state: ProductCapture, text: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if state.sizes.is_empty() { return text.clone() }
+    let last = std.text.split_once(text,"\n") ?? fail problem("Incomplete native product")
+    capture_slice(mut state,last.before,true)?
+    // Keep an empty envelope in the original position so a memory kill
+    // can discard it without mistaking any task output for a product.
+    "${state.prefix}${state.digest}\n\n${last.after}"
+}
+
+/// After exit, persist and authenticate the exact bytes before publishing
+/// the launch-bound exit record. A partial file cannot establish an exit.
+priv fn persist_capture(dir: str, state: ProductCapture) -> flow.Artifact needs { std.sys.Fs } fails { Problem } {
+    if !flow.digest(state.digest) || state.bytes == 0 || state.bytes > state.limit { fail problem("Missing native product") }
+    let path = "$dir/${state.digest}"
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? fail problem("Cannot create native product")
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd,0o600) ?? fail problem("Cannot restrict native product")
+    write_capture(fd,state)?
+    let stat = statefiles.inspect(fd,path) ?? fail problem("Invalid native product")
+    if stat.len != state.bytes { fail problem("Captured product changed") }
+    std.sys.Fs.sync(fd,.Stable) ?? fail problem("Cannot sync native product")
+    sync_native(dir)?
+    flow.Artifact { digest:state.digest.clone(),bytes:state.bytes }
+}
+
+priv fn write_capture(fd: std.os.Fd, state: ProductCapture) needs { std.sys.Fs } fails { Problem } {
+    let digest = std.crypto.Sha256.new()
+    for i in 0..state.sizes.len() {
+        let piece = "${state.scratch}/slice-$i"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(piece,state.sizes[i]) ?? fail problem("Cannot read captured product")
+        if bytes.len() != state.sizes[i] { fail problem("Captured product changed") }
+        digest.update(bytes.view_of())
+        std.sys.Fs.write_all(fd,bytes.view_of()) ?? fail problem("Cannot persist native product")
+    }
+    if std.enc.hex_32(digest.finish()) != state.digest { fail problem("Captured product changed") }
+}
+
+/// Only small products and the legacy single-frame Witness need a full
+/// byte array. Verify the bytes actually returned by the second pass.
+priv fn captured_bytes(dir: str, file: flow.Artifact) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    if file.bytes == 0 || file.bytes > flow.ARTIFACT_LIMIT { fail problem("Invalid stored product length") }
+    let data = std.bytes.Bytes.with_capacity(file.bytes)
+    while data.len() < file.bytes {
+        let start = data.len()
+        let left = file.bytes-start
+        retained_piece(dir,file,start,if left < TRANSFER_BLOCK { left } else { TRANSFER_BLOCK },mut data)?
+    }
+    if hash(data.view_of()) != file.digest { fail problem("Native product changed") }
+    data.into_vec()
+}
+
+test "direct capture requires the original large budget, a local shell and no lease" {
+    let a = Assignment { name:"danube-run-a",attempt:"a",job:"pack",source:IMAGE,script:"true",
+        args:[""],files:[],container:"",recover:false,exporting:true }
+    let s = Sandbox { nonce:"nonce",host:IMAGE,worker:"",image:IMAGE,run:"run",assignment:a,budget:.Some(.LargeBuild) }
+    assert capture_enabled(s)
+    s.leased = .Some(true)
+    assert !capture_enabled(s)
+    s.leased = .None
+    s.worker = IMAGE
+    assert !capture_enabled(s)
+    s.worker = ""
+    s.budget = .Some(.Build)
+    assert !capture_enabled(s)
+    s.budget = .Some(.LinkedLargeBuild)
+    assert !capture_enabled(s)
+    s.budget = .Some(.LargeBuild)
+    s.assignment.exporting = false
+    assert !capture_enabled(s)
+}
+
+test "capture keeps service and report headers, partial UTF-8 and the exact binary product" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/private",0o700)?
+        std.sys.Fs.create_dir_mode("/attempt",0o700)?
+        let state = ProductCapture { scratch:"/private",headers:2 }
+        let body = std.text.repeat("x\n\0",150000)
+        let id = hash(body)
+        let prefix = "service:ready:0:\ndata:e30=\n"
+        let encoded = std.enc.base64_str(std.bytes.of_str(body),.Standard)
+        let stdout = std.bytes.Bytes.new()
+        let all = std.bytes.of_str("${prefix}$id\n$encoded\nλ")
+        stdout.push_bytes(all[0..all.len()-1])
+        assert (try drain_capture(mut state,mut stdout)).is_ok()
+        stdout.push_bytes(all[all.len()-1..])
+        assert state.sizes == [196608] && state.digest == id
+        let tail = stdout.into_str()?
+        assert end_capture(mut state,tail)? == "${prefix}$id\n\nλ"
+        let fd = std.sys.Fs.open("/attempt/$id",.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert state.bytes == body.len()
+        assert (try write_capture(fd,state)).is_ok()
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("/attempt/$id",body.len())?
+        assert hash(bytes.view_of()) == id
+        let file = flow.Artifact { digest:id.clone(),bytes:body.len() }
+        assert hash(captured_bytes("/attempt",file)?) == id
+        let hashes = InputHashes { running:std.crypto.Sha256.new() }
+        assert !inspect_product(.Retained("/attempt"),file,["member"],mut hashes)?
+        std.sys.Fs.write("/attempt/$id",b"bad")?
+        assert (try inspect_product(.Retained("/attempt"),file,["member"],mut hashes)).is_err()
+        std.sys.Fs.write("/private/slice-0",b"bad")?
+        assert (try write_capture(fd,state)).is_err()
+    }
+}
+
+test "capture refuses missing headers, internal padding, lost tails and excess decoded bytes" {
+    provide { std.sys.MemFs } {
+        let state = ProductCapture { scratch:"/",headers:1 }
+        assert (try capture_header(mut state,b"short")).is_err()
+        assert (try capture_header(mut state,b"invalid\nmissing")).is_err()
+        assert (try capture_slice(mut state,"eA==",false)).is_err()
+        state.sizes = [196608]
+        assert (try end_capture(mut state,"eA==")).is_err()
+        state.bytes = flow.ARTIFACT_LIMIT
+        assert (try end_capture(mut state,"eA==\n")).is_err()
+    }
+}

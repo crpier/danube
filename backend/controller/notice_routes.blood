@@ -1,0 +1,97 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct RouteRow { revision: str, destination: str, resume: i64 }
+
+/// Shared routes retain the original digest and resume column. A split
+/// stores both exact routes and the independent reminder pause in the
+/// same atomic row. Older readers reject this non-digest representation.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SplitRecord { routes: flow.NoticeSplit, retry_resume: i64, checksum: str = "" }
+
+priv struct NoticeSettings {
+    route: flow.NoticeRouting, resume: i64, retry_resume: i64,
+}
+
+priv fn encode_split(row: NoticeSettings) -> str fails { sql.Error } {
+    let .Some(routes) = row.route.split else { fail sql.Error.Decode }
+    let record = SplitRecord { routes:routes.clone(),retry_resume:row.retry_resume }
+    record.checksum = sha("danube-notice-routes-v1:${row.route.revision}:${row.resume}:${std.json.encode(record)}")
+    std.json.encode(record)
+}
+
+priv fn notice_settings(tx: sql.Tx) -> NoticeSettings needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_one<RouteRow>(sql"SELECT revision,destination,resume FROM notice_route WHERE singleton=1")?
+    if row.resume < 0 || row.destination.len() > 2048 { fail sql.Error.Decode }
+    let routing = flow.NoticeRouting { revision:row.revision.clone(),destination:row.destination.clone() }
+    let settings = NoticeSettings { route:routing,resume:row.resume,retry_resume:row.resume }
+    if row.destination.starts_with("{") {
+        let record = std.json.decode<SplitRecord>(row.destination) ?? fail sql.Error.Decode
+        settings.route.destination = ""
+        settings.route.split = .Some(record.routes.clone())
+        settings.retry_resume = record.retry_resume
+        if record.retry_resume < 0 || encode_split(settings)? != row.destination { fail sql.Error.Decode }
+    }
+    if !flow.valid_notice_routing(settings.route) ||
+        (settings.resume != 0 && flow.for_purpose(settings.route,.Failure).destination.is_empty()) ||
+        (settings.retry_resume != 0 && flow.for_purpose(settings.route,.Retry).destination.is_empty()) {
+        fail sql.Error.Decode
+    }
+    settings
+}
+
+/// Retain scope and credential metadata even after the route is
+/// disabled. The original revision token encoding stays unchanged.
+priv fn stored_route(route: flow.NoticeRoute) -> str {
+    if route.scope.is_none() && route.credential.is_none() { route.revision.clone() } else { std.json.encode(route) }
+}
+
+priv fn delivery_route(row: NoticeRow) -> flow.NoticeRoute fails { sql.Error } {
+    if !row.route.starts_with("{") {
+        return flow.NoticeRoute { revision:row.route.clone(),destination:row.destination.clone() }
+    }
+    if row.route.len() > 896 { fail sql.Error.Decode }
+    let route = std.json.decode<flow.NoticeRoute>(row.route) ?? fail sql.Error.Decode
+    if route.destination != row.destination || stored_route(route) != row.route { fail sql.Error.Decode }
+    route
+}
+
+priv fn live_credential(tx: sql.Tx, credential: Option<flow.NoticeCredential>, now: i64)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = credential else { return true }
+    flow.notice_window(c,now) && c.generation == recovery_generation(tx)?
+}
+
+priv fn notice_route(tx: sql.Tx) -> flow.NoticeRouting needs { sql.Db } fails { sql.Error } {
+    notice_settings(tx)?.route
+}
+
+priv fn save_settings(tx: sql.Tx, settings: NoticeSettings) needs { sql.Db } fails { sql.Error } {
+    let revision = settings.route.revision
+    let destination = if settings.route.split.is_some() { encode_split(settings)? } else { settings.route.destination.clone() }
+    let resume = settings.resume
+    if tx.exec(sql"UPDATE notice_route SET revision=$revision,destination=$destination,resume=$resume WHERE singleton=1")? != 1 {
+        fail sql.Error.Decode
+    }
+}
+
+priv fn notice_page(settings: NoticeSettings, now: i64) -> flow.Notices {
+    let page = flow.Notices { route:settings.route.clone() }
+    if settings.resume > now { page.paused_until = .Some(utc(settings.resume)) }
+    if settings.route.split.is_some() && settings.retry_resume > now { page.retry_paused_until = .Some(utc(settings.retry_resume)) }
+    page
+}
+
+priv fn pause_delivery(tx: sql.Tx, settings: NoticeSettings, purpose: flow.Purpose, until: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let updated = settings.clone()
+    if settings.route.split.is_none() || purpose == .Failure {
+        if until <= settings.resume { return }
+        updated.resume = until
+    } else {
+        if until <= settings.retry_resume { return }
+        updated.retry_resume = until
+    }
+    save_settings(tx,updated)?
+}

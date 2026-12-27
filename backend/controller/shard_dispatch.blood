@@ -1,0 +1,127 @@
+namespace controller
+
+/// File-backed reservation evidence is stable while the qa-TARGET
+/// reader is held. The writer compares the exact run, input and ordinal
+/// and samples the deadline again when granting execution.
+priv struct CheckedShard {
+    suite: flow.Suite, shard: flow.Shard, source: str, run: str, inputs: CheckedImports,
+    retry_graph: str = "",
+    cleanup: AttemptEvidence = .Invalid,
+}
+
+priv fn shard_cleanup(tx: sql.Tx, fleet: flow.Fleet, run: Run, sequence: i64)
+    -> AttemptEvidence needs { sql.Db } fails { sql.Error } {
+    if run.graph.shard.is_none() { return .Invalid }
+    let .Some(first) = run.graph.stages[0].jobs[0].failure else { return .Invalid }
+    if fleet.generation.is_empty() { return .Unsigned }
+    let id = run.id
+    let admitted = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1")?
+    let grant = flow.RetryGrant { attempt:first.attempt.clone(),decision:first.decision }
+    retry_cleanup(tx,fleet,run,grant,admitted,sequence)?
+}
+
+priv fn shard_retry_proof(run: Run, approval: flow.ShardApproval) -> Option<HostProof> {
+    let packet = flow.shard_retry_packet(approval.suite,run.id,run.source,run.graph) ?? return .None
+    .Some(HostProof { purpose:.SuiteTarget,key:approval.suite.observer.clone(),packet,signature:approval.signature.clone() })
+}
+
+priv fn retry_graph(graph: flow.Graph) -> str {
+    if graph.stages.len() == 1 && graph.stages[0].jobs.len() == 1 &&
+        graph.stages[0].jobs[0].failure.is_some() { return sha(std.json.encode(graph)) }
+    ""
+}
+
+priv fn pending_session(shard: flow.Shard) -> Option<flow.SuiteRecord>
+    needs { std.sys.Fs, AttemptVerifier } {
+    if !flow.token(shard.target) || (try folder("suites")).is_err() { return .None }
+    let data = bounded("suites/${shard.target}",.Suite) ?? return .None
+    let revision = data.into_str() ?? return .None
+    let bytes = object(revision) ?? return .None
+    let raw = bytes.into_str() ?? return .None
+    let record = std.json.decode<flow.SuiteRecord>(raw) ?? return .None
+    if !flow.valid_suite(record) || !record.pending || std.json.encode(record) != raw ||
+        flow.shard_at(record,record.results.len()) != shard { return .None }
+    if !record.suite.observer.is_empty() && !AttemptVerifier.accepts(HostProof {
+        purpose:.SuiteTarget,key:record.suite.observer.clone(),packet:flow.suite_packet(record,.Claim),
+        signature:record.claim.clone(),
+    }) { return .None }
+    .Some(record)
+}
+
+/// An expired or invalidated pending admission can still need a run ID
+/// for cancellation. Only an active session can assign or bind that run.
+priv fn shard_request(cmd: flow.Command, graph: flow.Graph, shard: flow.Shard, fresh: str,
+    verified: Option<HostProof>, inputs: CheckedImports)
+    -> Decision needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier, ControllerTimings } fails { sql.Error } {
+    if !flow.token(shard.target) { return .Conflict }
+    let gate = source_reader("qa-${shard.target}") ?? return replay_or_refuse(cmd)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let .Some(record) = pending_session(shard) else { return replay_or_refuse(cmd)? }
+    let snap = captured_inputs(record.suite.template) ?? return .Conflict
+    if !snapshots.suite_template(record,snap) { return .Conflict }
+    snap.shard = .Some(shard.clone())
+    let .Some(first) = snapshots.submission(snap,.Retained) else { return .Conflict }
+    let source = sha(std.json.encode(snap))
+    if cmd is .Submit { source:submitted, .. } {
+        if !record.run.is_empty() || submitted != source || graph != first { return .Conflict }
+    } else if record.state != .Active || record.run.is_empty() || target_run(cmd) != record.run ||
+        !keeps_admission(first,graph) { return .Conflict }
+    let checked = CheckedShard { suite:record.suite.clone(),shard:shard.clone(),source:source.clone(),
+        run:record.run.clone(),inputs:inputs.clone(),retry_graph:retry_graph(graph) }
+    if !checked.retry_graph.is_empty() {
+        // Recheck the accepted prefix and the exact pending history before
+        // spending capacity again. This also re-verifies the observer's
+        // retry signature at both assignment and binding.
+        try { audit_suite(record)? } catch {
+            BackupError { .. } => return replay_or_refuse(cmd)?,
+            err => fail err,
+        }
+        if retained_issue(source,graph).is_some() { return replay_or_refuse(cmd)? }
+        snap.shard = .None
+        let .Some(run) = suite_run(record,snap,shard.ordinal)? else { return replay_or_refuse(cmd)? }
+        if run.graph != graph { return replay_or_refuse(cmd)? }
+        if cmd is .Decide { qa:.Some(approval), .. } {
+            if approval.suite != record.suite { return .Conflict }
+            let .Some(proof) = shard_retry_proof(run,approval) else { return .Conflict }
+            if !AttemptVerifier.accepts(proof) { return .Conflict }
+            checked.cleanup = sql.tx { mut tx: sql.Tx =>
+                shard_cleanup(tx,current_fleet(tx)?,run,activity_revision(tx)?)?
+            }?
+            if checked.cleanup is .Invalid { return replay_or_refuse(cmd)? }
+            if checked.cleanup is .Signed(seal) && !AttemptVerifier.accepts(seal) { return .Conflict }
+            return timed_commit(cmd,fresh,.Some(proof),.Shard(checked))?
+        }
+    }
+    timed_commit(cmd,fresh,verified,.Shard(checked))?
+}
+
+priv fn shard_allowed(graph: flow.Graph, run: str, source: str, checked: CheckedDecision, now: str) -> bool {
+    let .Some(shard) = graph.shard else { return !(checked is .Shard(_)) }
+    let .Shard(proof) = checked else { return false }
+    if proof.shard != shard || proof.run != run || proof.source != source || proof.retry_graph != retry_graph(graph) ||
+        flow.suite_id(proof.suite) != shard.session || proof.suite.candidate != graph.candidate { return false }
+    if run.is_empty() { return true }
+    let time = std.time.parse_rfc3339(now) ?? return false
+    flow.suite_live(proof.suite,time.ns)
+}
+
+test "a pending admission can be recovered after expiry but never grants a late launch" {
+    let id = std.text.repeat("d",64)
+    let suite = flow.Suite { target:"qa",generation:"blue",candidate:id.clone(),template:id.clone(),
+        count:2,nonce:"unique",opened:"2026-01-01T00:00:00Z",expires:"2026-01-01T01:00:00Z" }
+    let shard = flow.Shard { target:"qa",generation:"blue",session:flow.suite_id(suite),ordinal:1,count:2 }
+    let graph = flow.example()
+    graph.shard = .Some(shard.clone())
+    graph.candidate = id.clone()
+    let checked = CheckedShard { source:id.clone(),run:"",suite:suite.clone(),shard:shard.clone(),
+        inputs:CheckedImports { entries:[],origins:[] } }
+    assert !shard_allowed(graph,"",id,.Imports(checked.inputs.clone()),suite.opened)
+    assert shard_allowed(graph,"",id,.Shard(checked.clone()),suite.expires)
+    assert !shard_allowed(graph,"r",id,.Shard(checked.clone()),suite.opened)
+    checked.run = "r"
+    assert shard_allowed(graph,"r",id,.Shard(checked.clone()),suite.opened)
+    assert !shard_allowed(graph,"r",id,.Shard(checked.clone()),suite.expires)
+    assert !shard_allowed(graph,"r","other",.Shard(checked.clone()),suite.opened)
+    checked.shard.ordinal = 2
+    assert !shard_allowed(graph,"r",id,.Shard(checked),suite.opened)
+}

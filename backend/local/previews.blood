@@ -1,0 +1,100 @@
+namespace local
+
+priv fn preview_log(path: str) -> snapshots.PreviewJournal needs { std.sys.Fs } fails { Problem } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(err) => {
+            if err.kind is .NotFound { return snapshots.PreviewJournal {} }
+            fail problem("Cannot inspect preview history")
+        },
+        .Ok(stat) => if !(stat.kind is .File) { fail problem("Expected a regular preview journal") },
+    }
+    snapshots.preview_journal(read_file(path,snapshots.PREVIEW_BYTES)?) ?? fail problem("Invalid preview journal")
+}
+
+priv fn save_preview(path: str, mut j: snapshots.PreviewJournal, event: snapshots.PreviewEvent)
+    needs { std.sys.Fs } fails { Problem } {
+    let raw = snapshots.append_preview(mut j,event) ?? fail problem("Invalid or full preview history; check the clock and archive")
+    std.sys.Fs.write_durable(path,raw,.Stable) ?? fail problem("Cannot persist preview history")
+}
+
+/// Recheck the origin under maintenance ownership after compilation.
+/// Hash the ordered argument boundaries without retaining their contents.
+priv fn record_preview(args: [str], origin: Option<flow.Trial>, result: flow.PreviewResult, source: str = "",
+    evidence: Option<snapshots.PreviewEvidence> = .None) -> str
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let .Some(t) = origin else { fail problem("Expected a trial preview") }
+    let state = Channel.storage()?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let c = connection_record(t.project)?
+    if c.id != t.connection || current_generation()? != t.generation || proposal_tip(c.connection,t.branch)? != t.commit {
+        fail problem("Trial changed during preview")
+    }
+    let request = "danube-preview-args-v1"
+    for arg in args { request = hash("$request\0$arg") }
+    let p = snapshots.Preview { trial:t.clone(),request,result,source:source.clone(),evidence:evidence.clone() }
+    let guard = exclusive("previews")?
+    defer std.sys.Fs.close_quiet(move guard)
+    let path = "$state/previews.json"
+    let j = preview_log(path)?
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    save_preview(path,mut j,snapshots.PreviewEvent { at,preview:.Some(p) })?
+    j.checksum
+}
+
+/// Read a complete atomic publication while holding maintenance ownership.
+/// The caller supplies either a proposed validator or a verified pre-SQL
+/// pointer. Never include feedback in the activation digest.
+priv fn preview_feedback(c: snapshots.RepositoryConnection, pipeline: str, target: snapshots.PreviewTarget,
+    before: u64, now: i64, generation: str) -> flow.PreviewPage needs { Channel, std.sys.Fs } fails { Problem } {
+    let journal = preview_log("${Channel.storage()?}/previews.json")?
+    let index = snapshots.preview_index(journal,now,generation) ?? fail problem("Invalid preview history")
+    snapshots.preview_page(index,c,pipeline,before,.Some(target.clone())) ?? fail problem("Preview connection changed")
+}
+
+priv fn preview_history(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let close = args[3] == "--close-preview"
+    if !flow.token(args[1]) || !flow.token(args[2]) || args.len() > 5 ||
+        (close && (args.len() != 5 || !flow.digest(args[4]))) {
+        fail problem("Usage: danube trial PROJECT PIPELINE (--previews [BEFORE] | --close-preview ID)")
+    }
+    let before = 0u64
+    if !close && args.len() == 5 {
+        before = std.num.parse_u64(args[4]) ?? fail problem("Invalid preview cursor")
+        if before == 0 || "$before" != args[4] { fail problem("Invalid preview cursor") }
+    }
+    let state = Channel.storage()?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let c = connection_record(args[1])?
+    let generation = current_generation()?
+    let guard = state_lock("previews",close)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let path = "$state/previews.json"
+    let j = preview_log(path)?
+    let now = std.sys.Clock.wall()
+    let index = snapshots.preview_index(j,now.ns,generation) ?? fail problem("Invalid preview history")
+    if !close {
+        let page = snapshots.preview_page(index,c.connection,args[2],before) ?? fail problem("Preview connection changed")
+        std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot print preview history")
+        return 0
+    }
+    for row in index.rows {
+        if row.item.id != args[4] || row.item.trial.project != args[1] || row.item.trial.pipeline != args[2] { continue }
+        let item = row.item.clone()
+        if item.trial.connection != c.id || item.trial.commit.len() != c.connection.initial.len() {
+            fail problem("Preview connection changed")
+        }
+        if item.archived { fail problem("Cannot close an archived preview") }
+        if item.state == .Expired { fail problem("Preview already expired") }
+        if item.state == .Open {
+            item.closed = std.time.format_rfc3339(now)
+            save_preview(path,mut j,snapshots.PreviewEvent { at:item.closed.clone(),close:item.id.clone() })?
+            item.state = .Closed
+        }
+        std.sys.Stdio.write_out("${std.json.encode(item)}\n") ?? fail problem("Cannot print closed preview")
+        return 0
+    }
+    fail problem("Unknown preview")
+}

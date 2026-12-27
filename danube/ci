@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Launch the canonical pipeline with a fixed grant list. No automatic approval.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "$#:${1:-}" in
+  1:--plan) ;;
+  2:--expect) set -- --expect "$2" --retain ;;
+  *) echo 'Usage: danube/ci --plan | --expect REVIEWED_SOURCE' >&2; exit 2 ;;
+esac
+: "${DANUBE_BACKEND:?Set DANUBE_BACKEND to the trusted installation}"
+: "${DANUBE_STATE:?Set DANUBE_STATE to a dedicated controller state directory}"
+: "${DANUBE_NATIVE_DIR:?Set DANUBE_NATIVE_DIR to a workspace worker installation}"
+# The offline dependency tree is part of the authorized image, not a mutable
+# cache. Refuse a changed lock even when package.json itself did not change.
+for input in package.json package-lock.json; do
+  cmp "web/$input" "$DANUBE_NATIVE_DIR/workspace-0.0.23/usr/web/$input" || {
+    echo 'Review and rebuild the workspace image for the new dependency set.' >&2; exit 2;
+  }
+done
+exec "$DANUBE_BACKEND/danube" check --pipeline danube \
+  --input backend/Makefile --input backend/checks/repository/danube/pipelines/check.blood \
+  --input backend/checks/repository/version --input backend/package.lock --input backend/workspace.blood \
+  --input examples/approvals.json --input web/index.html --input web/package.json \
+  --input web/tsconfig.json --input web/vite.config.mjs --binary-tree web/src \
+  --project-trees backend/checks/observer backend/checks/qaowner backend/checks/slow backend/ci \
+  backend/compiler backend/controller backend/evaluator backend/example/danube backend/fanout \
+  backend/flow backend/githubapp backend/gittransport backend/guest backend/guestdb backend/ingress \
+  backend/local backend/planning backend/report backend/sdk backend/signatures backend/snapshots \
+  backend/statefiles backend/units backend/vmprobe examples/clients spec/contracts web/checks \
+  web/public web/scenario "$@"

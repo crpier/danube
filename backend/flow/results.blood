@@ -1,0 +1,33 @@
+namespace flow
+
+/// Signed by the collecting host. The digest covers the canonical unsigned
+/// report, including both log streams, normalized tests and any product.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerResult {
+    pub pin: str, pub source: str, pub job: str, pub launch: Launch, pub report: str,
+}
+
+pub fn result_packet(pin: str, source: str, job: str, launch: Launch, report: Report) -> str {
+    let unsigned = report.clone()
+    unsigned.signature = ""
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(unsigned))))
+    let result = WorkerResult { pin: pin.clone(), source: source.clone(), job: job.clone(),
+        launch: launch.clone(), report: digest }
+    "${std.json.encode(result)}\n"
+}
+
+test "a worker result signs exactly one launch and the full unsigned report" {
+    let id = std.text.repeat("c",64)
+    let lease = Launch { run: "r", revision: 3, attempt: "a", container: id.clone(), issued: "2026-12-01T00:00:00Z" }
+    let report = Report { image: id.clone(), code: 0, stdout: "", stderr: "", memory: .Some(.NoKill) }
+    let packet = result_packet(id,id,"build",lease,report)
+    report.signature = "detached"
+    assert packet.ends_with("\n") && result_packet(id,id,"build",lease,report) == packet
+    assert result_packet(id,id,"test",lease,report) != packet
+    report.memory = .Some(.OutOfMemory)
+    assert result_packet(id,id,"build",lease,report) != packet
+    report.memory = .Some(.NoKill)
+    lease.revision += 1
+    assert result_packet(id,id,"build",lease,report) != packet
+}

@@ -1,0 +1,70 @@
+namespace controller
+
+priv fn session_id(scope: str) -> str {
+    flow.check_session_id(scope)
+}
+
+priv fn session_info(entry: SignedCheck) -> flow.SessionInfo {
+    flow.SessionInfo { id:session_id(entry.scope),login:entry.login.clone(),
+        roster:entry.window.roster.clone(),signed_in:utc(entry.window.wall),expires:utc(entry.window.until),
+        last_read:entry.last_read.clone(),membership_period:entry.identity.membership_period }
+}
+
+priv fn manage_sessions(state: std.sync.Mutex<CheckSessions>, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let action = req.json<flow.SessionAction>() ?? return http.Response.status(400)
+    if action is .History { before } {
+        if before < 0 || before == 1 { return http.Response.status(400) }
+        let page = login_page(before) ?? return http.Response.status(503)
+        return http.Response.json(200,flow.SessionReceipt { sessions:[],history:.Some(page) })
+    }
+    // Revocation remains available during roster or source maintenance.
+    // Repeat after a lost response: the named handle stays invalid.
+    if action is .RevokePerson { person } {
+        if !flow.token(person.name) { return http.Response.status(400) }
+        let wall = std.sys.Clock.wall().ns
+        let ids = end_sessions(state,.Person(person.clone()),"",std.sys.Clock.now(),wall)
+        if (try record_endings(ids,.RevokePerson,wall,.None)).is_err() { return http.Response.status(503) }
+        return http.Response.json(200,flow.SessionReceipt { sessions:[],revoked_person:.Some(person.clone()) })
+    }
+    if action is .Revoke { id } {
+        if !flow.digest(id) { return http.Response.status(400) }
+        let wall = std.sys.Clock.wall().ns
+        let ids = end_sessions(state,.Handle(id.clone()),"",std.sys.Clock.now(),wall)
+        if (try record_endings(ids,.Revoke,wall,.None)).is_err() { return http.Response.status(503) }
+        return http.Response.json(200,flow.SessionReceipt { sessions:[],revoked:id.clone() })
+    }
+    let sources = source_reader("source-policy") ?? return http.Response.status(409)
+    defer std.sys.Fs.close_quiet(move sources)
+    let guard = source_reader("roster") ?? return http.Response.status(409)
+    defer std.sys.Fs.close_quiet(move guard)
+    let directory = access_directory(std.sys.Clock.wall().ns) ?? return http.Response.status(503)
+    let .Active { revision,roster,.. } = directory else {
+        forget_check(state,"")
+        return http.Response.json(200,flow.SessionReceipt { sessions:[] })
+    }
+    let periods = reader_periods(roster)
+    let result = active_sessions(state,revision,roster,periods,.None)
+    http.Response.json(200,result)
+}
+
+priv fn active_sessions(state: std.sync.Mutex<CheckSessions>, revision: str, roster: flow.Roster,
+    periods: [ReaderPeriod], target: Option<SessionTarget>) -> flow.SessionReceipt needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let tick = std.sys.Clock.now()
+    std.sync.Mutex.with<CheckSessions,flow.SessionReceipt>(state,|mut store: CheckSessions| -> flow.SessionReceipt {
+        let receipt = flow.SessionReceipt { sessions:[] }
+        let kept: Vec<SignedCheck> = []
+        for entry in store.active {
+            if !within_check(entry.window,revision,tick,wall) ||
+                !matching_periods(periods,entry.login,entry.window) ||
+                flow.check_account(roster,entry.login) != .Some(entry.identity.clone()) { continue }
+            kept.push(entry.clone())
+            if target is .Some(reader) && !ends_session(reader,entry.login) { continue }
+            if entry.issued { receipt.sessions.push(session_info(entry)) }
+        }
+        store.active = kept
+        receipt
+    })
+}

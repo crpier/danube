@@ -1,0 +1,196 @@
+namespace flow
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum PathKind { Job, Expansion }
+
+/// Expansion identifies the producer whose answer was consumed. The
+/// interval includes any downtime before that answer was committed.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PathSpan {
+    pub kind: PathKind, pub job: str, pub from: u64, pub through: u64, pub elapsed_ms: i64 = 0,
+}
+
+priv fn path_job(jobs: [JobTiming], id: str) -> Option<u64> {
+    for i in 0..jobs.len() { if jobs[i].job == id { return .Some(i) } }
+    .None
+}
+
+priv fn path_finish(job: JobTiming) -> Option<u64> {
+    if job.steps.is_empty() { return .None }
+    let last = job.steps[job.steps.len()-1]
+    if last.phase != .Finished { return .None }
+    .Some(last.from)
+}
+
+priv fn first_queue(job: JobTiming) -> Option<u64> {
+    for step in job.steps {
+        if step.phase == .Queued { return .Some(step.from) }
+        if step.phase != .Waiting { return .None }
+    }
+    .None
+}
+
+priv fn execution_span(jobs: [JobTiming], row: JobTiming, task: Job) -> Option<PathSpan> {
+    let through = path_finish(row) ?? return .None
+    let from = first_queue(row) ?? return .None
+    let ready = row.steps[0].from
+    for id in task.dependencies {
+        let j = path_job(jobs,id) ?? return .None
+        let dep = jobs[j]
+        if dep.steps.len() == 1 && dep.steps[0].phase == .Reused { continue }
+        let at = path_finish(dep) ?? return .None
+        if at > ready { ready = at }
+    }
+    if from != ready || from >= through { return .None }
+    .Some(PathSpan { kind:.Job,job:row.job.clone(),from,through })
+}
+
+/// Each decision can finish one job or admit one pass. Follow the last
+/// satisfied prerequisite backward. A pass can consume an already-ready
+/// value, in which case the previous pass is the later prerequisite.
+pub fn critical_path(view: RunTiming, graph: Graph, expansions: [u64]) -> Option<Vec<PathSpan>> {
+    if !view.terminal || view.clock_regressed || conclusion(graph) != .Some(.Succeeded) ||
+        view.revision < 1 || view.revision > 64 || view.recorded.len() != view.revision ||
+        expansions.len() > 16 || (!graph.passes.is_empty() && graph.passes.len() != expansions.len()+1) ||
+        (graph.passes.is_empty() && !expansions.is_empty()) { return .None }
+    let spans: Vec<PathSpan> = []
+    let previous = 1u64
+    for i in 0..expansions.len() {
+        let id = graph.passes[i].waiting ?? return .None
+        let producer_index = path_job(view.jobs.view_of(),id) ?? return .None
+        let ready = path_finish(view.jobs[producer_index]) ?? return .None
+        let from = if previous > ready { previous } else { ready }
+        if from >= expansions[i] || expansions[i] > view.revision { return .None }
+        spans.push(PathSpan { kind:.Expansion,job:id.clone(),from,through:expansions[i] })
+        previous = expansions[i]
+    }
+    let index = 0u64
+    let pass = 0u64
+    for s in 0..graph.stages.len() {
+        while pass < expansions.len() && graph.passes[pass].through <= s { pass += 1 }
+        let origin = if pass == 0 { 1u64 } else { expansions[pass-1] }
+        for task in graph.stages[s].jobs {
+            if index >= view.jobs.len() { return .None }
+            let row = view.jobs[index]
+            if row.job != task.id || row.steps.is_empty() || row.steps[0].from != origin { return .None }
+            index += 1
+            if task.phase is .Reused { .. } {
+                if row.steps.len() != 1 || row.steps[0].phase != .Reused { return .None }
+                continue
+            }
+            let span = execution_span(view.jobs.view_of(),row,task) ?? return .None
+            if span.through > view.revision { return .None }
+            spans.push(span)
+        }
+    }
+    if index != view.jobs.len() { return .None }
+    let cursor = view.revision
+    let selected: Vec<PathSpan> = []
+    while cursor > 1 {
+        let found = for i in 0..spans.len() {
+            if spans[i].through == cursor { break i }
+        } else { return .None }
+        let span = spans[found].clone()
+        if span.from == 0 { return .None }
+        let start = std.time.parse_rfc3339(view.recorded[span.from-1]) ?? return .None
+        let end = std.time.parse_rfc3339(view.recorded[cursor-1]) ?? return .None
+        if start.ns <= 0 || end.ns < start.ns { return .None }
+        span.elapsed_ms = (end.ns-start.ns)/1000000
+        cursor = span.from
+        selected.push(span)
+    }
+    let result: Vec<PathSpan> = []
+    while !selected.is_empty() { result.push(selected.pop() ?? return .None) }
+    .Some(result)
+}
+
+/// The CLI has the verified phase projection, but no scripts or graph.
+/// Check coverage, identities, durations and links against that projection.
+priv fn valid_path(view: RunTiming, spans: [PathSpan], stamps: [i64]) -> bool {
+    if !view.terminal || view.clock_regressed || spans.is_empty() || spans.len() > 32 { return false }
+    for row in view.jobs {
+        if path_finish(row).is_none() && !(row.steps.len() == 1 && row.steps[0].phase == .Reused) { return false }
+    }
+    let cursor = 1u64
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if span.from != cursor || span.through <= cursor || span.through > stamps.len() ||
+            span.elapsed_ms != (stamps[span.through-1]-stamps[cursor-1])/1000000 { return false }
+        let index = path_job(view.jobs.view_of(),span.job) ?? return false
+        let job = view.jobs[index]
+        let finish = path_finish(job) ?? return false
+        if span.kind == .Job {
+            if finish != span.through || first_queue(job) != .Some(cursor) { return false }
+            if cursor > 1 && (spans[i-1].kind == .Expansion) != (job.steps[0].from == cursor) { return false }
+        } else {
+            if i == 0 || finish > cursor || (spans[i-1].kind == .Job && spans[i-1].job != span.job) { return false }
+            for j in 0..i { if spans[j].kind == .Expansion && spans[j].job == span.job { return false } }
+        }
+        cursor = span.through
+    }
+    cursor == view.revision
+}
+
+test "a join follows the last prerequisite even across retries and equal timestamps" {
+    let graph = example()
+    graph.stages[0].jobs[0].phase = .Finished { attempt:"second",outcome:.Succeeded }
+    graph.stages[0].jobs[1].phase = .Finished { attempt:"other",outcome:.Succeeded }
+    graph.stages[1].jobs[0].phase = .Finished { attempt:"verify",outcome:.Succeeded }
+    let at = "2026-12-01T00:00:00Z"
+    let t = RunTiming { run:"run",revision:9,terminal:true,
+        recorded:[at.clone(),at.clone(),at.clone(),at,"2026-12-01T00:00:01.0006Z","2026-12-01T00:00:01.0006Z",
+            "2026-12-01T00:00:01.0006Z","2026-12-01T00:00:01.0006Z","2026-12-01T00:00:02.0001Z"],
+        jobs:[
+            JobTiming { job:"api",steps:[TimingStep { phase:.Queued,from:1 },
+                TimingStep { phase:.Assigned,from:2,attempt:"first" },
+                TimingStep { phase:.AwaitingRetry,from:3,attempt:"first" },
+                TimingStep { phase:.Queued,from:5 },TimingStep { phase:.Assigned,from:6,attempt:"second" },
+                TimingStep { phase:.Finished,from:7 }] },
+            JobTiming { job:"web",steps:[TimingStep { phase:.Queued,from:1 },TimingStep { phase:.Finished,from:4 }] },
+            JobTiming { job:"verify",steps:[TimingStep { phase:.Waiting,from:1 },
+                TimingStep { phase:.Queued,from:7 },TimingStep { phase:.Assigned,from:8,attempt:"verify" },
+                TimingStep { phase:.Finished,from:9 }] },
+        ] }
+    assert measure_run(mut t)
+    let .Some(path) = critical_path(t,graph,[]) else { assert false; return }
+    assert path.len() == 2 && path[0].job == "api" && path[0].elapsed_ms == 1000 && path[0].from == 1
+    assert path[1].job == "verify" && path[1].elapsed_ms == 999 && path[1].from == 7
+    t.critical_path = .Some(path.clone())
+    assert valid_timing("run",t)
+    let changed = path.clone()
+    changed[1].elapsed_ms = 1000
+    t.critical_path = .Some(changed)
+    assert !valid_timing("run",t)
+    graph.stages[1].jobs[0].dependencies = ["web"]
+    assert critical_path(t,graph,[]).is_none()
+}
+
+test "consecutive passes can consume earlier answers without charging the same interval twice" {
+    let graph = example()
+    let _ = graph.stages.pop()?
+    graph.stages[0].jobs[0].phase = .Finished { attempt:"a",outcome:.Succeeded }
+    graph.stages[0].jobs[1].phase = .Finished { attempt:"b",outcome:.Succeeded }
+    graph.passes = [Pass { through:1,waiting:.Some("api"),evidence:.None },
+        Pass { through:1,waiting:.Some("web"),evidence:.Some("a") },
+        Pass { through:1,waiting:.None,evidence:.Some("b") }]
+    let at = "2026-12-01T00:00:00Z"
+    let t = RunTiming { run:"run",revision:5,terminal:true,recorded:[at.clone(),at.clone(),at.clone(),at.clone(),at],
+        jobs:[
+            JobTiming { job:"api",steps:[TimingStep { phase:.Queued,from:1 },TimingStep { phase:.Finished,from:3 }] },
+            JobTiming { job:"web",steps:[TimingStep { phase:.Queued,from:1 },TimingStep { phase:.Finished,from:2 }] },
+        ] }
+    assert measure_run(mut t)
+    let .Some(path) = critical_path(t,graph,[4,5]) else { assert false; return }
+    assert path.len() == 3 && path[0].job == "api" && path[0].through == 3
+    assert path[1].kind == .Expansion && path[1].job == "api" && path[1].from == 3
+    assert path[2].kind == .Expansion && path[2].job == "web" && path[2].from == 4
+    t.critical_path = .Some(path.clone())
+    assert valid_timing("run",t)
+    assert critical_path(t,graph,[3,5]).is_none() && critical_path(t,graph,[4]).is_none()
+    let changed = path.clone()
+    changed[2].job = "api"
+    t.critical_path = .Some(changed)
+    assert !valid_timing("run",t)
+}

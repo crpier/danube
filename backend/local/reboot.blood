@@ -1,0 +1,108 @@
+namespace local
+
+priv struct RebootConfirmation { attempt: str, container: str, boot: str }
+
+/// A lost connection, missing unit or expired lease alone never qualifies.
+/// Only a local operator can attest that this is the original, exclusive
+/// disk on the same host. The old kernel cannot still own its cgroups.
+priv fn confirm_reboot(dir: str, current: Enrollment, expected: RebootConfirmation, root: str)
+    -> WorkerAttempt needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let RebootConfirmation { attempt,container,boot } = expected
+    if current.state != .Draining || !current.launch_key.is_empty() || !current.held.contains(attempt) {
+        fail problem("Expected a draining, unlinked worker with this reservation")
+    }
+    let .Some(r) = read_attempt(dir,current,attempt)? else { fail problem("Missing worker attempt") }
+    let observed = host_boot()?
+    let evidence = flow.WorkerReboot { launched:boot.clone(),observed }
+    if !flow.valid_reboot(evidence) || r.launch_boot != boot || r.phase != .StartIssued ||
+        r.bound.container != container || (r.reboot.is_some() && r.reboot != .Some(evidence.clone())) {
+        fail problem("Expected the original start on a previous boot")
+    }
+    preflight(root,current.image)?
+    let (engine,daemon) = engine_pins(root)?
+    if engine != current.engine || daemon != current.daemon || !unit_gone(container)? {
+        fail problem("Worker identity changed or unit still active")
+    }
+    let guard = inventory_lock(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    check_reboot_launch(root,r)?
+    r.reboot = .Some(evidence)
+    write_attempt(dir,r)?
+    r
+}
+
+/// Under the enrollment and inventory locks. A surviving result must go
+/// through normal collection; never replace it with a cancellation.
+priv fn check_reboot_launch(root: str, r: WorkerAttempt) needs { std.sys.Fs } fails { Problem } {
+    let .Some(lease) = r.launch else { fail problem("Missing reboot launch") }
+    let id = r.bound.container
+    let path = "$root/attempts/$id"
+    let launch = std.json.encode(lease)
+    if inspect_container(root,r.bound,r.worker,r.image)? != "running" ||
+        preparation_label(root,id)? != r.request || sandbox(root,id)?.leased.is_some() ||
+        read_file("$path/launch",1024)? != launch || read_file("$path/consumed",64)? != hash(launch) {
+        fail problem("Expected a consumed launch without an exit record")
+    }
+    let .Err(err) = try std.sys.Fs.lstat("$path/result") else { fail problem("Worker result exists") }
+    if !(err.kind is .NotFound) { fail problem("Cannot confirm missing worker result") }
+}
+
+priv fn reboot_dir(path: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(stat) => {
+            if !(stat.kind is .Dir) { fail problem("Invalid reboot directory") }
+            true
+        },
+        .Err(err) => {
+            if err.kind is .NotFound { return false }
+            fail problem("Cannot inspect reboot directory")
+        },
+    }
+}
+
+/// The driver sends this only under the run lock after cancellation. A
+/// crash before or after rename leaves a durable intent; finish erasing
+/// the same directory before closing either reservation.
+priv fn remove_rebooted(dir: str, root: str, current: Enrollment, b: Binding, request: str, evidence: flow.WorkerReboot)
+    -> Answer needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let r = bound_attempt(dir,current,b)?
+    if current.state != .Draining || !current.launch_key.is_empty() ||
+        r.request != request || r.reboot != .Some(evidence.clone()) ||
+        host_boot()? == evidence.launched || !unit_gone(b.container)? {
+        fail problem("Unconfirmed worker reboot")
+    }
+    let guard = inventory_lock(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let live = "$root/attempts/${b.container}"
+    let trash = "$root/reboot-${b.container}"
+    if reboot_dir(live)? {
+        if (r.phase != .StartIssued && r.phase != .Removing) || reboot_dir(trash)? {
+            fail problem("Unexpected reboot inventory")
+        }
+        check_reboot_launch(root,r)?
+        r.phase = .Removing
+        write_attempt(dir,r)?
+        std.sys.Fs.rename(live,trash) ?? fail problem("Cannot detach rebooted sandbox")
+    }
+    if r.phase != .Removing { fail problem("Missing reboot removal intent") }
+    sync_native("$root/attempts")?
+    sync_native(root)?
+    if reboot_dir(trash)? {
+        std.sys.Fs.remove_tree(trash) ?? fail problem("Cannot erase rebooted sandbox")
+    }
+    sync_native(root)?
+    if reboot_dir(live)? || reboot_dir(trash)? { fail problem("Incomplete reboot cleanup") }
+    r.phase = .Retired
+    write_attempt(dir,r)?
+    hold_attempt(dir,current,b.attempt,false)?
+    .Ok
+}
+
+priv fn recorded_reboot(graph: flow.Graph, attempt: str) -> Option<flow.WorkerReboot> {
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase is .Finished { attempt:id, .. } && id == attempt { return job.reboot.clone() }
+        }
+    }
+    .None
+}

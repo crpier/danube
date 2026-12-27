@@ -1,0 +1,68 @@
+namespace controller
+
+/// The single disposable slot is occupied before a run has an attempt.
+/// Reflect only controller evidence. No phase implies a running VM or
+/// permits reclaiming the slot without the signed retirement.
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum GuestPhase { Idle, Preparing, AwaitingResult, Cleanup }
+
+priv fn guest_phase(o: flow.ProbeOffer, revision: i64, now: i64) -> GuestPhase fails { sql.Error } {
+    if !o.retired.is_empty() { return .Idle }
+    if o.assigned.is_empty() {
+        let deadline = instant(flow.probe_deadline(o))?
+        if !o.cancelled.is_empty() || o.policy != revision || now >= deadline { return .Cleanup }
+        return .Preparing
+    }
+    if !o.accepted.is_empty() || flow.guest_result_expired(o,now) { return .Cleanup }
+    .AwaitingResult
+}
+
+priv fn guest_gauges(tx: sql.Tx, fleet: flow.Fleet, now: i64, mut out: str)
+    needs { sql.Db } fails { sql.Error } {
+    let remaining = remaining_probes(tx)?
+    let phase = GuestPhase.Idle
+    let age = 0u64
+    let qualification = false
+    if held_probe(tx)? is .Some(record) {
+        let o = record.offer
+        let start = instant(o.reserved)?
+        if start < now { age = (now-start).to_u64() }
+        phase = guest_phase(o,fleet.revision.to_i64(),now)?
+        qualification = o.id.work.is_none()
+    }
+    gauge(mut out,"guest_history_remaining","Unused guest observation records.","$remaining")
+    gauge(mut out,"guest_slot_age_seconds","Age of the current guest reservation, including preparation.",metric_seconds(age))
+    for (name,help,active) in [
+        ("guest_slot_held","Guest slot awaiting verified retirement.",phase != .Idle),
+        ("guest_qualification","Guest slot held outside a run.",qualification),
+        ("guest_preparing","Guest slot awaiting readiness.",phase == .Preparing),
+        ("guest_awaiting_result","Guest slot awaiting an assigned result.",phase == .AwaitingResult),
+        ("guest_cleanup","Guest slot awaiting retirement after acceptance or fencing.",phase == .Cleanup),
+    ] {
+        gauge(mut out,name,help,if active { "1" } else { "0" })
+    }
+}
+
+test "guest pressure includes preparation and stays charged at both exclusive deadlines" {
+    let id = flow.ProbeId { generation:std.text.repeat("c",64),profile:std.text.repeat("a",64),
+        domain:"11111111-1111-1111-1111-111111111111" }
+    let o = flow.ProbeOffer { id,policy:1,reserved:"2026-01-01T00:00:00Z",deadline:"2026-01-01T00:00:08Z" }
+    let start = instant(o.reserved)?
+    assert guest_phase(o,1,start+flow.GUEST_READY_NS-1)? == .Preparing
+    assert guest_phase(o,1,start+flow.GUEST_READY_NS)? == .Cleanup
+    assert guest_phase(o,2,start)? == .Cleanup
+    o.cancelled = o.reserved.clone()
+    assert guest_phase(o,1,start)? == .Cleanup
+    o.cancelled = ""
+    o.id.work = .Some(flow.GuestJob { run:"run",job:"job",source:o.id.profile.clone(),recipe:o.id.profile.clone(),
+        queue_deadline:"2026-01-01T00:00:02Z" })
+    assert guest_phase(o,1,start+2_000_000_000)? == .Cleanup
+    o.assigned = "2026-01-01T00:00:01Z"
+    assert guest_phase(o,2,start+flow.GUEST_RESULT_NS-1)? == .AwaitingResult
+    assert guest_phase(o,2,start+flow.GUEST_RESULT_NS)? == .Cleanup
+    o.accepted = "2026-01-01T00:00:03Z"
+    assert guest_phase(o,1,start+3_000_000_000)? == .Cleanup
+    o.retired = "2026-01-01T00:00:04Z"
+    assert guest_phase(o,1,start+4_000_000_000)? == .Idle
+}

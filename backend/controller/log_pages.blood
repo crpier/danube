@@ -1,0 +1,305 @@
+namespace controller
+
+/// The object digest already covers its exact stream header and contents.
+/// Only sealed_part can supply a seal after verifying the complete object.
+@derive(std.Json)
+priv struct PagePin { stream: flow.LogStream, seal: str, inline_text: str }
+
+priv fn page_pin(part: PagePart) -> PagePin {
+    PagePin { stream:part.stream,seal:part.seal.clone(),
+        inline_text:if part.seal.is_empty() { part_body(part).to_owned() } else { "" } }
+}
+
+priv fn page_cursor(q: flow.LogWindow, parts: [PagePart], end: u64, reader: str, legacy: bool = false) -> str {
+    let query = q.clone()
+    query.position = .Tail
+    if !legacy && (for part in parts { if !part.seal.is_empty() { break true } } else { false }) {
+        let pins: Vec<PagePin> = []
+        for part in parts { pins.push(page_pin(part)) }
+        let packet = "danube-sealed-output-v2:$reader:$end:${std.json.encode(query)}:${std.json.encode(pins)}"
+        return "$end.${sha(std.bytes.of_str(packet))}"
+    }
+    // Keep inline cursors stable and accept existing continuations over
+    // sealed streams after an upgrade. Only encode full text on this path.
+    let original: Vec<LogPart> = []
+    for part in parts {
+        original.push(LogPart { job:q.job.clone(),attempt:q.attempt.clone(),stream:part.stream,text:part_body(part).to_owned() })
+    }
+    let domain = if reader.is_empty() { "danube-local-output-v1" } else { "danube-job-output-v1:$reader" }
+    let packet = "$domain:$end:${std.json.encode(query)}:${std.json.encode(original)}"
+    "$end.${sha(std.bytes.of_str(packet))}"
+}
+
+priv fn page_start(end: u64) -> u64 { if end > 50 { end - 50 } else { 0 } }
+
+priv fn line_id(stream: flow.LogStream, index: u64) -> str {
+    let name = match stream { .Stdout => "stdout", .Stderr => "stderr", .Service => "service" }
+    "$name-${index+1}"
+}
+
+/// Unfiltered pages use the verified streams directly. A text filter
+/// needs a map from match positions back to the original line numbers.
+priv struct PageRows { count: u64 = 0, matches: Vec<(u64,u64)> = [] }
+
+priv fn page_rows(parts: [PagePart], text: str) -> PageRows {
+    let rows = PageRows {}
+    for p in 0..parts.len() {
+        let lines = parts[p].lines
+        if text.is_empty() { rows.count += lines.len(); continue }
+        for i in 0..lines.len() {
+            if record_text(parts[p],i).contains(text) { rows.matches.push((p,i)) }
+        }
+    }
+    if !text.is_empty() { rows.count = rows.matches.len() }
+    rows
+}
+
+priv fn page_record(parts: [PagePart], rows: PageRows, record: str) -> Option<u64> {
+    if rows.count == 0 { return .None }
+    let pair = std.text.split_once(record,"-") ?? return .None
+    let number = std.num.parse_u64(pair.after) ?? return .None
+    if number == 0 { return .None }
+    let prior = 0u64
+    for p in 0..parts.len() {
+        let part = parts[p]
+        if number <= part.lines.len() && line_id(part.stream,number-1) == record {
+            if rows.matches.is_empty() { return .Some(prior+number-1) }
+            for i in 0..rows.matches.len() {
+                if rows.matches[i] == (p,number-1) { return .Some(i) }
+            }
+            return .None
+        }
+        prior += part.lines.len()
+    }
+    .None
+}
+
+priv fn page_line(parts: [PagePart], rows: PageRows, index: u64) -> Option<flow.OutputLine> {
+    if index >= rows.count { return .None }
+    let line = index
+    let p = 0u64
+    if rows.matches.is_empty() {
+        while p < parts.len() && line >= parts[p].lines.len() {
+            line -= parts[p].lines.len()
+            p += 1
+        }
+        if p == parts.len() { return .None }
+    } else {
+        let (part,offset) = rows.matches[index]
+        p = part
+        line = offset
+    }
+    let stream = parts[p].stream
+    .Some(flow.OutputLine { id:line_id(stream,line),stream,text:record_text(parts[p],line).to_owned() })
+}
+
+priv fn output_page(q: flow.LogWindow, parts: [PagePart], reader: str) -> Option<flow.OutputPage> {
+    let rows = page_rows(parts,q.text)
+    let end = rows.count
+    let start = page_start(end)
+    let after: Option<str> = .None
+    match q.position {
+        .Head => { start = 0 },
+        .Tail => {},
+        .After { cursor } => {
+            let fields = std.text.split(cursor,".")
+            if fields.len() != 2 { return .None }
+            let n = std.num.parse_i64(fields[0]) ?? return .None
+            if n <= 0 || n >= end.to_i64() { return .None }
+            if cursor != page_cursor(q,parts,n.to_u64(),reader) &&
+                cursor != page_cursor(q,parts,n.to_u64(),reader,true) { return .None }
+            start = n.to_u64()
+            after = .Some(cursor.clone())
+        },
+        .Before { record } | .Around { record } => {
+            let index = page_record(parts,rows,record) ?? return .None
+            if q.position is .Before { .. } {
+                if index == 0 { return .None }
+                end = index
+                start = page_start(end)
+            } else {
+                start = if index > 24 { index - 24 } else { 0 }
+                if start + 50 > end { start = page_start(end) }
+            }
+        },
+    }
+    if end > start + 50 { end = start + 50 }
+    let records: Vec<flow.OutputLine> = []
+    for i in start..end { records.push(page_line(parts,rows,i) ?? return .None) }
+    .Some(flow.OutputPage {
+        run:q.run.clone(),job:q.job.clone(),attempt_id:q.attempt.clone(),
+        service:if q.service.is_empty() { .None } else { .Some(q.service.clone()) },
+        earlier:start > 0,more:end < rows.count,records,after,next:page_cursor(q,parts,end,reader),
+    })
+}
+
+priv fn read_output(q: flow.LogWindow, reader: str) -> flow.Reply needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let .Some(run) = diagnostic_run(q.run)? else { return .Missing }
+    graph_output(q,run.graph,reader)?
+}
+
+priv fn inline_part(stream: flow.LogStream, text: str) -> Option<PagePart> {
+    .Some(PagePart { stream,raw:text.clone(),lines:flow.log_ranges(text) ?? return .None })
+}
+
+/// Read exactly the streams selected by this projection. An unfiltered
+/// search includes the service, an unfiltered job page does not.
+priv fn report_parts(scope: Diagnostic, report: flow.Report, selected: Option<flow.LogStream>, service: bool)
+    -> Option<Vec<PagePart>> needs { std.sys.Fs } {
+    let parts: Vec<PagePart> = []
+    for stream in [flow.LogStream.Stdout,flow.LogStream.Stderr] {
+        if selected.is_some() && selected != .Some(stream) { continue }
+        let text = if stream == .Stdout { report.stdout } else { report.stderr }
+        let seal = if stream == .Stdout { report.stdout_log } else { report.stderr_log }
+        if !seal.is_empty() { parts.push(sealed_part(scope,stream,text,seal) ?? return .None) }
+        else if !text.is_empty() { parts.push(inline_part(stream,text) ?? return .None) }
+    }
+    if service && (selected.is_none() || selected == .Some(.Service)) && report.service is .Some(s) && !s.log.is_empty() {
+        parts.push(inline_part(.Service,s.log) ?? return .None)
+    }
+    .Some(parts)
+}
+
+priv fn graph_output(q: flow.LogWindow, graph: flow.Graph, reader: str) -> flow.Reply needs { std.sys.Fs } fails { sql.Error } {
+    let .Some(job) = flow.producer(graph,q.job,graph.stages.len()) else { return .Missing }
+    let .Some(report) = flow.observed_report(job,q.attempt) else { return .Missing }
+    let scope = Diagnostic { run:q.run.clone(),job:q.job.clone(),attempt:q.attempt.clone() }
+    let selected = q.stream
+    if !q.service.is_empty() {
+        let .Some(service) = report.service else { return .Missing }
+        if service.name != q.service { return .Missing }
+        selected = .Some(.Service)
+    }
+    let parts = report_parts(scope,report,selected,!q.service.is_empty()) ?? fail sql.Error.Decode
+    let .Some(page) = output_page(q,parts,reader) else { return .Conflict }
+    .Output(page)
+}
+
+priv fn log_page_request(req: http.Request, permission: Option<flow.Permission>) -> http.Response
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let q = req.json<flow.LogWindow>() ?? return http.Response.status(400)
+    let reader = ""
+    if permission is .Some(grant) {
+        if !grant.scope.logs || grant.scope.run != q.run || grant.scope.job != q.job ||
+            req.param(0) != .Some(q.attempt.clone()) { return http.Response.status(403) }
+        reader = grant.id.clone()
+    }
+    if !flow.valid_log_window(q) { return http.Response.status(400) }
+    output_response(read_output(q,reader)?)
+}
+
+priv fn output_response(reply: flow.Reply) -> http.Response {
+    match reply {
+        .Output(page) => http.Response.json(200,page),
+        .Missing => http.Response.status(404),
+        .Conflict => http.Response.status(410),
+        _ => http.Response.status(503),
+    }
+}
+
+test "browser output preserves line addresses, scope, and exact pagination across streams" {
+    let q = flow.LogWindow { run:"run",job:"job",attempt:"a",position:.Tail }
+    let parts: Vec<PagePart> = [inline_part(.Stdout,std.text.repeat("one\r\n\n",60)) ?? { assert false; return },
+        inline_part(.Stderr,"error") ?? { assert false; return }]
+    let .Some(tail) = output_page(q,parts,"") else { assert false; return }
+    assert flow.matches_output(q,tail)
+    assert tail.records.len() == 50 && tail.earlier && !tail.more && tail.records[0].id == "stdout-72"
+    assert tail.records[49].id == "stderr-1" && tail.records[0].text.is_empty()
+    q.position = .Before { record:tail.records[0].id.clone() }
+    let .Some(prior) = output_page(q,parts,"") else { assert false; return }
+    assert flow.matches_output(q,prior)
+    assert prior.earlier && prior.more && prior.records[49].id == "stdout-71"
+    q.position = .After { cursor:prior.next.clone() }
+    let .Some(later) = output_page(q,parts,"") else { assert false; return }
+    assert flow.matches_output(q,later) && output_page(q,parts,"observer").is_none()
+    assert later.after == .Some(prior.next.clone()) && later.next == tail.next
+    q.attempt = "b"
+    assert output_page(q,parts,"").is_none()
+    q.attempt = "a"
+    q.text = "one"
+    assert output_page(q,parts,"").is_none()
+    q.position = .Around { record:"stdout-1" }
+    let .Some(head) = output_page(q,parts,"") else { assert false; return }
+    assert flow.matches_output(q,head)
+    assert head.more && !head.earlier && head.records[49].id == "stdout-99" && head.records[0].text == "one"
+    q.position = .Around { record:"stdout-2" }
+    assert output_page(q,parts,"").is_none()
+    q.position = .After { cursor:head.next.clone() }
+    parts[1] = inline_part(.Stderr,"changed") ?? { assert false; return }
+    assert output_page(q,parts,"").is_none()
+    q.stream = .Some(.Service)
+    assert !flow.valid_log_window(q)
+}
+
+test "sealed page offsets exclude the verified header from lines, search and legacy cursors" {
+    let q = flow.LogWindow { run:"run",job:"job",attempt:"a",position:.Head }
+    let header = flow.stdout_header(q.run,q.job,q.attempt)
+    let text = "${std.text.repeat("λ-value\r\n\n",256)}tail"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(header)
+    bytes.push_str(text)
+    let id = sha(bytes.view_of())
+    let sealed = verified_part(move bytes,.Stdout,"",header,id) ?? { assert false; return }
+    let plain = inline_part(.Stdout,text) ?? { assert false; return }
+    assert part_body(sealed) == text && sealed.lines == plain.lines
+    assert record_text(sealed,0) == "λ-value" && record_text(sealed,1).is_empty() && record_text(sealed,512) == "tail"
+    assert page_rows([sealed.clone()],"danube").count == 0
+    let old = page_cursor(q,[plain],50,"reader")
+    assert old == page_cursor(q,[sealed.clone()],50,"reader",true)
+    q.position = .After { cursor:old }
+    let next = output_page(q,[sealed],"reader") ?? { assert false; return }
+    assert next.records[0].text == "λ-value" && next.records[0].id == "stdout-51"
+}
+
+test "sealed page cursors bind the selected receipts and any adjacent inline stream" {
+    let q = flow.LogWindow { run:"run",job:"job",attempt:"a",position:.Head }
+    let parts: Vec<PagePart> = [inline_part(.Stdout,std.text.repeat("one\n",600)) ?? { assert false; return },
+        inline_part(.Stderr,"first") ?? { assert false; return }]
+    parts[0].seal = std.text.repeat("a",64)
+    let head = output_page(q,parts,"reader") ?? { assert false; return }
+    let older = page_cursor(q,parts,50,"reader",true)
+    assert older != head.next
+    for token in [head.next.clone(),older] {
+        q.position = .After { cursor:token.clone() }
+        let next = output_page(q,parts,"reader") ?? { assert false; return }
+        assert flow.matches_output(q,next) && next.records[0].id == "stdout-51"
+        assert output_page(q,parts,"other").is_none()
+        parts[1] = inline_part(.Stderr,"second") ?? { assert false; return }
+        assert output_page(q,parts,"reader").is_none()
+        parts[1] = inline_part(.Stderr,"first") ?? { assert false; return }
+    }
+    q.position = .After { cursor:head.next }
+    parts[0].seal = std.text.repeat("b",64)
+    assert output_page(q,parts,"reader").is_none()
+}
+
+test "page coordinates retain the exact stream and line at the diagnostic limit" {
+    let q = flow.LogWindow { run:"run",job:"job",attempt:"a",position:.Around { record:"stderr-1" } }
+    let prefix = std.text.repeat("two\n",2047)
+    let parts: Vec<PagePart> = [inline_part(.Stdout,std.text.repeat("one\n",2048)) ?? { assert false; return },
+        inline_part(.Stderr,"${prefix}last") ?? { assert false; return }]
+    let all = page_rows(parts,"")
+    assert all.count == 4096 && all.matches.is_empty()
+    let page = output_page(q,parts,"") ?? { assert false; return }
+    assert flow.matches_output(q,page) && page.earlier && page.more
+    assert page.records[23].id == "stdout-2048" && page.records[23].text == "one"
+    assert page.records[24].id == "stderr-1" && page.records[24].text == "two"
+    for bad in ["stderr-01","stdout-0","other-1","stderr-2049","stderr-1-extra"] {
+        q.position = .Before { record:bad.clone() }
+        assert output_page(q,parts,"").is_none()
+    }
+    q.position = .Tail
+    let last = output_page(q,parts,"") ?? { assert false; return }
+    assert flow.matches_output(q,last)
+    assert last.records[49].id == "stderr-2048" && last.records[49].text == "last"
+    q.text = "absent"
+    let empty = output_page(q,parts,"") ?? { assert false; return }
+    assert flow.matches_output(q,empty) && empty.records.is_empty()
+    q.position = .Around { record:"stderr-2048" }
+    assert output_page(q,parts,"").is_none()
+    q.text = "last"
+    let found = output_page(q,parts,"") ?? { assert false; return }
+    assert flow.matches_output(q,found) && found.records.len() == 1
+    assert found.records[0].id == "stderr-2048"
+}

@@ -1,0 +1,59 @@
+namespace flow
+
+pub fn successful(job: Job) -> bool {
+    job.phase is .Finished { outcome: .Succeeded, .. } || job.phase is .Reused { .. }
+}
+
+priv fn reusable_inputs(graph: Graph, before: u64, job: Job) -> bool {
+    for dep in job.dependencies {
+        let .Some(.Reused { .. }) = prior(graph, before, dep) else { return false }
+    }
+    true
+}
+
+/// Reconstruct admission from the controller's terminal parent. The caller
+/// never supplies reports, a replacement graph, or a list of cache hits.
+/// A fresh dynamic run starts at its first wait and repeats discovery.
+pub fn rerun(parent: str, old: Graph, selected: str, supervised: bool) -> Option<Graph> {
+    if old.guest.is_some() || old.trial.is_some() { return .None }
+    if !token(parent) || conclusion(old).is_none() || old.shard.is_some() { return .None }
+    let selective = !selected.is_empty()
+    if selective && (!old.passes.is_empty() || !token(selected)) { return .None }
+    let through = if old.passes.is_empty() { old.stages.len() } else { old.passes[0].through }
+    if through == 0 || through > old.stages.len() { return .None }
+    let found = false
+    let graph = Graph { stages: [], parent: parent.clone(), worker: old.worker.clone(), image: old.image.clone(), supervised,
+        checkout: old.checkout.clone(), imports: old.imports.clone(), candidate: old.candidate.clone(),
+        queue_seconds:old.queue_seconds,branch_queue:old.branch_queue }
+    for s in 0..through {
+        let stage = Stage { label: old.stages[s].label.clone(), jobs: [], on_failure: old.stages[s].on_failure }
+        for earlier in old.stages[s].jobs {
+            if !digest(earlier.recipe) { return .None }
+            if earlier.id == selected { found = true }
+            let .Some(phase) = readiness(graph, s, earlier.dependencies) else { return .None }
+            let job = Job {
+                id: earlier.id.clone(), label: earlier.label.clone(), dependencies: earlier.dependencies.clone(),
+                recipe: earlier.recipe.clone(), artifact: earlier.artifact.clone(), retry: earlier.retry, scratch: earlier.scratch.clone(),
+                artifact_files: earlier.artifact_files.clone(),
+                reuse: earlier.reuse, testing: earlier.testing.clone(), imports: earlier.imports.clone(), service: earlier.service.clone(), phase,
+            }
+            // Only direct evidence from an executed parent attempt qualifies.
+            // Do not collapse a chain of reuse into a fictitious attempt.
+            if selective && earlier.id != selected && earlier.reuse.is_some() &&
+                earlier.phase is .Finished { attempt, outcome: .Succeeded } &&
+                earlier.report.is_some() && reusable_inputs(graph, s, earlier) {
+                job.phase = .Reused { attempt: attempt.clone() }
+                job.report = earlier.report.clone()
+            }
+            stage.jobs.push(job)
+        }
+        graph.stages.push(stage)
+    }
+    if selective && !found { return .None }
+    let count = if old.passes.is_empty() { old.messages.len() } else { old.passes[0].logged ?? 0u64 }
+    if count > old.messages.len() { return .None }
+    for i in 0..count { graph.messages.push(old.messages[i].clone()) }
+    if !old.passes.is_empty() { graph.passes.push(old.passes[0].clone()) }
+    if !valid(graph, 1) { return .None }
+    .Some(graph)
+}

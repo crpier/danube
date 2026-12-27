@@ -1,0 +1,307 @@
+namespace githubapp
+
+/// Keep token issuance, use and revocation together. Callers receive
+/// only the requested observation or a sanitized failure.
+@derive(Show)
+pub struct Error { pub message: str }
+priv fn problem(message: str) -> Error { Error { message:message.clone() } }
+
+@derive(std.Json)
+priv struct AppClaims { iat: i64, exp: i64, iss: str }
+
+@derive(Copy, std.Json)
+priv struct AppInstallation { id: i64, app_id: i64 }
+
+@derive(std.Json)
+priv struct AppAccess { token: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AppPermissions {
+    contents: str, metadata: str = "read", checks: str = "", pull_requests: str = "",
+}
+
+@derive(std.Json)
+priv struct RequestedPermissions {
+    contents: str = "read",
+    @std.Json(omit_empty) checks: str = "",
+    @std.Json(omit_empty) pull_requests: str = "",
+}
+
+@derive(std.Json)
+priv struct TokenRequest { repository_ids: Vec<i64>, permissions: RequestedPermissions }
+
+@derive(std.Json)
+priv struct AppGrant { permissions: AppPermissions, expires_at: str }
+
+@derive(std.Json)
+priv struct AppRepository {
+    id: i64, full_name: str,
+    @std.Json(rename:"private") restricted: bool,
+}
+
+@derive(std.Json)
+priv struct AppRepositories { total_count: i64, repositories: Vec<AppRepository> }
+
+priv fn jwt_part(bytes: [u8]) -> str {
+    let standard = std.enc.base64_str(bytes,.Standard)
+    std.text.replace(std.text.replace(std.text.replace(standard,"+","-"),"/","_"),"=","")
+}
+
+priv fn app_pipe(cmd: std.sys.Command, input: str, limit: u64) -> Option<str> needs { std.sys.Process } {
+    let child = std.sys.spawn_stdin(cmd) ?? return .None
+    if (try child.write_all(input)).is_err() { child.abort(); return .None }
+    let out = child.close() ?? return .None
+    if out.timed_out || !(out.status is .Code { code:0 }) || out.stdout.len() > limit { return .None }
+    .Some(out.stdout)
+}
+
+/// Use the system signer. Accept only the supported RSA signature widths.
+priv fn github_jwt(app: i64, key: str, now: i64) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || key.contains("\0") || key.len() > 4096 || app < 1 || now < 60 { return .None }
+    let stat = std.sys.Fs.lstat(key) ?? return .None
+    if !(stat.kind is .File) || (stat.mode & 0o077u16) != 0 { return .None }
+    let claims = AppClaims { iat:now-60,exp:now+300,iss:"$app" }
+    let body = jwt_part(std.bytes.of_str(std.json.encode(claims)))
+    let packet = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.$body"
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.args = ["dgst","-sha256","-sign",key.clone(),"-passin","pass:","-hex"]
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","LC_ALL=C"])
+    cmd.cwd = "/"
+    cmd.timeout_ns = 5_000_000_000
+    let output = app_pipe(cmd,packet,2048) ?? return .None
+    defer std.text.zeroize(mut output)
+    let pair = std.text.split_once(std.text.trim_end(output),"= ") ?? return .None
+    let size = pair.after.len()/2
+    if (size != 256 && size != 384 && size != 512) || pair.after.len() != 2*size { return .None }
+    let signature = std.bytes.Bytes.with_capacity(size)
+    signature.resize(size,0u8)
+    let buf = signature.slice_mut(0,size)
+    if (std.enc.hex_decode(pair.after,mut buf) ?? return .None) != size { return .None }
+    let encoded = jwt_part(signature.view_of())
+    defer std.text.zeroize(mut encoded)
+    .Some("$packet.$encoded")
+}
+
+priv fn valid_bearer(value: str) -> bool {
+    if value.len() < 20 || value.len() > 4096 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Scope { Source, Pull, Inspect, Create, CreatePull }
+
+priv fn permissions(scope: Scope) -> RequestedPermissions {
+    match scope {
+        .Source => RequestedPermissions {},
+        .Pull => RequestedPermissions { pull_requests:"read" },
+        .Inspect => RequestedPermissions { checks:"read" },
+        .Create => RequestedPermissions { checks:"write" },
+        .CreatePull => RequestedPermissions { checks:"write",pull_requests:"read" },
+    }
+}
+
+priv enum AppRequest {
+    Deliveries(str),
+    Installation(str), Issue { installation: i64, repository: i64, scope: Scope }, Repositories,
+    Checks { name: str, commit: str, app: i64, context: str }, Create { name: str, body: str },
+    Reference { repository: i64, branch: str }, Tag { repository: i64, name: str },
+    Pull { repository: i64, number: i64 }, Revoke,
+}
+
+/// All App operations use the same fixed host, curl options and header
+/// pipe. Only the two delivery inspection reads collect throttle metadata.
+priv fn app_command(request: AppRequest, limit: u64, inspection: bool) -> Option<std.sys.Command> {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","LC_ALL=C"])
+    cmd.timeout_ns = 10_000_000_000
+    let trailer = if request is .Deliveries(_) { "\nLink: %header{link}\n%{http_code}" } else { "\n%{http_code}" }
+    if inspection { trailer.push(LIMIT_TRAILER) }
+    cmd.args = ["-q","--silent","--fail","--proto","=https","--max-time","8","--max-filesize","$limit",
+        "--header","Accept: application/vnd.github+json","--header","Cache-Control: no-cache",
+        "--header","@-","--write-out",trailer]
+    let path = match request {
+        .Deliveries(cursor) => {
+            if cursor.is_empty() { "app/hook/deliveries?per_page=16" }
+            else if valid_delivery_cursor(cursor) { "app/hook/deliveries?per_page=16&cursor=$cursor" }
+            else { return .None }
+        },
+        .Installation(name) => "repos/$name/installation",
+        .Issue { installation,repository,scope } => {
+            let body = std.json.encode(TokenRequest { repository_ids:[repository],permissions:permissions(scope) })
+            cmd.args.push("--json")
+            cmd.args.push(body)
+            "app/installations/$installation/access_tokens"
+        },
+        .Repositories => "installation/repositories?per_page=2",
+        .Checks { name,commit,app,context } =>
+            "repos/$name/commits/$commit/check-runs?app_id=$app&check_name=$context&filter=all&per_page=2",
+        .Create { name,body } => {
+            cmd.args.push("--json")
+            cmd.args.push(body.clone())
+            "repos/$name/check-runs"
+        },
+        .Reference { repository,branch } => "repositories/$repository/git/ref/heads/$branch",
+        .Tag { repository,name } => "repositories/$repository/git/ref/tags/$name",
+        .Pull { repository,number } => "repositories/$repository/pulls/$number",
+        .Revoke => {
+            cmd.args.push("--request")
+            cmd.args.push("DELETE")
+            "installation/token"
+        },
+    }
+    cmd.args.push("https://api.github.com/$path")
+    .Some(cmd)
+}
+
+/// curl reads the single authorization header from stdin. No redirect,
+/// credential helper, ambient config, token in argv, or configurable host.
+priv fn app_request(request: AppRequest, bearer: str) -> Option<str> needs { std.sys.Process } {
+    if !valid_bearer(bearer) { return .None }
+    let limit = if request is .Pull { .. } { 262144u64 } else { 65536u64 }
+    let cmd = app_command(request,limit,false) ?? return .None
+    let status = match request { .Issue { .. } | .Create { .. } => "201", .Revoke => "204", _ => "200" }
+    let header = "Authorization: Bearer $bearer\n"
+    defer std.text.zeroize(mut header)
+    let raw = app_pipe(cmd,header,limit+4) ?? return .None
+    defer std.text.zeroize(mut raw)
+    let body = std.text.strip_suffix(raw,"\n$status") ?? return .None
+    .Some(body.clone())
+}
+
+priv fn app_scope(repo: snapshots.GitHubRepository, raw: str, bearer: str, now: i64, scope: Scope)
+    -> Option<bool> needs { std.sys.Process } {
+    let grant = std.json.decode<AppGrant>(raw) ?? return .None
+    let expected = permissions(scope)
+    if grant.permissions.contents != expected.contents || grant.permissions.metadata != "read" ||
+        grant.permissions.checks != expected.checks || grant.permissions.pull_requests != expected.pull_requests { return .None }
+    let end = std.time.parse_rfc3339(grant.expires_at) ?? return .None
+    let remaining = end.ns/1_000_000_000-now
+    if remaining < 60 || remaining > 3900 { return .None }
+    let data = app_request(.Repositories,bearer) ?? return .None
+    let page = std.json.decode<AppRepositories>(data) ?? return .None
+    if page.total_count != 1 || page.repositories.len() != 1 || page.repositories[0].id != repo.id ||
+        page.repositories[0].full_name != repo.name { return .None }
+    .Some(page.repositories[0].restricted)
+}
+
+priv struct FetchSource { registration: snapshots.Registration, group: str, directory: str }
+priv enum Read { Preflight, Reference { branch: str, group: str }, Tag(flow.GitTag), Fetch(FetchSource) }
+pub struct RemoteRefs { pub head: str = "", pub base: str = "" }
+priv struct Observation { restricted: bool, data: RemoteRefs }
+
+priv fn installation_jwt(repo: snapshots.GitHubRepository, key: str, inspection_limit: str = "") -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(c) = repo.connection else { fail problem("Missing GitHub App binding") }
+    if !snapshots.valid_github(repo) { fail problem("Invalid GitHub App binding") }
+    let now = std.sys.Clock.wall().ns/1_000_000_000
+    let jwt = github_jwt(c.app,key,now) ?? fail problem("Cannot sign GitHub App request with private RSA key")
+    defer std.text.zeroize(mut jwt)
+    let request = AppRequest.Installation(repo.name.clone())
+    let unavailable = "GitHub App installation unavailable"
+    let installation = if inspection_limit.is_empty() {
+        app_request(request,jwt) ?? fail problem(unavailable)
+    } else { inspection_get(request,jwt,inspection_limit,unavailable)? }
+    let binding = std.json.decode<AppInstallation>(installation) ?? fail problem("Unexpected GitHub installation response")
+    if binding.id != c.installation || binding.app_id != c.app { fail problem("GitHub App or installation mismatch") }
+    jwt.clone()
+}
+
+priv fn issue(repo: snapshots.GitHubRepository, key: str, scope: Scope) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(c) = repo.connection else { fail problem("Missing GitHub App binding") }
+    let jwt = installation_jwt(repo,key)?
+    defer std.text.zeroize(mut jwt)
+    let unknown = "Cannot establish GitHub installation token; a token may remain active until expiry"
+    app_request(.Issue { installation:c.installation,repository:repo.id,scope },jwt) ?? fail problem(unknown)
+}
+
+priv fn revoke(bearer: str) needs { std.sys.Process } fails { Error } {
+    if app_request(.Revoke,bearer) != .Some("") {
+        fail problem("GitHub token revocation unconfirmed; a token may remain active until expiry")
+    }
+}
+
+priv fn observe(repo: snapshots.GitHubRepository, branch: str, group: str, token: str) -> Option<RemoteRefs>
+    needs { std.sys.Process } {
+    if snapshots.github_source(repo,branch,group).is_none() { return .None }
+    if !group.is_empty() {
+        let queue = flow.queue_branch(branch,group) ?? return .None
+        let base = app_request(.Reference { repository:repo.id,branch:branch.clone() },token) ?? return .None
+        let head = app_request(.Reference { repository:repo.id,branch:queue },token) ?? return .None
+        return .Some(RemoteRefs { base,head })
+    }
+    let request = match repo.pull_request {
+        .Some(pr) => AppRequest.Pull { repository:repo.id,number:pr.number },
+        .None => AppRequest.Reference { repository:repo.id,branch:branch.clone() },
+    }
+    .Some(RemoteRefs { head:app_request(request,token) ?? return .None })
+}
+
+priv fn read(repo: snapshots.GitHubRepository, key: str, op: Read) -> Observation
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let valid = match op {
+        .Preflight => true,
+        .Reference { branch,group } => snapshots.github_source(repo,branch,group).is_some(),
+        .Tag(tag) => snapshots.github_tag(repo,tag),
+        .Fetch(source) => source.registration.github == .Some(repo.clone()) &&
+            snapshots.transfer_ref(source.registration,source.group).is_some(),
+    }
+    if !valid { fail problem("Invalid GitHub source") }
+    let requested: Scope = if op is .Reference { .. } && repo.pull_request.is_some() { .Pull } else { .Source }
+    let raw = issue(repo,key,requested)?
+    defer std.text.zeroize(mut raw)
+    let access = std.json.decode<AppAccess>(raw) ?? fail problem("Cannot establish GitHub installation token; a token may remain active until expiry")
+    defer std.text.zeroize(mut access.token)
+    let scope = app_scope(repo,raw,access.token,std.sys.Clock.wall().ns/1_000_000_000,requested)
+    let result: Option<RemoteRefs> = if scope.is_none() { .None } else {
+        match op {
+            .Preflight => .Some(RemoteRefs {}),
+            .Reference { branch,group } => observe(repo,branch,group,access.token),
+            .Tag(tag) => observe_tag(repo,tag,access.token),
+            .Fetch(source) => {
+                if fetch_source(repo,source,access.token) { .Some(RemoteRefs {}) } else { .None }
+            },
+        }
+    }
+    revoke(access.token)?
+    let restricted = scope ?? fail problem("Cannot verify exact repository and read permissions; token revoked")
+    let data = result ?? fail problem("GitHub App read failed; token revoked")
+    Observation { restricted,data }
+}
+
+pub fn preflight(repo: snapshots.GitHubRepository, key: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    read(repo,key,.Preflight)?.restricted
+}
+
+priv fn key_path(state: str, reg: snapshots.Registration) -> str {
+    let id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(reg))))
+    "$state/github-app-$id.pem"
+}
+
+pub fn reference(state: str, reg: snapshots.Registration, group: str) -> RemoteRefs
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(repo) = reg.github else { fail problem("Missing GitHub registration") }
+    read(repo,key_path(state,reg),.Reference { branch:reg.branch.clone(),group:group.clone() })?.data
+}
+
+pub fn fetch(state: str, reg: snapshots.Registration, group: str, directory: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(repo) = reg.github else { fail problem("Missing GitHub registration") }
+    let source = FetchSource { registration:reg.clone(),group:group.clone(),directory:directory.clone() }
+    let _ = read(repo,key_path(state,reg),.Fetch(source))?
+}
+
+test "GitHub App header values exclude separators and controls" {
+    let value = "ghs_0123456789abcdefghijk"
+    assert valid_bearer(value) && !valid_bearer("") && !valid_bearer("$value\n")
+    assert !valid_bearer("$value\r\nX-Other: value") && !valid_bearer("$value ")
+    assert jwt_part(std.bytes.of_str("hello")) == "aGVsbG8"
+}

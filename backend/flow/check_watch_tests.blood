@@ -1,0 +1,424 @@
+namespace flow
+
+test "branch followers require an explicit grant on every activation and a separate signed selection" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",follow:[v.clone()],
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    roster.check_readers[0].directory = .Some(.Registrations)
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[0].follow = .Some(.Latest)
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    assert listed_validators(roster,login).is_empty()
+    let q = ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:std.text.repeat("a",40) }
+    assert !signed_subject(login,q)
+    login.check = .Some(q.clone())
+    assert valid_check_login(login) && check_account(roster,login).is_some() && signed_subject(login,q)
+    let otherCommit = q.clone()
+    otherCommit.commit = std.text.repeat("e",40)
+    assert !signed_subject(login,otherCommit)
+    login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.Logs })
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    let recipe = std.text.repeat("b",64)
+    roster.check_readers[0].diagnostic = .Some(DiagnosticRule { job:"build",recipe:recipe.clone(),logs:true })
+    assert check_account(roster,login).is_some() && diagnostic_account(roster,login,recipe).is_some()
+    assert diagnostic_account(roster,login,v.activation).is_none()
+    login.check = .None
+    assert !valid_check_login(login)
+    login.diagnostic = .None
+    otherCommit.merge_group = "group"
+    login.check = .Some(otherCommit.clone())
+    assert !valid_check_login(login)
+    otherCommit.merge_group = ""
+    otherCommit.activation = recipe
+    login.check = .Some(otherCommit)
+    assert !valid_check_login(login)
+    login.check = .None
+    login.follow.push(v.clone())
+    assert !valid_check_login(login)
+    login.follow[1].registration = "docs"
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    let other = roster.check_readers[0].clone()
+    other.validator = login.follow[1].clone()
+    roster.check_organizations[0].registrations.push("docs")
+    roster.check_readers.push(other)
+    assert check_account(roster,login).is_some()
+    roster.check_readers[1].validator.activation = std.text.repeat("b",64)
+    assert check_account(roster,login).is_none()
+    login.directory = .Some(.Registrations)
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    login.directory = .None
+    login.browser = ""
+    assert !valid_check_login(login)
+}
+
+test "activity intersects the signed request with independent discovery, branch and selected job grants" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let q = ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:std.text.repeat("d",40) }
+    let other = roster.check_readers[0].clone()
+    other.validator.registration = "docs"
+    other.directory = .Some(.Registrations)
+    roster.check_organizations[0].registrations.push("docs")
+    roster.check_readers.push(other.clone())
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",follow:[v],directory:.Some(.Registrations),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[0].follow = .Some(.Latest)
+    assert check_account(roster,login).is_some() && !signed_subject(login,q)
+    assert listed_validators(roster,login) == [other.validator.clone()]
+    login.check = .Some(q.clone())
+    assert check_account(roster,login).is_some() && signed_subject(login,q)
+    login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.Status })
+    assert check_account(roster,login).is_none()
+    roster.check_readers[0].diagnostic = .Some(DiagnosticRule { job:"build",recipe:std.text.repeat("b",64) })
+    assert check_account(roster,login).is_some()
+    roster.check_readers[1].directory = .None
+    assert check_account(roster,login).is_none()
+}
+
+test "a full sidebar binds every grant, the selected commit and the canonical login size" {
+    let roster = scoped_directory()
+    let rule = roster.check_readers[0].clone()
+    rule.directory = .Some(.Registrations)
+    rule.follow = .Some(.Latest)
+    roster.check_readers = []
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",directory:.Some(.Registrations),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    for i in 0..ACTIVITY_BRANCHES {
+        rule.validator.registration = "branch-$i"
+        rule.validator.activation = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("activation-$i")))
+        roster.check_organizations[0].registrations.push(rule.validator.registration.clone())
+        roster.check_readers.push(rule.clone())
+        login.follow.push(rule.validator.clone())
+    }
+    login.check = .Some(ValidationSubject { registration:rule.validator.registration.clone(),
+        activation:rule.validator.activation.clone(),commit:std.text.repeat("a",64) })
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    assert listed_validators(roster,login).len() == ACTIVITY_BRANCHES
+    roster.check_readers[31].follow = .None
+    assert check_account(roster,login).is_none()
+    let extra = login.clone()
+    extra.follow.push(BranchValidator { registration:"extra",activation:rule.validator.activation.clone() })
+    assert !valid_check_login(extra)
+    login.directory = .None
+    assert !valid_check_login(login)
+    login.directory = .Some(.Registrations)
+    login.work = .Some(.Concurrent)
+    assert !valid_check_login(login)
+    login.work = .None
+    login.follow[48] = rule.validator.clone()
+    assert !valid_check_login(login)
+    for i in 0..49 { login.follow[i].registration = "${std.text.repeat("x",94)}$i" }
+    assert std.json.encode(login).len() > ACTIVITY_LOGIN_BYTES && !valid_check_login(login)
+}
+
+test "concurrent work requires a separate grant on every branch and a signed activity login" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",follow:[v],work:.Some(.Concurrent),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    assert !valid_check_login(login)
+    login.directory = .Some(.Registrations)
+    roster.check_readers[0].directory = .Some(.Registrations)
+    roster.check_readers[0].work = .Some(.Concurrent)
+    assert !valid_check_readers(roster)
+    roster.check_readers[0].follow = .Some(.Latest)
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    login.capacity = .Some(.Dedicated)
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[0].capacity = .Some(.Dedicated)
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    roster.check_readers[0].work = .None
+    login.work = .None
+    assert !valid_check_readers(roster) && !valid_check_login(login)
+    roster.check_readers[0].work = .Some(.Concurrent)
+    login.work = .Some(.Concurrent)
+    login.capacity = .None
+    let other = roster.check_readers[0].clone()
+    other.validator.registration = "docs"
+    other.capacity = .None
+    other.work = .None
+    roster.check_organizations[0].registrations.push("docs")
+    roster.check_readers.push(other.clone())
+    login.follow.push(other.validator.clone())
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[1].work = .Some(.Concurrent)
+    login.capacity = .Some(.Dedicated)
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[1].capacity = .Some(.Dedicated)
+    assert check_account(roster,login).is_some()
+    login.capacity = .None
+    login.work = .None
+    assert check_account(roster,login).is_some()
+    login.work = .Some(.Concurrent)
+    for name in ["ui","api"] {
+        other.validator.registration = name.clone()
+        login.follow.push(other.validator.clone())
+    }
+    assert !valid_check_login(login)
+    login.follow = []
+    assert !valid_check_login(login)
+}
+
+test "provisional output requires independent browser consent and a recipe with explicit live access" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let q = ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:std.text.repeat("d",40) }
+    let login = CheckLogin { person:"ada",check:.Some(q.clone()),browser:"https://ci.example",
+        diagnostic:.Some(DiagnosticRequest { job:"build",access:.Live }),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    let rule = DiagnosticRule { job:"build",recipe:std.text.repeat("b",64),logs:true }
+    roster.check_readers[0].diagnostic = .Some(rule.clone())
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    rule.live = .Some(true)
+    roster.check_readers[0].diagnostic = .Some(rule.clone())
+    assert valid_check_readers(roster) && diagnostic_account(roster,login,rule.recipe).is_some()
+    assert diagnostic_account(roster,login,std.text.repeat("a",64)).is_none()
+    rule.logs = false
+    roster.check_readers[0].diagnostic = .Some(rule.clone())
+    assert !valid_check_readers(roster) && check_account(roster,login).is_none()
+    login.follow = [v.clone()]
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    login.follow[0].registration = "other"
+    assert !valid_check_login(login)
+    login.follow = []
+    login.browser = ""
+    assert !valid_check_login(login)
+}
+
+test "a pinned live job and its sidebar each require their own grants" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let q = ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:std.text.repeat("e",40) }
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",check:.Some(q.clone()),follow:[v],
+        diagnostic:.Some(DiagnosticRequest { job:"build",access:.Live }),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    let rule = DiagnosticRule { job:"build",recipe:std.text.repeat("b",64),logs:true,live:.Some(true) }
+    roster.check_readers[0].diagnostic = .Some(rule.clone())
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[0].follow = .Some(.Latest)
+    assert check_account(roster,login).is_some()
+    login.directory = .Some(.Registrations)
+    assert check_account(roster,login).is_none()
+    roster.check_readers[0].directory = .Some(.Registrations)
+    assert check_account(roster,login).is_some()
+    login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.LiveHistory })
+    assert check_account(roster,login).is_none()
+    rule.live_history = .Some(true)
+    roster.check_readers[0].diagnostic = .Some(rule.clone())
+    assert check_account(roster,login).is_some() && diagnostic_account(roster,login,rule.recipe).is_some()
+    assert diagnostic_account(roster,login,std.text.repeat("d",64)).is_none()
+    login.work = .Some(.Concurrent)
+    assert check_account(roster,login).is_none()
+    roster.check_readers[0].work = .Some(.Concurrent)
+    assert check_account(roster,login).is_some()
+    login.capacity = .Some(.Dedicated)
+    assert check_account(roster,login).is_none()
+    roster.check_readers[0].capacity = .Some(.Dedicated)
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.Timings })
+    assert !valid_check_login(login)
+    login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.Live })
+    login.check = .None
+    assert !valid_check_login(login)
+}
+
+test "a slot reader has no verdict, discovery, follow or diagnostic authority" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",follow:[v.clone()],capacity:.Some(.SlotsOnly),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[0].capacity = .Some(.SlotsOnly)
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    roster.check_readers[0].follow = .Some(.Latest)
+    assert !valid_check_readers(roster)
+    roster.check_readers[0].follow = .None
+    login.directory = .Some(.Registrations)
+    assert !valid_check_login(login)
+    login.directory = .None
+    login.check = .Some(ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),
+        commit:std.text.repeat("a",40) })
+    assert !valid_check_login(login)
+    login.capacity = .None
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    login.follow = []
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    let verdict = roster.check_readers[0].clone()
+    verdict.capacity = .None
+    roster.check_readers.push(verdict)
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+}
+
+test "registration discovery requires explicit listing grants and never selects a verdict" {
+    let roster = scoped_directory()
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",directory:.Some(.Registrations),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    let q = ValidationSubject { registration:"verify",activation:std.text.repeat("d",64),commit:std.text.repeat("a",40) }
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    assert !std.json.encode(login).contains("\"check\"")
+    roster.check_readers[0].directory = .Some(.Registrations)
+    let direct = roster.check_readers[0].clone()
+    direct.subject = .Member { id:"ada" }
+    roster.check_readers.push(direct.clone())
+    let other = direct.clone()
+    other.validator.registration = "release"
+    other.organization = .Some(OrganizationId { name:"south" })
+    roster.check_readers.push(other)
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    assert listed_validators(roster,login) == [direct.validator.clone()]
+    assert !signed_subject(login,q) && diagnostic_account(roster,login,q.activation).is_none()
+    login.check = .Some(q.clone())
+    assert !valid_check_login(login) && check_account(roster,login).is_none()
+    login.check = .None
+    login.watch.push(q.clone())
+    assert !valid_check_login(login)
+    login.watch = []
+    login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.Status })
+    assert !valid_check_login(login)
+    login.diagnostic = .None
+    roster.check_readers[0].group = .Some(GroupCheck { name:"queue",commit:q.commit.clone() })
+    assert !valid_check_readers(roster)
+    roster.check_readers = [direct]
+    roster.check_organizations[0].members[0].active = false
+    assert listed_validators(roster,login).is_empty() && check_account(roster,login).is_none()
+    login.browser = ""
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    login.directory = .None
+    assert !valid_check_login(login)
+}
+
+test "pinned CLI discovery separates listing, latest admission and exact verdict authority" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let login = CheckLogin { person:"ada",organization:.Some(OrganizationId { name:"north" }),
+        directory:.Some(.Registrations) }
+    assert !valid_check_login(login)
+    login.installation = .Some(InstallationId { id:std.text.repeat("f",64) })
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[0].directory = .Some(.Registrations)
+    assert check_account(roster,login).is_some() && listed_validators(roster,login) == [v.clone()]
+    login.follow = [v.clone()]
+    assert !valid_check_login(login)
+    login.directory = .None
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    roster.check_readers[0].directory = .None
+    roster.check_readers[0].follow = .Some(.Latest)
+    assert check_account(roster,login).is_some() && listed_validators(roster,login).is_empty()
+    let q = ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:std.text.repeat("a",40) }
+    assert !signed_subject(login,q)
+    login.check = .Some(q)
+    assert !valid_check_login(login)
+    login.check = .None
+    login.work = .Some(.Concurrent)
+    assert !valid_check_login(login)
+    login.work = .None
+    login.follow[0].activation = std.text.repeat("a",64)
+    assert check_account(roster,login).is_none()
+    login.installation = .None
+    assert !valid_check_login(login)
+}
+
+test "ordinary check challenges preserve the signed wire encoding" {
+    let raw = r#"{"person":"ada","check":{"registration":"verify","activation":"old","commit":"before"}}"#
+    let login = std.json.decode<CheckLogin>(raw)?
+    assert login.check.is_some() && login.directory.is_none() && std.json.encode(login) == raw
+}
+
+test "a browser watch requires a distinct signed registration and an eligible relationship for every verdict" {
+    let roster = scoped_directory()
+    let first = ValidationSubject { registration:"verify",activation:std.text.repeat("d",64),commit:std.text.repeat("a",40) }
+    let other = ValidationSubject { registration:"docs",activation:std.text.repeat("c",64),commit:std.text.repeat("b",40) }
+    let login = CheckLogin { person:"ada",check:.Some(first.clone()),watch:[other.clone()],browser:"https://ci.example",
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    assert valid_check_login(login) && check_account(roster,login).is_none()
+    let rule = roster.check_readers[0].clone()
+    rule.validator = BranchValidator { registration:other.registration.clone(),activation:other.activation.clone() }
+    roster.check_organizations[0].registrations.push("docs")
+    roster.check_readers.push(rule)
+    assert check_account(roster,login).is_some()
+    assert signed_subject(login,first) && signed_subject(login,other)
+    let changed = other.clone()
+    changed.commit = first.commit.clone()
+    assert !signed_subject(login,changed)
+    login.watch.push(changed)
+    assert !valid_check_login(login)
+    login.watch = [first.clone()]
+    assert !valid_check_login(login)
+    login.watch = [other.clone()]
+    roster.check_readers[1].subject = .Team { id:"ops" }
+    assert check_account(roster,login).is_none()
+    roster.check_readers[1].subject = .Member { id:"ada" }
+    assert check_account(roster,login).is_some()
+    roster.check_readers[1].group = .Some(GroupCheck { name:"merge",commit:other.commit.clone() })
+    assert check_account(roster,login).is_none()
+    login.watch[0].merge_group = "merge"
+    assert check_account(roster,login).is_some()
+    assert !signed_subject(login,other)
+    login.diagnostic = .Some(DiagnosticRequest { job:"build",access:.Status })
+    assert !valid_check_login(login)
+    login.diagnostic = .None
+    login.browser = ""
+    assert !valid_check_login(login)
+}
+
+test "the browser watch limit bounds canonical signed records even with long merge groups" {
+    let first = ValidationSubject { registration:"one",activation:std.text.repeat("d",64),commit:std.text.repeat("a",64) }
+    let login = CheckLogin { person:"ada",check:.Some(first.clone()),browser:"https://ci.example",
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    for name in ["two","three","four"] {
+        let next = first.clone()
+        next.registration = name.clone()
+        login.watch.push(next)
+    }
+    assert valid_check_login(login)
+    let extra = first.clone()
+    extra.registration = "five"
+    login.watch.push(extra)
+    assert !valid_check_login(login)
+    login.watch = []
+    for name in ["a","b","c"] {
+        let next = first.clone()
+        next.registration = std.text.repeat(name,96)
+        next.merge_group = next.registration.clone()
+        login.watch.push(next)
+    }
+    login.person = std.text.repeat("d",96)
+    assert std.json.encode(login).len() > 1536 && !valid_check_login(login)
+}
+
+test "latest evidence needs opt-in and one listed recipe with both evidence grants" {
+    let roster = scoped_directory()
+    let v = roster.check_readers[0].validator.clone()
+    let recipe = std.text.repeat("b",64)
+    let login = CheckLogin { person:"ada",browser:"https://ci.example",follow:[v.clone()],directory:.Some(.Registrations),
+        installation:.Some(InstallationId { id:std.text.repeat("f",64) }),organization:.Some(OrganizationId { name:"north" }) }
+    roster.check_readers[0].directory = .Some(.Registrations)
+    roster.check_readers[0].follow = .Some(.Latest)
+    let rule = DiagnosticRule { job:"build",recipe:recipe.clone(),logs:true,tests:true,listed:.Some(true) }
+    roster.check_readers[0].diagnostic = .Some(rule.clone())
+    assert check_account(roster,login).is_some() && latest_job_access(roster,login,v,"build",recipe).is_none()
+    login.inspect_latest = .Some(true)
+    assert check_account(roster,login).is_some() && latest_job_access(roster,login,v,"build",recipe) == .Some(.Inspection)
+    assert latest_job_access(roster,login,v,"other",recipe).is_none()
+    assert latest_job_access(roster,login,v,"build",v.activation).is_none()
+    let other = roster.check_readers[0].clone()
+    rule.tests = false
+    roster.check_readers[0].diagnostic = .Some(rule.clone())
+    rule.logs = false
+    rule.tests = true
+    other.diagnostic = .Some(rule.clone())
+    other.subject = .Member { id:"ada" }
+    roster.check_readers.push(other)
+    assert valid_check_readers(roster) && latest_job_access(roster,login,v,"build",recipe) == .Some(.Status)
+    rule.listed = .None
+    roster.check_readers[0].diagnostic = .Some(rule)
+    roster.check_readers[1].follow = .None
+    assert check_account(roster,login).is_some() && latest_job_access(roster,login,v,"build",recipe).is_none()
+    login.check = .Some(ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:std.text.repeat("a",40) })
+    assert !valid_check_login(login)
+    login.check = .None
+    login.inspect_latest = .Some(false)
+    assert !valid_check_login(login)
+}

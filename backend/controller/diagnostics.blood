@@ -1,0 +1,166 @@
+namespace controller
+
+priv struct Diagnostic { run: str, job: str, attempt: str }
+
+/// A report is always read via the existing sealed-log path. While active,
+/// only a direct shell attempt without a result envelope can show a preview.
+priv fn follow_target(attempt: str) -> Option<flow.FollowTarget> needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let .Some(run) = attempt_run(attempt)? else { return .None }
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            let target = flow.FollowTarget { run:run.id.clone(),job:job.id.clone(),attempt:attempt.clone(),committed:false }
+            if flow.observed_report(job,attempt).is_some() {
+                target.committed = true
+                return .Some(target)
+            }
+            let .Running { attempt:active } = job.phase else { continue }
+            if active != attempt { continue }
+            if !run.graph.worker.is_empty() || run.graph.guest.is_some() || run.graph.cancelled ||
+                job.stdout != .Some(.Log) || !job.artifact.is_empty() || job.testing.is_some() ||
+                !job.service.is_empty() || job.scratch.is_some() || archived_run(recovery()?,run.number)?.is_some() {
+                return .None
+            }
+            if job.container.is_empty() { return .Some(target) }
+            let id = run.id
+            let rows = sql.tx { mut tx: sql.Tx =>
+                tx.query_as<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND attempt=$attempt ORDER BY revision LIMIT 2")?
+            }?
+            if rows.len() != 2 { fail sql.Error.Decode }
+            let .Bind { container, .. } = decode_record(rows[1])? else { fail sql.Error.Decode }
+            if container != job.container || !flow.digest(container) { fail sql.Error.Decode }
+            let lease = flow.Launch { run:id.clone(),attempt:attempt.clone(),container:container.clone(),
+                revision:rows[1].revision,issued:rows[1].recorded.clone() }
+            target.container = container.clone()
+            target.source = run.source.clone()
+            target.launch = sha(std.bytes.of_str(std.json.encode(lease)))
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+/// Bind every projection to the report accepted by the writer. A
+/// replacement object can have a valid header and digest of its own.
+/// Check the signatures after closing the read transaction.
+priv fn diagnostic_history(id: str) -> Option<(Run,Vec<HostProof>)> needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let checked = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load_projection(tx,id)? else { return Option.None }
+        let history = replay_run(tx,run,false)?
+        Option.Some((run,history.proofs))
+    }?
+    let .Some((_,proofs)) = checked else { return .None }
+    verify_attempts(proofs)?
+    checked
+}
+
+priv fn diagnostic_run(id: str) -> Option<Run> needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let .Some((run,_)) = diagnostic_history(id)? else { return .None }
+    .Some(run.clone())
+}
+
+/// Read only after resolving an authorized attempt. A valid object hash
+/// alone does not establish the stream or the attempt that produced it.
+priv fn diagnostic_text(scope: Diagnostic, stream: flow.LogStream, preview: str, id: str)
+    -> Option<str> needs { std.sys.Fs } {
+    if id.is_empty() { return .Some(preview.clone()) }
+    let part = sealed_part(scope,stream,preview,id) ?? return .None
+    .Some(part_body(part).to_owned())
+}
+
+/// Keep the verified allocation, including its header, until the page is
+/// complete. Line coordinates and legacy cursors refer only to the body.
+priv struct PagePart {
+    stream: flow.LogStream, raw: str, offset: u64 = 0, lines: Vec<(u64,u64)>, seal: str = "",
+}
+
+priv fn part_body(part: PagePart) -> view str { part.raw[part.offset..part.raw.len()] }
+
+priv fn record_text(part: PagePart, index: u64) -> view str {
+    let (start,end) = part.lines[index]
+    part.raw[part.offset+start..part.offset+end]
+}
+
+priv fn sealed_part(scope: Diagnostic, stream: flow.LogStream, preview: str, id: str)
+    -> Option<PagePart> needs { std.sys.Fs } {
+    if !flow.digest(id) { return .None }
+    let header = match stream {
+        .Stdout => flow.stdout_header(scope.run,scope.job,scope.attempt),
+        .Stderr => flow.stderr_header(scope.run,scope.job,scope.attempt),
+        .Service => return .None,
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("objects/$id",flow.BULK_LOG_LIMIT+header.len()) ?? return .None
+    verified_part(move data,stream,preview,header,id)
+}
+
+priv fn verified_part(move data: std.bytes.Bytes, stream: flow.LogStream, preview: str, header: str, id: str)
+    -> Option<PagePart> {
+    if sha(data.view_of()) != id { return .None }
+    let raw = data.into_str() ?? return .None
+    if !raw.starts_with(header) { return .None }
+    let checked = flow.checked_log(raw[header.len()..raw.len()]) ?? return .None
+    if (stream == .Stderr && preview != checked.preview) || (stream == .Stdout && !preview.is_empty()) { return .None }
+    .Some(PagePart { stream,raw,offset:header.len(),lines:checked.lines,seal:id.clone() })
+}
+
+priv fn checked_diagnostic(run: str, job: str, attempt: str, report: flow.Report) -> bool needs { std.sys.Fs } {
+    if report.stdout_log.is_empty() && report.stderr_log.is_empty() { return report.bulk_logs.is_none() }
+    let scope = Diagnostic { run:run.clone(),job:job.clone(),attempt:attempt.clone() }
+    let parts = report_parts(scope,report,.None,false) ?? return false
+    let stdout = 0u64
+    let stderr = 0u64
+    let bulk = false
+    for part in parts {
+        if part.lines.len() > flow.BUILD_LOG_LINES { bulk = true }
+        if part.stream == .Stdout { stdout = part_body(part).len() }
+        else { stderr = part_body(part).len() }
+    }
+    if !flow.log_sizes(stdout,stderr,flow.LOG_LIMIT) { bulk = true }
+    flow.log_sizes(stdout,stderr) && report.bulk_logs == (if bulk { .Some(true) } else { .None })
+}
+
+/// The caller must select the authorized job before resolving its report.
+priv fn report_logs(run: str, job: str, attempt: str, report: flow.Report) -> flow.Logs {
+    flow.Logs {
+        run:run.clone(),job:job.clone(),attempt:attempt.clone(),
+        stdout:report.stdout.clone(),stderr:report.stderr.clone(),
+        stderr_log:report.stderr_log.clone(),stdout_log:report.stdout_log.clone(),
+        service:match report.service { .Some(s) => .Some(s.log.clone()), .None => .None },
+    }
+}
+
+priv fn complete_logs(record: flow.Logs) -> Option<flow.Logs> needs { std.sys.Fs } {
+    let result = record.clone()
+    let scope = Diagnostic { run:record.run.clone(),job:record.job.clone(),attempt:record.attempt.clone() }
+    result.stdout = diagnostic_text(scope,.Stdout,record.stdout,record.stdout_log) ?? return .None
+    result.stderr = diagnostic_text(scope,.Stderr,record.stderr,record.stderr_log) ?? return .None
+    if !flow.log_sizes(result.stdout.len(),result.stderr.len()) { return .None }
+    result.stdout_log = ""
+    result.stderr_log = ""
+    .Some(result)
+}
+
+/// Verify the entire sealed stream before projecting the requested suffix.
+/// A separate line vector preserves blank lines and unterminated streams.
+priv fn log_tail(record: flow.Logs, limit: u64) -> flow.LogTail {
+    let stdout = std.text.lines_views(record.stdout)
+    let stderr = std.text.lines_views(record.stderr)
+    let total = stdout.len() + stderr.len()
+    let start = if total > limit { total - limit } else { 0 }
+    let lines: Vec<str> = []
+    for i in start..total {
+        if i < stdout.len() { lines.push(stdout[i].to_owned()) }
+        else { lines.push(stderr[i - stdout.len()].to_owned()) }
+    }
+    flow.LogTail { attempt:record.attempt.clone(),lines }
+}
+
+test "attempt tail spans streams and excludes service output" {
+    let record = flow.Logs { run:"r",job:"j",attempt:"a",stdout:"early\nlast",stderr:"\nerror\r\n",service:.Some("other") }
+    assert log_tail(record,1).lines == ["error"]
+    assert log_tail(record,3).lines == ["last","","error"]
+    assert log_tail(record,flow.MAX_TAIL).lines == ["early","last","","error"]
+    record.stderr = ""
+    assert log_tail(record,1).lines == ["last"]
+    record.stdout = ""
+    assert log_tail(record,1).lines.is_empty()
+}

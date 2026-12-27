@@ -1,0 +1,73 @@
+namespace controller
+
+/// Only an identical previously accepted signed request may recover
+/// a receipt. A local claim and a signed order are mutually exclusive.
+priv fn retry_replay(state: std.sync.Mutex<Permissions>, proof: str, tick: u64, wall: i64) -> Option<Lease> {
+    std.sync.Mutex.with<Permissions,Option<Lease>>(state,|mut store: Permissions| -> Option<Lease> {
+        for i in 0..store.leases.len() {
+            if store.leases[i].signed_retry.is_empty() || !std.crypto.ct_eq(store.leases[i].signed_retry,proof) { continue }
+            if live(store.leases[i],tick,wall) { return .Some(store.leases[i].clone()) }
+            store.leases[i].duration = 0
+        }
+        .None
+    })
+}
+
+/// The observer dispatcher holds the source and roster locks. Verify
+/// the same installation, roster and signing key before entering SQL.
+priv fn signed_retry_request(state: std.sync.Mutex<Permissions>, req: http.Request, port: i64) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier, CheckReaders, InboxFeed } fails { sql.Error } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    if req.header("authorization").is_some() || req.header("danube-grant").is_some() { return http.Response.status(400) }
+    let request = req.json<flow.SignedRetry>() ?? return http.Response.status(400)
+    let order = request.order
+    let invite = order.invitation
+    if !flow.valid_retry_order(order) || invite.port != port || request.signature.len() > 1024 ||
+        request.signature.is_empty() { return http.Response.status(400) }
+    let proof = sha(std.bytes.of_str(std.json.encode(request)))
+    let decision = RetryProof { purpose:.ValidationRetry,packet:flow.retry_packet(order),signature:request.signature.clone(),proof }
+    let result = signed_decision(state,order,decision)?
+    if result.status == 201 || result.status == 200 { return result.with_header("Danube-Retry",flow.retry_digest(order)) }
+    result
+}
+
+priv struct RetryProof {
+    purpose: signatures.Purpose, packet: str, signature: str, proof: str, window: Option<CheckWindow> = .None,
+    session: str = "",
+}
+
+/// Both transports hold the policy locks. The browser has an additional
+/// live session constraint, retained through verification and SQL commit.
+priv fn signed_decision(state: std.sync.Mutex<Permissions>, order: flow.RetryOrder, decision: RetryProof) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier, CheckReaders, InboxFeed } fails { sql.Error } {
+    let denied = http.Response.status(401)
+    let invite = order.invitation
+    let wall = std.sys.Clock.wall().ns
+    let tick = std.sys.Clock.now()
+    if retry_replay(state,decision.proof,tick,wall) is .Some(previous) {
+        if previous.browser.is_some() != decision.window.is_some() { return denied }
+        return execute_retry(previous,.Recover)?
+    }
+    let .Some(lease) = take_invitation(state,invite.challenge,tick,wall) else { return denied }
+    if lease.invitation != .Some(invite.clone()) { return denied }
+    let .Some(target) = invite.permission.recipient else { return denied }
+    let dir = access_directory(wall) ?? return http.Response.status(503)
+    let .Some(member) = recipient(dir,target.member,target.roster) else { return denied }
+    let record = login_roster(target.roster) ?? return denied
+    if record.installation != .Some(order.installation.clone()) || !permitted(lease,dir) { return denied }
+    if !AttemptVerifier.accepts(HostProof { purpose:decision.purpose,key:member.key.clone(),
+        packet:decision.packet.clone(),signature:decision.signature.clone() }) { return denied }
+    lease.permission.pending = false
+    lease.invitation = .None
+    lease.signed_retry = decision.proof.clone()
+    lease.browser = decision.window.clone()
+    lease.endorsement = .Some(flow.RetrySignature { port:invite.port,session:decision.session.clone(),
+        signature:decision.signature.clone() })
+    let result = execute_retry(lease,.Signed)?
+    if result.status == 201 {
+        // Receipt recovery ends at revocation, expiry or restart. Never
+        // mint an HTTP credential for this operation.
+        let _ = update_grants(state,dir,.Some(lease),"",std.sys.Clock.now(),std.sys.Clock.wall().ns)
+    }
+    result
+}

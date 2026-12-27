@@ -1,0 +1,47 @@
+namespace gittransport
+
+/// Git lists the entries in tree order. Require one exact row per literal
+/// path and retain the approved declaration order even for nested roots.
+priv fn path_rows(raw: str, width: u64, policy: [flow.TrackedPath]) -> Option<Vec<flow.PathEntry>> {
+    let rows = std.text.split(raw,"\0")
+    if rows.len() != policy.len()+1 || !rows[policy.len()].is_empty() { return .None }
+    let entries: Vec<flow.PathEntry> = []
+    for item in policy {
+        let found = for row in rows {
+            let meta = std.text.strip_suffix(row,"\t${item.path}") ?? continue
+            let fields = std.text.split(meta," ")
+            if fields.len() != 3 || (item.tree && (fields[0] != "040000" || fields[1] != "tree")) ||
+                (!item.tree && (fields[0] == "040000" || fields[1] != "blob")) { return .None }
+            entries.push(flow.PathEntry { path:item.path.clone(),mode:fields[0].clone(),object:fields[2].clone() })
+            break true
+        } else { false }
+        if !found { return .None }
+    }
+    if !flow.valid_path_entries(entries,width) { return .None }
+    .Some(entries)
+}
+
+pub fn observe_paths(reg: snapshots.Registration, commit: str) -> Option<Vec<flow.PathEntry>> needs { std.sys.Process } {
+    if reg.connection.is_none() || !flow.valid_tracked_paths(reg.tracked_paths) ||
+        commit.len() != reg.definition.len() || !std.enc.is_lower_hex(commit) { return .None }
+    let args: Vec<str> = ["ls-tree","-z","--full-tree",commit.clone(),"--"]
+    for item in reg.tracked_paths { args.push(item.path.clone()) }
+    let out = std.sys.run_bytes(local_read(reg.repository,args),4096) ?? return .None
+    if out.truncated || out.timed_out || !(out.status is .Code { code:0 }) || !out.stderr.is_empty() { return .None }
+    path_rows(std.bytes.to_str(out.stdout) ?? return .None,commit.len(),reg.tracked_paths)
+}
+
+test "path comparison refuses omitted, duplicated, nonregular and truncated Git entries" {
+    let id = std.text.repeat("d",40)
+    let policy = [flow.TrackedPath { path:"src",tree:true },flow.TrackedPath { path:"meta/version",tree:false }]
+    let file = "100755 blob $id\tmeta/version\0"
+    let tree = "040000 tree $id\tsrc\0"
+    let .Some(entries) = path_rows("$file$tree",40,policy) else { assert false; return }
+    assert entries[0].path == "src" && entries[1].mode == "100755"
+    assert path_rows("$file$tree",64,policy).is_none()
+    assert path_rows("$file$tree$tree",40,policy).is_none()
+    assert path_rows("$file$file",40,policy).is_none()
+    assert path_rows(tree,40,policy).is_none()
+    assert path_rows("${tree}120000 blob $id\tmeta/version\0",40,policy).is_none()
+    assert path_rows("${tree}100644 blob $id\tmeta/version",40,policy).is_none()
+}

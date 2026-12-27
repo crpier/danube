@@ -1,0 +1,77 @@
+namespace local
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum ClockRelation { Overlap, Behind, Ahead, Unstable }
+
+@derive(Copy, std.Json)
+priv struct WorkerClock { relation: ClockRelation, roundtrip_ms: u64, minimum_gap_ms: i64 }
+
+/// The remote sample must lie somewhere in the local request interval.
+/// Never assume symmetric network latency or adjust a launch timestamp.
+/// A slow probe or local time step makes the comparison inconclusive.
+priv fn worker_clock(remote: bool, sample: Option<i64>, start: LaunchClock, end: LaunchClock)
+    -> Option<WorkerClock> fails { Problem } {
+    if !remote && sample.is_none() { return .None }
+    let .Some(at) = sample else { fail problem("Missing remote worker clock sample; check worker version") }
+    if !remote || at <= 0 { fail problem("Invalid worker clock sample") }
+    let result = WorkerClock { relation:.Unstable, roundtrip_ms:0, minimum_gap_ms:0 }
+    if end.tick < start.tick { return .Some(result) }
+    let elapsed = end.tick-start.tick
+    result.roundtrip_ms = elapsed/1_000_000
+    if start.wall <= 0 || end.wall < start.wall || elapsed >= flow.LEASE_STEP_NS.to_u64() { return .Some(result) }
+    let span = end.wall-start.wall
+    if span >= flow.LEASE_STEP_NS || span > elapsed.to_i64()+100_000_000 ||
+        elapsed.to_i64() > span+100_000_000 { return .Some(result) }
+    if at < start.wall {
+        result.relation = .Behind
+        result.minimum_gap_ms = (start.wall-at)/1_000_000
+    } else if at > end.wall {
+        result.relation = .Ahead
+        result.minimum_gap_ms = (at-end.wall)/1_000_000
+    } else { result.relation = .Overlap }
+    .Some(result)
+}
+
+priv fn clock_ready(clock: Option<WorkerClock>) -> bool {
+    clock is .None || clock is .Some(WorkerClock { relation:.Overlap, .. })
+}
+
+priv fn require_worker_clock(clock: Option<WorkerClock>) fails { Problem } {
+    if !clock_ready(clock) {
+        fail problem("Worker clock outside the launch preflight window; check UTC and latency with danube doctor --worker")
+    }
+}
+
+test "remote clock bounds include both endpoints and never subtract network delay twice" {
+    let start = LaunchClock { wall:2_000_000_000,tick:20 }
+    let end = LaunchClock { wall:2_200_000_000,tick:200_000_020 }
+    for at in [start.wall,start.wall+1,end.wall] {
+        assert clock_ready(worker_clock(true,.Some(at),start,end)?)
+    }
+    let .Some(slow) = worker_clock(true,.Some(start.wall-500_000_001),start,end)? else { assert false; return }
+    assert slow.relation == .Behind && slow.minimum_gap_ms == 500 && slow.roundtrip_ms == 200
+    let .Some(fast) = worker_clock(true,.Some(end.wall+1),start,end)? else { assert false; return }
+    assert fast.relation == .Ahead && fast.minimum_gap_ms == 0
+    assert (try require_worker_clock(.Some(fast))).is_err()
+    assert (try require_worker_clock(.Some(slow))).is_err()
+    assert clock_ready(worker_clock(false,.None,start,end)?)
+    assert (try worker_clock(true,.None,start,end)).is_err()
+    assert (try worker_clock(true,.Some(0),start,end)).is_err()
+    assert (try worker_clock(false,.Some(start.wall),start,end)).is_err()
+}
+
+test "clock regressions, local jumps and probes lasting a renewal step block fresh launches" {
+    let start = LaunchClock { wall:2_000_000_000,tick:20 }
+    for end in [
+        LaunchClock { wall:start.wall-1,tick:21 },
+        LaunchClock { wall:start.wall,tick:19 },
+        LaunchClock { wall:start.wall+100_000_002,tick:21 },
+        LaunchClock { wall:start.wall,tick:100_000_021 },
+        LaunchClock { wall:start.wall+flow.LEASE_STEP_NS,tick:20+flow.LEASE_STEP_NS.to_u64() },
+    ] {
+        let clock = worker_clock(true,.Some(start.wall),start,end)?
+        assert clock is .Some(WorkerClock { relation:.Unstable, .. })
+        assert !clock_ready(clock)
+    }
+}

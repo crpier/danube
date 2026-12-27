@@ -1,0 +1,228 @@
+.resources {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  max-width: 1450px;
+}
+.resources h3 {
+  font-size: 15px;
+  margin-top: 18px;
+}
+.resources .title,
+.fields,
+.change-result,
+.digest {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.resources .title h3 {
+  margin: 0;
+}
+.resources .title .button {
+  margin-left: auto;
+}
+.resource-heading {
+  margin-top: 24px;
+}
+.resource-heading h2,
+.artifact-detail h2 {
+  font-size: 21px;
+}
+.resources a:not(.button) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.resource-grid,
+.artifact-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(230px, 23vw, 320px);
+  gap: clamp(20px, 3vw, 54px);
+  align-items: start;
+  margin-top: 20px;
+}
+.artifact-grid {
+  grid-template-columns: minmax(265px, 33%) minmax(0, 1fr);
+}
+.side-facts,
+.artifact-detail {
+  border-left: 1px solid var(--border);
+  padding-left: clamp(16px, 2vw, 40px);
+}
+.panel,
+.callout,
+.settings {
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 17px 19px;
+}
+.panel:first-child,
+.change-result:empty + .panel {
+  margin-top: 0;
+}
+.panel p:last-child,
+.callout p:last-child {
+  margin-bottom: 0;
+}
+.callout,
+.change-result:not(:empty) {
+  background: var(--tint);
+  border-color: transparent;
+}
+.callout.bad {
+  background: var(--rose);
+  color: var(--red);
+}
+.settings,
+.digest {
+  background: var(--faint);
+}
+.change-result:not(:empty) {
+  padding: 12px 15px;
+  border-radius: 8px;
+  margin: 12px 0;
+}
+.change-result:empty {
+  display: none;
+}
+.fields {
+  align-items: flex-end;
+  margin-top: 14px;
+}
+.fields label,
+.find-artifact {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-weight: 550;
+  min-width: 0;
+  color: var(--sub);
+}
+.resources input,
+.resources select {
+  padding: 7px 10px;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  min-height: 37px;
+  max-width: 100%;
+  font-weight: 450;
+}
+.resources input[type="number"] {
+  width: 142px;
+}
+.resources .button {
+  font-size: 13px;
+  min-height: 37px;
+}
+.resources .sections button {
+  color: var(--sub);
+  padding: 10px 0;
+  font-weight: 560;
+  border-bottom: 2px solid transparent;
+}
+.resources .sections button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--focus);
+}
+.schedule {
+  border-block: 1px solid var(--border);
+  margin-top: 18px;
+}
+.meters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 12px 0;
+  font-size: 12px;
+}
+.meters > div > div {
+  height: 6px;
+  border-radius: 6px;
+  background: var(--border);
+  margin: 7px 0 0;
+  overflow: hidden;
+}
+.meters span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.receipt-list {
+  margin: 12px 0;
+}
+.resources .receipt-list a {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 13px 10px;
+  border-radius: 8px;
+  text-decoration: none;
+  color: var(--ink);
+}
+.receipt-list a:hover,
+.receipt-list a[aria-current="page"] {
+  background: var(--tint);
+}
+.receipt-list a > small {
+  margin-left: auto;
+}
+.receipt-list small {
+  display: block;
+  color: var(--sub);
+  font-size: 12px;
+}
+.digest {
+  padding: 12px;
+  margin: 8px 0 16px;
+  border-radius: 8px;
+}
+.digest code {
+  flex: 1 1 270px;
+  user-select: all;
+  min-width: 0;
+  font-size: 12px;
+}
+.confirm li {
+  margin-block: 10px;
+}
+.specs dd a {
+  text-decoration: underline;
+}
+@media (max-width: 1030px) {
+  .resource-grid,
+  .artifact-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .side-facts,
+  .artifact-detail {
+    padding: 18px 0 0;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+  .receipt-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(245px, 100%), 1fr));
+  }
+}
+@media (max-width: 520px) {
+  .panel,
+  .settings,
+  .callout {
+    padding: 14px;
+  }
+  .resources .title .button {
+    margin-left: 0;
+  }
+  .fields {
+    gap: 9px;
+  }
+  .meters {
+    gap: 8px;
+  }
+  .resources .sections {
+    gap: 15px;
+  }
+}

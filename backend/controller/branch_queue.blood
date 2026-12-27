@@ -1,0 +1,92 @@
+namespace controller
+
+/// Only fresh, independently confirmed admissions reach this point.
+/// The activation digest narrows the SQL scan. Decode and check both
+/// original validators before cancelling anything. A second pending
+/// predecessor would contradict an earlier transaction.
+priv fn supersede_pending(tx: sql.Tx, next: Run) needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = next.graph.checkout else { fail sql.Error.Decode }
+    let pattern = "%\"activation\":\"${c.activation}\"%"
+    let before = next.number
+    let pending: Option<Run> = .None
+    loop {
+        let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE active=1 AND revision=1 AND number<$before AND graph LIKE $pattern ORDER BY number DESC LIMIT 32")?
+        for key in keys {
+            let .Some(prior) = load(tx,key.id)? else { fail sql.Error.Decode }
+            if prior.number >= before { fail sql.Error.Decode }
+            before = prior.number
+            let .Some(v) = flow.branch_validator(prior.graph) else { continue }
+            if v.activation != c.activation { continue }
+            if pending.is_some() || !flow.replaces_check(next.graph,prior.graph) { fail sql.Error.Decode }
+            let .Submit { .. } = reconstruct(tx,prior)? else { fail sql.Error.Decode }
+            pending = .Some(prior.clone())
+        }
+        if keys.len() < 32 { break }
+    }
+    let .Some(old) = pending else { return }
+    let key = "supersede-${next.id}"
+    let stop = flow.Command.Cancel { key:key.clone(),run:old.id.clone(),replacement:next.id.clone() }
+    if !flow.valid_command(stop) { fail sql.Error.Decode }
+    let .Some(closed) = transition(old,stop,true,"",next.started) else { fail sql.Error.Decode }
+    let _ = replace(tx,old,closed,key,std.json.encode(stop),.None,next.started)?
+}
+
+/// Admission and cancellation are adjacent, in that order. Read the
+/// successor's immutable first command, never its latest status. A chain
+/// of replacements needs no recursive reads.
+priv fn check_replacement(tx: sql.Tx, old: Run, row: Recorded, id: str) needs { sql.Db } fails { sql.Error } {
+    let first = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND revision=1")?
+    let .Submit { graph, key, source } = decode_record(first)? else { fail sql.Error.Decode }
+    let .Some(c) = graph.checkout else { fail sql.Error.Decode }
+    let event = flow.SourceEvent { id:flow.DeliveryId { registration:c.registration.clone(),delivery:"poll" },
+        activation:c.activation.clone(),subject:c.subject.clone() }
+    let number = old.number
+    let at = row.recorded
+    if first.sequence != row.sequence-1 || first.recorded != at || first.attempt.is_some() ||
+        key != flow.check_key(event) || !flow.replaces_check(graph,old.graph) ||
+        tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE id=$id AND number>$number AND started=$at AND source=$source")? != 1 {
+        fail sql.Error.Decode
+    }
+}
+
+/// Publish only after commit, once for a fresh admission. Rebuild the
+/// terminal event from the run, as for other cancellation notifications.
+priv fn publish_replacement(cmd: flow.Command, id: str) needs { sql.Db, http.SseHub } {
+    let .Submit { graph, .. } = cmd else { return }
+    if !flow.replaces_queued(graph) { return }
+    let key = "supersede-$id"
+    let prior = sql.scalar_opt<str>("SELECT run FROM transitions WHERE request_key=? AND revision=2",[sql.text(key)]) ?? return
+    let .Some(name) = prior else { return }
+    if http.SseHub.subscriber_count(name) == 0 { return }
+    let .Ok(.Some(old)) = try read_run(name) else { return }
+    if old.revision != 2 || !old.graph.cancelled { return }
+    let _ = http.SseHub.publish(name,frame(name,2,std.json.encode(change(old))))
+}
+
+priv enum BranchExit { Queued, Left { sequence: i64, replacement: str } }
+
+/// Check the reverse direction during offline replay as well. If the
+/// previous check still had revision one when this admission committed,
+/// its very next transition must be the matching cancellation.
+priv fn audit_branch_queue(run: Run, mut prior: std.Map<str,BranchExit>) needs { sql.Db } fails { sql.Error } {
+    if !flow.replaces_queued(run.graph) { return }
+    let .Some(c) = run.graph.checkout else { fail sql.Error.Decode }
+    let id = run.id
+    let first = sql.scalar<i64>("SELECT rowid FROM transitions WHERE run=? AND revision=1",[sql.text(id)])?
+    if prior.remove(c.activation) is .Some(exit) {
+        let .Left { sequence, replacement } = exit else { fail sql.Error.Decode }
+        if sequence >= first || !replacement.is_empty() {
+            if sequence-1 != first || replacement != id { fail sql.Error.Decode }
+        }
+    }
+    // A live inventory can end with one unassigned check. No later
+    // admission for this activation may have passed it without cancellation.
+    if run.revision == 1 {
+        prior.insert_str_view(c.activation,.Queued)
+        return
+    }
+    let rows = sql.query_as<Recorded>("SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=? AND revision=2",[sql.text(id)])?
+    if rows.len() != 1 { fail sql.Error.Decode }
+    let by = match decode_record(rows[0])? { .Cancel { replacement, .. } => replacement.clone(), _ => "" }
+    prior.insert_str_view(c.activation,.Left { sequence:rows[0].sequence,replacement:by })
+}

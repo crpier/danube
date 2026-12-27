@@ -1,0 +1,90 @@
+namespace controller
+
+pub struct Notice { pub receipt: Receipt, pub payload: str }
+
+/// Derive this once from the original admission time, including on replay.
+/// A lost enqueue response or a failed boot cannot extend the window.
+priv fn queue_limit(run: Run) -> str fails { sql.Error } {
+    let .Some(seconds) = run.graph.queue_seconds else { return "" }
+    flow.queue_deadline(run.started,seconds) ?? fail sql.Error.Decode
+}
+
+/// One writer. A sleeping CLI needs no timer process: the next controller
+/// invocation catches up before serving a read or accepting a decision.
+pub fn expire(now: str) -> Vec<Notice> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let notices: Vec<Notice> = []
+    let keys = sql.query_as<RunKey>("SELECT id FROM runs WHERE active = 1 AND (graph LIKE '%\"failure\":%' OR (revision=1 AND graph LIKE '%\"queue_seconds\":%')) ORDER BY number", [])?
+    for key in keys {
+        let .Some(run) = read_run(key.id)? else { fail sql.Error.Decode }
+        if run.graph.queue_seconds.is_some() && run.revision == 1 {
+            if instant(now)? < instant(queue_limit(run)?)? { continue }
+            let uuid = std.Uuid.v4() ?? fail sql.Error.Internal
+            let cmd = flow.Command.Cancel { key:uuid.text(),run:key.id.clone() }
+            let .Accepted { receipt, payload, .. } = commit(cmd,"",now)? else { fail sql.Error.Internal }
+            notices.push(Notice { receipt:receipt.clone(),payload:payload.clone() })
+            continue
+        }
+        for stage in run.graph.stages {
+            for job in stage.jobs {
+                if job.phase != .AwaitingRetry { continue }
+                let .Some(first) = job.failure else { fail sql.Error.Decode }
+                if !flow.due(first, now) { continue }
+                let uuid = std.Uuid.v4() ?? fail sql.Error.Internal
+                let cmd = flow.Command.Decide {
+                    key: uuid.text(), run: key.id.clone(), job: job.id.clone(),
+                    attempt: first.attempt.clone(), decision: first.decision, choice: .Expire,
+                }
+                let .Accepted { receipt, payload, .. } = commit(cmd, "", now)? else { fail sql.Error.Internal }
+                notices.push(Notice { receipt: receipt.clone(), payload: payload.clone() })
+                // This decision closed all remaining windows in the stage.
+                if (stage.on_failure ?? .Collect) != .Collect { break }
+            }
+        }
+    }
+    notices
+}
+
+priv fn publish_notices(notices: [Notice]) needs { sql.Db, http.SseHub, CheckReaders, InboxFeed } {
+    for notice in notices {
+        let r = notice.receipt
+        let _ = http.SseHub.publish(r.run, frame(r.run, r.revision, notice.payload))
+    }
+    if !notices.is_empty() { publish_activity() }
+}
+
+priv fn sweep(now: str) needs { sql.Db, std.sys.Random, http.SseHub, CheckReaders, InboxFeed } fails { sql.Error } {
+    publish_notices(expire(now)?)
+}
+
+/// A driver can resume between a retry deadline and the next periodic
+/// tick. Avoid returning an already expired prompt in that interval.
+priv fn retry_due(graph: flow.Graph, now: str) -> bool {
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase == .AwaitingRetry && job.failure is .Some(first) && flow.due(first,now) { return true }
+        }
+    }
+    false
+}
+
+pub layer Deadlines(move database: std.sys.FileId): http.Ticker needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Clock, http.SseHub, std.sys.Stdio, CheckReaders, InboxFeed } {
+    let last: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        // A preview-enabled listener samples live output more frequently
+        // than the deadline sweep and all other periodic observations.
+        let sweep_due = std.sync.Mutex.with<u64,bool>(last,|mut prior: u64| -> bool {
+            if prior != 0 && now_ms >= prior && now_ms-prior < 500 { return false }
+            prior = now_ms
+            true
+        })
+        if !sweep_due { CheckReaders.refresh(.Preview); return .Continue }
+        if (try sweep(std.time.format_rfc3339(std.sys.Clock.wall()))).is_err() {
+            std.sys.Stdio.eprintln("Controller deadline processing failed")
+            return .Stop
+        }
+        CheckReaders.refresh(.Periodic)
+        InboxFeed.refresh(true)
+        service_checkpoint(database)
+        .Continue
+    }
+}

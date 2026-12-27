@@ -1,0 +1,612 @@
+namespace controller
+
+/// Cleanup and worker policy commits can change availability without
+/// advancing a single run revision.
+@derive(Copy,Eq)
+priv enum CheckRefresh { Change, Capacity, Periodic, Resume, Preview }
+
+/// Shared by the HTTP exchange and its deadline ticker on one reactor.
+/// A watched check never subscribes to a run or the local activity topic.
+priv service CheckReaders {
+    fn request(route: u32, req: http.Request, port: i64) -> http.Response;
+    fn browser(meta: http.RequestMeta, req: http.Request, host: str, origin: str, port: i64) -> http.Response;
+    fn decision_reader(token: str, scope: str) -> Option<SignedCheck>;
+    fn manage(req: http.Request) -> http.Response;
+    fn output_counts() -> OutputCounts;
+    fn refresh(reason: CheckRefresh);
+    fn closed(conn: http.ConnId);
+}
+
+priv fn reader_state(previews: str) -> std.sync.Mutex<CheckSessions> {
+    std.sync.Mutex.new(CheckSessions { preview_root:previews.clone() })
+}
+
+priv layer LiveReaders(move previews: str): CheckReaders needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs,
+    std.sys.Process, AttemptVerifier, http.SseHub } {
+    let checks: std.sync.Mutex<CheckSessions> = reader_state(previews)
+    fn request(route: u32, req: http.Request, port: i64) -> http.Response {
+        let response = check_request(checks,route,req,port,BrowserCheck {})
+        if route == 57 || route == 67 { refresh_checks(checks,.Change) }
+        response
+    }
+    fn browser(meta: http.RequestMeta, req: http.Request, host: str, origin: str, port: i64) -> http.Response {
+        let response = browser_request(checks,meta,req,host,origin,port)
+        if meta.route_id == 72 || meta.route_id == WEB_SIGN_OUT { refresh_checks(checks,.Change) }
+        response
+    }
+    fn decision_reader(token: str, scope: str) -> Option<SignedCheck> {
+        if !flow.digest(token) || !flow.digest(scope) { return .None }
+        let bearer = check_secret(token)
+        std.sync.Mutex.with<CheckSessions,Option<SignedCheck>>(checks,|mut store: CheckSessions| -> Option<SignedCheck> {
+            for entry in store.active {
+                if entry.issued && entry.scope == scope && std.crypto.ct_eq(entry.bearer,bearer) { return .Some(entry.clone()) }
+            }
+            .None
+        })
+    }
+    fn manage(req: http.Request) -> http.Response {
+        let response = manage_sessions(checks,req)
+        refresh_checks(checks,.Change)
+        response
+    }
+    fn refresh(reason: CheckRefresh) { refresh_checks(checks,reason) }
+    fn output_counts() -> OutputCounts {
+        std.sync.Mutex.with<CheckSessions,OutputCounts>(checks,|mut store: CheckSessions| -> OutputCounts { store.output })
+    }
+    fn closed(conn: http.ConnId) {
+        forget_watch(checks,conn)
+        http.SseHub.unsubscribe_all(conn)
+    }
+}
+
+priv fn browser_stream(route: u32) -> bool {
+    route == 74 || route == 76 || route == 79 || route == 81 || route == 83 || route == 85 || route == 88 || route == 90
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WatchRequest { subjects: Vec<flow.ValidationSubject> }
+
+@derive(std.Json)
+priv struct WatchSnapshot { verdicts: Vec<flow.ValidationVerdict> }
+
+priv fn matches_watch(login: flow.CheckLogin, query: WatchRequest) -> bool {
+    let .Some(primary) = login.check else { return false }
+    if login.watch.is_empty() || login.diagnostic.is_some() || query.subjects.len() != 1+login.watch.len() ||
+        query.subjects[0] != primary { return false }
+    for i in 0..login.watch.len() {
+        if query.subjects[i+1] != login.watch[i] { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct JobSnapshot { verdict: flow.ValidationVerdict, status: flow.JobObservation }
+
+@derive(Eq)
+priv enum BrowserView {
+    Checks { values: Vec<flow.ValidationVerdict>, status: Option<flow.JobObservation> },
+    Directory(DirectorySnapshot),
+    Slots(SlotSnapshot),
+    Output(OutputView),
+    Branches(BranchView),
+}
+
+// One reviewed activation and up to two independently verified holders.
+priv const SLOT_COST: u64 = 3
+
+priv fn view_cost(view: BrowserView) -> u64 {
+    match view {
+        .Directory(_) => 1,
+        .Slots(snapshot) => SLOT_COST*snapshot.resources.len(),
+        .Output(_) => 1,
+        .Checks { values,.. } => values.len(),
+        .Branches(branches) => {
+            let count = if branches.snapshot.directory.is_some() { 1u64 } else { 0u64 }
+            for entry in branches.snapshot.branches {
+                count += branch_cost(if entry.capacity.is_some() { .Capacity } else if entry.work.is_some() { .Work } else { .Latest })
+            }
+            count
+        },
+    }
+}
+
+@derive(Eq)
+priv struct CheckWatch {
+    conn: http.ConnId, scope: str, person: str, view: BrowserView, confirmed: i64, tick: u64,
+}
+
+/// Install an already checked snapshot without cloning either view.
+/// Only an emitted confirmation advances the reader's clock.
+priv fn refreshed_watch(watch: CheckWatch, move view: BrowserView, due: bool, at: i64, tick: u64) -> CheckWatch {
+    CheckWatch { conn:watch.conn,scope:watch.scope.clone(),person:watch.person.clone(),view,
+        confirmed:if due { at } else { watch.confirmed },tick:if due { tick } else { watch.tick } }
+}
+
+test "only confirmation moves both subscription clocks and never changes the recipient" {
+    let view = BrowserView.Checks { values:[],status:.None }
+    let prior = CheckWatch { conn:http.ConnId { slot:5,gen:2 },scope:"scope",person:"reader",
+        view:view.clone(),confirmed:1,tick:2 }
+    let next = BrowserView.Directory(DirectorySnapshot { organization:flow.OrganizationId { name:"org" },registrations:[] })
+    let expected = prior.clone()
+    expected.view = next.clone()
+    assert refreshed_watch(prior,move next,false,4,5) == expected
+    expected.view = .Checks { values:[],status:.None }
+    expected.confirmed = 4
+    expected.tick = 5
+    assert refreshed_watch(prior,move view,true,4,5) == expected
+}
+
+// Charge each subscription independently of cache hits. Another reader's
+// choice of subjects must never determine the cost of this subscription.
+priv const PERSON_SUBJECTS: u64 = 16
+priv const BROWSER_SUBJECTS: u64 = 80
+// Multiple commits can reach the same stream before the next writable
+// notification. Allow a four-command burst, still bounding 24 browser
+// connections to at most 6 MiB of unsent reactor data between them.
+priv const ACTIVITY_FRAME_BYTES: u64 = 65536
+priv const ACTIVITY_QUEUE_BYTES: u64 = 4*ACTIVITY_FRAME_BYTES
+priv const WIDE_SIDEBARS: u64 = 20
+
+/// Every wide feed pays for its directory, one of twenty fixed windows
+/// and all but one personal slot. BranchBatch verifies at most the 64
+/// roster rules once per locked refresh for this detail level. Revisit
+/// this budget before increasing the roster bound. Jobs, concurrent work
+/// and capacity never draw from this allowance.
+@derive(Copy,Eq)
+priv struct WatchCharge { personal: u64, subjects: u64, sidebars: u64 = 0 }
+
+priv fn watch_charge(view: BrowserView, cost: u64) -> WatchCharge {
+    if view is .Branches(b) && b.snapshot.directory.is_some() && b.snapshot.branches.len() > 4 &&
+        cost == b.snapshot.branches.len()+1 {
+        return WatchCharge { personal:PERSON_SUBJECTS-1,subjects:1,sidebars:1 }
+    }
+    WatchCharge { personal:cost,subjects:cost }
+}
+
+priv const CHECK_CONFIRM_NS: u64 = 4_000_000_000
+
+priv fn confirmation_due(previous: u64, now: u64) -> bool {
+    now >= previous && now-previous >= CHECK_CONFIRM_NS
+}
+
+/// This position is meaningful only on the exact signed check stream.
+/// A confirmation neither creates a revision nor extends the login.
+priv fn check_confirmation(revision: i64, at: i64, job: bool) -> http.SseFrame {
+    let view = CurrentView { cursor:cursor(if job { "job" } else { "check" },revision),confirmed_at:utc(at) }
+    http.SseFrame { event:"view.current",data:std.json.encode(view) }
+}
+
+priv fn watch_confirmation(values: Vec<flow.ValidationVerdict>, at: i64, job: bool) -> http.SseFrame {
+    if values.len() == 1 { return check_confirmation(values[0].revision,at,job) }
+    let data = std.json.encode(WatchSnapshot { verdicts:values.clone() })
+    let digest = sha(std.bytes.of_str("danube-browser-watch-snapshot-v1:$data"))
+    let view = CurrentView { cursor:"watch.$digest",confirmed_at:utc(at) }
+    http.SseFrame { event:"view.current",data:std.json.encode(view) }
+}
+
+priv fn check_stream(scope: str, activity: bool) -> http.Outcome {
+    let unavailable = http.Outcome.Reply(http.Response.status(503))
+    // Blood's SSE writer fixes Cache-Control to no-cache. The dedicated
+    // HTTPS proxy must set no-store before forwarding to the browser.
+    let head = http.ResponseHead.sse().with_header("X-Content-Type-Options","nosniff") ?? return unavailable
+    let scoped = head.with_header("Danube-Scope",scope) ?? return unavailable
+    let bytes = if activity { ACTIVITY_QUEUE_BYTES } else { 32768u64 }
+    .Sse { head:scoped,config:http.SseConfig { max_queue_bytes:bytes,write_timeout_ms:5000,heartbeat_ms:15000 } }
+}
+
+priv fn forget_watch(state: std.sync.Mutex<CheckSessions>, conn: http.ConnId) {
+    std.sync.Mutex.with<CheckSessions,()>(state,|mut store: CheckSessions| {
+        for i in 0..store.watches.len() {
+            if store.watches[i].conn != conn { continue }
+            try { let _ = store.watches.swap_remove(i)? } catch { std.NotFound { .. } => assert false }
+            if store.watches.is_empty() { store.blocked_since = .None }
+            break
+        }
+    })
+}
+
+priv fn check_frame(values: Vec<flow.ValidationVerdict>, status: Option<flow.JobObservation>) -> http.SseFrame {
+    if values.len() > 1 {
+        return http.SseFrame { event:"watch.snapshot",data:std.json.encode(WatchSnapshot { verdicts:values.clone() }) }
+    }
+    let current = values[0]
+    if status is .Some(view) {
+        let packet = JobSnapshot { verdict:current.clone(),status:view.clone() }
+        return http.SseFrame { event:"job.snapshot",data:std.json.encode(packet) }
+    }
+    http.SseFrame { event:"check.snapshot",data:std.json.encode(current) }
+}
+
+/// Under both policy locks, after the same verdict validation as a direct
+/// read. A reconnect always gets a complete replacement, including Missing.
+priv fn start_check_watch(state: std.sync.Mutex<CheckSessions>, conn: http.ConnId, reader: SignedCheck, revision: str, view: BrowserView)
+    -> http.Response needs { http.SseHub, std.sys.Clock } {
+    let scope = reader.scope
+    let tick = std.sys.Clock.now()
+    let confirmed = std.sys.Clock.wall().ns
+    if !within_check(reader.window,revision,tick,confirmed) { return http.Response.status(401) }
+    let compatible = match view {
+        .Directory(_) => reader.login.directory.is_some() && reader.login.follow.is_empty(),
+        .Slots(s) => reader.login.capacity == .Some(.SlotsOnly) && s.resources.len() == reader.login.follow.len(),
+        .Output(o) => output_access(reader.login,o.query),
+        .Branches(b) => !reader.login.follow.is_empty() && reader.login.capacity != .Some(.SlotsOnly) &&
+            b.snapshot.directory.is_some() == reader.login.directory.is_some() &&
+            b.snapshot.branches.len() == reader.login.follow.len() &&
+            (for row in b.snapshot.branches {
+                if row.work.is_some() != reader.login.work.is_some() ||
+                    row.capacity.is_some() != reader.login.capacity.is_some() { break false }
+            } else { true }),
+        .Checks { .. } => reader.login.check.is_some(),
+    }
+    if !compatible || view_cost(view) == 0 { return http.Response.status(403) }
+    let accepted = std.sync.Mutex.with<CheckSessions,bool>(state,|mut store: CheckSessions| -> bool {
+        let count = view_cost(view)
+        let total = watch_charge(view,count)
+        let outputs = 0u64
+        for entry in store.watches {
+            if entry.conn == conn { return false }
+            if view is .Output(_) && entry.view is .Output(_) {
+                outputs += 1
+                if entry.scope == scope || outputs >= 4 { return false }
+            }
+            let cost = view_cost(entry.view)
+            let charge = watch_charge(entry.view,cost)
+            total.subjects += charge.subjects
+            total.sidebars += charge.sidebars
+            if entry.person == reader.login.person { total.personal += charge.personal }
+            if entry.scope == scope {
+                if !reader.login.follow.is_empty() && (view is .Branches(_)) == (entry.view is .Branches(_)) { return false }
+                count += cost
+            }
+        }
+        // A single-check reader can open verdict and job streams. A
+        // multi-check reader can follow each signed verdict concurrently.
+        let limit = if reader.login.capacity == .Some(.SlotsOnly) { SLOT_COST*reader.login.follow.len() }
+            else if !reader.login.follow.is_empty() {
+                let cost = branch_cost(branch_detail(reader.login))
+                reader.login.follow.len()*cost + (if reader.login.check.is_some() { 1u64 } else { 0u64 }) +
+                    (if reader.login.directory.is_some() { 1u64 } else { 0u64 })
+            }
+            else if reader.login.watch.is_empty() { 2u64 } else { 1 + reader.login.watch.len() }
+        if count > limit || total.personal > PERSON_SUBJECTS || total.subjects > BROWSER_SUBJECTS ||
+            total.sidebars > WIDE_SIDEBARS { return false }
+        store.watches.push(CheckWatch { conn,scope:scope.clone(),person:reader.login.person.clone(),confirmed,tick,view:view.clone() })
+        true
+    })
+    if !accepted { return http.Response.status(429) }
+    let (frame,confirmation) = match view {
+        .Directory(snapshot) => (directory_frame(snapshot),directory_confirmation(snapshot,confirmed)),
+        .Slots(snapshot) => (slots_frame(snapshot),slots_confirmation(snapshot,confirmed)),
+        .Output(o) => (output_frame(o),output_confirmation(o,confirmed)),
+        .Branches(b) => (branch_frame(b.snapshot),branch_confirmation(b.snapshot,confirmed)),
+        .Checks { values,status } => (check_frame(values,status),watch_confirmation(values,confirmed,status.is_some())),
+    }
+    if !http.SseHub.push_to(conn,frame) ||
+        !http.SseHub.push_to(conn,confirmation) ||
+        !record_check_read(state,scope,confirmed) {
+        http.SseHub.unsubscribe_all(conn)
+        forget_watch(state,conn)
+        return http.Response.status(503)
+    }
+    http.Response.status(200)
+}
+
+test "check confirmation cadence uses elapsed time without inventing a new revision" {
+    assert can_defer(10,1_500_000_009) && !can_defer(10,1_500_000_010) && !can_defer(10,9)
+    assert !confirmation_due(10,9)
+    assert !confirmation_due(10,4_000_000_009)
+    assert confirmation_due(10,4_000_000_010)
+    let frame = check_confirmation(0,0,false)
+    assert frame.event == "view.current" && frame.id.is_empty()
+    assert frame.data == r#"{"type":"view.current","cursor":"check.0","confirmedAt":"1970-01-01T00:00:00Z"}"#
+    assert check_confirmation(3,0,true).data.contains("job.3")
+    assert browser_stream(74) && browser_stream(76) && browser_stream(79) && !browser_stream(75) && !browser_stream(78)
+}
+
+priv fn follows_verdict(previous: flow.ValidationVerdict, current: flow.ValidationVerdict) -> bool {
+    if current.revision == previous.revision { return current == previous }
+    current.revision > previous.revision && current.subject == previous.subject &&
+        current.definition == previous.definition &&
+        (previous.state == .Missing || (previous.state == .Pending &&
+            current.run == previous.run && current.source == previous.source))
+}
+
+test "a live check can skip revisions but cannot switch runs or rewrite a terminal verdict" {
+    let subject = flow.ValidationSubject { registration:"verify",activation:std.text.repeat("c",64),commit:std.text.repeat("b",40) }
+    let missing = flow.ValidationVerdict { subject,definition:std.text.repeat("a",40),state:.Missing }
+    let queued = missing.clone()
+    queued.state = .Pending
+    queued.run = .Some("run")
+    queued.source = std.text.repeat("d",64)
+    queued.revision = 1
+    let done = queued.clone()
+    done.state = .Succeeded
+    done.revision = 5
+    assert follows_verdict(missing,queued) && follows_verdict(missing,done)
+    assert follows_verdict(queued,done) && follows_verdict(done,done)
+    assert !follows_verdict(done,queued)
+    let changed = done.clone()
+    changed.state = .Failed
+    assert !follows_verdict(done,changed)
+    changed.revision = 6
+    assert !follows_verdict(done,changed)
+    changed.run = .Some("other")
+    assert !follows_verdict(queued,changed)
+    changed = done.clone()
+    changed.source = std.text.repeat("e",64)
+    assert !follows_verdict(queued,changed)
+    changed = done.clone()
+    changed.subject.commit = std.text.repeat("e",40)
+    assert !follows_verdict(missing,changed)
+}
+
+/// Use the committed revision only to skip unchanged subjects. A hint
+/// never authorizes output: changed checks require the complete direct
+/// read path, including upstream grants, retirement evidence and recovery.
+priv fn check_revision(subject: flow.ValidationSubject) -> i64 needs { sql.Db } fails { sql.Error } {
+    let key = flow.check_key(flow.validation_event(subject))
+    let revision = sql.tx { mut tx: sql.Tx =>
+        tx.scalar_opt<i64>(sql"SELECT revision FROM runs WHERE id=(SELECT run FROM transitions WHERE request_key=$key AND revision=1)")?
+    }?
+    revision ?? 0
+}
+
+priv struct CheckedSubject {
+    subject: flow.ValidationSubject, hint: Option<i64> = .None, checked: bool = false,
+    result: Option<flow.ValidationVerdict> = .None,
+}
+
+/// One refresh runs under the same policy locks on the single reactor.
+/// A selected check and a moving branch can refer to the same admission.
+/// Never share the session, job authorization or rendered diagnostic.
+priv fn subject_index(mut cache: Vec<CheckedSubject>, q: flow.ValidationSubject) -> u64 {
+    for i in 0..cache.len() {
+        if cache[i].subject == q { return i }
+    }
+    cache.push(CheckedSubject { subject:q.clone() })
+    cache.len()-1
+}
+
+/// Only quiet feeds need a separate revision lookup. Direct reads and
+/// replacements already load the revision and the full ordered journal.
+/// A failed verification must never fall back to a previously read hint.
+priv fn subject_revision(mut entry: CheckedSubject) -> Option<i64> needs { sql.Db } {
+    if entry.checked {
+        let .Some(value) = entry.result else { return .None }
+        return .Some(value.revision)
+    }
+    if entry.hint.is_none() {
+        entry.hint = .Some(check_revision(entry.subject) ?? return .None)
+    }
+    entry.hint
+}
+
+priv fn consistent_subject(entry: CheckedSubject, value: flow.ValidationVerdict) -> bool {
+    (entry.hint.is_none() || entry.hint == .Some(value.revision)) && flow.valid_verdict(entry.subject,value)
+}
+
+priv fn verified_subject(mut cache: Vec<CheckedSubject>, i: u64) -> Option<flow.ValidationVerdict>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    if !cache[i].checked {
+        cache[i].checked = true
+        let .Verdict(value) = published_verdict(cache[i].subject) ?? return .None else { return .None }
+        if !consistent_subject(cache[i],value) { return .None }
+        cache[i].result = .Some(value.clone())
+    }
+    cache[i].result.clone()
+}
+
+/// Two tabs watching the same subject share one evidence check under
+/// the same locks. Their session authorization remains independent.
+priv fn checked_view(mut cache: Vec<CheckedSubject>, previous: [flow.ValidationVerdict], recheck: bool)
+    -> Option<Vec<flow.ValidationVerdict>> needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let positions: Vec<u64> = []
+    let verify = recheck
+    for prior in previous {
+        let index = subject_index(mut cache,prior.subject)
+        positions.push(index)
+        if (subject_revision(mut cache[index]) ?? return .None) != prior.revision { verify = true }
+    }
+    // Never combine a new verdict with an unverified sibling in a
+    // replacement snapshot. Cache failures as well as successes.
+    let current: Vec<flow.ValidationVerdict> = []
+    for j in 0..positions.len() {
+        let i = positions[j]
+        let value = if verify || cache[i].checked { verified_subject(mut cache,i) ?? return .None } else { previous[j].clone() }
+        if !follows_verdict(previous[j],value) { return .None }
+        current.push(value)
+    }
+    .Some(current)
+}
+
+test "a combined check feed binds every signed coordinate in order and confirms the complete snapshot" {
+    let a = flow.ValidationSubject { registration:"api",activation:std.text.repeat("c",64),commit:std.text.repeat("a",40) }
+    let b = a.clone()
+    b.registration = "web"
+    let login = flow.CheckLogin { person:"ada",check:.Some(a.clone()),watch:[b.clone()] }
+    assert matches_watch(login,WatchRequest { subjects:[a.clone(),b.clone()] })
+    assert !matches_watch(login,WatchRequest { subjects:[a.clone()] })
+    assert !matches_watch(login,WatchRequest { subjects:[b.clone(),a.clone()] })
+    let values: Vec<flow.ValidationVerdict> = [
+        flow.ValidationVerdict { subject:a.clone(),definition:a.commit.clone(),state:.Missing },
+        flow.ValidationVerdict { subject:b.clone(),definition:b.commit.clone(),state:.Missing },
+    ]
+    let first = watch_confirmation(values,0,false)
+    let frame = check_frame(values,.None)
+    assert frame.event == "watch.snapshot" && frame.id.is_empty()
+    let digest = sha(std.bytes.of_str("danube-browser-watch-snapshot-v1:${frame.data}"))
+    assert first.data.contains("watch.$digest")
+    values[1].revision = 1
+    assert watch_confirmation(values,0,false).data != first.data
+    b.merge_group = "batch"
+    assert !matches_watch(login,WatchRequest { subjects:[a,b] })
+}
+
+priv fn reset_watch(conn: http.ConnId) needs { http.SseHub } {
+    http.SseHub.unsubscribe_all(conn)
+    let _ = http.SseHub.push_to(conn,http.SseFrame { event:"check.reset",data:"{}" })
+}
+
+/// A pointer update holds the installation-wide lock during fsync.
+/// On contention, send nothing. A sustained outage resets every reader;
+/// a short one requires a complete recheck before sending again.
+priv fn can_defer(since: u64, now: u64) -> bool {
+    now >= since && now-since < 1_500_000_000
+}
+
+priv fn refresh_checks(state: std.sync.Mutex<CheckSessions>, reason: CheckRefresh)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let (watches,blocked) = std.sync.Mutex.with<CheckSessions,(Vec<CheckWatch>,Option<u64>)>(state,|mut store: CheckSessions| -> (Vec<CheckWatch>,Option<u64>) {
+        if reason == .Preview && !(for watch in store.watches {
+            if watch.view is .Output(o) && !o.committed { break true }
+        } else { false }) { return ([],.None) }
+        (std.mem.replace(mut store.watches,[]),std.mem.replace(mut store.blocked_since,.None))
+    })
+    if watches.is_empty() { return }
+    let now = std.sys.Clock.now()
+    if blocked is .Some(since) && !can_defer(since,now) {
+        for watch in watches { reset_watch(watch.conn) }
+        return
+    }
+    let action = if blocked.is_some() { CheckRefresh.Resume } else { reason }
+    let result = try refresh_locked(state,mut watches,action)
+    let kept = match move result {
+        .Ok(entries) => entries,
+        .Err(error) => {
+            if error.busy {
+                std.sync.Mutex.with<CheckSessions,()>(state,|mut store: CheckSessions| {
+                    store.blocked_since = .Some(blocked ?? now)
+                    store.watches = std.mem.replace(mut watches,[])
+                })
+            } else {
+                for watch in watches { reset_watch(watch.conn) }
+            }
+            return
+        },
+    }
+    std.sync.Mutex.with<CheckSessions,()>(state,|mut store: CheckSessions| { store.watches = std.mem.replace(mut kept,[]) })
+}
+
+priv fn refresh_locked(state: std.sync.Mutex<CheckSessions>, mut watches: Vec<CheckWatch>, reason: CheckRefresh) -> Vec<CheckWatch>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, http.SseHub, AttemptVerifier } fails { BackupError } {
+    let sources = source_reader("source-policy")?
+    defer std.sys.Fs.close_quiet(move sources)
+    let guard = source_reader("roster")?
+    defer std.sys.Fs.close_quiet(move guard)
+    let .Active { revision,roster,.. } = check_directory(state,std.sys.Clock.wall().ns)? else { fail refuse("Directory closed") }
+    let kept: Vec<CheckWatch> = []
+    let cache: Vec<CheckedSubject> = []
+    let branches = BranchBatch {}
+    let slots: Vec<SlotRow> = []
+    // Choose due subjects before deduplication so an earlier tab cannot
+    // answer a later tab's confirmation from a revision hint alone.
+    let tick = std.sys.Clock.now()
+    let periodic = reason == .Periodic || reason == .Resume
+    let due: Vec<flow.ValidationSubject> = []
+    if periodic {
+        for watch in watches {
+            if reason == .Resume || confirmation_due(watch.tick,tick) {
+                if watch.view is .Checks { values,.. } {
+                    for value in values { due.push(value.subject.clone()) }
+                }
+            }
+        }
+    }
+    // Keep ownership with the caller until both policy locks and directory
+    // checks succeed. A busy lock must leave every subscription intact.
+    let pending = std.mem.replace(mut watches,[])
+    for watch in move pending {
+        if reason == .Preview && !(watch.view is .Output(_)) { kept.push(watch); continue }
+        let active = std.sync.Mutex.with<CheckSessions,Option<SignedCheck>>(state,|mut store: CheckSessions| -> Option<SignedCheck> {
+            for entry in store.active {
+                if entry.issued && entry.scope == watch.scope { return .Some(entry.clone()) }
+            }
+            .None
+        })
+        let .Some(reader) = move active else { reset_watch(watch.conn); continue }
+        if reader.login.browser.is_empty() || reader.login.person != watch.person ||
+            !within_check(reader.window,revision,std.sys.Clock.now(),std.sys.Clock.wall().ns) ||
+            flow.check_account(roster,reader.login) != .Some(reader.identity.clone()) {
+            reset_watch(watch.conn)
+            continue
+        }
+        if watch.view is .Output(previous) {
+            // Preview ticks skip the sidebar. A pause of any followed
+            // validator still ends this selection before another line.
+            if !current_periods(mut branches.listings,reader) { reset_watch(watch.conn); continue }
+            let result = refresh_output(state,mut cache,reader,roster,watch,previous,revision,tick,reason)
+            let .Some(next) = move result else { reset_watch(watch.conn); continue }
+            kept.push(next)
+            continue
+        }
+        if watch.view is .Slots(previous) {
+            let result = refresh_slots(state,mut slots,mut cache,reader,watch,previous,revision,tick,reason)
+            let .Some(next) = move result else { reset_watch(watch.conn); continue }
+            kept.push(next)
+            continue
+        }
+        if watch.view is .Directory(previous) {
+            if !periodic { kept.push(watch); continue }
+            let result = refresh_directory(state,mut branches.listings,reader,roster,watch,previous,revision,tick,reason == .Resume)
+            let .Some(next) = move result else { reset_watch(watch.conn); continue }
+            kept.push(next)
+            continue
+        }
+        if watch.view is .Branches(_) {
+            let conn = watch.conn
+            let result = refresh_branches(state,mut branches,mut cache,roster,reader,move watch,revision,tick,reason)
+            let .Some(next) = move result else { reset_watch(conn); continue }
+            kept.push(next)
+            continue
+        }
+        let .Checks { values,status } = watch.view else { reset_watch(watch.conn); continue }
+        let .Some(primary) = reader.login.check else { reset_watch(watch.conn); continue }
+        let authorized = true
+        let verify = false
+        for value in values {
+            if !flow.signed_subject(reader.login,value.subject) { authorized = false }
+            if due.contains(value.subject) { verify = true }
+        }
+        let v = flow.BranchValidator { registration:primary.registration.clone(),activation:primary.activation.clone() }
+        let .Some(period) = reader.window.period else { reset_watch(watch.conn); continue }
+        if !authorized || !current_period(mut branches.listings,v,period) || !current_periods(mut branches.listings,reader) {
+            reset_watch(watch.conn)
+            continue
+        }
+        let .Some(current) = checked_view(mut cache,values.view_of(),verify) else { reset_watch(watch.conn); continue }
+        let changed = current != values
+        let observed = status.clone()
+        if status.is_some() && (changed || verify) {
+            // Share only the verdict. Two tabs may have different job
+            // permissions even on the same commit and registration.
+            observed = diagnostic_status(reader,roster,current[0]) ?? .None
+            if observed.is_none() || (!changed && observed != status) {
+                reset_watch(watch.conn)
+                continue
+            }
+        }
+        let at = std.sys.Clock.wall().ns
+        if at < watch.confirmed || tick < watch.tick ||
+            !within_check(reader.window,revision,std.sys.Clock.now(),at) {
+            reset_watch(watch.conn)
+            continue
+        }
+        if changed {
+            if !http.SseHub.push_to(watch.conn,check_frame(current,observed)) || !record_check_read(state,watch.scope,at) {
+                reset_watch(watch.conn)
+                continue
+            }
+        }
+        let confirm = periodic && confirmation_due(watch.tick,tick)
+        if confirm {
+            if at <= watch.confirmed || !http.SseHub.push_to(watch.conn,watch_confirmation(current,at,observed.is_some())) {
+                reset_watch(watch.conn)
+                continue
+            }
+        }
+        let view = BrowserView.Checks { values:current,status:observed }
+        kept.push(refreshed_watch(watch,move view,confirm,at,tick))
+    }
+    kept
+}

@@ -1,0 +1,43 @@
+namespace controller
+
+/// A signed commit identifies each comparison. Omit the operator's
+/// source digest, revision, timestamps, parent and earlier run IDs.
+@derive(std.Json)
+priv struct ObservedTests {
+    commit: str, state: flow.ObservedState, outcome: Option<flow.Outcome>, attempts: Vec<flow.TestAttempt>,
+}
+
+@derive(std.Json)
+priv struct ObservedTestHistory {
+    run: str, job: str, policy: flow.Testing, current: ObservedTests, previous: Vec<ObservedTests> = [],
+}
+
+priv fn observed_tests(run: Run, job: flow.Job) -> ObservedTests fails { sql.Error } {
+    let status = flow.observe_job(run.id,job.id,run.graph) ?? fail sql.Error.Decode
+    let row = test_row(run,job)?
+    if row.commit.is_empty() || !flow.matches_job_status(run.id,job.id,status) { fail sql.Error.Decode }
+    ObservedTests { commit:row.commit,state:status.state,outcome:status.outcome,attempts:row.attempts }
+}
+
+priv fn browser_tests(reader: SignedCheck, request: flow.DiagnosticRequest, run: Run, recipe: str)
+    -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let denied = http.Response.status(403)
+    let unavailable = http.Response.status(409)
+    if reader.login.browser.is_empty() || request.access != .TestHistory || timing_scope(run).is_none() { return denied }
+    let .Some(subject) = reader.login.check else { return denied }
+    let job = flow.producer(run.graph,request.job,run.graph.stages.len()) ?? return denied
+    let policy = job.testing ?? return http.Response.status(404)
+    let view = ObservedTestHistory { run:run.id.clone(),job:request.job.clone(),policy:policy.clone(),current:observed_tests(run,job)? }
+    if request.baseline.is_empty() { return http.Response.json(200,view) }
+    let cutoff = sql.scalar<i64>("SELECT rowid FROM transitions WHERE run=? AND revision=1",[sql.text(run.id)])?
+    for commit in request.baseline {
+        let prior = subject.clone()
+        prior.commit = commit.clone()
+        let .Some(loaded) = comparison_sample(run,prior,request,recipe,cutoff)? else { return unavailable }
+        let old = loaded.run ?? return unavailable
+        let other = flow.producer(old.graph,request.job,old.graph.stages.len()) ?? return unavailable
+        if !same_test_job(run,job,old,other) { return unavailable }
+        view.previous.push(observed_tests(old,other)?)
+    }
+    http.Response.json(200,view)
+}

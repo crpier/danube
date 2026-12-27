@@ -1,0 +1,161 @@
+namespace flow
+
+test "a member-authorized login binds both keys and retains its approval across observations" {
+    let before = guarded_setup()
+    before.roster.login_policy = .Some(.Member)
+    let .Some(setup) = before.unlock else { assert false; return }
+    let updated = setup.clone()
+    updated.request.proposed = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(before.roster))))
+    before.unlock = .Some(updated)
+    assert valid_roster(before)
+    let .Some(site) = before.installation else { assert false; return }
+    let offer = LoginInvitation { installation:site.clone(),roster:std.text.repeat("d",64),person:PersonId { name:"qa" },
+        key:"AAAAC3NzaC1lZDI1NTE5AAAAI${std.text.repeat("A",42)}B",nonce:std.text.repeat("c",64),
+        issued:before.installed.clone(),expires:"2026-12-24T00:05:00Z" }
+    let now = std.time.parse_rfc3339(offer.issued)?
+    assert enroll_login(before,offer,now.ns).is_none()
+    offer.member_key = offer.key.clone()
+    assert !live_invitation(offer,now.ns)
+    offer.member_key = before.roster.members[0].key.clone()
+    let .Some((roster,retired_logins)) = enroll_login(before,offer,now.ns) else { assert false; return }
+    let next = RosterRecord { roster,retired_logins,installed:before.installed.clone(),previous:offer.roster.clone(),
+        number:2,reset:false,installation:before.installation.clone(),guard:before.guard.clone(),
+        enrollment:.Some(LoginEnrollment { invitation:offer.clone(),signature:"proof" }) }
+    assert !valid_roster(next) && !roster_successor(before,next)
+    next.enrollment = .Some(LoginEnrollment { invitation:offer.clone(),signature:"proof",authorization:"signed" })
+    assert valid_roster(next) && roster_successor(before,next)
+    let refresh = next.clone()
+    refresh.enrollment = .None
+    refresh.number = 3
+    refresh.roster.observed = "2026-12-24T00:01:00Z"
+    refresh.installed = refresh.roster.observed.clone()
+    assert valid_roster(refresh) && roster_successor(next,refresh)
+    refresh.roster.login_policy = .None
+    assert !roster_successor(next,refresh)
+    assert !login_policy_successor(refresh,next)
+    refresh.roster.login_policy = .Some(.Member)
+    refresh.guard = .None
+    assert !valid_roster(refresh)
+}
+
+test "only custodians can adopt login authorization after retiring even inactive people's credentials" {
+    let old = guarded_setup()
+    let next = old.clone()
+    next.roster.login_policy = .Some(.Member)
+    assert login_policy_successor(old,next)
+    assert !login_policy_successor(next,old)
+    next.roster.members[0].active = false
+    next.roster.members[0].logins = [LoginKey { key:"login",state:.Active }]
+    assert !login_policy_successor(old,next)
+    next.roster.members[0].logins[0].state = .Retired
+    assert login_policy_successor(old,next)
+    next.unlock = .None
+    assert !login_policy_successor(old,next)
+}
+
+test "login rollover reserves the exact previous batch and every earlier key" {
+    let site = InstallationId { id:std.text.repeat("e",64) }
+    let prefix = "AAAAC3NzaC1lZDI1NTE5AAAAI${std.text.repeat("A",42)}"
+    let who = Member { id:"ada",kind:.Person,active:true,key:"${prefix}Z" }
+    let expected: Vec<str> = ["${prefix}X"]
+    for i in 0..8 {
+        let key = "$prefix$i"
+        expected.push(key.clone())
+        who.logins.push(LoginKey { key,state:if i == 7 { .Active } else { .Retired } })
+    }
+    let old = RosterRecord { installation:.Some(site.clone()),number:10,previous:std.text.repeat("f",64),reset:false,
+        installed:"2026-12-23T12:00:00Z",roster:Roster { observed:"2026-12-23T11:00:00Z",members:[who] },
+        retired_logins:["${prefix}X"] }
+    let offer = LoginInvitation { installation:site,roster:std.text.repeat("d",64),person:PersonId { name:"ada" },
+        key:"${prefix}8",nonce:std.text.repeat("c",64),issued:old.installed.clone(),expires:"2026-12-23T12:05:00Z" }
+    let now = std.time.parse_rfc3339(offer.issued)?
+    assert valid_roster(old)
+    let .Some((roster,retired_logins)) = enroll_login(old,offer,now.ns) else { assert false; return }
+    assert retired_logins == expected && roster.members[0].logins.len() == 1
+    let next = RosterRecord { roster,retired_logins,installed:old.installed.clone(),previous:offer.roster.clone(),
+        number:11,reset:false,installation:old.installation.clone(),
+        enrollment:.Some(LoginEnrollment { invitation:offer.clone(),signature:"proof" }) }
+    assert valid_roster(next) && roster_successor(old,next)
+    for key in expected {
+        offer.key = key.clone()
+        assert enroll_login(next,offer,now.ns).is_none()
+        assert enroll_login(old,offer,now.ns).is_none()
+    }
+    next.retired_logins[0] = "${prefix}Y"
+    assert valid_roster(next) && !roster_successor(old,next)
+    next.retired_logins[0] = "${prefix}0"
+    assert !valid_roster(next)
+    next.retired_logins = []
+    assert !roster_successor(old,next)
+}
+
+test "login enrollment is a single key rotation and never a membership refresh" {
+    let site = InstallationId { id:std.text.repeat("a",64) }
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let signing = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let person = Member { id:"ada",kind:.Person,active:true,key:signing.clone() }
+    let old = RosterRecord { installation:.Some(site.clone()),number:1,previous:"",reset:false,
+        installed:"2026-12-23T12:00:00Z",roster:Roster { observed:"2026-12-23T11:00:00Z",members:[person] } }
+    let offer = LoginInvitation { installation:site,roster:std.text.repeat("d",64),person:PersonId { name:"ada" },
+        key:key.clone(),nonce:std.text.repeat("c",64),issued:old.installed.clone(),expires:"2026-12-23T12:05:00Z" }
+    let start = std.time.parse_rfc3339(offer.issued)?
+    let end = std.time.parse_rfc3339(offer.expires)?
+    assert valid_roster(old)
+    assert !live_invitation(offer,start.ns-1) && live_invitation(offer,start.ns)
+    assert live_invitation(offer,end.ns-1) && !live_invitation(offer,end.ns)
+    let .Some((updated,retired)) = enroll_login(old,offer,start.ns) else { assert false; return }
+    assert retired.is_empty()
+    let next = RosterRecord { roster:updated,installed:old.installed.clone(),previous:offer.roster.clone(),
+        number:2,reset:false,installation:old.installation.clone(),
+        enrollment:.Some(LoginEnrollment { invitation:offer.clone(),signature:"proof" }) }
+    assert valid_roster(next) && roster_successor(old,next)
+    let recovered = next.clone()
+    recovered.previous = std.text.repeat("e",64)
+    recovered.number = 3
+    recovered.enrollment = .None
+    recovered.reset = true
+    recovered.generation = std.text.repeat("f",64)
+    recovered.roster.observed = "2026-12-23T11:30:00Z"
+    recovered.roster.members[0].active = false
+    assert valid_roster(recovered) && !roster_successor(next,recovered)
+    recovered.roster.members[0].logins[0].state = .Retired
+    assert roster_successor(next,recovered)
+    let fresh = old.clone()
+    fresh.generation = recovered.generation.clone()
+    assert enroll_login(fresh,offer,start.ns).is_none()
+    let current = offer.clone()
+    current.generation = fresh.generation.clone()
+    assert enroll_login(fresh,current,start.ns).is_some()
+    current.generation = "invalid"
+    assert !live_invitation(current,start.ns)
+    assert enroll_login(next,offer,start.ns).is_none()
+    let changed = next.clone()
+    changed.roster.members[0].teams.push("admin")
+    assert !roster_successor(old,changed)
+    changed = next.clone()
+    changed.roster.observed = "2026-12-23T11:30:00Z"
+    assert !roster_successor(old,changed)
+    changed.enrollment = .None
+    assert !roster_successor(old,changed)
+    changed.roster.members[0].logins = []
+    assert roster_successor(old,changed)
+    changed.installation = .None
+    assert !roster_successor(old,changed)
+    let legacy = old.clone()
+    legacy.installation = .None
+    legacy.roster = next.roster.clone()
+    assert valid_roster(legacy)
+    changed.roster.members[0].logins = legacy.roster.members[0].logins.clone()
+    assert roster_successor(legacy,changed)
+    changed.installation = old.installation.clone()
+    assert !roster_successor(legacy,changed)
+    changed.roster.members[0].logins[0].state = .Retired
+    assert roster_successor(legacy,changed)
+    offer.key = signing
+    assert enroll_login(old,offer,start.ns).is_none()
+    offer.key = key
+    offer.installation.id = std.text.repeat("f",64)
+    assert enroll_login(old,offer,start.ns).is_none()
+    offer.expires = "2026-12-23T12:05:01Z"
+    assert !live_invitation(offer,start.ns)
+}

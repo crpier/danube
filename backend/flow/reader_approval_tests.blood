@@ -1,0 +1,34 @@
+namespace flow
+
+test "reader owners are permanent and cannot authorize themselves or a new signer in the same update" {
+    let roster = scoped_directory()
+    roster.observed = "2026-12-01T00:00:00Z"
+    let owner = PersonId { name:"bo" }
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    roster.members.push(Member { id:"bo",active:true,kind:.Person,key })
+    roster.check_organizations[0].members.push(OrganizationMember { person:owner.clone(),active:true,period:1,teams:["admins"] })
+    roster.check_organizations[0].reader_owners = [RegistrationTeam { registration:"verify",team:TeamId { name:"admins" } }]
+    let site = InstallationId { id:std.text.repeat("d",64) }
+    let previous = std.text.repeat("e",64)
+    let old = RosterRecord { installation:.Some(site.clone()),number:1,previous:"",reset:false,
+        installed:"2026-12-01T00:00:00Z",roster:roster.clone() }
+    old.roster.check_readers = []
+    let reader = roster.check_readers[0].clone()
+    let .Some(q) = reader_request(site,"",previous,roster,reader,owner) else { assert false; return }
+    assert reader_predecessor(old,q) && q.recipients.len() == 1 && q.recipients[0].person.name == "ada"
+    let next = RosterRecord { installation:.Some(site.clone()),number:2,previous:previous.clone(),reset:false,
+        installed:"2026-12-01T00:01:00Z",roster:roster.clone() }
+    assert !valid_reader_approvals(next)
+    next.roster.check_readers[0].approval = .Some(TeamApproval { person:owner.clone(),roster:previous.clone(),signature:"proof" })
+    assert valid_reader_approvals(next)
+    next.previous = std.text.repeat("b",64)
+    assert !valid_reader_approvals(next)
+    old.roster.check_organizations[0].members[1].teams = []
+    assert !reader_predecessor(old,q)
+    old.roster.check_organizations[0].reader_owners = []
+    assert !organization_successor(roster,old.roster)
+    roster.check_organizations[0].members[0].teams.push("admins")
+    assert reader_request(site,"",previous,roster,reader,PersonId { name:"ada" }).is_none()
+    roster.members[0].logins[0].state = .Retired
+    assert reader_request(site,"",previous,roster,reader,owner).is_none()
+}

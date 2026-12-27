@@ -1,0 +1,82 @@
+.app.isolated {
+  display: block;
+  min-height: 100dvh;
+  height: auto;
+}
+.isolated .controls {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+}
+.isolated header {
+  display: flex;
+  justify-content: space-between;
+}
+.isolated header strong {
+  margin-right: auto;
+  white-space: nowrap;
+}
+.isolated header svg {
+  color: var(--accent);
+}
+.isolated .guide {
+  max-width: 1020px;
+  margin: 20px auto;
+}
+.isolated .guide h1:focus {
+  outline: 0;
+}
+.isolated .admin {
+  margin: auto;
+}
+.guide-steps {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  padding: 0 !important;
+  list-style: none;
+  gap: 12px;
+  margin: 20px 0 34px;
+}
+.guide-steps li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--sub);
+  font-weight: 550;
+  border-bottom: 3px solid var(--border);
+  padding-bottom: 12px;
+}
+.guide-steps span {
+  display: grid;
+  place-items: center;
+  min-width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.guide-steps [aria-current] {
+  color: var(--accent);
+  border-color: var(--focus);
+}
+.guide-steps [aria-current] span {
+  color: var(--primary-ink);
+  background: var(--primary);
+}
+.guide-steps [data-done="yes"] {
+  color: var(--green);
+  border-color: var(--green);
+}
+@media (max-width: 800px) {
+  .guide-steps {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px 8px;
+    font-size: 12px;
+  }
+  .guide-steps li {
+    flex-direction: column;
+    text-align: center;
+  }
+  .isolated .guide {
+    margin-top: 8px;
+  }
+}

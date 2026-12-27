@@ -1,0 +1,91 @@
+namespace flow
+
+/// One assigned guest domain. Preparation precedes assignment; retirement
+/// can follow a terminal run without changing its last revision.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestTiming {
+    pub domain: str, pub attempt: str, pub reserved: str, pub assigned: str,
+    @std.Json(omit_empty) pub accepted: str = "",
+    @std.Json(omit_empty) pub retired: str = "",
+    @std.Json(omit_empty) pub usage: Option<GuestUsage> = .None,
+    pub preparation_ms: Option<i64> = .None, pub result_ms: Option<i64> = .None,
+    pub cleanup_ms: Option<i64> = .None, pub reserved_ms: Option<i64> = .None,
+}
+
+/// The assignment and binding are committed together. A lost guest
+/// finishes at retirement, without a result or a separate cleanup span.
+priv fn measure_guest(mut view: RunTiming, start: i64) -> bool {
+    let .Some(value) = view.guest else { return true }
+    if view.jobs.len() != 1 || view.revision < 3 || view.revision > 5 ||
+        !probe_uuid(value.domain) || !probe_uuid(value.attempt) || value.domain == value.attempt ||
+        value.assigned != view.recorded[1] || value.assigned != view.recorded[2] { return false }
+    let steps = view.jobs[0].steps
+    if steps.len() != (if view.terminal { 4u64 } else { 3u64 }) ||
+        steps[0].from != 1 || steps[0].phase != .Queued ||
+        steps[1].from != 2 || steps[1].phase != .Assigned || steps[1].attempt != value.attempt ||
+        steps[2].from != 3 || steps[2].phase != .Bound || steps[2].attempt != value.attempt { return false }
+    let reserved = probe_time(value.reserved)
+    let assigned = probe_time(value.assigned)
+    let accepted = probe_time(value.accepted)
+    let retired = probe_time(value.retired)
+    if reserved <= 0 || assigned < reserved || assigned-reserved >= GUEST_READY_NS ||
+        (!value.accepted.is_empty() && (accepted < assigned || accepted-reserved >= GUEST_RESULT_NS)) ||
+        (!value.retired.is_empty() && (retired < assigned || retired < accepted)) ||
+        (accepted > 0) != value.usage.is_some() || (value.usage is .Some(u) && !valid_usage(u)) ||
+        view.terminal != (accepted > 0 || retired > 0) { return false }
+    if view.terminal {
+        let last = if accepted > 0 { value.accepted.clone() } else { value.retired.clone() }
+        let expected = if view.revision == 5 { TimingPhase.Cancelled } else { TimingPhase.Finished }
+        if steps[3].from != view.revision || steps[3].phase != expected ||
+            last != view.recorded[view.revision-1] { return false }
+    } else if view.revision > 4 { return false }
+    if reserved < start { view.clock_regressed = true }
+    let timed = value.clone()
+    let ok = !view.clock_regressed
+    timed.preparation_ms = if ok { .Some((assigned-reserved)/1000000) } else { .None }
+    timed.result_ms = if ok && accepted > 0 { .Some((accepted-assigned)/1000000) } else { .None }
+    timed.cleanup_ms = if ok && accepted > 0 && retired > 0 { .Some((retired-accepted)/1000000) } else { .None }
+    timed.reserved_ms = if ok && retired > 0 { .Some((retired-reserved)/1000000) } else { .None }
+    view.guest = .Some(timed)
+    true
+}
+
+test "guest timing preserves preparation and release separately from the result" {
+    let attempt = "11111111-1111-1111-1111-111111111111"
+    let g = GuestTiming { domain:"22222222-2222-2222-2222-222222222222",attempt:attempt.clone(),
+        reserved:"2026-12-01T00:00:01Z",assigned:"2026-12-01T00:00:03Z" }
+    let t = RunTiming { run:"run",revision:3,terminal:false,guest:.Some(g.clone()),
+        recorded:["2026-12-01T00:00:00Z",g.assigned.clone(),g.assigned.clone()],
+        jobs:[JobTiming { job:"build",steps:[TimingStep { phase:.Queued,from:1 },
+            TimingStep { phase:.Assigned,from:2,attempt:attempt.clone() },
+            TimingStep { phase:.Bound,from:3,attempt:attempt.clone() }] }] }
+    assert measure_run(mut t)
+    assert t.guest is .Some(GuestTiming { preparation_ms:.Some(2000),reserved_ms:.None,result_ms:.None,.. })
+    t.terminal = true
+    t.revision = 4
+    g.accepted = "2026-12-01T00:00:04Z"
+    t.recorded.push(g.accepted.clone())
+    t.jobs[0].steps.push(TimingStep { phase:.Finished,from:4 })
+    t.guest = .Some(g.clone())
+    assert !measure_run(mut t)
+    g.usage = .Some(GuestUsage { cpu_us:1000,peak_bytes:100,peak_tasks:1 })
+    t.guest = .Some(g.clone())
+    assert measure_run(mut t) && valid_timing("run",t)
+    assert t.guest is .Some(GuestTiming { result_ms:.Some(1000),cleanup_ms:.None,reserved_ms:.None,.. })
+    g.retired = "2026-12-01T00:00:06Z"
+    t.guest = .Some(g.clone())
+    assert !valid_timing("run",t)
+    assert measure_run(mut t) && t.elapsed_ms == .Some(4000)
+    assert t.guest is .Some(GuestTiming { cleanup_ms:.Some(2000),reserved_ms:.Some(5000),.. })
+    g.usage = .None
+    g.accepted = ""
+    t.guest = .Some(g.clone())
+    assert !measure_run(mut t)
+    t.recorded[3] = g.retired.clone()
+    assert measure_run(mut t)
+    assert t.guest is .Some(GuestTiming { result_ms:.None,cleanup_ms:.None,reserved_ms:.Some(5000),.. })
+    t.recorded[0] = "2026-12-01T00:00:02Z"
+    assert measure_run(mut t) && t.clock_regressed && t.totals.is_none()
+    assert t.guest is .Some(GuestTiming { preparation_ms:.None,reserved_ms:.None,.. })
+}

@@ -1,0 +1,129 @@
+namespace controller
+
+priv fn login_at(record: LoginRecord, pending: CheckWindow, session: CheckWindow, tick: u64, wall: i64)
+    needs { sql.Db } fails { sql.Error } {
+    provide { RetryClock(tick,wall) } { record_login(record,pending,session)? }
+}
+
+test "large activity logins fit history pages and stop before active listings can overflow" {
+    let login = flow.CheckLogin { person:"ada",browser:"https://ci.example",directory:.Some(.Registrations),
+        installation:.Some(flow.InstallationId { id:sha("site") }),organization:.Some(flow.OrganizationId { name:"north" }) }
+    for i in 0..flow.ACTIVITY_BRANCHES {
+        login.follow.push(flow.BranchValidator { registration:"validator-$i",activation:sha("validator-$i") })
+    }
+    for i in 0..login.follow.len() {
+        let left = flow.ACTIVITY_LOGIN_BYTES-std.json.encode(login).len()
+        if left == 0 { break }
+        let pad = std.num.min(left,96-login.follow[i].registration.len())
+        login.follow[i].registration.push(std.text.repeat("x",pad))
+    }
+    assert std.json.encode(login).len() == flow.ACTIVITY_LOGIN_BYTES && flow.valid_check_login(login)
+    let packet = flow.CheckChallenge { login:login.clone(),challenge:sha("nonce"),port:65535,expires:utc(30_000_000_001) }
+    assert flow.check_packet(packet).len() <= 8192
+    let larger = login.clone()
+    larger.person.push("x")
+    assert !flow.valid_check_login(larger)
+    let window = CheckWindow { roster:sha("roster"),tick:1,wall:1,until:300_000_000_001 }
+    let reader = SignedCheck { window,login:login.clone(),scope:"",bearer:"",last_read:utc(2),
+        identity:flow.OpenSshLogin { person:flow.PersonId { name:"ada" },key:"key",membership_period:.Some(1) } }
+    let active: Vec<SignedCheck> = []
+    let receipt = flow.SessionReceipt { sessions:[] }
+    while session_space(active,login) {
+        reader.scope = sha("scope-${active.len()}")
+        active.push(reader.clone())
+        receipt.sessions.push(session_info(reader))
+    }
+    assert active.len() >= WIDE_SIDEBARS && active.len() == flow.ACTIVE_LOGIN_BYTES/flow.ACTIVITY_LOGIN_BYTES
+    assert flow.valid_sessions(.List,receipt)
+    let response = flow.ReaderReceipt { challenge:sha("request"),result:receipt }
+    let encoded = std.json.encode(response)
+    assert encoded.len() > 128*1024 && encoded.len() < flow.SESSION_RESPONSE_BYTES
+    let signed = flow.CheckLogin { person:"ada",installation:login.installation.clone(),organization:login.organization.clone(),
+        check:.Some(flow.ValidationSubject { registration:"validator",activation:sha("validator"),commit:sha("commit") }) }
+    let decoded = std.json.decode<flow.ReaderReceipt>(encoded)?
+    assert flow.valid_reader_receipt(signed,response.challenge,.List,decoded)
+    let page = flow.LoginPage { sign_ins:[],before:.Some(2) }
+    for i in 0..16 {
+        let session = session_info(reader)
+        session.id = sha("page-$i")
+        session.last_read = ""
+        session.ended = .Some(flow.SessionEnd { reason:.SignOut,at:utc(3) })
+        page.sign_ins.push(session)
+    }
+    let result = flow.SessionReceipt { sessions:[],history:.Some(page) }
+    assert flow.valid_sessions(.History { before:18 },result) && std.json.encode(result).len() < 131072
+}
+
+test "session revocation survives a failed audit write and skips stale or unissued credentials" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let wall = instant("2026-12-23T09:00:00Z")?
+        let revision = std.text.repeat("d",64)
+        let person = flow.PersonId { name:"ada" }
+        let login = flow.CheckLogin { person:person.name.clone(),check:.Some(flow.ValidationSubject {
+            registration:"check",activation:std.text.repeat("b",64),commit:std.text.repeat("c",40) }) }
+        let window = CheckWindow { roster:revision.clone(),tick:10,wall,until:wall+1000 }
+        let packet = flow.CheckChallenge { login:login.clone(),port:4040,challenge:"pending",expires:utc(window.until) }
+        let pending = PendingCheck { packet,window:window.clone(),scope:"pending" }
+        let issued = SignedCheck { window:window.clone(),login,identity:flow.OpenSshLogin { person:person.clone(),key:"key" },
+            bearer:"digest",scope:"issued",issued:true }
+        let unissued = issued.clone()
+        unissued.issued = false
+        unissued.scope = "reserved"
+        let stale = issued.clone()
+        stale.scope = "expired"
+        stale.window.until = wall+1
+        let state: std.sync.Mutex<CheckSessions> = std.sync.Mutex.new(CheckSessions {
+            pending:[pending],active:[issued,unissued,stale] })
+        let ids = end_sessions(state,.Person(person),"",11,wall+1)
+        // The missing login prevents a durable ending. No credential may
+        // be reopened as a result, including the unsigned challenge.
+        let failed = (try record_endings(ids,.RevokePerson,wall+1,.None)).is_err()
+        let store = std.sync.Mutex.into_inner<CheckSessions>(move state)
+        assert failed && ids.len() == 1 && ids[0] == session_id("issued")
+        for entry in store.active { assert entry.window.until == 0 }
+        assert store.pending[0].window.until == 0
+    }
+}
+
+test "login journal checks both deadlines inside the writer and rejects duplicate handles and gaps" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let wall = instant("2026-12-23T09:00:00Z")?
+        let revision = std.text.repeat("d",64)
+        let pending = CheckWindow { roster:revision.clone(),tick:10,wall,until:wall+30_000_000_000 }
+        let session = CheckWindow { roster:revision.clone(),tick:11,wall:wall+1,until:wall+60_000_000_000 }
+        let login = flow.CheckLogin { person:"ada",check:.Some(flow.ValidationSubject {
+            registration:"check",activation:std.text.repeat("b",64),commit:std.text.repeat("c",40) }) }
+        let record = LoginRecord { session:flow.SessionInfo { id:std.text.repeat("a",64),login,roster:revision,
+            signed_in:utc(session.wall),expires:utc(session.until) },port:4040,
+            challenge_expires:utc(pending.until),signature:"evidence" }
+        assert (try login_at(record,pending,session,11,pending.until)).is_err()
+        assert (try login_at(record,pending,session,30_000_000_010,wall+1)).is_err()
+        assert (try login_at(record,pending,session,10,wall+1)).is_err()
+        assert login_records(0)?.is_empty()
+        login_at(record,pending,session,11,wall+1)?
+        assert (try login_at(record,pending,session,11,wall+1)).is_err()
+        assert login_records(0)?.len() == 1
+        record.session.id = std.text.repeat("f",64)
+        login_at(record,pending,session,12,wall+2)?
+        assert login_records(0)?.len() == 2 && login_records(2)?.len() == 1
+        let a = std.text.repeat("a",64)
+        let b = record.session.id.clone()
+        assert (try record_endings([a.clone()],.Revoke,session.until,.None)).is_err()
+        assert (try record_endings([a.clone(),b.clone()],.Revoke,wall+3,.None)).is_err()
+        assert (try record_endings([a.clone(),a.clone()],.RevokePerson,wall+3,.None)).is_err()
+        assert sql.tx { mut tx: sql.Tx => ending_tail(tx)?.seq }? == 0
+        record_endings([a.clone(),b],.RevokePerson,wall+3,.None)?
+        assert (try record_endings([a],.SignOut,wall+4,.None)).is_err()
+        assert sql.tx { mut tx: sql.Tx => ending_tail(tx)?.seq }? == 2
+        sql.exec_script("DELETE FROM session_ends WHERE seq=2")?
+        let lost = try sql.tx { mut tx: sql.Tx => ending_tail(tx)? }
+        assert lost.is_err()
+        sql.exec_script("DELETE FROM session_ends")?
+        sql.exec_script("DELETE FROM check_logins WHERE seq=1")?
+        assert (try login_records(0)).is_err()
+        sql.exec_script("DELETE FROM check_logins")?
+        assert (try login_records(0)).is_err()
+    }
+}

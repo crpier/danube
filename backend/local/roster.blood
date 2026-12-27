@@ -1,0 +1,239 @@
+namespace local
+
+@derive(std.Json)
+priv struct RosterView {
+    revision: str, suspended: bool, record: flow.RosterRecord,
+    @std.Json(omit_empty) suspension: str = "",
+}
+
+priv layer LocalRecovery(move dir: str): flow.RecoveryWitness needs { Channel, std.sys.Fs, std.sys.Process } {
+    fn directory(revision: str) -> Option<flow.RosterRecord> {
+        .Some(read_roster(revision) ?? return .None)
+    }
+    fn accepts(who: flow.Custodian, packet: str, signature: str) -> bool {
+        let signer = signatures.Signer { id:who.person.name.clone(),key:who.key.clone() }
+        signatures.verify(dir,.DirectoryRecovery,signer,packet,signature)
+    }
+    fn membership(request: flow.MembershipRequest, signature: str) -> bool {
+        let signer = signatures.Signer { id:request.owner.person.name.clone(),key:request.owner.key.clone() }
+        signatures.verify(dir,signatures.membership_purpose(request),signer,flow.membership_packet(request),signature)
+    }
+    fn authorized_login(invitation: flow.LoginInvitation, signature: str) -> bool {
+        check_login_authorization(dir,invitation,signature)
+    }
+}
+
+/// Emergency suspension only removes authority. Keep it available when
+/// the verifier or a prior recovery record is unavailable.
+priv fn roster_pointer() -> flow.RosterHead needs { Channel, std.sys.Fs } fails { Problem } {
+    let path = "${Channel.storage()?}/roster.json"
+    let head = std.json.decode<flow.RosterHead>(read_file(path, 512)?) ?? fail problem("Invalid roster pointer")
+    if !flow.valid_roster_head(head) { fail problem("Invalid roster revision") }
+    head
+}
+
+priv fn roster_head() -> flow.RosterHead needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    // Repair writes the suspended pointer before finalizing the pin. A
+    // reader must never combine the old pointer with the finalized pin.
+    let marker = "${Channel.storage()?}/roster.required"
+    let root = if std.sys.Fs.exists(marker) ?? fail problem("Cannot inspect directory setup") { read_file(marker,128)? } else { "1" }
+    if root.starts_with("setup:") { fail problem("Interrupted guarded setup; use recovery suspend-setup INSTALLATION") }
+    let head = roster_pointer()?
+    let record = read_roster(head.revision)?
+    if root != "1" || record.guard.is_some() {
+        let dir = verification_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { LocalRecovery(dir.clone()) } {
+            if !flow.recovery_history(root,head.revision,record) { fail problem("Invalid directory recovery history") }
+        }
+        if head.suspension.is_empty() && record.generation != head.generation { fail problem("Wrong directory generation") }
+    }
+    let restored = current_recovery()?
+    if restored is .Some(r) {
+        if head.generation != r.generation { fail problem("Wrong roster recovery generation") }
+        if head.suspension.is_empty() && !flow.recovered_observation(r,record.roster.observed) {
+            fail problem("Stale restored roster")
+        }
+    } else if !head.generation.is_empty() { fail problem("Unexpected roster recovery generation") }
+    head
+}
+
+priv fn read_roster(id: str) -> flow.RosterRecord needs { Channel, std.sys.Fs } fails { Problem } {
+    let data = checked_object(objects(false)?, id)?
+    let text = data.into_str() ?? fail problem("Invalid roster encoding")
+    let record = std.json.decode<flow.RosterRecord>(text) ?? fail problem("Invalid roster")
+    if !flow.valid_roster(record) || std.json.encode(record) != text { fail problem("Invalid roster record") }
+    record
+}
+
+priv fn roster_command(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    if args.len() >= 2 && args[1] == "first-reader" { return first_reader(args)? }
+    let preview = args.len() == 5 && args[4] == "--plan"
+    let pinned = args.len() == 6 && args[4] == "--expect" && flow.digest(args[5])
+    let setting = (args.len() == 4 || preview || pinned) && (args[1] == "set" || args[1] == "resume") && args[3].starts_with("/")
+    let suspend = args.len() == 3 && args[1] == "suspend"
+    if !setting && !suspend && (args.len() != 2 || args[1] != "show") {
+        fail problem("Usage: danube roster show | set new|GENERATION|REVISION /absolute/roster.json [--plan | --expect DIGEST] | suspend REVISION | resume SUSPENSION /absolute/roster.json [--plan | --expect DIGEST]")
+    }
+    let state = Channel.storage()?
+    private_dir(state, false)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let lock = state_lock("roster", setting || suspend)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "$state/roster.json"
+    let exists = std.sys.Fs.exists(path) ?? fail problem("Cannot inspect roster")
+    let required = std.sys.Fs.exists("$state/roster.required") ?? fail problem("Cannot inspect roster requirement")
+    if !exists && required {
+        if read_file("$state/roster.required",128)?.starts_with("setup:") {
+            fail problem("Interrupted guarded setup; use recovery suspend-setup INSTALLATION")
+        }
+        fail problem("Missing roster pointer; recover the installation")
+    }
+    if !exists && !setting { fail problem("No installed roster") }
+    let head = if suspend { roster_pointer()? } else if exists { roster_head()? }
+        else { flow.RosterHead { revision: "", suspension: "" } }
+    let paused = !head.suspension.is_empty()
+    if setting && (args[1] == "resume") != paused { fail problem("Expected resume only for a suspended roster") }
+    let restored: Option<flow.Recovery> = if setting { current_recovery()? } else { .None }
+    if !exists && restored is .Some(r) { head.generation = r.generation.clone() }
+    let expected = if setting && paused { head.suspension.clone() } else if exists { head.revision.clone() }
+        else if restored is .Some(r) { r.generation.clone() } else { "new" }
+    if (setting || suspend) && args[2] != expected { fail problem("Stale roster revision") }
+    if setting {
+        let input = std.json.decode<flow.Roster>(read_file(args[3], 32768)?) ?? fail problem("Invalid roster input")
+        if !input.check_organizations.is_empty() && !preview && !pinned {
+            fail problem("Preview organization access with --plan, then apply with --expect DIGEST")
+        }
+        if restored is .Some(r) && !flow.recovered_observation(r,input.observed) {
+            fail problem("Observe membership again after recovery")
+        }
+        let record = flow.RosterRecord {
+            roster: input, installed: std.time.format_rfc3339(std.sys.Clock.wall()),
+            previous: head.revision.clone(), number: 1, reset: paused, generation:head.generation.clone(),
+            share_policy:.Some(.Organization),review_scope:.Some(.Organization),
+        }
+        if exists {
+            let prior = read_roster(head.revision)?
+            if paused && prior.guard.is_some() { fail problem("Use recovery request with both custodians") }
+            record.guard = prior.guard.clone()
+            record.retired_logins = prior.retired_logins.clone()
+            record.retired_services = flow.service_archive(prior,record.roster)
+            record.number = prior.number + 1
+            record.installation = prior.installation.clone()
+            if prior.generation != head.generation && flow.has_active_login(record.roster) {
+                fail problem("Retire restored login keys before enrolling replacements")
+            }
+            if record.installation.is_none() {
+                if flow.has_active_login(record.roster) { fail problem("Retire legacy login keys before enrolling replacements") }
+                record.installation = .Some(new_installation()?)
+            }
+            if !flow.roster_successor(prior, record) {
+                fail problem("Expected newer observation and stable roster identities. Use login invite for people; retire the previous key when rotating a job service.")
+            }
+            if prior.guard.is_some() {
+                let dir = verification_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                provide { LocalRecovery(dir.clone()) } {
+                    if !flow.verified_memberships(prior,record) { fail problem("Invalid organization membership signature") }
+                }
+            }
+        } else {
+            let pending = "$state/locks/directory-recovery"
+            if (std.sys.Fs.exists(pending) ?? fail problem("Cannot inspect pending recovery")) &&
+                !read_file(pending,4096)?.is_empty() { fail problem("Apply or cancel pending recovery setup first") }
+            record.installation = .Some(new_installation()?)
+            for who in record.roster.members {
+                if !who.logins.is_empty() { fail problem("Install people first, then use login invite to enroll keys") }
+            }
+        }
+        return install_roster(head,record,expected,preview,if pinned { args[5].clone() } else { "" })?
+    }
+    if suspend && !paused {
+        let id = std.Uuid.v4() ?? fail problem("Cannot allocate suspension identifier")
+        head.suspension = hash(id.text())
+    }
+    if suspend { commit_roster(head)? }
+    show_roster(head)?
+}
+
+/// The caller owns the exclusive roster lock from the initial pointer
+/// read through publication. A successful swap also consumes any invitation
+/// for the old revision, even if the client never receives the new head.
+priv fn install_roster(head: flow.RosterHead, proposal: flow.RosterRecord, expected: str, preview: bool, pin: str)
+    -> u8 needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let record = proposal.clone()
+    if !flow.valid_roster(record) { fail problem("Invalid, stale or future roster") }
+    check_share_signatures(record)?
+    check_reader_signatures(record)?
+    check_service_signatures(record)?
+    if preview || !pin.is_empty() {
+        let plan = roster_plan(expected,head.generation,record)?
+        if preview {
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print roster plan")
+            return 0
+        }
+        if plan.digest != pin { fail problem("Roster or reviews differ from preview") }
+        let now = std.sys.Clock.wall()
+        if now.ns < review_time(record.installed)? { fail problem("Roster clock moved backwards") }
+        record.installed = std.time.format_rfc3339(now)
+        if !flow.valid_roster(record) { fail problem("Roster or invitation expired during verification") }
+    }
+    let raw = std.json.encode(record)
+    let next = head.clone()
+    next.revision = hash(raw)
+    next.suspension = ""
+    publish(objects(true)?, next.revision, raw)?
+    if record.enrollment is .Some(proof) {
+        let now = std.sys.Clock.wall().ns
+        if now < review_time(record.installed)? || !flow.live_invitation(proof.invitation,now) {
+            fail problem("Login invitation expired before installation")
+        }
+    }
+    if record.unlock is .Some(proof) {
+        let now = std.sys.Clock.wall().ns
+        if now < review_time(record.installed)? || !flow.recovery_proposal(proof.request,record.roster,now) {
+            fail problem("Recovery request expired before installation")
+        }
+    }
+    commit_roster(next)?
+    show_roster(next)?
+}
+
+priv fn commit_roster(head: flow.RosterHead) needs { Channel, std.sys.Fs } fails { Problem } {
+    let state = Channel.storage()?
+    if head.suspension.is_empty() && !(std.sys.Fs.exists("$state/roster.required") ?? fail problem("Cannot inspect roster requirement")) {
+        let record = read_roster(head.revision)?
+        if record.guard.is_some() {
+            if record.number != 1 || !head.generation.is_empty() { fail problem("Missing directory setup pin") }
+            // This marker is never a valid root. Until the last swap even
+            // an apparently active pointer has no authority.
+            std.sys.Fs.write_durable("$state/roster.required","setup:${head.revision}",.Stable)
+                ?? fail problem("Cannot stage guarded setup")
+            return finish_setup(state,head)?
+        }
+        std.sys.Fs.write_durable("$state/roster.required", "1", .Stable) ?? fail problem("Cannot require roster")
+    }
+    std.sys.Fs.write_durable("$state/roster.json", std.json.encode(head), .Stable) ?? fail problem("Cannot commit roster")
+}
+
+priv fn finish_setup(state: str, head: flow.RosterHead) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write_durable("$state/roster.json",std.json.encode(head),.Stable) ?? fail problem("Cannot commit roster")
+    std.sys.Fs.write_durable("$state/roster.required",head.revision,.Stable) ?? fail problem("Cannot finish guarded setup")
+}
+
+priv fn show_roster(head: flow.RosterHead) -> u8 needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let record = read_roster(head.revision)?
+    let view = RosterView {
+        revision: head.revision.clone(), suspended: !head.suspension.is_empty(), suspension: head.suspension.clone(), record,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print roster")
+    0
+}
+
+priv fn require_roster(revision: str) needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    if !flow.digest(revision) { fail problem("Policy must pin the current roster revision") }
+    let head = roster_head()?
+    if !head.suspension.is_empty() || head.revision != revision { fail problem("Roster suspended or changed") }
+}

@@ -1,0 +1,828 @@
+namespace controller
+
+priv fn frame(id: str, revision: i64, data: str) -> http.SseFrame {
+    http.SseFrame { event: "run.changed", id: cursor(id, revision), data: data.clone() }
+}
+
+priv fn submit(req: http.Request) -> http.Response
+    needs { sql.Db, http.SseHub, CheckReaders, InboxFeed, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, PassVerifier, AttemptVerifier, GitReader, ControllerTimings } fails { sql.Error } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let cmd = req.json<flow.Command>() ?? return http.Response.status(400)
+    if req.body_span.len.to_u64() > command_limit(cmd) { return http.Response.status(413) }
+    if !flow.valid_command(cmd) { return http.Response.status(400) }
+    let uuid = std.Uuid.v4() ?? return http.Response.status(503)
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let sweeping = std.sys.Clock.now()
+    sweep(now)?
+    ControllerTimings.elapsed("command_sweep",sweeping)
+    let start = std.sys.Clock.now()
+    command_reply(cmd,commit_request(cmd,uuid.text())?,start)
+}
+
+priv fn command_reply(cmd: flow.Command, decision: Decision, start: u64) -> http.Response
+    needs { sql.Db, http.SseHub, CheckReaders, InboxFeed, std.sys.Clock, ControllerTimings } {
+    match decision {
+        .Missing => http.Response.status(404),
+        .Conflict => http.Response.status(409),
+        .Replayed(receipt) => http.Response.json(200, receipt),
+        .Accepted { receipt, payload, recorded, launch_signature } => {
+            let phase = match cmd {
+                .Assign { .. } => "assign", .Bind { .. } => "bind", .Report { .. } => "report",
+                .Submit { .. } => "submit", _ => "other",
+            }
+            ControllerTimings.elapsed(phase,start)
+            if cmd is .Report { result, .. } && result.execution is .Some(execution) && execution.expired {
+                ControllerTimings.lease_expired()
+            }
+            let publish = std.sys.Clock.now()
+            // The writer is released before notifying any readers.
+            let _ = http.SseHub.publish(receipt.run, frame(receipt.run, receipt.revision, payload))
+            publish_replacement(cmd,receipt.run)
+            publish_activity()
+            ControllerTimings.elapsed("publish",publish)
+            if cmd is .Bind { .. } {
+                return http.Response.json(201,accepted_ack(cmd,receipt,recorded,launch_signature)).with_header("Cache-Control","no-store")
+            }
+            http.Response.json(201, receipt)
+        },
+    }
+}
+
+/// This Exchange is the sole writer on a single reactor. No mutation can
+/// interleave the durable range read and live subscription in this handler.
+priv fn follow(conn: http.ConnId, run: Run, position: str, polling: bool) -> http.Outcome
+    needs { sql.Db, http.SseHub, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
+    let suffix = std.text.strip_prefix(position, "${run.id}.") ?? return .Reply(http.Response.status(400))
+    let after = std.num.parse_i64(suffix) ?? return .Reply(http.Response.status(400))
+    if after < 1 || after > run.revision || position != cursor(run.id, after) {
+        return .Reply(http.Response.status(409))
+    }
+    if polling {
+        return .Reply(http.Response.json(200,change_page(run,after)?).with_header("Cache-Control","no-store"))
+    }
+    let backlog = events(run.id, after)?
+    if backlog.len().to_i64() != run.revision - after { fail sql.Error.Decode }
+    if !http.SseHub.subscribe(conn, run.id) { return .Reply(http.Response.status(503)) }
+    for event in backlog {
+        if !http.SseHub.push_to(conn, frame(run.id, event.revision, std.json.encode(event))) {
+            http.SseHub.unsubscribe_all(conn)
+            return .Reply(http.Response.status(503))
+        }
+    }
+    local_stream()
+}
+
+priv fn dispatch(meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { sql.Db, sql.sqlite.Sqlite, http.SseHub, CheckReaders, InboxFeed, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, PassVerifier, AttemptVerifier, GitReader } fails { sql.Error } {
+    if meta.route_id == 64 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.PruneRequest>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_prune(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match prune_artifact(q)? {
+            .PrunePlan(item) => http.Response.json(200,item).with_header("Cache-Control","no-store"),
+            .InventoryBusy => http.Response.status(409).with_header("Danube-Inventory","busy"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 63 {
+        let name = req.param(0) ?? return .Reply(http.Response.status(400))
+        if !flow.token(name) { return .Reply(http.Response.status(400)) }
+        return .Reply(match service_usage(name)? {
+            .ServiceUsage(report) => http.Response.json(200,report).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 61 || meta.route_id == 62 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let result = if meta.route_id == 62 {
+            let q = req.json<flow.ExpireArtifact>() ?? return .Reply(http.Response.status(400))
+            if !flow.valid_expiry(q) { return .Reply(http.Response.status(400)) }
+            expire_artifact(q)?
+        } else {
+            let q = req.json<flow.HoldRequest>() ?? return .Reply(http.Response.status(400))
+            if !flow.valid_hold_request(q) { return .Reply(http.Response.status(400)) }
+            artifact_holds(q)?
+        }
+        return .Reply(match result {
+            .Holds(item) => http.Response.json(200,item).with_header("Cache-Control","no-store"),
+            .InventoryBusy => http.Response.status(409).with_header("Danube-Inventory","busy"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 60 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.ValidationSubject>() ?? return .Reply(http.Response.status(400))
+        if !flow.tip_subject(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match check_coverage(q)? {
+            .Coverage(item) => http.Response.json(200,item).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 59 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let query = req.json<flow.PushHistoryQuery>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_push_history_query(query) { return .Reply(http.Response.status(400)) }
+        return .Reply(match push_history(query)? {
+            .PushHistory(page) => http.Response.json(200,page).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 53 || meta.route_id == 58 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let query = req.json<flow.ReportScan>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_report_scan(query) { return .Reply(http.Response.status(400)) }
+        let turn = if meta.route_id == 53 { group_turn(query)? } else { unknown_turn(query)? }
+        return .Reply(http.Response.json(200,turn).with_header("Cache-Control","no-store"))
+    }
+    if meta.route_id == 52 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let query = req.json<flow.CheckRequest>() ?? return .Reply(http.Response.status(400))
+        if !flow.check_subject(query.subject) { return .Reply(http.Response.status(400)) }
+        return .Reply(match github_check(query)? {
+            .GitHubCheck(result) => http.Response.json(200,result).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 51 {
+        let name = req.param(0) ?? return .Reply(http.Response.status(400))
+        let activation = req.param(1) ?? return .Reply(http.Response.status(400))
+        let query = flow.PushQuery { registration:name,activation,
+            after:req.header("danube-after") ?? "",delivery:req.header("danube-delivery") ?? "" }
+        if !flow.valid_push_query(query) { return .Reply(http.Response.status(400)) }
+        let page = pending_pushes(query)?
+        return .Reply(http.Response.json(200,page).with_header("Cache-Control","no-store"))
+    }
+    if meta.route_id == 112 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.RunQuery>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_run_query(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(http.Response.json(200,run_page(q)?).with_header("Cache-Control","no-store"))
+    }
+    if meta.route_id == 39 {
+        return .Reply(http.Response.json(200,activity_window()?).with_header("Cache-Control","no-store"))
+    }
+    if meta.route_id == 40 { return follow_activity(meta.conn_id,req.header("last-event-id") ?? "")? }
+    if meta.route_id == 41 {
+        return .Reply(log_page_request(req,.None)?.with_header("Cache-Control","no-store"))
+    }
+    if meta.route_id == 45 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.GuestBuild>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_guest_build(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match guest_build(q)? {
+            .GuestBuild(verified) => http.Response.json(200,verified).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 44 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.GuestPreview>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_guest_preview(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match guest_preview(q)? {
+            .GuestPreview(id) => http.Response.json(200,id).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 37 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.Probe>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_probe_request(q) { return .Reply(http.Response.status(400)) }
+        sweep(std.time.format_rfc3339(std.sys.Clock.wall()))?
+        let (reply,notices) = probe_request(q)?
+        publish_notices(notices)
+        return .Reply(match reply {
+            .Probe(receipt) => http.Response.json(200,receipt).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 36 {
+        let name = req.param(0) ?? return .Reply(http.Response.status(400))
+        if !flow.pool_name(name) { return .Reply(http.Response.status(400)) }
+        return .Reply(match inspect_pool(name)? {
+            .Pool(status) => http.Response.json(200,status).with_header("Cache-Control", "no-store"),
+            .Missing => http.Response.status(404),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 35 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.Lease>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_lease(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match renew(q)? {
+            .Renewed(grant) => http.Response.json(200,grant).with_header("Cache-Control", "no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 94 || meta.route_id == 96 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.TrialQuery>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_trial_query(q) || (meta.route_id == 96 && (!q.run.is_empty() || q.key.is_some())) {
+            return .Reply(http.Response.status(400))
+        }
+        let result = if meta.route_id == 96 { preview_history(q)? } else { trial_history(q)? }
+        return .Reply(match result {
+            .Previews(page) => http.Response.json(200,page).with_header("Cache-Control","no-store"),
+            .Trials(page) => http.Response.json(200,page).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 100 {
+        let id = req.param(0) ?? return .Reply(http.Response.status(400))
+        if !flow.token(id) { return .Reply(http.Response.status(400)) }
+        return .Reply(match diagnose_run(id)? {
+            .RunDiagnosis(view) => http.Response.json(200,view).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 98 || meta.route_id == 99 {
+        let id = req.param(0) ?? return .Reply(http.Response.status(400))
+        let job = req.param(1) ?? return .Reply(http.Response.status(400))
+        if !flow.token(id) || !flow.token(job) { return .Reply(http.Response.status(400)) }
+        let result = if meta.route_id == 98 { test_history(id,job)? } else { diagnose_job(id,job)? }
+        return .Reply(match result {
+            .TestHistory(view) => http.Response.json(200,view).with_header("Cache-Control","no-store"),
+            .Diagnosis(view) => http.Response.json(200,view).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 92 || meta.route_id == 93 {
+        let id = req.param(0) ?? return .Reply(http.Response.status(400))
+        if !flow.token(id) { return .Reply(http.Response.status(400)) }
+        return .Reply(match run_timing(id,meta.route_id == 93)? {
+            .Timing(timing) => http.Response.json(200,timing).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 34 {
+        let id = req.param(0) ?? return .Reply(http.Response.status(400))
+        if !flow.token(id) { return .Reply(http.Response.status(400)) }
+        return .Reply(match share_history(id)? {
+            .Shares(history) => http.Response.json(200,history).with_header("Cache-Control", "no-store"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 104 {
+        let pin = req.param(0) ?? return .Reply(http.Response.status(400))
+        if !flow.digest(pin) { return .Reply(http.Response.status(400)) }
+        return .Reply(match worker_reservations(pin)? {
+            .Reservations(view) => http.Response.json(200,view).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 32 {
+        let pin = req.param(0) ?? return .Reply(http.Response.status(400))
+        if !flow.digest(pin) { return .Reply(http.Response.status(400)) }
+        return .Reply(http.Response.json(200,live_budget(pin)?).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 33 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.Cleanup>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_cleanup(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match cleanup_request(q)? {
+            .Cleaned(record) => {
+                CheckReaders.refresh(.Capacity)
+                http.Response.json(200,record).with_header("Cache-Control", "no-store")
+            },
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 31 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.Workers>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_workers(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match worker_request(q)? {
+            .Fleet(value) => {
+                if q is .Allow { .. } || q is .Withdraw { .. } { CheckReaders.refresh(.Capacity) }
+                http.Response.json(200,value).with_header("Cache-Control", "no-store")
+            },
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 27 { return .Reply(search_request(req, .None)?.with_header("Cache-Control", "no-store")) }
+    if meta.route_id == 29 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.Notify>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_notify(q) { return .Reply(http.Response.status(400)) }
+        let fresh = std.Uuid.v4() ?? return .Reply(http.Response.status(503))
+        let now = std.sys.Clock.wall()
+        sweep(std.time.format_rfc3339(now))?
+        return .Reply(match live_notify(q, fresh.text())? {
+            .Notices(page) => http.Response.json(200, page).with_header("Cache-Control", "no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 25 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.ValidationSubject>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_event(flow.validation_event(q)) { return .Reply(http.Response.status(400)) }
+        sweep(std.time.format_rfc3339(std.sys.Clock.wall()))?
+        return .Reply(match verdict(q)? {
+            .Verdict(result) => http.Response.json(200, result).with_header("Cache-Control", "no-store"),
+            .ArchivedVerdict(record) => http.Response.json(200,record).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 75 {
+        if req.header("last-event-id").is_some() || req.body_span.len != 0 { return .Reply(http.Response.status(400)) }
+        sweep(std.time.format_rfc3339(std.sys.Clock.wall()))?
+        return InboxFeed.follow(meta.conn_id)
+    }
+    if meta.route_id == 23 || meta.route_id == 24 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        if meta.route_id == 23 {
+            let q = req.json<flow.InboxRequest>() ?? return .Reply(http.Response.status(400))
+            if q.before < 0 { return .Reply(http.Response.status(400)) }
+            sweep(std.time.format_rfc3339(std.sys.Clock.wall()))?
+            return .Reply(http.Response.json(200, inbox(q)?).with_header("Cache-Control", "no-store"))
+        }
+        let q = req.json<flow.Acknowledge>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_acknowledgment(q) { return .Reply(http.Response.status(400)) }
+        sweep(std.time.format_rfc3339(std.sys.Clock.wall()))?
+        return .Reply(match acknowledge(q)? {
+            .Acknowledged(item) => {
+                InboxFeed.refresh(false)
+                http.Response.json(200, item).with_header("Cache-Control", "no-store")
+            },
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 22 {
+        return .Reply(http.Response.json(200, health()?).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 105 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.SuiteQuery>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_suite_query(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match suite_tests(q)? {
+            .SuiteTests(page) => http.Response.json(200,page).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 103 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.UpdateQuery>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_update_query(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match product_updates(q)? {
+            .Updates(view) => http.Response.json(200,view).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 102 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.ProductQuery>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_product_query(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match product_history(q)? {
+            .Products(page) => http.Response.json(200,page).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 97 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.TipQuery>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_tip_query(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(match tip_history(q)? {
+            .Tips(page) => http.Response.json(200,page).with_header("Cache-Control","no-store"),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 21 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let q = req.json<flow.HistoryRequest>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_history_request(q) { return .Reply(http.Response.status(400)) }
+        return .Reply(http.Response.json(200, occurrences(q)?).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 20 {
+        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+        let tick = req.json<flow.Tick>() ?? return .Reply(http.Response.status(400))
+        if !flow.valid_tick(tick) { return .Reply(http.Response.status(400)) }
+        let uuid = std.Uuid.v4() ?? return .Reply(http.Response.status(503))
+        sweep(std.time.format_rfc3339(std.sys.Clock.wall()))?
+        let result = tick_request(tick, uuid.text())?
+        if result is .Calendar(c) && c.latest is .Some(item) && item.run == .Some(uuid.text()) { publish_activity() }
+        return .Reply(match result {
+            .Calendar(value) => http.Response.json(200, value).with_header("Cache-Control", "no-store"),
+            .SourceHistoryFull => http.Response.status(507),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 17 || meta.route_id == 18 || meta.route_id == 95 {
+        let result = if meta.route_id == 17 {
+            if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
+            let route = req.json<flow.Routing>() ?? return .Reply(http.Response.status(400))
+            if !flow.valid_routing(route) { return .Reply(http.Response.status(400)) }
+            let uuid = std.Uuid.v4() ?? return .Reply(http.Response.status(503))
+            let now = std.time.format_rfc3339(std.sys.Clock.wall())
+            sweep(now)?
+            let delivery = delivery_request(route, uuid.text())?
+            if delivery is .Delivery(d) && d.run == .Some(uuid.text()) {
+                if route.admission is .Some(cmd) { publish_replacement(cmd,uuid.text()) }
+                publish_activity()
+            }
+            delivery
+        } else {
+            let id = flow.DeliveryId { registration: req.param(0) ?? "", delivery: req.param(1) ?? "" }
+            if !flow.token(id.registration) || !flow.delivery_id(id.delivery) { return .Reply(http.Response.status(400)) }
+            if meta.route_id == 95 { explain_delivery(id)? } else { read_delivery(id)? }
+        }
+        return .Reply(match result {
+            .Delivery(value) => http.Response.json(200, value).with_header("Cache-Control", "no-store"),
+            .SourceHistoryFull => http.Response.status(507),
+            .ExplainedDelivery(value) => http.Response.json(200,value).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    if meta.route_id == 12 {
+        let after = std.num.parse_i64(req.param(0) ?? "") ?? return .Reply(http.Response.status(400))
+        if after < 0 { return .Reply(http.Response.status(400)) }
+        return .Reply(http.Response.json(200, queue(after)?).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 6 {
+        let after = std.num.parse_i64(req.param(0) ?? "") ?? return .Reply(http.Response.status(400))
+        if after < 0 { return .Reply(http.Response.status(400)) }
+        return .Reply(http.Response.json(200, recent(after)?).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 4 {
+        let after = std.num.parse_i64(req.param(0) ?? "") ?? return .Reply(http.Response.status(400))
+        if after < 0 { return .Reply(http.Response.status(400)) }
+        let page: Vec<Snapshot> = []
+        for run in active_runs(after)? { page.push(snapshot(run)) }
+        return .Reply(http.Response.json(200, page).with_header("Cache-Control", "no-store"))
+    }
+    let id = req.param(0) ?? ""
+    if !flow.token(id) { return .Reply(http.Response.status(400)) }
+    if meta.route_id == 86 {
+        let .Some(target) = follow_target(id)? else { return .Reply(http.Response.status(404)) }
+        return .Reply(http.Response.json(200,target).with_header("Cache-Control","no-store"))
+    }
+    if meta.route_id == 7 || meta.route_id == 55 {
+        let count = 0u64
+        if meta.route_id == 55 {
+            let value = req.param(1) ?? ""
+            count = std.num.parse_u64(value) ?? return .Reply(http.Response.status(400))
+            if count == 0 || count > flow.MAX_TAIL || value != "$count" { return .Reply(http.Response.status(400)) }
+        }
+        let .Some(result) = logs(id)? else { return .Reply(http.Response.status(404)) }
+        let .Some(data) = complete_logs(result) else { return .Reply(http.Response.status(503)) }
+        if count > 0 { return .Reply(http.Response.json(200, log_tail(data,count)).with_header("Cache-Control", "no-store")) }
+        return .Reply(http.Response.json(200, data).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 106 {
+        return .Reply(match evidence_work(id)? {
+            .Work(work) => http.Response.json(200,work).with_header("Cache-Control","no-store"),
+            .Missing => http.Response.status(404),
+            .Conflict => http.Response.status(409),
+            _ => http.Response.status(503),
+        })
+    }
+    let .Some(run) = read_run(id)? else { return .Reply(http.Response.status(404)) }
+    if meta.route_id == 30 {
+        return .Reply(http.Response.json(200, flow.pipeline_log(id, run.graph)).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 2 {
+        return .Reply(http.Response.json(200, snapshot(run)).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id == 5 {
+        let now = std.time.format_rfc3339(std.sys.Clock.wall())
+        if retry_due(run.graph,now) {
+            sweep(now)?
+            run = read_run(id)? ?? fail sql.Error.Decode
+        }
+        let work = work_view(run)?
+        return .Reply(http.Response.json(200, work).with_header("Cache-Control", "no-store"))
+    }
+    if meta.route_id != 3 && meta.route_id != 43 { return .Reply(http.Response.status(404)) }
+    follow(meta.conn_id, run, req.header("last-event-id") ?? "", meta.route_id == 43)?
+}
+
+/// Only matching build artifacts under the operator-selected local bundle.
+/// Never derive an arbitrary filesystem path from a request.
+priv fn asset(web: str, route: u32, name: str) -> http.Response needs { std.sys.Fs } {
+    if web.is_empty() { return http.Response.status(404) }
+    let (path, mime) = if route == 8 || route == 11 {
+        ("index.html", "text/html; charset=utf-8")
+    } else if route == 9 {
+        ("danube.svg", "image/svg+xml")
+    } else {
+        match name {
+            "index.js" => ("assets/index.js", "text/javascript; charset=utf-8"),
+            "index.css" => ("assets/index.css", "text/css; charset=utf-8"),
+            "inter-latin-wght-normal.woff2" => ("assets/inter-latin-wght-normal.woff2", "font/woff2"),
+            "jetbrains-mono-latin-wght-normal.woff2" => ("assets/jetbrains-mono-latin-wght-normal.woff2", "font/woff2"),
+            "im-fell-dw-pica-latin-400-italic.woff2" => ("assets/im-fell-dw-pica-latin-400-italic.woff2", "font/woff2"),
+            _ => return http.Response.status(404),
+        }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$web/$path", 1048576) ?? return http.Response.status(404)
+    http.Response.bytes(200, data.into_vec()).with_content_type(mime)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'")
+}
+
+/// Only read projections and exact logs are available to the viewer.
+/// Authorization is checked before looking up any requested resource.
+priv fn viewer_route(route: u32) -> bool {
+    route == 2 || route == 3 || route == 6 || route == 7 || route == 39 || route == 40 || route == 41 || route == 43
+}
+
+pub layer Development(move host: str, move web: str, move access: flow.Connection, move browser_origin: str, move metrics: str): http.Exchange
+    needs { sql.Db, sql.sqlite.Sqlite, http.SseHub, CheckReaders, InboxFeed, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, PassVerifier, AttemptVerifier, GitReader, ControllerTimings } {
+    let grants: std.sync.Mutex<Permissions> = std.sync.Mutex.new(Permissions {})
+    let viewers: std.sync.Mutex<ViewerState> = viewer_state(access)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_endpoint(http.post_route("/dev/commands"), 1)?
+        b.add_with_plan(.Post,"/dev/polls",POLL_ROUTE,.Worker { max_bytes:.Some(32768) })?
+        b.add_endpoint(http.get_route("/dev/runs/{id}"), 2)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/events"), 3)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/changes"), 43)?
+        b.add_endpoint(http.get_route("/dev/active/{after}"), 4)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/work"), 5)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/evidence"), 106)?
+        b.add_endpoint(http.get_route("/dev/recent/{after}"), 6)?
+        b.add_endpoint(http.get_route("/dev/activity"), 39)?
+        b.add_endpoint(http.post_route("/dev/run-history"), 112)?
+        b.add_endpoint(http.get_route("/dev/activity/events"), 40)?
+        b.add_endpoint(http.get_route("/dev/logs/{attempt}"), 7)?
+        b.add_endpoint(http.get_route("/dev/logs/{attempt}/tail/{lines}"), 55)?
+        b.add_endpoint(http.get_route("/dev/logs/{attempt}/follow"), 86)?
+        b.add_endpoint(http.post_route("/dev/log-pages"), 41)?
+        b.add_endpoint(http.post_route("/dev/viewer/rotate"), 42)?
+        b.add_endpoint(http.get_route("/dev/queue/{after}"), 12)?
+        b.add_endpoint(http.post_route("/dev/access"), 13)?
+        b.add_endpoint(http.post_route("/dev/sessions"), 56)?
+        b.add_endpoint(http.get_route("/dev/job"), 14)?
+        b.add_endpoint(http.get_route("/dev/job/diagnosis"), 101)?
+        b.add_endpoint(http.get_route("/dev/job/logs/{attempt}"), 15)?
+        b.add_endpoint(http.post_route("/dev/job/log-pages/{attempt}"), 54)?
+        b.add_endpoint(http.get_route("/dev/job/tests/{attempt}"), 16)?
+        b.add_endpoint(http.get_route("/dev/job/artifact/{attempt}"), 19)?
+        b.add_endpoint(http.post_route("/dev/deliveries"), 17)?
+        b.add_endpoint(http.get_route("/dev/deliveries/{registration}/{delivery}"), 18)?
+        b.add_endpoint(http.get_route("/dev/deliveries/{registration}/{delivery}/explain"), 95)?
+        b.add_endpoint(http.post_route("/dev/ticks"), 20)?
+        b.add_endpoint(http.post_route("/dev/occurrences"), 21)?
+        b.add_endpoint(http.get_route("/dev/health"), 22)?
+        b.add_endpoint(http.get_route("/dev/metrics"), 91)?
+        b.add_endpoint(http.post_route("/dev/inbox"), 23)?
+        b.add_endpoint(http.get_route("/dev/inbox/events"), 75)?
+        b.add_endpoint(http.post_route("/dev/inbox/ack"), 24)?
+        b.add_endpoint(http.post_route("/dev/verdict"), 25)?
+        b.add_endpoint(http.post_route("/dev/access/claim"), 26)?
+        b.add_endpoint(http.post_route("/dev/search"), 27)?
+        b.add_endpoint(http.post_route("/dev/job/search"), 28)?
+        b.add_endpoint(http.post_route("/dev/notifications"), 29)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/messages"), 30)?
+        b.add_endpoint(http.post_route("/dev/workers"), 31)?
+        b.add_endpoint(http.get_route("/dev/workers/{pin}/budget"), 32)?
+        b.add_endpoint(http.get_route("/dev/workers/{pin}/reservations"), 104)?
+        b.add_endpoint(http.post_route("/dev/workers/cleanup"), 33)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/shares"), 34)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/timings"), 92)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/timings/estimates"), 93)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/tests/{job}"), 98)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/diagnose/{job}"), 99)?
+        b.add_endpoint(http.get_route("/dev/runs/{id}/diagnosis"), 100)?
+        b.add_endpoint(http.post_route("/dev/trials"), 94)?
+        b.add_endpoint(http.post_route("/dev/tips"), 97)?
+        b.add_endpoint(http.post_route("/dev/products"), 102)?
+        b.add_endpoint(http.post_route("/dev/updates"), 103)?
+        b.add_endpoint(http.post_route("/dev/suite-tests"), 105)?
+        b.add_endpoint(http.post_route("/dev/trials/previews"), 96)?
+        b.add_endpoint(http.post_route("/dev/workers/renew"), 35)?
+        b.add_endpoint(http.get_route("/dev/pools/{name}"), 36)?
+        b.add_endpoint(http.post_route("/dev/workers/probes"), 37)?
+        b.add_endpoint(http.post_route("/dev/workers/guest-preview"), 44)?
+        b.add_endpoint(http.post_route("/dev/workers/guest-build"), 45)?
+        b.add_endpoint(http.post_route("/dev/job/retry"), 38)?
+        b.add_endpoint(http.post_route("/dev/job/retry-signed"), 66)?
+        b.add_endpoint(http.post_route("/dev/checks/challenge"), 46)?
+        b.add_endpoint(http.post_route("/dev/checks/sign-in"), 47)?
+        b.add_endpoint(http.post_route("/dev/checks/verdict"), 48)?
+        b.add_endpoint(http.post_route("/dev/checks/job"), 65)?
+        b.add_endpoint(http.post_route("/dev/checks/sign-out"), 49)?
+        b.add_endpoint(http.post_route("/dev/checks/sign-out-all"), 57)?
+        b.add_endpoint(http.post_route("/dev/checks/sessions"), 67)?
+        b.add_endpoint(http.post_route("/dev/checks/directory"), 108)?
+        b.add_endpoint(http.post_route("/dev/checks/latest"), 109)?
+        b.add_endpoint(http.post_route("/api/v1/session/challenge"), WEB_CHALLENGE)?
+        b.add_endpoint(http.post_route("/api/v1/session/sign-in"), WEB_SIGN_IN)?
+        b.add_endpoint(http.post_route("/api/v1/views/evidence"), WEB_EVIDENCE)?
+        b.add_endpoint(http.post_route("/api/v1/check/retry"), WEB_RETRY)?
+        b.add_endpoint(http.get_route("/api/v1/session"), WEB_SESSION)?
+        b.add_endpoint(http.post_route("/api/v1/session/sign-out"), WEB_SIGN_OUT)?
+        b.add_endpoint(http.post_route("/api/v1/views/check"), WEB_CHECK)?
+        b.add_endpoint(http.post_route("/api/v1/views/directory"), WEB_DIRECTORY)?
+        b.add_endpoint(http.post_route("/dev/browser/challenge"), 68)?
+        b.add_endpoint(http.post_route("/dev/browser/sign-in"), 69)?
+        b.add_endpoint(http.post_route("/dev/browser/verdict"), 70)?
+        b.add_endpoint(http.post_route("/dev/browser/job"), 71)?
+        b.add_endpoint(http.post_route("/dev/browser/sign-out"), 72)?
+        b.add_endpoint(http.post_route("/dev/browser/session"), 73)?
+        b.add_endpoint(http.post_route("/dev/browser/events"), 74)?
+        b.add_endpoint(http.post_route("/dev/browser/job-events"), 76)?
+        b.add_endpoint(http.post_route("/dev/browser/retry"), 77)?
+        b.add_endpoint(http.post_route("/dev/browser/watch"), 78)?
+        b.add_endpoint(http.post_route("/dev/browser/watch-events"), 79)?
+        b.add_endpoint(http.post_route("/dev/browser/directory"), 80)?
+        b.add_endpoint(http.post_route("/dev/browser/directory-events"), 81)?
+        b.add_endpoint(http.post_route("/dev/browser/branches"), 82)?
+        b.add_endpoint(http.post_route("/dev/browser/branches-events"), 83)?
+        b.add_endpoint(http.post_route("/dev/browser/activity"), 84)?
+        b.add_endpoint(http.post_route("/dev/browser/activity-events"), 85)?
+        b.add_endpoint(http.post_route("/dev/browser/slots"), 87)?
+        b.add_endpoint(http.post_route("/dev/browser/slots-events"), 88)?
+        b.add_endpoint(http.post_route("/dev/browser/output"), 89)?
+        b.add_endpoint(http.post_route("/dev/browser/output-events"), 90)?
+        b.add_endpoint(http.post_route("/dev/browser/stop"), 107)?
+        b.add_endpoint(http.post_route("/dev/github/{registration}/{activation}"), 50)?
+        b.add_endpoint(http.post_route("/dev/github-app/{binding}"), 111)?
+        b.add_endpoint(http.get_route("/dev/pushes/{registration}/{activation}"), 51)?
+        b.add_endpoint(http.post_route("/dev/github-check"), 52)?
+        b.add_endpoint(http.post_route("/dev/github-check/groups"), 53)?
+        b.add_endpoint(http.post_route("/dev/github-check/unknown"), 58)?
+        b.add_endpoint(http.post_route("/dev/push-history"), 59)?
+        b.add_endpoint(http.post_route("/dev/check-coverage"), 60)?
+        b.add_endpoint(http.post_route("/dev/artifact-holds"), 61)?
+        b.add_endpoint(http.post_route("/dev/expire-artifact"), 62)?
+        b.add_endpoint(http.get_route("/dev/job-services/{member}"), 63)?
+        b.add_endpoint(http.post_route("/dev/prune-artifact"), 64)?
+        b.add_endpoint(http.get_route("/"), 8)?
+        b.add_endpoint(http.get_route("/orgs/local/*path"), 11)?
+        b.add_endpoint(http.get_route("/danube.svg"), 9)?
+        b.add_endpoint(http.get_route("/assets/{name}"), 10)?
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id == 85 { ControllerTimings.activity_closed(reason) }
+        if browser_stream(meta.route_id) {
+            CheckReaders.closed(meta.conn_id)
+            forget_stream(viewers,meta.conn_id)
+        }
+        if local_subscription(meta.route_id) { forget_stream(viewers,meta.conn_id) }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == POLL_ROUTE { return .Reply(http.Response.status(503)) }
+        let limit = match meta.route_id { 1 => REPORT_LIMIT, 50 | 111 => GITHUB_BODY_LIMIT, _ => 32768u64 }
+        if req.body_span.len.to_u64() > limit { return .Reply(http.Response.status(413)) }
+        if meta.route_id == 77 || meta.route_id == WEB_RETRY || meta.route_id == 107 {
+            let result = if meta.route_id == 77 || meta.route_id == WEB_RETRY {
+                browser_retry_request(grants,req,host,browser_origin,access.port) ?? http.Response.status(503)
+            } else {
+                browser_stop_request(req,host,browser_origin,access.port) ?? http.Response.status(503)
+            }
+            return .Reply(result.with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff"))
+        }
+        if workspace_route(meta.route_id) || (meta.route_id >= 68 && meta.route_id <= 73) || meta.route_id == 78 || meta.route_id == 80 ||
+            meta.route_id == 82 || meta.route_id == 84 || meta.route_id == 87 || meta.route_id == 89 || browser_stream(meta.route_id) {
+            if browser_stream(meta.route_id) && !reserve_browser_stream(viewers,meta.conn_id) {
+                return .Reply(http.Response.status(503).with_header("Cache-Control","no-store"))
+            }
+            let start = std.sys.Clock.now()
+            let response = CheckReaders.browser(meta,req,host,browser_origin,access.port)
+            if meta.route_id == 84 && response.status == 200 { ControllerTimings.elapsed("activity",start) }
+            if meta.route_id == 89 && response.status == 200 { ControllerTimings.elapsed("browser_output",start) }
+            if browser_stream(meta.route_id) {
+                if response.status == 200 { return check_stream(req.header("danube-scope") ?? "",meta.route_id == 85) }
+                forget_stream(viewers,meta.conn_id)
+            }
+            return .Reply(response.with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff"))
+        }
+        let origin = req.header("origin")
+        let site = req.header("sec-fetch-site")
+        if meta.route_id >= 13 && !viewer_route(meta.route_id) &&
+            (origin.is_some() || site.is_some()) { return .Reply(http.Response.status(403)) }
+        if req.header("host") != .Some(host.clone()) ||
+            (origin.is_some() && (meta.route_id == 1 || origin != .Some("http://$host"))) ||
+            (site.is_some() && (meta.route_id == 1 || (site != .Some("same-origin") && site != .Some("none")))) {
+            return .Reply(http.Response.status(403))
+        }
+        if http.unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id == 91 {
+            return .Reply(metrics_response(metrics,req,viewers).with_header("Cache-Control","no-store"))
+        }
+        if meta.route_id == 50 || meta.route_id == 111 {
+            let response = github_webhook(req,meta.route_id == 111) ?? http.Response.status(503)
+            return .Reply(response.with_header("Cache-Control","no-store"))
+        }
+        if (meta.route_id >= 46 && meta.route_id <= 49) || meta.route_id == 57 || meta.route_id == 65 ||
+            meta.route_id == 67 || meta.route_id == 108 || meta.route_id == 109 {
+            return .Reply(CheckReaders.request(meta.route_id,req,access.port).with_header("Cache-Control","no-store"))
+        }
+        if meta.route_id >= 8 && meta.route_id <= 11 { return .Reply(asset(web, meta.route_id, req.param(0) ?? "")) }
+        if (meta.route_id >= 14 && meta.route_id <= 16) || meta.route_id == 19 ||
+            meta.route_id == 26 || meta.route_id == 28 || meta.route_id == 38 || meta.route_id == 54 || meta.route_id == 66 ||
+            meta.route_id == 101 {
+            // Hold both pointers stable through the audit commit. Acquire
+            // before consuming a challenge or looking up a live lease.
+            let busy = http.Response.status(409).with_header("Cache-Control","no-store")
+            let sources = source_reader("source-policy") ?? return .Reply(busy)
+            defer std.sys.Fs.close_quiet(move sources)
+            let roster = source_reader("roster") ?? return .Reply(busy)
+            defer std.sys.Fs.close_quiet(move roster)
+            if meta.route_id == 66 {
+                let result = signed_retry_request(grants,req,access.port) ?? http.Response.status(503)
+                return .Reply(result.with_header("Cache-Control","no-store"))
+            }
+            if meta.route_id == 26 {
+                return .Reply(claim_access(grants, req).with_header("Cache-Control", "no-store"))
+            }
+            if !unique_headers(req,["authorization","danube-grant"]) {
+                return .Reply(http.Response.status(400).with_header("Cache-Control","no-store"))
+            }
+            let .Some(lease) = permission(grants, req.header("authorization") ?? "") else {
+                return .Reply(http.Response.status(401).with_header("Cache-Control", "no-store"))
+            }
+            let grant = lease.permission
+            // A client keeping multiple invitations can require the exact
+            // grant before any read or retry, even for identical scopes.
+            let digest = flow.grant_digest(grant)
+            if req.header("danube-grant") is .Some(expected) && expected != digest {
+                return .Reply(http.Response.status(412).with_header("Cache-Control","no-store"))
+            }
+            if grant.scope.retry.is_some() != (meta.route_id == 38) {
+                return .Reply(http.Response.status(403).with_header("Cache-Control","no-store"))
+            }
+            if meta.route_id == 38 {
+                let result = retry_request(lease,req) ?? http.Response.status(503)
+                return .Reply(result.with_header("Cache-Control","no-store").with_header("Danube-Grant",digest))
+            }
+            let result = if meta.route_id == 28 {
+                search_request(req, .Some(grant.clone())) ?? http.Response.status(503)
+            } else if meta.route_id == 54 {
+                log_page_request(req,.Some(grant.clone())) ?? http.Response.status(503)
+            } else { scoped_read(grant.scope, meta.route_id, req) ?? http.Response.status(503) }
+            if result.status == 200 || result.status == 206 {
+                let action: flow.AccessAction = match meta.route_id {
+                    14 => .Status, 15 | 54 => .Logs, 16 => .Tests, 19 => .Artifact, 28 => .Search, 101 => .Diagnosis,
+                    _ => return .Reply(http.Response.status(503)),
+                }
+                let attempt = if action == .Search || action == .Status || action == .Diagnosis { "" } else { req.param(0) ?? "" }
+                let at = std.sys.Clock.wall().ns
+                if !live(lease,std.sys.Clock.now(),at) {
+                    return .Reply(http.Response.status(401).with_header("Cache-Control","no-store"))
+                }
+                if (try record_access(grant,action,attempt,utc(at))).is_err() {
+                    return .Reply(http.Response.status(503).with_header("Cache-Control", "no-store"))
+                }
+            }
+            return .Reply(result.with_header("Cache-Control", "no-store").with_header("Danube-Grant",digest))
+        }
+        let auth = req.header("authorization") ?? ""
+        match http_access(viewers,meta,auth,access.worker) {
+            .Unauthorized => return .Reply(http.Response.status(401).with_header("Cache-Control","no-store")),
+            .Busy => return .Reply(http.Response.status(503).with_header("Cache-Control","no-store").with_header("Retry-After","1")),
+            .Allowed => (),
+        }
+        if meta.route_id == 1 { return .Reply(submit(req) ?? http.Response.status(503)) }
+        if meta.route_id == 42 {
+            return .Reply(rotate_viewer(viewers,access,req).with_header("Cache-Control","no-store"))
+        }
+        if meta.route_id == 13 { return .Reply(change_access(grants, req, access.port) ?? http.Response.status(503)) }
+        if meta.route_id == 56 { return .Reply(CheckReaders.manage(req).with_header("Cache-Control","no-store")) }
+        let start = std.sys.Clock.now()
+        let response = dispatch(meta, req) ?? http.Outcome.Reply(http.Response.status(503))
+        if response is .Reply(r) && r.status == 200 {
+            if meta.route_id == 5 { ControllerTimings.elapsed("work",start) }
+            if meta.route_id == 41 { ControllerTimings.elapsed("log_page",start) }
+        }
+        response
+    }
+}

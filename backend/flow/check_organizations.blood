@@ -1,0 +1,189 @@
+namespace flow
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OrganizationId { pub name: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RegistrationTeam { pub registration: str, pub team: TeamId }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TeamSigner { pub person: PersonId, pub period: u64, pub team: TeamId, pub key: str }
+
+/// One approval per membership observation. Keep its original predecessor
+/// across unrelated login enrollments. Each use has its own signing domain.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TeamApproval { pub person: PersonId, pub roster: str, pub signature: str }
+
+/// Permanent, organization-local countersignature for additions to one
+/// team. An existing representative must approve each new member.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ManagedTeam {
+    pub team: TeamId,
+    @std.Json(omit_empty) pub approval: Option<TeamApproval> = .None,
+}
+
+priv fn current_approval(record: RosterRecord, proof: TeamApproval) -> bool {
+    record.number > 1 && !record.reset && !proof.signature.is_empty() && proof.signature.len() <= 1024 &&
+        (record.enrollment.is_some() || record.previous == proof.roster)
+}
+
+priv fn valid_owner(owner: TeamSigner) -> bool {
+    token(owner.person.name) && token(owner.team.name) && owner.period >= 1 && owner.period <= 1024 && reviewer_key(owner.key)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OrganizationMember {
+    pub person: PersonId, pub period: u64, pub active: bool,
+    @std.Json(omit_empty) pub teams: Vec<str> = [],
+}
+
+/// A registration keeps its owner across activation replacements.
+/// Neither a check verdict nor a job stream is implicit in membership.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckOrganization {
+    pub id: OrganizationId, pub registrations: Vec<str>, pub members: Vec<OrganizationMember>,
+    @std.Json(omit_empty) pub review_targets: Vec<str> = [],
+    @std.Json(omit_empty) pub review_signers: Vec<str> = [],
+    @std.Json(omit_empty) pub share_owners: Vec<RegistrationTeam> = [],
+    @std.Json(omit_empty) pub reader_owners: Vec<RegistrationTeam> = [],
+    @std.Json(omit_empty) pub membership_team: Option<TeamId> = .None,
+    @std.Json(omit_empty) pub membership_approval: Option<TeamApproval> = .None,
+    @std.Json(omit_empty) pub managed_teams: Vec<ManagedTeam> = [],
+}
+
+pub fn check_owner(roster: Roster, name: str) -> Option<OrganizationId> {
+    for org in roster.check_organizations {
+        if org.registrations.contains(name) { return .Some(org.id.clone()) }
+    }
+    .None
+}
+
+priv fn review_owner(roster: Roster, target: str) -> Option<OrganizationId> {
+    for org in roster.check_organizations {
+        if org.review_targets.contains(target) { return .Some(org.id.clone()) }
+    }
+    .None
+}
+
+priv fn organization_member(roster: Roster, id: OrganizationId, person: str) -> Option<OrganizationMember> {
+    for org in roster.check_organizations {
+        if org.id != id { continue }
+        for entry in org.members { if entry.person.name == person { return .Some(entry.clone()) } }
+    }
+    .None
+}
+
+priv fn valid_delegations(registrations: Vec<str>, owners: [RegistrationTeam]) -> bool {
+    let owned: Vec<str> = []
+    for owner in owners {
+        if !registrations.contains(owner.registration) || !token(owner.team.name) ||
+            owned.contains(owner.registration) { return false }
+        owned.push(owner.registration.clone())
+    }
+    true
+}
+
+priv fn valid_organizations(roster: Roster, initial: bool) -> bool {
+    if roster.check_organizations.len() > 16 { return false }
+    let names: Vec<str> = []
+    let registrations: Vec<str> = []
+    let targets: Vec<str> = []
+    for org in roster.check_organizations {
+        if !token(org.id.name) || names.contains(org.id.name) || org.members.len() > 64 ||
+            org.registrations.is_empty() || org.registrations.len() > 64 { return false }
+        names.push(org.id.name.clone())
+        for target in org.review_targets {
+            if !token(target) || targets.contains(target) || targets.len() >= 64 { return false }
+            targets.push(target.clone())
+        }
+        if org.review_signers.len() > 16 { return false }
+        for i in 0..org.review_signers.len() {
+            let signer = org.review_signers[i]
+            if signing_key(roster,signer).is_none() { return false }
+            for j in 0..i { if org.review_signers[j] == signer { return false } }
+        }
+        for name in org.registrations {
+            if !token(name) || registrations.contains(name) || registrations.len() >= 64 { return false }
+            registrations.push(name.clone())
+        }
+        if !valid_delegations(org.registrations,org.share_owners) ||
+            !valid_delegations(org.registrations,org.reader_owners) { return false }
+        let people: Vec<str> = []
+        for entry in org.members {
+            let person = entry.person.name
+            let .Some(who) = member(roster,person) else { return false }
+            if who.kind != .Person || people.contains(person) || (entry.active && !who.active) ||
+                (!entry.active && !entry.teams.is_empty()) || !team_names(entry.teams) ||
+                entry.period < 1 || entry.period > 1024 || (initial && (!entry.active || entry.period != 1)) { return false }
+            people.push(person.clone())
+        }
+    }
+    true
+}
+
+/// Keep inactive relationships for replay. Rejoining requires a distinct
+/// period. Never fall back to installation-wide teams on removal.
+priv fn organization_successor(old: Roster, next: Roster) -> bool {
+    for org in old.check_organizations {
+        for target in org.review_targets {
+            if review_owner(next,target) != .Some(org.id.clone()) { return false }
+        }
+        for name in org.registrations {
+            if check_owner(next,name) != .Some(org.id.clone()) { return false }
+        }
+        for owner in org.share_owners {
+            if share_team(next,org.id,owner.registration) != .Some(owner.team.clone()) { return false }
+        }
+        for owner in org.reader_owners {
+            if reader_team(next,org.id,owner.registration) != .Some(owner.team.clone()) { return false }
+        }
+        for entry in org.members {
+            let .Some(updated) = organization_member(next,org.id,entry.person.name) else { return false }
+            let rejoining = !entry.active && updated.active
+            if updated.period != entry.period + (if rejoining { 1u64 } else { 0u64 }) { return false }
+        }
+    }
+    for org in next.check_organizations {
+        for entry in org.members {
+            if organization_member(old,org.id,entry.person.name).is_none() && (!entry.active || entry.period != 1) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn team_signer(roster: Roster, org: OrganizationId, team: TeamId, person: PersonId) -> Option<TeamSigner> {
+    let .Some(who) = member(roster,person.name) else { return .None }
+    let subject = ObserverSubject.Team { id:team.name.clone() }
+    let .Some(period) = organization_period(roster,org,subject,who) else { return .None }
+    .Some(TeamSigner { person:person.clone(),period,team:team.clone(),key:who.key.clone() })
+}
+
+/// No inherited global team memberships. Direct grants require active
+/// membership too, so they must be withdrawn on suspension.
+priv fn organization_period(roster: Roster, org: OrganizationId, subject: ObserverSubject, who: Member) -> Option<u64> {
+    if !who.active || who.kind != .Person { return .None }
+    let .Some(entry) = organization_member(roster,org,who.id) else { return .None }
+    if !entry.active { return .None }
+    let matches = match subject {
+        .Member { id } => id == who.id,
+        .Team { id } => entry.teams.contains(id),
+    }
+    if matches { .Some(entry.period) } else { .None }
+}
+
+priv fn check_relationship(roster: Roster, reader: CheckReader, who: Member) -> Option<u64> {
+    if who.kind != .Person || check_owner(roster,reader.validator.registration) != reader.organization { return .None }
+    let .Some(org) = reader.organization else {
+        return if observer_subject(reader.subject,who) { .Some(0) } else { .None }
+    }
+    organization_period(roster,org,reader.subject,who)
+}

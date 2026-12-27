@@ -1,0 +1,311 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct FleetRow { seq: i64, generation: str, through_run: i64, body: str, successor: str, unsigned_through: i64 }
+
+priv fn fleet_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE fleet (seq INTEGER PRIMARY KEY, generation TEXT NOT NULL UNIQUE, through_run INTEGER NOT NULL CHECK(through_run>=0), body TEXT NOT NULL, successor TEXT NOT NULL UNIQUE DEFAULT '', unsigned_through INTEGER NOT NULL DEFAULT 0)")?
+    let initial = std.json.encode(flow.Fleet { generation: "" })
+    let _ = tx.exec(sql"INSERT INTO fleet(generation,through_run,body) VALUES('',0,$initial)")?
+    reservation_table(tx)?
+    let restored = read_recovery(tx)?
+    if restored is .Some(r) {
+        if tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE active=1")? != 0 { fail sql.Error.Usage }
+        let updated = r.clone()
+        updated.through_run = .Some(tx.scalar<i64>(sql"SELECT COALESCE(max(number),0) FROM runs")?)
+        let body = std.json.encode(updated)
+        if tx.exec(sql"UPDATE recovery SET body=$body WHERE singleton=1")? != 1 { fail sql.Error.Decode }
+        reset_fleet(tx,r.generation,recovery_checksum(updated))?
+    }
+}
+
+/// Keep old decisions for offline inspection. No restored run can be used
+/// to resume Casket supervision or to clean up a previous host.
+priv fn reset_fleet(tx: sql.Tx, generation: str, recovery: str) needs { sql.Db } fails { sql.Error } {
+    if !flow.digest(generation) || (!recovery.is_empty() && !flow.digest(recovery)) { fail sql.Error.Decode }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM reservations WHERE released=0")? != 0 { fail sql.Error.Usage }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM fleet")? >= 1024 { fail sql.Error.Usage }
+    let last = tx.scalar<i64>(sql"SELECT COALESCE(max(number),0) FROM runs")?
+    let body = std.json.encode(flow.Fleet { generation: generation.clone(), recovery: recovery.clone() })
+    // Losing the current row must never reopen the unrestricted baseline.
+    if tx.exec(sql"UPDATE fleet SET successor=$generation WHERE successor=''")? != 1 { fail sql.Error.Decode }
+    let _ = tx.exec(sql"INSERT INTO fleet(generation,through_run,body) VALUES($generation,$last,$body)")?
+}
+
+priv fn decode_fleet(row: FleetRow) -> flow.Fleet fails { sql.Error } {
+    let fleet = std.json.decode<flow.Fleet>(row.body) ?? fail sql.Error.Decode
+    if row.seq < 1 || row.seq > 1024 || row.unsigned_through < 0 ||
+        (row.seq == 1) != row.generation.is_empty() || (row.seq == 1 && row.through_run != 0) ||
+        fleet.generation != row.generation || !flow.valid_fleet(fleet) ||
+        std.json.encode(fleet) != row.body { fail sql.Error.Decode }
+    fleet
+}
+
+priv fn current_fleet(tx: sql.Tx) -> flow.Fleet needs { sql.Db } fails { sql.Error } {
+    let (fleet,_) = fleet_state(tx)?
+    fleet
+}
+
+priv fn fleet_state(tx: sql.Tx) -> (flow.Fleet,Option<flow.Recovery>) needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_one<FleetRow>(sql"SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet ORDER BY seq DESC LIMIT 1")?
+    if !row.successor.is_empty() { fail sql.Error.Decode }
+    let fleet = decode_fleet(row)?
+    let restored = read_recovery(tx)?
+    if restored is .Some(r) {
+        if r.generation != row.generation || r.through_run != .Some(row.through_run) ||
+            fleet.recovery != recovery_checksum(r) { fail sql.Error.Decode }
+    } else {
+        // Without a restore the only possible successor to the baseline
+        // is the initial explicit switch to restricted workers.
+        if !fleet.recovery.is_empty() || row.seq > 2 { fail sql.Error.Decode }
+    }
+    (fleet,restored)
+}
+
+/// Both entering restricted mode and restoring require all runs drained.
+/// Thus all transitions in a run belong to one worker policy generation.
+priv fn policy_for_run(tx: sql.Tx, number: i64) -> flow.Fleet needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_one<FleetRow>(sql"SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet WHERE through_run<$number ORDER BY seq DESC LIMIT 1")?
+    decode_fleet(row)?
+}
+
+/// A later general approval must not drop an existing run's activation
+/// requirement. A new, narrower approval can further restrict a queued run.
+priv fn placement_allowed(tx: sql.Tx, fleet: flow.Fleet, run: Run) -> bool needs { sql.Db } fails { sql.Error } {
+    if !flow.permits_graph(fleet,run.graph) { return false }
+    if fleet.generation.is_empty() { return true }
+    let id = run.id
+    let sequence = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1")?
+    let .Some(original) = flow.placement_at(fleet,run.graph,sequence) else { return false }
+    for target in fleet.allowed {
+        if target.pin == original.pin { return flow.preserves_placement(original,target,run.graph) }
+    }
+    false
+}
+
+priv fn matches_activations(history: Activations, target: flow.Placement) -> bool {
+    if target.guest is .Some(route) && !guest_validation_known(history,route.linked_source) { return false }
+    for v in flow.validator_scope(target) {
+        let reg = history.records.get(v.activation) ?? return false
+        if reg.name != v.registration || reg.worker != target.pin || reg.image != target.image { return false }
+    }
+    true
+}
+
+priv fn audit_fleet(history: Activations) needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let last = tx.scalar<i64>(sql"SELECT COALESCE(max(number),0) FROM runs")?
+        let latest = tx.scalar<i64>(sql"SELECT COALESCE(max(rowid),0) FROM transitions")?
+        let previous = 0i64
+        let after = 0i64
+        let rows = tx.query_as<FleetRow>(sql"SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet ORDER BY seq LIMIT 1025")?
+        if rows.is_empty() || rows.len() > 1024 { fail sql.Error.Decode }
+        let expected = ""
+        let sequence = 0i64
+        for row in rows {
+            sequence += 1
+            if row.seq != sequence || row.generation != expected { fail sql.Error.Decode }
+            expected = row.successor.clone()
+            let fleet = decode_fleet(row)?
+            for i in 0..fleet.history.len() {
+                let event = fleet.history[i]
+                if event.after_transition < after || event.after_transition > latest { fail sql.Error.Decode }
+                after = event.after_transition
+                if event.change is .Invite { invitation } && !matches_activations(history,invitation.target) {
+                    fail sql.Error.Decode
+                }
+                if event.change is .Allow { target, .. } &&
+                    (!matches_activations(history,target) || !idle_enrollment(tx,fleet,target,i,after)?) { fail sql.Error.Decode }
+                if event.change is .Allow { target, .. } && target.guest.is_some() {
+                    if !qualified_at(qualification(tx,target)?,target,fleet.generation,i,event.at)? { fail sql.Error.Decode }
+                }
+            }
+            if row.through_run < previous || row.through_run > last { fail sql.Error.Decode }
+            previous = row.through_run
+        }
+        let _ = current_fleet(tx)?
+    }?
+}
+
+/// A withdrawal can leave a preparation or a bound attempt outstanding.
+/// Check the last approval on each earlier route. A prior approval on
+/// the same pin had to be drained before that last grant was installed.
+/// A legacy pin with no daemon identity cannot establish independence.
+priv fn idle_enrollment(tx: sql.Tx, fleet: flow.Fleet, target: flow.Placement, before: u64, after: i64)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let generation = fleet.generation
+    let seen: std.Set<str> = std.Set.new()
+    for offset in 0..before {
+        let i = before - offset - 1
+        let .Allow { target: prior, .. } = fleet.history[i].change else { continue }
+        let pin = prior.pin
+        if !seen.insert_str_view(pin) { continue }
+        if pin != target.pin && (target.enrollment.is_empty() ||
+            (!prior.enrollment.is_empty() && prior.enrollment != target.enrollment)) &&
+            (target.daemon.is_empty() || (!prior.daemon.is_empty() && prior.daemon != target.daemon)) { continue }
+        if tx.scalar<i64>(sql"SELECT count(*) FROM reservations WHERE generation=$generation AND pin=$pin AND reserved<=$after AND (released=0 OR released>$after)")? != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// The activation already fixes an execution target. Refuse a grant for
+/// another enrollment even if it runs the same image.
+priv fn worker_request(q: flow.Workers) -> flow.Reply
+    needs { sql.Db, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process, AttemptVerifier } fails { sql.Error } {
+    if !flow.valid_workers(q) { return .Conflict }
+    if q is .Invite { invitation } && !signatures.launch_ready(invitation.target.launch_key) { return .Conflict }
+    let verified: Option<flow.WorkerChallenge> = .None
+    if q is .Allow { target, generation, revision } && !target.signature.is_empty() {
+        if !signatures.launch_ready(target.launch_key) { return .Conflict }
+        let fleet = sql.tx { mut tx: sql.Tx => current_fleet(tx)? }?
+        if fleet.generation != generation || fleet.revision != revision { return .Conflict }
+        let .Some(packet) = flow.pending_worker(fleet) else { return .Conflict }
+        if !flow.matches_worker(packet,target,std.sys.Clock.wall().ns) ||
+            !verify_worker_signature(packet,target.signature) { return .Conflict }
+        verified = .Some(packet.clone())
+    }
+    let placement: Option<flow.Placement> = match q {
+        .Allow { target, .. } => .Some(target.clone()),
+        .Invite { invitation } => .Some(invitation.target.clone()),
+        _ => .None,
+    }
+    if placement is .Some(target) && flow.scoped(target) {
+        // Every pointer update takes source-policy exclusively. Keep the
+        // entire approved set stable through the writer, including when
+        // another registration is being compiled concurrently.
+        let guard = source_reader("source-policy") ?? return .Conflict
+        defer std.sys.Fs.close_quiet(move guard)
+        for v in flow.validator_scope(target) {
+            let reader = registration_reader(v.registration) ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move reader)
+            let (head, reg) = current_registration(v.registration,v.activation) ?? return .Conflict
+            if head.paused { return .Conflict }
+            let template = verify_template(reg.snapshot) ?? return .Conflict
+            if template.worker != target.pin || template.image != target.image ||
+                snapshots.activated_validator(reg,template).is_none() { return .Conflict }
+        }
+        return apply_workers(q,utc(std.sys.Clock.wall().ns),verified,"")?
+    }
+    let tail = ""
+    if placement is .Some(t) && t.guest is .Some(route) {
+        let .Some(profile) = probe_profile() else { return .Conflict }
+        if flow.guest_profile(profile.bundle) != route.profile ||
+            signatures.public_key("guest-observer.pub") != .Some(route.scope.observer.clone()) { return .Conflict }
+        tail = verified_tail(.Some(profile))?
+        if flow.guest_validation(route.linked_source) is .Some(v) {
+            let guard = guest_validation_guard(v) ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move guard)
+            return apply_workers(q,utc(std.sys.Clock.wall().ns),verified,tail)?
+        }
+    }
+    apply_workers(q,utc(std.sys.Clock.wall().ns),verified,tail)?
+}
+
+priv fn qualification(tx: sql.Tx, target: flow.Placement) -> ProbeRecord needs { sql.Db } fails { sql.Error } {
+    let .Some(route) = target.guest else { fail sql.Error.Decode }
+    let domain = route.qualification
+    let row = tx.query_one<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE domain=$domain")?
+    decode_probe(row)?
+}
+
+priv fn qualified_at(r: ProbeRecord, t: flow.Placement, generation: str, revision: u64, now: str) -> bool fails { sql.Error } {
+    let .Some(route) = t.guest else { return false }
+    if r.readiness.is_empty() || r.result.is_empty() || r.retirement.is_empty() ||
+        r.offer.id.generation != generation || r.offer.policy != revision.to_i64() ||
+        flow.qualified_guest(r.offer,route.preparations,route.project_preparations) != .Some(t.clone()) { return false }
+    let at = instant(now)?
+    let retired = instant(r.offer.retired)?
+    at >= retired && at-retired < 300_000_000_000 && flow.guest_live(r.profile.bundle,at)
+}
+
+priv fn apply_workers(q: flow.Workers, now: str, verified: Option<flow.WorkerChallenge>, tail: str) -> flow.Reply
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !flow.valid_workers(q) { return .Conflict }
+    if q is .Show {
+        let fleet = sql.tx { mut tx: sql.Tx => current_fleet(tx)? }?
+        return .Fleet(fleet)
+    }
+    let fresh = if q is .Restrict { credential() ?? fail sql.Error.Internal } else { "" }
+    sql.tx_write { mut tx: sql.Tx =>
+        let fleet = current_fleet(tx)?
+        let old = std.json.encode(fleet)
+        if q is .Restrict {
+            if !fleet.generation.is_empty() || tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE active=1")? != 0 {
+                return flow.Reply.Conflict
+            }
+            reset_fleet(tx,fresh,"")?
+            return flow.Reply.Fleet(current_fleet(tx)?)
+        }
+        let after = tx.scalar<i64>(sql"SELECT COALESCE(max(rowid),0) FROM transitions")?
+        if q is .Allow { target, .. } {
+            if target.guest.is_some() {
+                let .Some(last) = probe_tail(tx)? else { return flow.Reply.Conflict }
+                if tail != last.checksum || !qualified_at(decode_probe(last)?,target,fleet.generation,fleet.revision,now)? {
+                    return flow.Reply.Conflict
+                }
+            }
+            // Signature verification runs before taking the writer. Compare
+            // the entire challenge again inside the approval transaction.
+            if !target.signature.is_empty() && (verified.is_none() || verified != flow.pending_worker(fleet)) {
+                return flow.Reply.Conflict
+            }
+            if target.daemon.is_empty() || !idle_enrollment(tx,fleet,target,fleet.revision,after)? {
+                return flow.Reply.Conflict
+            }
+        }
+        if !flow.change_workers(mut fleet,q,now,after) { return flow.Reply.Conflict }
+        let generation = fleet.generation
+        let body = std.json.encode(fleet)
+        let n = tx.exec(sql"UPDATE fleet SET body=$body WHERE generation=$generation AND body=$old")?
+        if n != 1 { fail sql.Error.Decode }
+        flow.Reply.Fleet(fleet)
+    }?
+}
+
+priv fn verify_worker_signature(packet: flow.WorkerChallenge, signature: str) -> bool
+    needs { std.sys.Random, std.sys.Fs, std.sys.Process } {
+    verify_host(.Worker,packet.invitation.key,flow.worker_packet(packet),signature)
+}
+
+priv fn verify_host(purpose: signatures.Purpose, key: str, packet: str, signature: str) -> bool
+    needs { std.sys.Random, std.sys.Fs, std.sys.Process } {
+    let uuid = std.Uuid.v4() ?? return false
+    let dir = "verify-worker-${uuid.text()}"
+    std.sys.Fs.create_dir_mode(dir,0o700) ?? return false
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let signer = signatures.Signer { id: "worker", key: key.clone() }
+    signatures.verify(dir,purpose,signer,packet,signature)
+}
+
+/// Check every live approval before serving. Offline audit also checks
+/// withdrawn grants and prior generations without contacting any worker.
+priv fn verify_worker_proofs(offline: bool)
+    needs { sql.Db, std.sys.Random, std.sys.Fs, std.sys.Process, AttemptVerifier } fails { sql.Error } {
+    let rows = if offline {
+        sql.query_as<FleetRow>("SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet ORDER BY seq LIMIT 1025",[])?
+    } else {
+        sql.query_as<FleetRow>("SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet ORDER BY seq DESC LIMIT 1",[])?
+    }
+    for row in rows {
+        let fleet = decode_fleet(row)?
+        for i in 0..fleet.history.len() {
+            let .Allow { target, .. } = fleet.history[i].change else { continue }
+            // Offline audit already checks every historical guest offer.
+            // On restart the current qualification may no longer be the tail.
+            if !offline && target.guest.is_some() && fleet.allowed.contains(target) {
+                let record = sql.tx { mut tx: sql.Tx => qualification(tx,target)? }?
+                if !qualified_at(record,target,fleet.generation,i,fleet.history[i].at)? ||
+                    !AttemptVerifier.accepts(probe_proof(record.profile)) ||
+                    !AttemptVerifier.accepts(guest_cleanup(record.offer,record.retirement)) { fail sql.Error.Decode }
+                check_observations(record)?
+            }
+            if target.signature.is_empty() || (!offline && !fleet.allowed.contains(target)) { continue }
+            if i == 0 { fail sql.Error.Decode }
+            let .Some(packet) = flow.worker_challenge(fleet.history[i-1]) else { fail sql.Error.Decode }
+            if !verify_worker_signature(packet,target.signature) { fail sql.Error.Decode }
+        }
+        if offline { audit_retirements(fleet)? }
+    }
+}

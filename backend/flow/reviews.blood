@@ -1,0 +1,234 @@
+namespace flow
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Reviewer {
+    pub id: str, pub key: str,
+    @std.Json(omit_empty) pub teams: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Slot {
+    pub id: str,
+    @std.Json(omit_empty) pub people: Vec<str> = [],
+    @std.Json(omit_empty) pub teams: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Attestation { pub alias: str, pub signer: str, pub key: str, pub digest: str, pub signature: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReviewPolicy {
+    pub target: str, pub requester: str, pub lifetime: u64, pub test_source: str, pub test_job: str,
+    pub reviewers: Vec<Reviewer>, pub slots: Vec<Slot>,
+    @std.Json(omit_empty) pub acceptance: Option<Acceptance> = .None,
+    @std.Json(omit_empty) pub test_registry: Option<TestRegistry> = .None,
+    @std.Json(omit_empty) pub window: Option<WriteWindow> = .None,
+    @std.Json(omit_empty) pub prerequisite: Option<Publication> = .None,
+    @std.Json(omit_empty) pub roster: str = "",
+    @std.Json(omit_empty) pub sources: Vec<ComponentSource> = [],
+    @std.Json(omit_empty) pub attestations: Vec<Attestation> = [],
+    @std.Json(omit_empty) pub scratch: Option<SmokeEvidence> = .None,
+    @std.Json(omit_empty) pub observe_tags: Vec<str> = [],
+    @std.Json(omit_empty) pub roster_max_age: Option<u64> = .None,
+    @std.Json(omit_empty) pub build_policy: Option<BuildPolicy> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    @std.Json(omit_empty) pub test_service: Option<TestService> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Vote { Approve, Reject, Withdraw }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Seat { pub person: str, pub slot: str }
+
+@derive(Eq, Show)
+pub struct Tally { pub seats: Vec<Seat> = [], pub rejected: bool = false }
+
+pub fn reviewer(policy: ReviewPolicy, person: str) -> Option<Reviewer> {
+    for who in policy.reviewers { if who.id == person { return .Some(who.clone()) } }
+    .None
+}
+
+priv fn eligible(policy: ReviewPolicy, slot: Slot, person: str) -> bool {
+    if person == policy.requester { return false }
+    let .Some(who) = reviewer(policy, person) else { return false }
+    for id in slot.people { if id == person { return true } }
+    for team in slot.teams {
+        for member in who.teams { if member == team { return true } }
+    }
+    false
+}
+
+/// Augment the provisional matching but never displace a signed decision.
+/// One search per unfilled slot; a person is visited once per search.
+priv fn match_slot(policy: ReviewPolicy, slot: u64, mut assigned: Vec<i64>, mut seen: Vec<bool>) -> bool {
+    for i in 0..policy.reviewers.len() {
+        if seen[i] || assigned[i] == -2 || !eligible(policy, policy.slots[slot], policy.reviewers[i].id) { continue }
+        seen[i] = true
+        let prior = assigned[i]
+        if prior == -1 || match_slot(policy, prior.to_u64(), mut assigned, mut seen) {
+            assigned[i] = slot.to_i64()
+            return true
+        }
+    }
+    false
+}
+
+priv fn feasible(policy: ReviewPolicy, seats: [Seat]) -> bool {
+    let assigned: Vec<i64> = []
+    for person in policy.reviewers {
+        let fixed = for seat in seats { if seat.person == person.id { break true } } else { false }
+        assigned.push(if fixed { -2i64 } else { -1i64 })
+    }
+    for i in 0..policy.slots.len() {
+        let fixed = for seat in seats { if seat.slot == policy.slots[i].id { break true } } else { false }
+        if fixed { continue }
+        let seen: Vec<bool> = []
+        for _ in policy.reviewers { seen.push(false) }
+        if !match_slot(policy, i, mut assigned, mut seen) { return false }
+    }
+    true
+}
+
+priv fn team_names(teams: [str]) -> bool {
+    if teams.len() > 16 { return false }
+    for i in 0..teams.len() {
+        if !token(teams[i]) { return false }
+        for j in 0..i { if teams[i] == teams[j] { return false } }
+    }
+    true
+}
+
+pub fn reviewer_key(key: str) -> bool {
+    let bytes = std.enc.base64_decode_vec(key, .Standard) ?? return false
+    bytes.len() == 51 && std.enc.base64_str(bytes, .Standard) == key &&
+        key.starts_with("AAAAC3NzaC1lZDI1NTE5AAAAI") && bytes[18] == 32
+}
+
+pub fn valid_review_policy(policy: ReviewPolicy) -> bool {
+    if policy.test_service is .Some(service) {
+        let .Some(image) = policy.scratch else { return false }
+        let .Some(registry) = policy.test_registry else { return false }
+        if service.dependency is .Some(dep) {
+            let prior = policy.prerequisite ?? return false
+            if dep.service != prior.target || dep.outcome.operation != prior.revision ||
+                dep.outcome.manifest != "sha256:${prior.manifest}" { return false }
+        }
+        if !valid_test_service(service) || service.previous_manifest == image.image.manifest ||
+            registry.port == service.port || policy.build_policy.is_none() ||
+            policy.roster_max_age.is_none() { return false }
+        if !service.observer.is_empty() {
+            for who in policy.reviewers { if who.key == service.observer { return false } }
+            for proof in policy.attestations { if proof.key == service.observer { return false } }
+            if policy.acceptance is .Some(rule) && rule.observer == service.observer { return false }
+        }
+    }
+    if policy.organization is .Some(org) &&
+        (!token(org.name) || policy.roster.is_empty() || policy.sources.is_empty()) { return false }
+    if !policy.roster.is_empty() && !digest(policy.roster) { return false }
+    if policy.roster_max_age is .Some(seconds) && (policy.roster.is_empty() || seconds == 0 || seconds > 86400) {
+        return false
+    }
+    if !policy.observe_tags.is_empty() && (policy.scratch.is_none() || !valid_tags(policy.observe_tags)) { return false }
+    if policy.scratch is .Some(check) && (!valid_smoke(check) || policy.sources.len() != 1 ||
+        policy.attestations.len() != 1 || policy.test_registry.is_none()) { return false }
+    if policy.sources.len() > 8 { return false }
+    if policy.build_policy is .Some(rule) && !matches_build_policy(rule,policy.attestations) { return false }
+    if !policy.attestations.is_empty() {
+        if policy.attestations.len() != policy.sources.len() || policy.roster.is_empty() { return false }
+        for i in 0..policy.attestations.len() {
+            let proof = policy.attestations[i]
+            if proof.alias != policy.sources[i].alias || !token(proof.signer) || proof.signer == policy.requester ||
+                !reviewer_key(proof.key) || !digest(proof.digest) || proof.signature.len() > 1024 ||
+                !proof.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") { return false }
+        }
+    }
+    for i in 0..policy.sources.len() {
+        let pin = policy.sources[i]
+        if !token(pin.alias) || !token(pin.job) || pin.validation.state != .Succeeded ||
+            !valid_verdict(pin.validation.subject, pin.validation) { return false }
+        for j in 0..i { if policy.sources[j].alias == pin.alias { return false } }
+    }
+    if policy.acceptance is .Some(rule) {
+        if !valid_acceptance(rule) { return false }
+        if !rule.observer.is_empty() {
+            for who in policy.reviewers { if who.key == rule.observer { return false } }
+            for proof in policy.attestations { if proof.key == rule.observer { return false } }
+        }
+    }
+    if policy.test_registry is .Some(registry) && !valid_registry(registry) { return false }
+    if policy.window is .Some(window) && (policy.test_registry.is_none() || !valid_window(window)) { return false }
+    if policy.prerequisite is .Some(prior) {
+        if !valid_publication(prior) || prior.organization != policy.organization ||
+            !prior.verified_once || prior.target == policy.target ||
+            policy.test_registry.is_none() || policy.test_registry == .Some(prior.registry.clone()) { return false }
+    }
+    if !token(policy.target) || !token(policy.requester) || !digest(policy.test_source) || !token(policy.test_job) ||
+        policy.lifetime == 0 || policy.lifetime > 86400 || policy.reviewers.is_empty() ||
+        policy.reviewers.len() > 32 || policy.slots.is_empty() || policy.slots.len() > 8 { return false }
+    for i in 0..policy.reviewers.len() {
+        let who = policy.reviewers[i]
+        if !token(who.id) || !team_names(who.teams) { return false }
+        if !reviewer_key(who.key) { return false }
+        for j in 0..i {
+            if policy.reviewers[j].id == who.id || policy.reviewers[j].key == who.key { return false }
+        }
+    }
+    for i in 0..policy.slots.len() {
+        let slot = policy.slots[i]
+        if !token(slot.id) || (slot.people.is_empty() && slot.teams.is_empty()) ||
+            slot.people.len() > 32 || !team_names(slot.teams) { return false }
+        for j in 0..i { if policy.slots[j].id == slot.id { return false } }
+        for j in 0..slot.people.len() {
+            if reviewer(policy, slot.people[j]).is_none() { return false }
+            for k in 0..j { if slot.people[j] == slot.people[k] { return false } }
+        }
+    }
+    feasible(policy, [])
+}
+
+/// A removal is permanent for this request, across all direct and team
+/// relationships. Existing decisions on other slots stay fixed.
+pub fn remove_reviewer(policy: ReviewPolicy, current: Tally, person: str) -> Option<(ReviewPolicy, Tally)> {
+    if current.rejected || reviewer(policy, person).is_none() { return .None }
+    let next = policy.clone()
+    next.reviewers = []
+    for who in policy.reviewers { if who.id != person { next.reviewers.push(who.clone()) } }
+    let tally = Tally {}
+    for seat in current.seats { if seat.person != person { tally.seats.push(seat.clone()) } }
+    .Some((next, tally))
+}
+
+pub fn can_complete(policy: ReviewPolicy, current: Tally) -> bool {
+    !current.rejected && feasible(policy, current.seats)
+}
+
+/// Requires a validated policy and a tally reconstructed from accepted votes.
+pub fn cast(policy: ReviewPolicy, current: Tally, seat: Seat, vote: Vote) -> Option<Tally> {
+    if current.rejected { return .None }
+    let allowed = for slot in policy.slots {
+        if slot.id == seat.slot && eligible(policy, slot, seat.person) { break true }
+    } else { false }
+    if !allowed { return .None }
+    let next = Tally {}
+    for taken in current.seats {
+        if vote == .Withdraw && taken == seat { continue }
+        if taken.person == seat.person || taken.slot == seat.slot { return .None }
+        next.seats.push(taken.clone())
+    }
+    match vote {
+        .Withdraw => { if next.seats.len() == current.seats.len() { return .None } },
+        .Reject => next.rejected = true,
+        .Approve => {
+            next.seats.push(seat.clone())
+            if !feasible(policy, next.seats) { return .None }
+        },
+    }
+    .Some(next)
+}

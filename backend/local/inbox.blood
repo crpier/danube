@@ -1,0 +1,33 @@
+namespace local
+
+priv fn inbox(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube inbox [--all] [--before CURSOR] | inbox ack RUN retry|failure REVISION"
+    if args.len() == 5 && args[1] == "ack" {
+        let purpose = match args[3] { "retry" => flow.Purpose.Retry, "failure" => flow.Purpose.Failure, _ => fail problem(usage) }
+        let revision = std.num.parse_i64(args[4]) ?? fail problem(usage)
+        let q = flow.Acknowledge { run: args[2].clone(), purpose, revision }
+        if !flow.valid_acknowledgment(q) { fail problem(usage) }
+        let .Acknowledged(item) = Channel.call(.Acknowledge(q.clone()))? else {
+            fail problem("Inbox item changed or closed; refresh the inbox")
+        }
+        if item.run != q.run || item.revision != q.revision || item.purpose != purpose || item.unread {
+            fail problem("Unexpected inbox receipt")
+        }
+        std.sys.Stdio.write_out("${std.json.encode(item)}\n") ?? fail problem("Cannot write inbox receipt")
+        return 0
+    }
+    let q = flow.InboxRequest {}
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--all" && !q.all { q.all = true }
+        else if args[i] == "--before" && q.before == 0 && i + 1 < args.len() {
+            i += 1
+            q.before = std.num.parse_i64(args[i]) ?? fail problem(usage)
+            if q.before <= 0 { fail problem(usage) }
+        } else { fail problem(usage) }
+        i += 1
+    }
+    let .Inbox(page) = Channel.call(.Inbox(q))? else { fail problem("Cannot read inbox") }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write inbox")
+    0
+}

@@ -1,0 +1,102 @@
+namespace flow
+
+/// A roster person can retain the same signing identity across login
+/// rotations. Retired entries permanently reserve their public keys.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum LoginState { Active, Retired }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LoginKey { pub key: str, pub state: LoginState }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PersonId { pub name: str }
+
+@derive(Eq, Show)
+pub struct OpenSshLogin { pub person: PersonId, pub key: str, pub membership_period: Option<u64> = .None }
+
+/// An inactive person's credential must also be retired on recovery.
+/// Otherwise reactivating the person could revive a lost revocation.
+pub fn has_active_login(roster: Roster) -> bool {
+    for who in roster.members {
+        for entry in who.logins { if entry.state == .Active { return true } }
+    }
+    false
+}
+
+/// Require a dedicated credential even if a check rule already names
+/// this person. Neither a signing key nor a deactivated key is a fallback.
+priv fn enrolled_login(who: Member) -> Option<OpenSshLogin> {
+    if who.kind != .Person || !who.active || who.logins.is_empty() { return .None }
+    let latest = who.logins[who.logins.len()-1]
+    if latest.state != .Active { return .None }
+    .Some(OpenSshLogin { person:PersonId { name:who.id.clone() },key:latest.key.clone() })
+}
+
+/// Keys retired outside the operator's membership file stay reserved
+/// across people, signing roles and service rotation. The initial legacy
+/// directory can carry 64 * 8 keys; at most one is enrolled per revision.
+priv fn valid_credentials(roster: Roster, retired: [str], services: [str]) -> bool {
+    if retired.len() > 64*8+1024 || services.len() > 4096 || services.len()%7 != 0 { return false }
+    let keys: std.Set<str> = std.Set.new()
+    for key in retired {
+        if !reviewer_key(key) || !keys.insert_str_view(key) { return false }
+    }
+    for key in services {
+        if !reviewer_key(key) || !keys.insert_str_view(key) { return false }
+    }
+    for who in roster.members {
+        if !keys.insert_str_view(who.key) { return false }
+        if who.job_service is .Some(service) {
+            for key in service.retired {
+                if !reviewer_key(key) || !keys.insert_str_view(key) { return false }
+            }
+        }
+        if who.logins.len() > 8 || (!who.logins.is_empty() && who.kind != .Person) { return false }
+        for i in 0..who.logins.len() {
+            let entry = who.logins[i]
+            if entry.state == .Active && i+1 != who.logins.len() { return false }
+            if !reviewer_key(entry.key) || !keys.insert_str_view(entry.key) { return false }
+        }
+    }
+    true
+}
+
+priv fn retained_logins(old: Member, next: Member) -> bool {
+    if old.logins.len() > next.logins.len() { return false }
+    for i in 0..old.logins.len() {
+        if old.logins[i].key != next.logins[i].key ||
+            (old.logins[i].state == .Retired && next.logins[i].state != .Retired) { return false }
+    }
+    true
+}
+
+test "login credentials cannot cross signing roles, people, services or retirement" {
+    let signing = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let who = Member { id:"ada",kind:.Person,key:signing.clone(),active:true }
+    assert enrolled_login(who).is_none()
+    who.logins.push(LoginKey { key:key.clone(),state:.Active })
+    let roster = Roster { observed:"",members:[who.clone()] }
+    assert valid_credentials(roster,[],[])
+    let .Some(login) = enrolled_login(who) else { assert false; return }
+    assert login.key == key && login.person.name == "ada"
+    roster.members[0].logins[0].key = signing
+    assert !valid_credentials(roster,[],[])
+    let retired = who.clone()
+    retired.logins[0].state = .Retired
+    assert enrolled_login(retired).is_none() && retained_logins(who,retired)
+    assert !retained_logins(retired,who)
+    roster.members[0] = retired.clone()
+    roster.members.push(Member { id:"ben",kind:.Person,key:key.clone(),active:true })
+    assert !valid_credentials(roster,[],[])
+    roster.members[1].key = "other"
+    roster.members[1].logins = who.logins.clone()
+    assert !valid_credentials(roster,[],[])
+    roster.members[0].logins = []
+    assert !retained_logins(retired,roster.members[0]) && valid_credentials(roster,[],[])
+    roster.members[1].kind = .Service
+    assert !valid_credentials(roster,[],[]) && enrolled_login(roster.members[1]).is_none()
+}

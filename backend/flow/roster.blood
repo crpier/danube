@@ -1,0 +1,251 @@
+namespace flow
+
+/// One operator-maintained local directory. Service identities may request
+/// a review but can never occupy a reviewer slot, even through a team.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PrincipalKind { Person, Service }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SigningAuthority { LocalGit }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Member {
+    pub id: str, pub kind: PrincipalKind, pub active: bool, pub key: str,
+    @std.Json(omit_empty) pub teams: Vec<str> = [],
+    @std.Json(omit_empty) pub builder: Option<SigningAuthority> = .None,
+    @std.Json(omit_empty) pub logins: Vec<LoginKey> = [],
+    @std.Json(omit_empty) pub job_service: Option<JobService> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Roster {
+    pub observed: str, pub members: Vec<Member>,
+    @std.Json(omit_empty) pub observers: Vec<ObserverRule> = [],
+    @std.Json(omit_empty) pub shares: Vec<ArtifactShare> = [],
+    @std.Json(omit_empty) pub check_readers: Vec<CheckReader> = [],
+    @std.Json(omit_empty) pub check_organizations: Vec<CheckOrganization> = [],
+    @std.Json(omit_empty) pub login_policy: Option<LoginPolicy> = .None,
+    @std.Json(omit_empty) pub stops: Vec<StopRule> = [],
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RosterRecord {
+    pub roster: Roster, pub installed: str, pub previous: str,
+    pub number: u64, pub reset: bool,
+    @std.Json(omit_empty) pub installation: Option<InstallationId> = .None,
+    @std.Json(omit_empty) pub enrollment: Option<LoginEnrollment> = .None,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub share_policy: Option<SharePolicy> = .None,
+    @std.Json(omit_empty) pub review_scope: Option<ReviewScope> = .None,
+    @std.Json(omit_empty) pub guard: Option<RecoveryGuard> = .None,
+    @std.Json(omit_empty) pub unlock: Option<RecoveryApproval> = .None,
+    /// Full batches of replaced login keys. Derived from the predecessor,
+    /// never supplied by a membership observation or recovery proposal.
+    @std.Json(omit_empty) pub retired_logins: Vec<str> = [],
+    @std.Json(omit_empty) pub retired_services: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RosterHead {
+    pub revision: str, pub suspension: str,
+    @std.Json(omit_empty) pub generation: str = "",
+}
+
+pub fn valid_roster_head(head: RosterHead) -> bool {
+    digest(head.revision) && (head.suspension.is_empty() || digest(head.suspension)) &&
+        (head.generation.is_empty() || digest(head.generation))
+}
+
+pub fn roster_deadline(roster: Roster) -> Option<i64> {
+    membership_deadline(roster,86400)
+}
+
+/// Exclusive UTC deadline measured from observation, independent of
+/// installation time and any subsequent use of the roster.
+pub fn membership_deadline(roster: Roster, seconds: u64) -> Option<i64> {
+    if seconds == 0 || seconds > 86400 { return .None }
+    let at = std.time.parse_rfc3339(roster.observed) ?? return .None
+    if !roster.observed.ends_with("Z") || at.ns < 0 || at.ns > 9223285636854775807 { return .None }
+    .Some(at.ns + seconds.to_i64()*1_000_000_000)
+}
+
+priv fn member(roster: Roster, name: str) -> Option<Member> {
+    for who in roster.members { if who.id == name { return .Some(who.clone()) } }
+    .None
+}
+
+pub fn signing_key(roster: Roster, name: str) -> Option<str> {
+    let .Some(who) = member(roster, name) else { return .None }
+    if !who.active || who.kind != .Service || who.job_service.is_some() || who.builder != .Some(.LocalGit) { return .None }
+    .Some(who.key.clone())
+}
+
+pub fn valid_roster(record: RosterRecord) -> bool {
+    let roster = record.roster
+    let .Some(end) = roster_deadline(roster) else { return false }
+    let at = std.time.parse_rfc3339(record.installed) ?? return false
+    if !guarded_roster(record,at.ns) { return false }
+    if roster.login_policy.is_some() && record.guard.is_none() { return false }
+    if at.ns >= end || at.ns < end - 86_400_000_000_000 || record.number == 0 || record.number > 1024 ||
+        roster.members.is_empty() || roster.members.len() > 64 { return false }
+    if record.number == 1 {
+        if !record.previous.is_empty() || record.reset { return false }
+        if record.installation.is_some() && !no_new_logins(Roster { observed:"",members:[] },roster) { return false }
+    } else if !digest(record.previous) { return false }
+    if record.installation is .Some(site) && !digest(site.id) { return false }
+    if (!record.retired_logins.is_empty() || !record.retired_services.is_empty()) &&
+        (record.installation.is_none() || record.number == 1) { return false }
+    if !record.generation.is_empty() && (!digest(record.generation) || record.installation.is_none()) { return false }
+    if record.enrollment is .Some(proof) {
+        let offer = proof.invitation
+        if record.reset || record.previous != offer.roster || record.generation != offer.generation ||
+            record.installation != .Some(offer.installation.clone()) ||
+            !live_invitation(offer,at.ns) || !enrollment_authorized(roster,proof) ||
+            proof.signature.is_empty() || proof.signature.len() > 1024 { return false }
+        let .Some(who) = member(roster,offer.person.name) else { return false }
+        let .Some(login) = enrolled_login(who) else { return false }
+        if login.key != offer.key { return false }
+    }
+    for i in 0..roster.members.len() {
+        let who = roster.members[i]
+        if !token(who.id) || !reviewer_key(who.key) || !team_names(who.teams) { return false }
+        if !valid_job_service(roster,who,at.ns,record.number == 1) || !valid_service_approval(record,who) { return false }
+        if who.builder.is_some() && who.kind != .Service { return false }
+        for j in 0..i {
+            if roster.members[j].id == who.id || roster.members[j].key == who.key { return false }
+        }
+    }
+    valid_credentials(roster,record.retired_logins,record.retired_services) && valid_observers(roster) && valid_shares(roster.shares) &&
+        valid_organizations(roster,record.number == 1) && scoped_shares(record) && valid_check_readers(roster) &&
+        valid_reader_approvals(record) && valid_membership_policy(record) && valid_stops(roster)
+}
+
+/// Keep inactive records as tombstones. Only dedicated job services
+/// rotate their signing credential. Never reassign a key or convert kinds.
+pub fn roster_successor(old: RosterRecord, next: RosterRecord) -> bool {
+    let a = std.time.parse_rfc3339(old.installed) ?? return false
+    let b = std.time.parse_rfc3339(next.installed) ?? return false
+    let .Some(first) = roster_deadline(old.roster) else { return false }
+    let .Some(second) = roster_deadline(next.roster) else { return false }
+    if next.number != old.number + 1 || a.ns > b.ns { return false }
+    if old.guard != next.guard || !guarded_roster(next,b.ns) || !login_policy_successor(old,next) { return false }
+    if next.unlock is .Some(proof) {
+        let issued = std.time.parse_rfc3339(proof.request.issued) ?? return false
+        if issued.ns < a.ns { return false }
+    }
+    if old.installation.is_some() && old.installation != next.installation { return false }
+    if old.share_policy.is_some() && old.share_policy != next.share_policy { return false }
+    if old.review_scope.is_some() && old.review_scope != next.review_scope { return false }
+    // Historical records have no generation. A fresh observation can
+    // bind them to a restored installation only after retiring all keys.
+    if old.generation != next.generation {
+        if next.generation.is_empty() || next.enrollment.is_some() ||
+            ((!old.generation.is_empty() || old.guard.is_some()) && !next.reset) || has_active_login(next.roster) { return false }
+    }
+    if next.enrollment is .Some(proof) {
+        if next.reset || next.previous != proof.invitation.roster || !enrollment_authorized(old.roster,proof) { return false }
+        let .Some((expected,retired)) = enroll_login(old,proof.invitation,b.ns) else { return false }
+        return expected == next.roster && retired == next.retired_logins && old.retired_services == next.retired_services
+    }
+    if old.retired_logins != next.retired_logins { return false }
+    if service_archive(old,next.roster) != next.retired_services { return false }
+    if first >= second || (next.installation.is_some() && !no_new_logins(old.roster,next.roster)) { return false }
+    if !organization_successor(old.roster,next.roster) || !membership_successor(old,next) { return false }
+    for reader in next.roster.check_readers {
+        if reader.approval.is_none() { continue }
+        let .Some(q) = approved_reader(next,reader) else { return false }
+        if !reader_predecessor(old,q) { return false }
+    }
+    if old.installation.is_none() && next.installation.is_some() && has_active_login(next.roster) { return false }
+    for who in old.roster.members {
+        let .Some(updated) = member(next.roster, who.id) else { return false }
+        if who.kind != updated.kind || !retained_logins(who,updated) ||
+            !service_successor(who,updated,old.generation != next.generation) { return false }
+    }
+    for who in next.roster.members {
+        if who.job_service is .Some(job) && job.approval.is_some() {
+            let .Some(q) = approved_service(next,who) else { return false }
+            if !service_predecessor(old,q) { return false }
+        }
+        if who.job_service is .Some(service) && !service.retired.is_empty() && member(old.roster,who.id).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// Intersect the original relationships with every intervening observation.
+/// A lost team edge cannot be restored by rejoining. Preserve independent
+/// direct eligibility and votes that still have a continuous path.
+pub fn restrict_review(policy: ReviewPolicy, tally: Tally, roster: Roster) -> (ReviewPolicy, Tally) {
+    let next = policy.clone()
+    next.reviewers = []
+    for who in policy.reviewers {
+        let .Some(account) = member(roster, who.id) else { continue }
+        if !account.active || account.kind != .Person || account.key != who.key { continue }
+        let teams = if policy.organization is .Some(org) {
+            let .Some(entry) = organization_member(roster,org,who.id) else { continue }
+            if !entry.active { continue }
+            entry.teams.clone()
+        } else { account.teams.clone() }
+        let permitted = Reviewer { id: who.id.clone(), key: who.key.clone() }
+        for team in who.teams {
+            if teams.contains(team) { permitted.teams.push(team.clone()) }
+        }
+        next.reviewers.push(permitted)
+    }
+    let current = Tally { rejected: tally.rejected }
+    for seat in tally.seats {
+        for slot in next.slots {
+            if seat.slot == slot.id && eligible(next, slot, seat.person) { current.seats.push(seat.clone()); break }
+        }
+    }
+    (next, current)
+}
+
+/// Older directories did not restrict Git sources in unscoped reviews.
+/// The marker belongs to the directory, outside the submitted policy.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum ReviewScope { Organization }
+
+priv fn recorded_membership(policy: ReviewPolicy, record: RosterRecord) -> bool {
+    if record.review_scope.is_some() && !review_ownership(policy,record.roster) { return false }
+    roster_allows(policy,record.roster)
+}
+
+pub fn review_ownership(policy: ReviewPolicy, roster: Roster) -> bool {
+    if review_owner(roster,policy.target) != policy.organization { return false }
+    for pin in policy.sources {
+        if check_owner(roster,pin.validation.subject.registration) != policy.organization { return false }
+    }
+    if policy.prerequisite is .Some(prior) && review_owner(roster,prior.target) != policy.organization { return false }
+    true
+}
+
+pub fn roster_allows(policy: ReviewPolicy, roster: Roster) -> bool {
+    let .Some(requester) = member(roster, policy.requester) else { return false }
+    if review_owner(roster,policy.target) != policy.organization { return false }
+    if policy.organization is .Some(org) {
+        if !review_ownership(policy,roster) || requester.kind != .Person { return false }
+        let .Some(entry) = organization_member(roster,org,requester.id) else { return false }
+        if !entry.active { return false }
+        for directory in roster.check_organizations {
+            if directory.id != org { continue }
+            for proof in policy.attestations {
+                if !directory.review_signers.contains(proof.signer) { return false }
+            }
+        }
+    }
+    for proof in policy.attestations {
+        if signing_key(roster, proof.signer) != .Some(proof.key.clone()) { return false }
+    }
+    let (permitted, _) = restrict_review(policy, Tally {}, roster)
+    requester.active && requester.job_service.is_none() && permitted == policy
+}

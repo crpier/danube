@@ -1,0 +1,202 @@
+namespace flow
+
+pub const MAX_SUITES_PER_TARGET: u64 = 1024
+
+/// One local acceptance session evaluates a fixed set of shard ordinals
+/// against one immutable candidate. No environment authority travels with it.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Suite {
+    pub target: str, pub generation: str, pub candidate: str, pub template: str,
+    pub count: u64, pub opened: str, pub expires: str, pub nonce: str,
+    @std.Json(omit_empty) pub previous: str = "",
+    @std.Json(omit_empty) pub observer: str = "",
+    @std.Json(omit_empty) pub retry: Option<Retry> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Shard {
+    pub session: str, pub ordinal: u64, pub count: u64,
+    pub target: str, pub generation: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SuiteState { Active, Failed, Expired, Invalidated, Passed, Closing }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SuiteRecord {
+    pub suite: Suite, pub session: str, pub state: SuiteState,
+    pub results: Vec<CandidateEvidence> = [],
+    pub pending: bool = false,
+    @std.Json(omit_empty) pub run: str = "",
+    @std.Json(omit_empty) pub claim: str = "",
+    @std.Json(omit_empty) pub release: Option<SuiteRelease> = .None,
+}
+
+pub fn suite_id(suite: Suite) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(suite))))
+}
+
+pub fn shard_at(record: SuiteRecord, index: u64) -> Shard {
+    Shard { session: record.session.clone(), ordinal: index + 1, count: record.suite.count,
+        target: record.suite.target.clone(), generation: record.suite.generation.clone() }
+}
+
+pub fn shard_key(shard: Shard) -> str { "suite-${shard.session}-${shard.ordinal}" }
+
+/// Keep ordinary user keys like "suite-tests" available. Reserve only
+/// the canonical session and ordinal used to recover a missing reply.
+pub fn reserved_shard_key(key: str) -> bool {
+    if !key.starts_with("suite-") { return false }
+    let fields = std.text.split(key,"-")
+    if fields.len() != 3 || !digest(fields[1]) || fields[2].len() > 2 { return false }
+    let n = std.num.parse_i64(fields[2]) ?? return false
+    n >= 1 && n <= 80 && fields[2] == "$n"
+}
+
+pub fn valid_suite(record: SuiteRecord) -> bool {
+    let suite = record.suite
+    if suite.retry is .Some(r) && (r.seconds < 1 || r.seconds > 3600 || suite.observer.is_empty()) { return false }
+    let opened = std.time.parse_rfc3339(suite.opened) ?? return false
+    let expires = std.time.parse_rfc3339(suite.expires) ?? return false
+    if opened.ns < 0 || expires.ns <= opened.ns || expires.ns - opened.ns > 86400000000000 ||
+        !token(suite.target) || !token(suite.generation) || !token(suite.nonce) ||
+        (!suite.previous.is_empty() && !digest(suite.previous)) ||
+        !digest(suite.candidate) || !digest(suite.template) || record.session != suite_id(suite) ||
+        suite.count == 0 || suite.count > 80 || record.results.len() > suite.count ||
+        !valid_suite_custody(record) ||
+        ((record.state == .Passed || record.state == .Closing) && record.results.len() != suite.count) ||
+        (record.results.len() == suite.count && (record.pending || !record.run.is_empty() ||
+            (record.state != .Passed && record.state != .Closing && record.state != .Invalidated))) ||
+        (!record.run.is_empty() && !token(record.run)) ||
+        (!record.pending && record.state == .Active && !record.run.is_empty()) { return false }
+    for i in 0..record.results.len() {
+        let proof = record.results[i]
+        if proof.candidate != suite.candidate || proof.passed == 0 || proof.skipped != 0 ||
+            (proof.retried && suite.retry.is_none()) ||
+            !digest(proof.source) || !digest(proof.recipe) || !digest(proof.evidence) ||
+            !token(proof.job) || !token(proof.attempt) || !token(proof.run) || proof.run == record.run { return false }
+        for j in 0..i {
+            let other = record.results[j]
+            if proof.run == other.run || proof.source == other.source || proof.attempt == other.attempt ||
+                proof.job != other.job || proof.recipe != other.recipe { return false }
+        }
+    }
+    true
+}
+
+/// The reviewer sees the expected inventory as well as the exact receipt
+/// digest. A new suite on the same target needs its own review.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Acceptance {
+    pub target: str, pub generation: str, pub template: str, pub count: u64,
+    pub revision: str, pub max_age: u64,
+    @std.Json(omit_empty) pub observer: str = "",
+    @std.Json(omit_empty) pub allow_retried: Option<bool> = .None,
+}
+
+pub fn valid_acceptance(rule: Acceptance) -> bool {
+    if rule.allow_retried.is_some() && (rule.allow_retried != .Some(true) || rule.observer.is_empty()) { return false }
+    (rule.observer.is_empty() || reviewer_key(rule.observer)) &&
+        token(rule.target) && token(rule.generation) && digest(rule.template) && digest(rule.revision) &&
+        rule.count > 0 && rule.count <= 80 && rule.max_age > 0 && rule.max_age <= 86400
+}
+
+pub fn satisfies(rule: Acceptance, record: SuiteRecord, candidate: str) -> bool {
+    for result in record.results {
+        if result.retried && rule.allow_retried != .Some(true) { return false }
+    }
+    valid_acceptance(rule) && record.state == .Passed && valid_suite(record) &&
+        record.suite.candidate == candidate && record.suite.target == rule.target &&
+        record.suite.generation == rule.generation && record.suite.template == rule.template &&
+        record.suite.count == rule.count && record.suite.observer == rule.observer &&
+        std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(record)))) == rule.revision
+}
+
+pub fn suite_live(suite: Suite, now: i64) -> bool {
+    let opened = std.time.parse_rfc3339(suite.opened) ?? return false
+    let expires = std.time.parse_rfc3339(suite.expires) ?? return false
+    now >= opened.ns && now < expires.ns
+}
+
+/// In addition to normal required-suite policy, demand exactly one output
+/// bearing the expected shard name. A passing report for another shard,
+/// even against identical component bytes, cannot fill this slot.
+pub fn shard_evidence(record: SuiteRecord, index: u64, work: Work) -> Option<CandidateEvidence> {
+    if index >= record.suite.count || work.graph.stages.len() != 1 || work.graph.stages[0].jobs.len() != 1 ||
+        !work.graph.parent.is_empty() || work.graph.supervised || !work.graph.retained { return .None }
+    let job = work.graph.stages[0].jobs[0]
+    if work.graph.shard != .Some(shard_at(record, index)) { return .None }
+    let .Some(proof) = tested_candidate(record.suite.candidate, work, job.id) else { return .None }
+    shard_job(record,index,job,proof)
+}
+
+priv fn shard_job(record: SuiteRecord, index: u64, job: Job, move proof: CandidateEvidence) -> Option<CandidateEvidence> {
+    if proof.skipped != 0 || job.interrupted.is_some() || job.retry != record.suite.retry { return .None }
+    if proof.retried {
+        let .Some(first) = job.failure else { return .None }
+        if first.choice != .Some(.Retry) || record.suite.observer.is_empty() || job.retry.is_none() ||
+            !retryable_shard(first.report,index+1) { return .None }
+    }
+    let .Some(report) = job.report else { return .None }
+    let .Some(tests) = report.tests else { return .None }
+    let count = 0u64
+    for item in tests.cases {
+        if item.name == "shard-${index + 1}" { count += 1 }
+        else if item.name.starts_with("shard-") { return .None }
+    }
+    if count != 1 { return .None }
+    .Some(proof)
+}
+
+test "a session binds its generation, bounded membership and deadline" {
+    let suite = Suite {
+        target: "qa", generation: "g1", candidate: std.text.repeat("c", 64), template: std.text.repeat("d", 64),
+        count: 80, nonce: "unique", opened: "2026-01-01T00:00:00Z", expires: "2026-01-01T08:00:00Z",
+    }
+    let record = SuiteRecord { suite: suite.clone(), session: suite_id(suite), state: .Active }
+    assert valid_suite(record)
+    assert shard_at(record, 79).ordinal == 80
+    let expires = std.time.parse_rfc3339(suite.expires) ?? { assert false; return }
+    assert suite_live(suite, expires.ns - 1) && !suite_live(suite, expires.ns)
+    record.state = .Passed
+    assert !valid_suite(record)
+    record.state = .Active
+    record.suite.generation = "g2"
+    assert !valid_suite(record)
+    record.suite.count = 81
+    record.session = suite_id(record.suite)
+    assert !valid_suite(record)
+}
+
+test "a review binds the whole clean suite and its inventory" {
+    let suite = Suite {
+        target: "qa", generation: "g1", candidate: std.text.repeat("c", 64), template: std.text.repeat("d", 64),
+        count: 1, nonce: "unique", opened: "2026-01-01T00:00:00Z", expires: "2026-01-01T08:00:00Z",
+    }
+    let proof = CandidateEvidence {
+        candidate: suite.candidate.clone(), run: "one", source: std.text.repeat("e", 64), job: "test",
+        recipe: std.text.repeat("a", 64), attempt: "first", evidence: std.text.repeat("b", 64),
+        passed: 1, skipped: 0, retried: false,
+    }
+    let record = SuiteRecord { suite: suite.clone(), session: suite_id(suite), state: .Passed, results: [proof] }
+    let rule = Acceptance {
+        target: "qa", generation: "g1", template: suite.template.clone(), count: 1, max_age: 600,
+        revision: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(record)))),
+    }
+    assert satisfies(rule, record, suite.candidate)
+    assert !satisfies(rule, record, suite.template)
+    rule.count = 2
+    assert !satisfies(rule, record, suite.candidate)
+    rule.count = 1
+    record.results[0].skipped = 1
+    assert !valid_suite(record)
+    record.results[0].skipped = 0
+    record.state = .Invalidated
+    assert valid_suite(record)
+    assert !satisfies(rule, record, suite.candidate)
+}

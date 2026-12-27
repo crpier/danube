@@ -1,0 +1,157 @@
+namespace local
+
+/// The operator selects this at direct preparation or worker enrollment.
+/// The driver cannot request a larger budget in an assignment.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum NativeBudget { Build, LiveBuild, LargeBuild, EnrolledBuild, EnrolledArtifacts, LinkedLargeBuild, BulkBuild, LinkedBulkBuild }
+
+priv fn enrolled_budget(budget: Option<flow.EnrollmentBudget>) -> Option<NativeBudget> {
+    match budget {
+        .None => .None, .Some(.Build) => .Some(.EnrolledBuild),
+        .Some(.BuildArtifacts) => .Some(.EnrolledArtifacts),
+        .Some(.LargeBuild) => .Some(.LinkedLargeBuild),
+        .Some(.BulkBuild) => .Some(.LinkedBulkBuild),
+    }
+}
+
+priv fn valid_budget(budget: Option<NativeBudget>, worker: str, leased: bool) -> bool {
+    match budget {
+        .None => true,
+        .Some(.Build) | .Some(.LiveBuild) | .Some(.LargeBuild) | .Some(.BulkBuild) => worker.is_empty() && !leased,
+        .Some(.EnrolledBuild) | .Some(.EnrolledArtifacts) => flow.digest(worker),
+        .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) => leased && flow.digest(worker),
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct NativeLimits {
+    memory_mib: u64, scratch_mib: u64, cpu_percent: u64, tasks: u64, command_seconds: u64,
+    stderr_bytes: u64 = 2048,
+    artifact_bytes: u64 = 32768,
+}
+
+priv fn native_limits(budget: Option<NativeBudget>) -> NativeLimits {
+    match budget {
+        .None => NativeLimits { memory_mib:64,scratch_mib:2,cpu_percent:50,tasks:32,command_seconds:15 },
+        .Some(profile) => NativeLimits { memory_mib:512,
+            scratch_mib:if profile == .BulkBuild || profile == .LinkedBulkBuild { 128 } else { 64 },
+            cpu_percent:100,tasks:64,command_seconds:120,
+            stderr_bytes:if bulk_budget(budget) { flow.BULK_LOG_LIMIT } else { flow.LOG_LIMIT },
+            artifact_bytes:match profile {
+                .EnrolledBuild => 32768u64,
+                .LargeBuild | .LinkedLargeBuild => flow.LARGE_ARTIFACT_LIMIT,
+                .BulkBuild | .LinkedBulkBuild => flow.ARTIFACT_LIMIT,
+                .Build | .LiveBuild | .EnrolledArtifacts => flow.BUILD_ARTIFACT_LIMIT,
+            } },
+    }
+}
+
+/// The operator must select both the compiler runtime and a build budget.
+priv fn worker_limits(budget: Option<NativeBudget>, image: str) -> NativeLimits {
+    let limits = native_limits(budget)
+    if budget.is_some() && snapshots.blood_image(image) {
+        limits.memory_mib = 3072
+        limits.scratch_mib = 512
+    }
+    if (snapshots.native_compiler(image) || snapshots.bulk_image(image)) && bulk_budget(budget) {
+        limits.memory_mib = 6144
+        limits.scratch_mib = 2048
+        limits.cpu_percent = 400
+        // Browser renderers and Node's thread pools share the same cgroup.
+        if image == snapshots.WORKSPACE { limits.tasks = 768; limits.scratch_mib = 128 }
+        if snapshots.test_image(image) {
+            // Source files and their read-only tar disk coexist until exit.
+            limits.scratch_mib = 32
+            limits.artifact_bytes = 0
+            limits.stderr_bytes = flow.LOG_LIMIT
+        }
+    }
+    limits
+}
+
+priv fn bulk_budget(budget: Option<NativeBudget>) -> bool {
+    budget == .Some(.BulkBuild) || budget == .Some(.LinkedBulkBuild)
+}
+
+test "native compilation needs the pinned image and an independently selected bulk budget" {
+    let standard = worker_limits(.None,snapshots.BLOOD_NATIVE)
+    assert standard.memory_mib == 64 && standard.scratch_mib == 2 && standard.cpu_percent == 50
+    let small = worker_limits(.Some(.Build),snapshots.BLOOD_NATIVE)
+    assert small.memory_mib == 3072 && small.scratch_mib == 512 && small.cpu_percent == 100
+    for profile in [NativeBudget.BulkBuild,NativeBudget.LinkedBulkBuild] {
+        let native = worker_limits(.Some(profile),snapshots.BLOOD_NATIVE)
+        assert std.json.encode(worker_limits(.Some(profile),snapshots.BLOOD_STATIC)) == std.json.encode(native)
+        assert native.memory_mib == 6144 && native.scratch_mib == 2048 && native.cpu_percent == 400
+        assert native.artifact_bytes == flow.ARTIFACT_LIMIT && native.command_seconds == 120
+        assert native.stderr_bytes == flow.BULK_LOG_LIMIT
+        assert worker_limits(.Some(profile),snapshots.BLOOD_KVM).stderr_bytes == flow.LOG_LIMIT
+        assert worker_limits(.Some(profile),snapshots.BLOOD_LOCKED).cpu_percent == 100
+        assert worker_limits(.Some(profile),PYTHON).memory_mib == 512
+    }
+}
+
+priv fn local_budget() -> Option<NativeBudget> needs { std.sys.Env } fails { Problem } {
+    let .Some(value) = std.sys.Env.var("DANUBE_LOCAL_BUDGET") else { return .None }
+    if std.sys.Env.var("DANUBE_ENROLLMENT").is_some() ||
+        std.sys.Env.var("DANUBE_WORKER_DIR").is_some() || std.sys.Env.var("DANUBE_LINK_DIR").is_some() {
+        fail problem("DANUBE_LOCAL_BUDGET requires a direct local worker")
+    }
+    if value == "live-build" { return .Some(.LiveBuild) }
+    if value == "large-build" { return .Some(.LargeBuild) }
+    if value == "bulk-build" { return .Some(.BulkBuild) }
+    if value == "build" { return .Some(.Build) }
+    fail problem("DANUBE_LOCAL_BUDGET=build, live-build, large-build or bulk-build requires a direct local worker")
+}
+
+/// Only an explicit bulk build raises the original aggregate allowance.
+priv fn direct_total(budget: Option<NativeBudget>) -> u64 {
+    if budget == .Some(.BulkBuild) { flow.ARTIFACT_LIMIT } else { flow.LARGE_ARTIFACT_LIMIT }
+}
+
+priv fn direct_input(budget: Option<NativeBudget>, bytes: u64, total: u64) -> bool {
+    bytes > 32768 && bytes <= native_limits(budget).artifact_bytes && total <= direct_total(budget)
+}
+
+test "large local builds keep the aggregate mount limit and never use enrollment" {
+    let budget = Option.Some(NativeBudget.LargeBuild)
+    assert valid_budget(budget,"",false) && !valid_budget(budget,"",true)
+    assert !valid_budget(budget,std.text.repeat("d",64),false)
+    assert direct_input(budget,flow.LARGE_ARTIFACT_LIMIT,flow.LARGE_ARTIFACT_LIMIT)
+    assert !direct_input(budget,32769,flow.LARGE_ARTIFACT_LIMIT+1)
+    assert !direct_input(budget,flow.ARTIFACT_LIMIT,flow.ARTIFACT_LIMIT)
+    assert direct_input(.Some(.BulkBuild),flow.ARTIFACT_LIMIT,flow.ARTIFACT_LIMIT)
+    assert !direct_input(.Some(.BulkBuild),32769,flow.ARTIFACT_LIMIT+1)
+    assert !direct_input(.Some(.Build),flow.BUILD_ARTIFACT_LIMIT+1,flow.BUILD_ARTIFACT_LIMIT+1)
+    assert !direct_input(.Some(.LiveBuild),flow.BUILD_ARTIFACT_LIMIT+1,flow.BUILD_ARTIFACT_LIMIT+1)
+}
+
+/// Leave time for service setup, readiness, result transfer and shutdown.
+/// The collector must outlive the child watchdog but remain bounded.
+priv fn casket_timeout(limits: NativeLimits) -> u64 { (limits.command_seconds + 15) * 1_000_000_000 }
+
+test "native profiles preserve the default watchdog and bound direct builds" {
+    assert casket_timeout(native_limits(.None)) == 30_000_000_000
+    assert casket_timeout(native_limits(.Some(.Build))) == 135_000_000_000
+}
+
+test "enrolled and linked builds opt into larger artifact transfers separately" {
+    let profile = enrolled_budget(.Some(.Build))
+    let worker = std.text.repeat("d",64)
+    assert valid_budget(profile,worker,false) && valid_budget(profile,worker,true)
+    assert !valid_budget(profile,"",false) && !valid_budget(.Some(.Build),worker,false)
+    assert valid_budget(enrolled_budget(.None),worker,true)
+    let limits = native_limits(profile)
+    assert limits.artifact_bytes == 32768 && limits.stderr_bytes == flow.LOG_LIMIT
+    let large = enrolled_budget(.Some(.BuildArtifacts))
+    assert valid_budget(large,worker,false) && valid_budget(large,worker,true)
+    assert !valid_budget(large,"",true)
+    assert native_limits(large).artifact_bytes == flow.BUILD_ARTIFACT_LIMIT
+    let linked = enrolled_budget(.Some(.LargeBuild))
+    assert valid_budget(linked,worker,true) && !valid_budget(linked,worker,false) && !valid_budget(linked,"",true)
+    assert native_limits(linked).artifact_bytes == flow.LARGE_ARTIFACT_LIMIT
+    let bulk = enrolled_budget(.Some(.BulkBuild))
+    assert valid_budget(bulk,worker,true) && !valid_budget(bulk,worker,false) && !valid_budget(bulk,"",true)
+    assert native_limits(bulk).artifact_bytes == flow.ARTIFACT_LIMIT
+    assert casket_timeout(limits) == 135_000_000_000
+}

@@ -1,0 +1,317 @@
+namespace controller
+
+/// Only one selected job. There is no client-supplied path, worker,
+/// launch ID or attempt lookup. A retry replaces the entire window.
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OutputRequest { run: str, job: str, catch_up: bool = false, before: str = "" }
+
+@derive(std.Json)
+priv struct OutputSuffix { total: u64, records: Vec<flow.OutputLine> = [] }
+
+@derive(std.Json)
+priv struct OutputSnapshot {
+    run: str, job: str, attempt: Option<str>, state: str,
+    stdout: OutputSuffix, stderr: OutputSuffix,
+    @std.Json(omit_empty) earlier: str = "",
+}
+
+@derive(Eq)
+priv struct OutputPrefix { bytes: u64, digest: str, lines: u64 }
+@derive(Eq)
+priv struct PreviewProgress { attempt: str, launch: str, stdout: OutputPrefix, stderr: OutputPrefix }
+@derive(Eq)
+priv struct OutputView {
+    query: OutputRequest, raw: str, committed: bool,
+    progress: Option<PreviewProgress> = .None,
+    packet: str = "",
+}
+
+/// Detect a missing or rolled-back preview even when previously seen
+/// lines have left the tail. Keep only lengths and digests per stream.
+priv fn output_prefix(text: str) -> OutputPrefix {
+    let last = if text.is_empty() || text.ends_with("\n") { 0u64 } else { 1u64 }
+    OutputPrefix { bytes:text.len(),digest:sha(text),lines:std.bytes.count_byte(text,10u8)+last }
+}
+
+priv fn continues_output(prior: OutputPrefix, text: str) -> bool {
+    if text.len() < prior.bytes { return false }
+    let data: [u8] = text
+    sha(data[0..prior.bytes]) == prior.digest
+}
+
+priv fn preview_progress(previous: Option<PreviewProgress>, target: flow.FollowTarget, data: flow.Preview)
+    -> Option<PreviewProgress> {
+    if previous is .Some(prior) && prior.attempt == target.attempt {
+        if prior.launch != target.launch || !continues_output(prior.stdout,data.stdout) ||
+            !continues_output(prior.stderr,data.stderr) { return .None }
+        if prior.stdout.bytes == data.stdout.len() && prior.stderr.bytes == data.stderr.len() {
+            return previous.clone()
+        }
+    }
+    .Some(PreviewProgress { attempt:target.attempt.clone(),launch:target.launch.clone(),
+        stdout:output_prefix(data.stdout),stderr:output_prefix(data.stderr) })
+}
+
+priv fn output_access(login: flow.CheckLogin, q: OutputRequest) -> bool {
+    let .Some(d) = login.diagnostic else { return false }
+    (d.access == .LiveHistory || (d.access == .Live && q.before.is_empty())) &&
+        d.job == q.job && flow.token(q.run) && flow.valid_check_login(login)
+}
+
+/// Budget encoded bytes as a short control character can occupy six.
+/// Preserve whole records, including an unterminated final committed line.
+priv fn output_suffix(text: str, stream: flow.LogStream, through: Option<u64> = .None) -> Option<OutputSuffix> {
+    let lines = std.text.lines_views(text)
+    output_range(lines,stream,0,through ?? lines.len(),12800)
+}
+
+priv fn output_range(lines: [view str], stream: flow.LogStream, after: u64, through: u64, limit: u64) -> Option<OutputSuffix> {
+    if lines.len() > flow.LOG_LINES || stream == .Service || through > lines.len() || after > through { return .None }
+    let name = if stream == .Stdout { "stdout" } else { "stderr" }
+    let start = through
+    let bytes = 2u64
+    while start > after && through-start < 100 {
+        let line = lines[start-1]
+        if line.len() > 2048 { return .None }
+        let row = flow.OutputLine { id:"$name-$start",stream,text:line.to_owned() }
+        bytes += std.json.encode(row).len()+1
+        if bytes > limit { break }
+        start -= 1
+    }
+    let suffix = OutputSuffix { total:through }
+    for i in start..through {
+        suffix.records.push(flow.OutputLine { id:"$name-${i+1}",stream,text:lines[i].to_owned() })
+    }
+    .Some(suffix)
+}
+
+priv fn output_snapshot(q: OutputRequest, attempt: Option<str>, state: str, data: flow.Preview,
+    history: OutputHistory = OutputHistory {}) -> Option<OutputSnapshot> {
+    if !flow.log_sizes(data.stdout.len(),data.stderr.len()) { return .None }
+    let frame = OutputSnapshot { run:q.run.clone(),job:q.job.clone(),attempt:attempt.clone(),state:state.clone(),
+        stdout:OutputSuffix { total:0 },stderr:OutputSuffix { total:0 } }
+    if history.scope.is_empty() {
+        if !q.before.is_empty() { return .None }
+        frame.stdout = output_suffix(data.stdout,.Stdout) ?? return .None
+        frame.stderr = output_suffix(data.stderr,.Stderr) ?? return .None
+    } else {
+        if !output_history(mut frame,history,data,q.before) { return .None }
+    }
+    if (frame.stdout.total > 0 && frame.stdout.records.is_empty()) ||
+        (frame.stderr.total > 0 && frame.stderr.records.is_empty()) { return .None }
+    .Some(frame)
+}
+
+priv fn output_view(q: OutputRequest, frame: OutputSnapshot) -> Option<OutputView> {
+    let raw = std.json.encode(frame)
+    if raw.len() > 27000 { return .None }
+    .Some(OutputView { query:q.clone(),raw,committed:frame.state == "committed" })
+}
+
+priv fn render_output(q: OutputRequest, attempt: Option<str>, state: str, data: flow.Preview) -> Option<OutputView> {
+    output_view(q,output_snapshot(q,attempt,state,data) ?? return .None)
+}
+
+priv fn preview_root(root: str) -> bool needs { std.sys.Fs } {
+    if !root.starts_with("/") || (std.sys.Fs.resolve(root) ?? return false) != root { return false }
+    (try folder(root)).is_ok() && (try folder("$root/attempts")).is_ok()
+}
+
+priv fn preview_file(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? return .None
+    .Some(data.into_str() ?? return .None)
+}
+
+/// Check the digest of the *entire* private request before decoding just
+/// the fields needed here. Native execution validates the full request.
+@derive(std.Json)
+priv struct PreviewAssignment { job: str, attempt: str, source: str, exporting: bool, header: str = "" }
+@derive(std.Json)
+priv struct PreviewPreparation {
+    host: str, run: str, worker: str, budget: str, assignment: PreviewAssignment,
+    leased: Option<bool> = .None,
+}
+
+/// An absent first preview is allowed before capture starts. An existing
+/// empty file is never a valid packet.
+priv fn browser_preview(root: str, target: flow.FollowTarget) -> Option<str> needs { std.sys.Fs } {
+    let id = target.container
+    if !flow.digest(id) || !flow.digest(target.launch) || !flow.digest(target.source) || !preview_root(root) { return .None }
+    let dir = "$root/attempts/$id"
+    if (try folder(dir)).is_err() { return .None }
+    let raw = preview_file("$dir/request",1200000) ?? return .None
+    if sha(std.bytes.of_str(raw)) != id { return .None }
+    let prepared = std.json.decode<PreviewPreparation>(raw) ?? return .None
+    let source = prepared.assignment
+    let host = std.text.trim(preview_file("$root/identity",65) ?? return .None)
+    if prepared.budget != "live_build" || !prepared.worker.is_empty() || prepared.leased.is_some() ||
+        !flow.digest(host) || prepared.host != host || prepared.run != target.run || source.attempt != target.attempt ||
+        source.source != target.source || source.job != target.job || source.exporting || !source.header.is_empty() { return .None }
+    if !(std.sys.Fs.exists("$dir/preview") ?? return .None) { return .Some("") }
+    let launch = preview_file("$dir/launch",1024) ?? return .None
+    if sha(std.bytes.of_str(launch)) != target.launch ||
+        preview_file("$dir/consumed",64) != .Some(target.launch.clone()) { return .None }
+    let packet = preview_file("$dir/preview",flow.PREVIEW_LIMIT) ?? return .None
+    if packet.is_empty() { return .None }
+    .Some(packet)
+}
+
+priv fn observed_output(state: std.sync.Mutex<CheckSessions>, reader: SignedCheck, roster: flow.Roster,
+    verdict: flow.ValidationVerdict, previous: OutputView, mut extra: OutputSupplement) -> Option<OutputView>
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } {
+    let q = previous.query
+    if !output_access(reader.login,q) || verdict.run != .Some(q.run.clone()) { return .None }
+    let root = std.sync.Mutex.with<CheckSessions,str>(state,|mut store: CheckSessions| -> str { store.preview_root.clone() })
+    if root.is_empty() { return .None }
+    let .Some(run) = read_run(q.run) ?? return .None else { return .None }
+    if diagnostic_recipe(reader,roster,verdict,run).is_none() || !run.graph.worker.is_empty() ||
+        run.graph.guest.is_some() || run.graph.cancelled { return .None }
+    let job = flow.producer(run.graph,q.job,run.graph.stages.len()) ?? return .None
+    if job.stdout != .Some(.Log) || !job.artifact.is_empty() || job.testing.is_some() ||
+        !job.service.is_empty() || job.scratch.is_some() { return .None }
+    let status = flow.observe_job(q.run,q.job,run.graph) ?? return .None
+    if status.state == .Stopping || status.state == .Cancelled || status.state == .Reused { return .None }
+    let attempt = status.attempt.clone()
+    if status.state == .AwaitingRetry || (status.state == .Finished && attempt.is_none()) {
+        attempt = status.previous.clone()
+    }
+    let .Some(id) = attempt else { return render_output(q,.None,"waiting",flow.Preview {}) }
+    let history = OutputHistory {}
+    if reader.login.diagnostic is .Some(flow.DiagnosticRequest { access:.LiveHistory,.. }) {
+        history.scope = reader.scope.clone()
+    }
+    if flow.observed_report(job,id) is .Some(report) {
+        let scope = Diagnostic { run:q.run.clone(),job:q.job.clone(),attempt:id.clone() }
+        let stdout = diagnostic_text(scope,.Stdout,report.stdout,report.stdout_log) ?? return .None
+        let stderr = diagnostic_text(scope,.Stderr,report.stderr,report.stderr_log) ?? return .None
+        let frame = output_snapshot(q,attempt,"committed",flow.Preview { stdout,stderr },history) ?? return .None
+        return output_view(q,frame)
+    }
+    let .Some(target) = follow_target(id) ?? return .None else { return .None }
+    if target.committed || target.run != q.run || target.job != q.job { return .None }
+    if target.container.is_empty() {
+        if previous.progress is .Some(prior) && prior.attempt == id { return .None }
+        return render_output(q,attempt,"waiting",flow.Preview {})
+    }
+    let packet = browser_preview(root,target) ?? return .None
+    // This subscription alone owns the rendered tail. Reopen all evidence
+    // and hash the full packet, including its body, on every observation.
+    let digest = if packet.is_empty() { "" } else { sha(std.bytes.of_str(packet)) }
+    if previous.progress is .Some(prior) && prior.attempt == id {
+        if prior.launch != target.launch || (digest.is_empty() && !previous.packet.is_empty()) { return .None }
+        if previous.packet == digest { return .Some(previous.clone()) }
+    }
+    let data = if packet.is_empty() { flow.Preview {} } else { flow.parse_preview(packet,target.launch) ?? return .None }
+    let progress = preview_progress(previous.progress,target,data) ?? return .None
+    history.launch = target.launch.clone()
+    let frame = output_snapshot(q,attempt,"provisional",data,history) ?? return .None
+    let view = output_view(q,frame) ?? return .None
+    if previous.progress is .Some(prior) && prior.attempt == id {
+        extra = output_catchup(view,frame,prior,data) ?? return .None
+    }
+    view.progress = .Some(progress)
+    view.packet = digest
+    .Some(view)
+}
+
+priv fn output_frame(view: OutputView) -> http.SseFrame {
+    http.SseFrame { event:"output.snapshot",data:view.raw.clone() }
+}
+
+priv fn output_cursor(view: OutputView) -> str {
+    let digest = sha(std.bytes.of_str("danube-browser-output-snapshot-v1:${view.raw}"))
+    "output.$digest"
+}
+
+priv fn output_confirmation(view: OutputView, at: i64) -> http.SseFrame {
+    let cursor = CurrentView { cursor:output_cursor(view),confirmed_at:utc(at) }
+    http.SseFrame { event:"view.current",data:std.json.encode(cursor) }
+}
+
+priv fn read_browser_output(state: std.sync.Mutex<CheckSessions>, reader: SignedCheck, roster: flow.Roster,
+    revision: str, browser: BrowserCheck, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let q = req.json<OutputRequest>() ?? return http.Response.status(400)
+    if q.catch_up && browser.watch.is_none() { return http.Response.status(400) }
+    if !q.before.is_empty() && (browser.watch.is_some() || q.before.len() > 92) { return http.Response.status(400) }
+    if browser.origin.is_empty() || !output_access(reader.login,q) { return http.Response.status(403) }
+    let subject = reader.login.check ?? return http.Response.status(403)
+    let .Verdict(v) = published_verdict(subject) ?? return http.Response.status(409) else { return http.Response.status(409) }
+    if !flow.valid_verdict(subject,v) || v.run.is_none() { return http.Response.status(409) }
+    if v.run != .Some(q.run.clone()) { return http.Response.status(403) }
+    let extra = OutputSupplement {}
+    let initial = OutputView { query:q.clone(),raw:"",committed:false }
+    let view = observed_output(state,reader,roster,v,initial,mut extra) ?? return http.Response.status(409)
+    if browser.watch is .Some(conn) {
+        return start_check_watch(state,conn,reader,revision,.Output(view))
+    }
+    let at = std.sys.Clock.wall().ns
+    let counts = OutputCounts {}
+    if !q.before.is_empty() { counts.pages = 1 }
+    if !within_check(reader.window,revision,std.sys.Clock.now(),at) ||
+        !record_check_read(state,reader.scope,at,counts) { return http.Response.status(401) }
+    http.Response.text(200,view.raw).with_content_type("application/json").with_header("Danube-Scope",reader.scope)
+}
+
+priv fn refresh_output(state: std.sync.Mutex<CheckSessions>, mut cache: Vec<CheckedSubject>, reader: SignedCheck,
+    roster: flow.Roster, watch: CheckWatch, previous: OutputView, revision: str, tick: u64, reason: CheckRefresh)
+    -> Option<CheckWatch> needs { sql.Db, std.sys.Fs, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let q = reader.login.check ?? return .None
+    if reader.window.period.is_none() || active_period(q.registration,q.activation) != reader.window.period ||
+        tick < watch.tick { return .None }
+    let due = (reason == .Periodic || reason == .Resume) && confirmation_due(watch.tick,tick)
+    if previous.committed && !due && (reason == .Preview || reason == .Periodic) { return .Some(watch.clone()) }
+    let i = subject_index(mut cache,q)
+    let verdict = verified_subject(mut cache,i) ?? return .None
+    let extra = OutputSupplement {}
+    let view = observed_output(state,reader,roster,verdict,previous,mut extra) ?? return .None
+    let at = std.sys.Clock.wall().ns
+    if at < watch.confirmed || !within_check(reader.window,revision,std.sys.Clock.now(),at) { return .None }
+    if view.raw != previous.raw {
+        if !extra.raw.is_empty() && !http.SseHub.push_to(watch.conn,http.SseFrame { event:"output.catchup",data:extra.raw }) {
+            return .None
+        }
+        if !http.SseHub.push_to(watch.conn,output_frame(view)) || !record_check_read(state,watch.scope,at,extra.counts) { return .None }
+    }
+    // Capture can publish its first valid packet before a complete line.
+    // Remember it without sending a duplicate empty tail.
+    if due {
+        if at <= watch.confirmed || !http.SseHub.push_to(watch.conn,output_confirmation(view,at)) { return .None }
+    }
+    let updated = BrowserView.Output(view)
+    .Some(refreshed_watch(watch,move updated,due,at,tick))
+}
+
+test "browser output keeps complete independent tails within the SSE queue" {
+    let text = std.text.repeat("one\r\n",110)
+    let suffix = output_suffix(text,.Stdout) ?? { assert false; return }
+    assert suffix.total == 110 && suffix.records.len() == 100
+    assert suffix.records[0].id == "stdout-11" && suffix.records[99].text == "one"
+    let worst = std.text.repeat("\x01",2048)
+    let q = OutputRequest { run:"r",job:"build" }
+    let view = render_output(q,.Some("a"),"committed",flow.Preview { stdout:worst.clone(),stderr:worst }) ?? { assert false; return }
+    assert view.raw.len() < 27000 && view.raw.contains("stderr-1") && view.raw.contains("stdout-1")
+    assert output_suffix("hidden",.Service).is_none()
+}
+
+test "preview continuity includes hidden lines and stderr until the next attempt" {
+    let target = flow.FollowTarget { run:"run",job:"build",attempt:"a",launch:"start",committed:false }
+    let tail = std.text.repeat("one\n",110)
+    let data = flow.Preview { stdout:"λ\n$tail",stderr:"warning\n" }
+    let prior = preview_progress(.None,target,data)
+    assert prior.is_some() && preview_progress(prior,target,data) == prior
+    assert preview_progress(prior,target,flow.Preview {}).is_none()
+    data.stdout.push("more\n")
+    assert preview_progress(prior,target,data).is_some()
+    data.stderr = ""
+    assert preview_progress(prior,target,data).is_none()
+    data.stderr = "warning\n"
+    target.launch = "other"
+    assert preview_progress(prior,target,data).is_none()
+    target.launch = "start"
+    data.stdout = "ab\n$tail"
+    assert preview_progress(prior,target,data).is_none()
+    target.attempt = "b"
+    assert preview_progress(prior,target,data).is_some()
+}

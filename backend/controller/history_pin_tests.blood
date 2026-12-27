@@ -1,0 +1,312 @@
+namespace controller
+
+priv fn empty_pin() -> HistoryPin {
+    let head = JournalHead { seq:0,checksum:"" }
+    HistoryPin { roster:"",sign_ins:head.clone(),session_ends:head.clone(),job_access:head.clone(),guests:.Some(head),
+        fleet:.Some(JournalHead { seq:1,checksum:std.text.repeat("a",64) }),sources:.Some(empty_sources()),
+        notices:.Some(NoticeHistory {}),reports:.Some(ReportHistory {}),releases:.Some(ReleaseHistory {}) }
+}
+
+test "a receipt binds a complete canonical history including open reviews and active checks" {
+    let pin = empty_pin()
+    let activation = sha("activation")
+    let review = sha("review")
+    let sources = empty_sources()
+    sources.activations.push(activation.clone())
+    sources.periods.push("4")
+    pin.sources = .Some(sources.clone())
+    pin.runs = 1
+    pin.commands = sha("run")
+    pin.releases = .Some(ReleaseHistory { reviews:[ReviewPointer { revision:review.clone(),closed:false }] })
+    let record = pin_text(pin)?
+    let receipt = BackupReceipt { manifest:sha("manifest"),previous:"",history:sha(record),record:record.clone() }
+    let encoded = "${std.json.encode(receipt)}\n"
+    let decoded = decode_receipt(encoded)?
+    assert decoded.history == sha(record) && decoded.manifest == receipt.manifest
+    assert (try decode_receipt("$encoded\n")).is_err()
+    receipt.parent = sha("older")
+    assert (try decode_receipt("${std.json.encode(receipt)}\n")).is_err()
+    receipt.previous = sha("history")
+    assert decode_receipt("${std.json.encode(receipt)}\n")?.parent == receipt.parent
+    receipt.previous = "invalid"
+    assert (try decode_receipt("${std.json.encode(receipt)}\n")).is_err()
+    receipt.previous = sha("previous")
+    receipt.record = "$record\n"
+    assert (try decode_receipt("${std.json.encode(receipt)}\n")).is_err()
+    receipt.history = sha(receipt.record)
+    assert (try decode_receipt("${std.json.encode(receipt)}\n")).is_err()
+    sources.periods[0] = "5"
+    pin.sources = .Some(sources)
+    pin.releases = .Some(ReleaseHistory { reviews:[ReviewPointer { revision:review.clone(),closed:true }] })
+    let fences = RestoreFences { active:std.Set.new(),open:std.Set.new() }
+    assert (try check_capture(pin,fences,decoded.history)).is_err()
+    assert fences.active.insert_str_view(activation)
+    assert (try check_capture(pin,fences,decoded.history)).is_err()
+    assert fences.open.insert_str_view(review)
+    check_capture(pin,fences,decoded.history)?
+    let updated = pin.releases ?? { assert false; return }
+    updated.suites = .Some([])
+    pin.releases = .Some(updated.clone())
+    assert (try check_capture(pin,fences,decoded.history)).is_err()
+    check_capture(pin,fences,decoded.history,true)?
+    updated.suites = .Some([sha("qa"),sha("qa")])
+    assert !valid_releases(updated)
+    updated.suites = .Some(["bad"])
+    assert !valid_releases(updated)
+    updated.suites = .Some([sha("qa")])
+    assert valid_releases(updated)
+    pin.commands = sha("later")
+    assert (try check_capture(pin,fences,decoded.history)).is_err()
+}
+
+test "guest history checks the observed prefix across appends, substitution and truncation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let empty = sql.tx { mut tx: sql.Tx => guest_prefix(tx,.None)? }?
+        assert empty is .Some(e) && e.seq == 0 && e.checksum.is_empty()
+        let first = sha("first")
+        let second = sha("second")
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"INSERT INTO guest_probes(domain,generation,held,body,checksum,observer) VALUES('a','',0,'first',$first,'')")?
+        }?
+        let one = sql.tx { mut tx: sql.Tx => guest_prefix(tx,empty)? }?
+        assert one is .Some(a) && a.seq == 1 && a.checksum == sha("danube-guest-history-v1:1::$first")
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"INSERT INTO guest_probes(domain,generation,held,body,checksum,observer) VALUES('b','',0,'second',$second,'')")?
+        }?
+        let two = sql.tx { mut tx: sql.Tx => guest_prefix(tx,one)? }?
+        assert two is .Some(b) && b.seq == 2
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE guest_probes SET body='second',checksum=$second WHERE seq=1")?
+            let _ = tx.exec(sql"UPDATE guest_probes SET body='first',checksum=$first WHERE seq=2")?
+        }?
+        let reversed = sql.tx { mut tx: sql.Tx => guest_prefix(tx,two)? }?
+        assert reversed.is_none()
+        let altered = sql.tx { mut tx: sql.Tx => guest_prefix(tx,one)? }?
+        assert altered.is_none()
+        sql.exec_script("DELETE FROM guest_probes WHERE seq=2")?
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE guest_probes SET body='first',checksum=$first WHERE seq=1")?
+        }?
+        let shorter = sql.tx { mut tx: sql.Tx => guest_prefix(tx,two)? }?
+        assert shorter.is_none()
+    }
+}
+
+test "guest pins preserve every prefix across page boundaries and refuse gaps and held rows" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let expected = JournalHead { seq:0,checksum:"" }
+        let boundary = expected.clone()
+        sql.tx_write { mut tx: sql.Tx =>
+            for i in 0..(2*PROBE_PAGE+1).to_u64() {
+                let seq = i.to_i64()+1
+                let domain = "guest-$seq"
+                let checksum = sha(domain)
+                let _ = tx.exec(sql"INSERT INTO guest_probes(domain,generation,held,body,checksum,observer) VALUES($domain,'',0,'',$checksum,'')")?
+                expected.seq = seq
+                expected.checksum = sha("danube-guest-history-v1:$seq:${expected.checksum}:$checksum")
+                if seq == PROBE_PAGE { boundary = expected.clone() }
+            }
+        }?
+        let edge = PROBE_PAGE+1
+        let prior: Option<JournalHead> = .Some(boundary.clone())
+        assert (sql.tx { mut tx: sql.Tx => guest_prefix(tx,prior)? }?) == .Some(expected.clone())
+        boundary.checksum = sha("other")
+        let altered = sql.tx { mut tx: sql.Tx => guest_prefix(tx,.Some(boundary.clone()))? }?
+        assert altered.is_none()
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE guest_probes SET held=1 WHERE seq=$edge")?
+            assert (try guest_prefix(tx,prior)) is .Err(sql.Error.Decode)
+            let _ = tx.exec(sql"DELETE FROM guest_probes WHERE seq=$edge")?
+            assert (try guest_prefix(tx,prior)) is .Err(sql.Error.Decode)
+        }?
+    }
+}
+
+test "each history version requires its own journal fields" {
+    let pin = empty_pin()
+    pin.roster = sha("roster")
+    assert valid_pin(pin)
+    pin.notices = .None
+    assert !valid_pin(pin)
+    pin.format = "danube-history-v4"
+    assert !valid_pin(pin)
+    pin.reports = .None
+    assert !valid_pin(pin)
+    pin.releases = .None
+    assert valid_pin(pin)
+    pin.guests = .Some(JournalHead { seq:MAX_PROBES+1,checksum:sha("guest") })
+    assert !valid_pin(pin)
+    pin.guests = .None
+    assert !valid_pin(pin)
+    pin.format = "danube-history-v3"
+    assert valid_pin(pin)
+    pin.guests = .Some(JournalHead { seq:0,checksum:"" })
+    assert !valid_pin(pin)
+    pin.guests = .None
+    pin.format = "danube-history-v2"
+    assert !valid_pin(pin)
+    pin.sources = .None
+    assert valid_pin(pin)
+    pin.format = "danube-history-v1"
+    assert !valid_pin(pin)
+    pin.fleet = .None
+    assert valid_pin(pin)
+}
+
+test "a history pin binds closed command streams across new runs but ignores cached projections" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let prior = empty_pin()
+        assert !valid_pin(prior)
+        assert commit(.Start { key:"first",source:"local" },"r",START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel { key:"stop",run:"r" },"",LIMIT_RETRY)? is .Accepted { .. }
+        assert sql.tx { mut tx: sql.Tx => pin_runs(tx,mut prior,.None)? }?
+        assert prior.runs == 1 && valid_pin(prior)
+        assert commit(.Start { key:"second",source:"local" },"s",START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel { key:"end",run:"s" },"",LIMIT_RETRY)? is .Accepted { .. }
+        sql.exec_script("UPDATE transitions SET payload='obsolete'")?
+        let current = empty_pin()
+        assert sql.tx { mut tx: sql.Tx => pin_runs(tx,mut current,.Some(prior.clone()))? }?
+        assert current.runs == 2 && valid_pin(current) && current.commands != prior.commands
+        let other = std.json.encode(flow.Command.Cancel { key:"different",run:"r" })
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE transitions SET request_key='different',command=$other WHERE run='r' AND revision=2")?
+        }?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        audit_history(run)?
+        let changed = empty_pin()
+        let matches = sql.tx { mut tx: sql.Tx => pin_runs(tx,mut changed,.Some(prior))? }?
+        assert !matches
+    }
+}
+
+test "job authorization prefix checks stop exactly at the pinned sequence across pages" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        pending_retry()?
+        let scope = flow.Observation { client:"agent",run:"r",job:"api",seconds:60 }
+        let p = flow.Permission { id:std.text.repeat("d",64),scope,expires:LIMIT_RETRY }
+        record_access(p,.Issue,"",START_RETRY)?
+        for _ in 0..31 { record_access(p,.Status,"",START_RETRY)? }
+        let head = sql.tx { mut tx: sql.Tx => access_tail(tx)? }?
+        let prior = empty_pin()
+        prior.job_access = JournalHead { seq:head.seq,checksum:head.checksum }
+        record_access(p,.Revoke,"",START_RETRY)?
+        let next = sql.tx { mut tx: sql.Tx => access_tail(tx)? }?
+        let current = empty_pin()
+        current.job_access = JournalHead { seq:next.seq,checksum:next.checksum }
+        assert sql.tx { mut tx: sql.Tx => journal_prefix(tx,prior,current)? }?
+        let missing = sql.tx { mut tx: sql.Tx => journal_prefix(tx,current,prior)? }?
+        assert !missing
+        prior.job_access.checksum = current.job_access.checksum.clone()
+        let wrong = sql.tx { mut tx: sql.Tx => journal_prefix(tx,prior,current)? }?
+        assert !wrong
+    }
+}
+
+test "registration periods preserve the final pause and reject oversized or ambiguous counters" {
+    let head = flow.RegistrationHead { activation:sha("source"),paused:true,resumes:.Some(9007199254740991) }
+    assert flow.registration_period(head) == .Some(18014398509481983)
+    let sources = empty_sources()
+    sources.activations.push(head.activation.clone())
+    assert !valid_source_history(sources)
+    sources.periods.push("18014398509481983")
+    assert valid_source_history(sources)
+    head.resumes = .Some(9007199254740992)
+    assert flow.registration_period(head).is_none()
+    sources.periods = ["18014398509481984"]
+    assert !valid_source_history(sources)
+    sources.periods = ["01"]
+    assert !valid_source_history(sources)
+}
+
+test "dormant connections survive sorted insertions and cannot disappear from a pinned history" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, RecordedTime(START_RETRY.clone()) } {
+        bootstrap()?
+        let a = std.text.repeat("a",64)
+        let b = std.text.repeat("b",64)
+        let history = Activations { records:std.Map.new(),connections:[b.clone()] }
+        let first = source_history(history,.None)?
+        let pin = empty_pin()
+        assert !valid_pin(pin)
+        pin.sources = .Some(first.clone())
+        assert valid_pin(pin)
+        history.connections.push(a.clone())
+        let second = source_history(history,.Some(first.clone()))?
+        assert valid_source_history(second) && second.connections == [a.clone(),b.clone()]
+        history.connections = [a.clone()]
+        let missing: Option<SourceHistory> = try source_history(history,.Some(first))
+        assert missing.is_none()
+        second.connections = [b.clone(),a.clone()]
+        assert !valid_source_history(second)
+        second.connections = [a.clone(),a.clone()]
+        assert !valid_source_history(second)
+    }
+}
+
+test "a pinned page of pending pushes accepts later routing but detects loss and reordering" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, RecordedTime(START_RETRY.clone()), UnsignedFixtures } {
+        bootstrap()?
+        let id = sha("activation")
+        let history = Activations { records:std.Map.new(),heads:[id.clone()] }
+        history.records.insert_str_view(id,ActivationInfo { name:"verify",cron:"",worker:"",image:"",github:true,period:.Some(0) })
+        let prior = source_history(history,.None)?
+        let digest = std.text.repeat("c",40)
+        for i in 10..43 {
+            let key = flow.DeliveryId { registration:"verify",delivery:"github-00000000-0000-0000-0000-0000000000$i" }
+            let event = flow.SourceEvent { id:key,activation:id.clone(),subject:digest.clone() }
+            let p = flow.Push { event:event.clone(),payload:sha("$i"),before:std.text.repeat("0",40),
+                created:true,forced:false,received:START_RETRY }
+            assert receive_push(p)? is .Received
+            if i == 41 { prior = source_history(history,.None)? }
+            if i == 42 {
+                let route = flow.Routing { event,observed:std.text.repeat("d",40),admission:.None }
+                assert route_with(route,"unused",.None)? is .Delivery(_)
+            }
+        }
+        assert prior.pushes.seq == 32 && prior.deliveries.seq == 0
+        let later = source_history(history,.Some(prior.clone()))?
+        assert later.pushes.seq == 33 && later.deliveries.seq == 1
+        sql.exec_script("DELETE FROM deliveries")?
+        audit_deliveries(history)?
+        let missing: Option<SourceHistory> = try source_history(history,.Some(later))
+        assert missing.is_none()
+        let _ = source_history(history,.Some(prior.clone()))?
+        sql.exec_script("UPDATE github_pushes SET seq=34 WHERE seq=31")?
+        assert (try audit_deliveries(history)) is .Err(sql.Error.Decode)
+        // A contiguous swap still needs the independent history witness.
+        sql.exec_script("UPDATE github_pushes SET seq=31 WHERE seq=32; UPDATE github_pushes SET seq=32 WHERE seq=34")?
+        audit_deliveries(history)?
+        let reordered: Option<SourceHistory> = try source_history(history,.Some(prior))
+        assert reordered.is_none()
+    }
+}
+
+test "a fleet history pin spans activation and withdrawal across recovery generations" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed } {
+        bootstrap()?
+        let initial = sql.tx { mut tx: sql.Tx => fleet_prefix(tx,.None)? }?
+        let .Fleet(empty) = workers(.Restrict,START_RETRY)? else { assert false; return }
+        let pin = std.text.repeat("c",64)
+        let target = flow.Placement { pin:pin.clone(),image:std.text.repeat("a",64),slots:1,
+            enrollment:std.text.repeat("b",64),daemon:std.text.repeat("d",64) }
+        assert workers(.Allow { generation:empty.generation.clone(),revision:0,target },START_RETRY)? is .Fleet(_)
+        let allowed = sql.tx { mut tx: sql.Tx => fleet_prefix(tx,initial)? }?
+        assert allowed is .Some(a) && a.seq == 3
+        assert workers(.Withdraw { generation:empty.generation.clone(),revision:1,pin },LIMIT_RETRY)? is .Fleet(_)
+        let withdrawn = sql.tx { mut tx: sql.Tx => fleet_prefix(tx,allowed)? }?
+        assert withdrawn is .Some(w) && w.seq == 4
+        sql.tx_write { mut tx: sql.Tx => reset_fleet(tx,std.text.repeat("e",64),std.text.repeat("a",64))? }?
+        let after = sql.tx { mut tx: sql.Tx => fleet_prefix(tx,withdrawn)? }?
+        assert after is .Some(next) && next.seq == 5
+        // Same number of decisions and same final permissions.
+        sql.tx_write { mut tx: sql.Tx =>
+            let old = LIMIT_RETRY
+            let changed = START_RETRY
+            let _ = tx.exec(sql"UPDATE fleet SET body=replace(body,$old,$changed)")?
+        }?
+        let rewritten = sql.tx { mut tx: sql.Tx => fleet_prefix(tx,after)? }?
+        assert rewritten.is_none()
+    }
+}

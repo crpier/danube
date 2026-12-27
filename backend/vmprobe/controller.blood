@@ -1,0 +1,117 @@
+namespace vmprobe
+
+/// Qualification harness only. A fresh standalone controller owns the
+/// private database for each exchange. No part of it is mounted in the VM.
+priv fn controller(query: flow.Query) -> flow.Reply needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("/backend/danube-controller")
+    cmd.args = ["stdio"]
+    cmd.cwd = "/tmp/controller"
+    cmd.timeout_ns = 3_000_000_000
+    cmd.env = .Some([])
+    let child = std.sys.spawn_stdin(cmd) ?? fail error("Cannot contact probe controller")
+    if (try child.write_all(std.json.encode(query))).is_err() {
+        child.abort()
+        fail error("Cannot send probe request")
+    }
+    let out = child.close() ?? fail error("Lost controller response")
+    if out.timed_out || !(out.status is .Code { code:0 }) || out.stdout.len() > 49152 {
+        fail error("Probe controller refused request: ${out.stderr}")
+    }
+    std.json.decode<flow.Reply>(out.stdout) ?? fail error("Malformed controller response")
+}
+
+priv fn identify(o: Offer, mode: str) -> flow.ProbeId needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let .Some(observer) = signatures.public_key("/tmp/observer.pub") else { fail error("Missing guest observer") }
+    if signatures.public_key("/tmp/controller/guest-observer.pub") != .Some(observer) {
+        fail error("Guest observer differs from controller pin")
+    }
+    let .Fleet(fleet) = controller(.Workers(.Show))? else { fail error("Missing controller policy") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("/tmp/controller/guest-profile.json",1024)
+        ?? fail error("Missing controller guest profile")
+    let raw = data.into_str() ?? fail error("Invalid controller guest profile")
+    let bundle = std.json.decode<flow.GuestBundle>(raw) ?? fail error("Invalid controller guest profile")
+    if !flow.digest(fleet.generation) || !flow.valid_guest(bundle) || flow.guest_packet(bundle) != raw ||
+        bundle.kernel != o.kernel || bundle.initrd != o.initrd { fail error("Unexpected controller guest profile") }
+    let id = flow.ProbeId { domain:o.domain.clone(), generation:fleet.generation.clone(), profile:flow.guest_profile(bundle) }
+    if mode == "transfer" {
+        let grant = std.sys.Fs.read_regular_bounded_nofollow("/tmp/controller/guest-input.json",2048)
+            ?? fail error("Missing guest transfer grant")
+        let packet = grant.into_str() ?? fail error("Invalid guest transfer grant")
+        let approved = std.json.decode<flow.ProbeId>(packet) ?? fail error("Invalid guest transfer grant")
+        if approved.profile != id.profile || approved.generation != id.generation || approved.input.is_none() || approved.scope.is_some() ||
+            flow.probe_packet(approved) != packet || !flow.valid_probe_request(.Reserve { id:approved.clone() }) {
+            fail error("Unexpected guest transfer grant")
+        }
+        return approved
+    }
+    id
+}
+
+priv fn request(id: flow.ProbeId, q: flow.Probe) -> flow.ProbeReceipt needs { std.sys.Process } fails { Failure } {
+    let .Probe(r) = controller(.Probe(q.clone()))? else { fail error("Controller refused guest offer") }
+    if r.offer.id != id || !flow.valid_offer(r.offer) ||
+        (!r.payload.is_empty() && (!r.fresh || !(q is .Ready { .. }) || id.input.is_none())) {
+        fail error("Unexpected guest reservation")
+    }
+    r.clone()
+}
+
+priv fn handoff(id: flow.ProbeId, boot: str) -> (str,str)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    let r = if id.scope.is_some() {
+        std.sys.Stdio.write_out("$boot\n") ?? fail error("Lost guest observer")
+        let raw = receive(0,49152) ?? fail error("Missing guest assignment")
+        let reply = std.json.decode<flow.ProbeReceipt>(raw) ?? fail error("Invalid guest assignment")
+        if std.json.encode(reply) != raw || !flow.valid_offer(reply.offer) || reply.offer.id != id ||
+            !reply.offer.accepted.is_empty() || (id.input.is_none() && !reply.payload.is_empty()) {
+            fail error("Unexpected scoped assignment")
+        }
+        reply
+    } else { request(id,.Ready { id:id.clone(),boot:boot.clone() })? }
+    let o = r.offer
+    let now = std.sys.Clock.wall().ns
+    let start = std.time.parse_rfc3339(o.reserved) ?? fail error("Missing offer time")
+    let end = std.time.parse_rfc3339(o.deadline) ?? fail error("Missing offer deadline")
+    if !r.fresh || o.boot != boot || !o.retired.is_empty() || o.attempt.is_empty() ||
+        now < start.ns || now >= end.ns { fail error("Lost fresh controller handoff") }
+    if id.input is .Some(entry) {
+        let bytes = payload_bytes(r.payload) ?? fail error("Invalid guest payload")
+        if bytes.len() != entry.artifact.bytes || sha(bytes.view_of()) != entry.artifact.digest {
+            fail error("Guest payload differs from receipt")
+        }
+        if !entry.members.is_empty() && flow.file_members(entry.members,bytes.view_of()).is_none() {
+            fail error("Guest payload differs from module declaration")
+        }
+    }
+    (o.attempt.clone(),r.payload.clone())
+}
+
+priv fn retirement_target(o: Offer) -> Option<flow.ProbeOffer> needs { std.sys.Process } fails { Failure } {
+    let .Some(id) = o.control else { return .None }
+    if !o.retired { fail error("Guest still held") }
+    let reply = controller(.Probe(.Inspect { domain:o.domain.clone() }))?
+    if reply is .Missing && o.phase == .Preparing { return .None }
+    let .Probe(r) = reply else { fail error("Missing guest reservation") }
+    let prior = r.offer
+    if prior.id != id || !flow.valid_offer(prior) || (!prior.boot.is_empty() && prior.boot != o.boot) ||
+        (!o.attempt.is_empty() && prior.attempt != o.attempt) ||
+        (!prior.digest.is_empty() && prior.digest != o.digest) { fail error("Guest reservation mismatch") }
+    if !prior.retired.is_empty() { return .None }
+    .Some(prior.clone())
+}
+
+/// Recover a committed assignment even when the response was lost before
+/// the host recorded it. Recovery only closes the offer. Never dispatch.
+priv fn reconcile(o: Offer) needs { std.sys.Process } fails { Failure } {
+    let .Some(prior) = retirement_target(o)? else { return }
+    let cmd = std.sys.command("/agent")
+    cmd.args = ["witness"]
+    cmd.cwd = HOME
+    cmd.timeout_ns = 8_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? fail error("Cannot contact guest observer")
+    if out.timed_out || !(out.status is .Code { code:0 }) || out.stdout.len() > 1024 {
+        fail error("Guest retirement unverified: ${out.stderr}")
+    }
+    let receipt = request(prior.id,.Retire { id:prior.id.clone(),attempt:prior.attempt.clone(),signature:out.stdout.clone() })?
+    if receipt.offer.retired.is_empty() || receipt.offer.attempt != prior.attempt { fail error("Guest retirement missing") }
+}

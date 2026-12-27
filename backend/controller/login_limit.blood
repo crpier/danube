@@ -1,0 +1,44 @@
+namespace controller
+
+/// One loopback listener. A claimed person is untrusted until sign-in;
+/// never allocate counters per supplied name, commit or registration.
+/// Store credit as elapsed nanoseconds to preserve fractional refills.
+priv const LOGIN_COST: u64 = 250_000_000
+priv const LOGIN_BURST: u64 = 8_000_000_000
+@derive(Copy)
+priv struct LoginBudget { tick: u64 = 0, credit: u64 = LOGIN_BURST }
+
+priv fn spend_login(mut budget: LoginBudget, now: u64) -> bool {
+    if now < budget.tick { return false }
+    let elapsed = now - budget.tick
+    budget.tick = now
+    if elapsed >= LOGIN_BURST - budget.credit { budget.credit = LOGIN_BURST }
+    else { budget.credit += elapsed }
+    if budget.credit < LOGIN_COST { return false }
+    budget.credit -= LOGIN_COST
+    true
+}
+
+/// Keep issuance separate so a burst of challenges cannot consume the
+/// budget for completing a signed claim. A session can always sign itself out.
+priv fn login_capacity(state: std.sync.Mutex<CheckSessions>, route: u32, now: u64) -> bool {
+    if route != 46 && route != 47 && route != 57 && route != 67 { return true }
+    std.sync.Mutex.with<CheckSessions,bool>(state,|mut store: CheckSessions| -> bool {
+        if route == 46 { return spend_login(mut store.challenges,now) }
+        spend_login(mut store.claims,now)
+    })
+}
+
+test "challenge and claim limits preserve fractional time, reject rollback and never delay sign-out" {
+    let state: std.sync.Mutex<CheckSessions> = std.sync.Mutex.new(CheckSessions {})
+    for _ in 0..32 { assert login_capacity(state,46,10) }
+    assert !login_capacity(state,46,10) && !login_capacity(state,46,9)
+    assert !login_capacity(state,46,LOGIN_COST) && !login_capacity(state,46,LOGIN_COST+9)
+    assert login_capacity(state,46,LOGIN_COST+10) && !login_capacity(state,46,LOGIN_COST+10)
+    for _ in 0..32 { assert login_capacity(state,47,10) }
+    assert !login_capacity(state,47,10) && !login_capacity(state,57,10) && !login_capacity(state,67,10)
+    assert login_capacity(state,48,10) && login_capacity(state,49,10)
+    for _ in 0..32 { assert login_capacity(state,47,18446744073709551615u64) }
+    assert !login_capacity(state,47,18446744073709551615u64)
+    let _ = std.sync.Mutex.into_inner<CheckSessions>(move state)
+}

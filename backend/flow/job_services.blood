@@ -1,0 +1,89 @@
+namespace flow
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TeamId { pub name: str }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum ServiceManagement { Team }
+
+/// A dedicated integration can claim read invitations for one client
+/// in one organization. Its owners receive no implicit observer grants.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JobService {
+    pub organization: OrganizationId, pub owner: TeamId, pub client: str, pub expires: str,
+    @std.Json(omit_empty) pub retired: Vec<str> = [],
+    @std.Json(omit_empty) pub management: Option<ServiceManagement> = .None,
+    @std.Json(omit_empty) pub approval: Option<TeamApproval> = .None,
+}
+
+priv fn responsible_team(roster: Roster, service: JobService) -> bool {
+    for org in roster.check_organizations {
+        if org.id != service.organization { continue }
+        for entry in org.members {
+            if entry.active && entry.teams.contains(service.owner.name) { return true }
+        }
+    }
+    false
+}
+
+priv fn valid_job_service(roster: Roster, who: Member, installed: i64, initial: bool) -> bool {
+    let .Some(service) = who.job_service else { return true }
+    if who.kind != .Service || !who.teams.is_empty() || who.builder.is_some() || !who.logins.is_empty() ||
+        !token(service.organization.name) || !token(service.owner.name) || !token(service.client) ||
+        service.retired.len() > 7 || (initial && !service.retired.is_empty()) { return false }
+    let expiry = std.time.parse_rfc3339(service.expires) ?? return false
+    if expiry.ns <= 0 || std.time.format_rfc3339(expiry) != service.expires { return false }
+    if !who.active {
+        return for org in roster.check_organizations { if org.id == service.organization { break true } } else { false }
+    }
+    expiry.ns > installed && expiry.ns-installed <= 2_592_000_000_000_000 && responsible_team(roster,service)
+}
+
+/// When the seven inline slots are full, the next rotation starts a
+/// new list with the outgoing credential. Reserve the entire prior list
+/// in predecessor order, independently of any reordering in the proposal.
+pub fn service_archive(old: RosterRecord, proposed: Roster) -> Vec<str> {
+    let retired = old.retired_services.clone()
+    for who in old.roster.members {
+        let .Some(service) = who.job_service else { continue }
+        if service.retired.len() != 7 { continue }
+        let .Some(next) = member(proposed,who.id) else { continue }
+        if who.key == next.key { continue }
+        for key in service.retired { retired.push(key.clone()) }
+    }
+    retired
+}
+
+/// Continuing credentials cannot change expiry. Rotation reserves the
+/// previous key permanently. Recovery and reactivation require rotation.
+priv fn service_successor(prior: Member, next: Member, recovery: bool) -> bool {
+    let .Some(old) = prior.job_service else { return next.job_service.is_none() && prior.key == next.key }
+    let .Some(service) = next.job_service else { return false }
+    if old.organization != service.organization || old.owner != service.owner || old.client != service.client { return false }
+    if old.management.is_some() && service.management != old.management { return false }
+    if prior.key == next.key {
+        return service.expires == old.expires && service.retired == old.retired && (!next.active || (prior.active && !recovery))
+    }
+    if !next.active { return false }
+    if old.retired.len() == 7 { return service.retired == [prior.key.clone()] }
+    let history = old.retired.clone()
+    history.push(prior.key.clone())
+    history == service.retired
+}
+
+/// Both the permission and credential deadlines are exclusive.
+pub fn observer_lifetime(who: Member, until: i64) -> bool {
+    let .Some(service) = who.job_service else { return true }
+    let expiry = std.time.parse_rfc3339(service.expires) ?? return false
+    until <= expiry.ns
+}
+
+priv fn service_recipient(rule: ObserverRule, who: Member) -> bool {
+    let .Some(service) = who.job_service else { return false }
+    let .Member { id } = rule.subject else { return false }
+    who.kind == .Service && who.active && id == who.id && rule.client == service.client &&
+        rule.organization == .Some(service.organization.clone()) && rule.retry.is_none()
+}

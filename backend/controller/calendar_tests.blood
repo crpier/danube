@@ -1,0 +1,167 @@
+namespace controller
+
+priv fn decide_tick(tick: flow.Tick, head: flow.RegistrationHead, reg: snapshots.Registration, fresh: str, now: i64)
+    -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    provide { RecordedTime(utc(now)) } { write_tick(tick,head,reg,fresh)? }
+}
+
+priv fn clock_tick(at: str) -> flow.Tick {
+    let activation = std.text.repeat("c", 64)
+    let result = flow.Tick { name: "nightly", activation: activation.clone(), intended: at.clone() }
+    if !at.is_empty() {
+        let graph = flow.Graph {
+            supervised: true, checkout: .Some(flow.Checkout {
+                registration: "nightly", activation: activation.clone(), branch: "main",
+                definition: std.text.repeat("b", 40), subject: std.text.repeat("a", 40), intended: at.clone(),
+            }),
+            stages: [flow.Stage { label: "Verify", jobs: [
+                flow.Job { id: "unit", label: "Unit", recipe: activation.clone(), dependencies: [], phase: .Queued },
+            ] }],
+        }
+        result.admission = .Some(.Submit { key: flow.tick_key(activation, at), source: activation.clone(), graph })
+    }
+    result
+}
+
+priv fn daily() -> snapshots.Registration {
+    snapshots.Registration {
+        repository:"/test", fixed:[],
+        name: "nightly", definition: std.text.repeat("b", 40), branch: "main",
+        snapshot: std.text.repeat("d", 64), previous: "", cron: "0 2 * * *",
+    }
+}
+
+test "UTC schedule decisions fence overlap, restart, backward time and admission on the same commit" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let preview = clock_tick("")
+        let head = flow.RegistrationHead { activation: preview.activation.clone(), paused: false, since: "2026-01-01T00:00:00Z" }
+        let first = clock_tick("2026-01-03T02:00:00Z")
+        let second = clock_tick("2026-01-04T02:00:00Z")
+        let third = clock_tick("2026-01-05T02:00:00Z")
+        let now = instant("2026-01-03T02:15:00Z")?
+        let .Calendar(view) = decide_tick(preview, head, daily(), "", now)? else { assert false; return }
+        assert view.next.len() == 5 && view.next[0] == second.intended && view.needs_source
+        assert view.due == .Some(first.intended.clone()) && view.latest.is_none()
+        assert decide_tick(second, head, daily(), "future", now)? is .Conflict
+        let .Some(cmd) = first.admission else { assert false; return }
+        assert commit(cmd, "manual", utc(now))? is .Conflict
+        let .Calendar(start) = decide_tick(first, head, daily(), "one", now)? else { assert false; return }
+        let .Some(item) = start.latest else { assert false; return }
+        assert item.run == .Some("one") && item.first_due == "2026-01-01T02:00:00Z"
+        let .Calendar(replay) = decide_tick(first, head, daily(), "never", now + 1)? else { assert false; return }
+        assert replay.latest == start.latest && read_run("never")?.is_none()
+        let .Calendar(back) = decide_tick(preview, head, daily(), "", instant(head.since)?)? else { assert false; return }
+        assert back.due.is_none() && back.next[0] == second.intended
+        let later = instant(second.intended)?
+        let .Calendar(skip) = decide_tick(second, head, daily(), "two", later)? else { assert false; return }
+        let .Some(overlap) = skip.latest else { assert false; return }
+        assert overlap.decision == .Overlap && overlap.blocking == .Some("one") && read_run("two")?.is_none()
+        assert commit(.Cancel { key: "stop", run: "one" }, "", utc(later))? is .Accepted { .. }
+        let .Calendar(again) = decide_tick(second, head, daily(), "two", later)? else { assert false; return }
+        assert again.latest == skip.latest && read_run("two")?.is_none()
+        assert decide_tick(first, head, daily(), "stale", later)? is .Conflict
+        let .Calendar(last) = decide_tick(third, head, daily(), "three", instant(third.intended)?)? else { assert false; return }
+        assert last.latest is .Some(entry) && entry.run == .Some("three")
+        let .Some(run) = read_run("three")? else { assert false; return }
+        audit_history(run)?
+        sql.exec_script("DELETE FROM occurrences WHERE run='three'")?
+        assert (try audit_history(run)).is_err()
+    }
+}
+
+test "weekly checks skip unselected dates and recover the last eligible minute across a year boundary" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let reg = daily()
+        let plan = ci.Plan { stages:[],form:.Some(ci.Form {
+            defaults:"{}",fields:[],triggers:ci.weekly("main",[.Fri,.Sun],2,0) }) }
+        reg.cron = snapshots.connected_schedule("main",plan) ?? fail sql.Error.Decode
+        let preview = clock_tick("")
+        let head = flow.RegistrationHead { activation:preview.activation.clone(),paused:false,since:"2025-12-26T02:00:00Z" }
+        let sunday = clock_tick("2026-01-04T02:00:00Z")
+        let now = instant("2026-01-04T02:05:00Z")?
+        let .Calendar(view) = decide_tick(preview,head,reg,"",now)? else { assert false; return }
+        assert view.due == .Some(sunday.intended.clone()) && view.needs_source
+        assert view.next[0] == "2026-01-09T02:00:00Z" && view.next[1] == "2026-01-11T02:00:00Z"
+        assert decide_tick(clock_tick("2026-01-03T02:00:00Z"),head,reg,"wrong",now)? is .Conflict
+        let .Calendar(start) = decide_tick(sunday,head,reg,"one",now)? else { assert false; return }
+        let .Some(item) = start.latest else { assert false; return }
+        assert item.run == .Some("one") && item.first_due == "2025-12-28T02:00:00Z"
+        let .Calendar(again) = decide_tick(sunday,head,reg,"two",now+1)? else { assert false; return }
+        assert again.latest == start.latest && read_run("two")?.is_none()
+        let .Some(run) = read_run("one")? else { assert false; return }
+        audit_history(run)?
+    }
+}
+
+test "selected UTC hours share a cursor and overlap policy across midnight" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let reg = daily()
+        let plan = ci.Plan { stages:[],form:.Some(ci.Form {
+            defaults:"{}",fields:[],triggers:ci.at_hours("main",[.Sat,.Sun],[23,0,9],15) }) }
+        reg.cron = snapshots.connected_schedule("main",plan) ?? fail sql.Error.Decode
+        assert reg.cron == "15 0,9,23 * * 0,6"
+        let preview = clock_tick("")
+        let head = flow.RegistrationHead { activation:preview.activation.clone(),paused:false,since:"2026-01-02T22:00:00Z" }
+        let late = clock_tick("2026-01-03T23:15:00Z")
+        let now = instant("2026-01-03T23:19:00Z")?
+        let .Calendar(view) = decide_tick(preview,head,reg,"",now)? else { assert false; return }
+        assert view.due == .Some(late.intended.clone()) && view.needs_source
+        assert view.next[0] == "2026-01-04T00:15:00Z" && view.next[3] == "2026-01-10T00:15:00Z"
+        assert decide_tick(clock_tick("2026-01-03T09:15:00Z"),head,reg,"wrong",now)? is .Conflict
+        let .Calendar(start) = decide_tick(late,head,reg,"first",now)? else { assert false; return }
+        assert start.latest is .Some(item) && item.first_due == "2026-01-03T00:15:00Z"
+        let early = clock_tick(view.next[0])
+        let .Calendar(skip) = decide_tick(early,head,reg,"second",instant(early.intended)?)? else { assert false; return }
+        assert skip.latest is .Some(item) && item.decision == .Overlap && item.blocking == .Some("first")
+        let .Calendar(back) = decide_tick(preview,head,reg,"",now)? else { assert false; return }
+        assert back.due.is_none() && back.next[0] == view.next[1] && read_run("second")?.is_none()
+        let history = occurrences(flow.HistoryRequest { name:"nightly" })?
+        assert history.items.len() == 2 && history.items[1].intended == late.intended
+    }
+}
+
+test "missed UTC occurrences advance once, pause has no backlog, and dense gaps take bounded work" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let request = clock_tick("2026-01-03T02:00:00Z")
+        request.admission = .None
+        let head = flow.RegistrationHead { activation: request.activation.clone(), paused: true, since: "2000-01-01T00:00:00Z" }
+        let now = instant("2026-01-03T02:15:00Z")? + 1
+        assert decide_tick(request, head, daily(), "r", now)? is .Conflict
+        head.paused = false
+        let .Calendar(view) = decide_tick(request, head, daily(), "r", now)? else { assert false; return }
+        let .Some(row) = view.latest else { assert false; return }
+        assert row.decision == .Missed && row.run.is_none() && row.first_due == "2000-01-01T02:00:00Z"
+        let .Calendar(again) = decide_tick(clock_tick(""), head, daily(), "", now)? else { assert false; return }
+        assert again.due.is_none() && again.latest == view.latest && read_run("r")?.is_none()
+        let every = schedule.CronSchedule.parse("* * * * *")?
+        assert last_due(every, instant(head.since)?, now) == now - 1
+        head.since = "2026-01-06T02:01:00Z"
+        let .Calendar(resumed) = decide_tick(clock_tick(""), head, daily(), "", instant(head.since)?)? else { assert false; return }
+        assert resumed.due.is_none() && resumed.next[0] == "2026-01-07T02:00:00Z"
+    }
+}
+
+test "occurrence history pages across gaps without starting stale runs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let tick = clock_tick("")
+        let head = flow.RegistrationHead { activation: tick.activation.clone(), paused: false, since: "2026-01-01T00:00:00Z" }
+        let at = instant("2026-01-01T02:00:00Z")?
+        for _ in 0..34 {
+            tick.intended = utc(at)
+            assert decide_tick(tick, head, daily(), "", at + 3_600_000_000_000)? is .Calendar(_)
+            at += 86_400_000_000_000
+        }
+        let first = occurrences(flow.HistoryRequest { name: "nightly" })?
+        assert first.items.len() == 32 && first.items[0].intended == tick.intended
+        let .Some(before) = first.before else { assert false; return }
+        let last = occurrences(flow.HistoryRequest { name: "nightly", before: before.clone() })?
+        assert last.before.is_none() && last.items.len() == 2
+        assert last.items[0].intended == "2026-01-02T02:00:00Z" && last.items[1].intended == "2026-01-01T02:00:00Z"
+        assert sql.scalar<i64>("SELECT count(*) FROM runs", [])? == 0
+    }
+}

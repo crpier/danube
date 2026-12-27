@@ -1,0 +1,103 @@
+namespace flow
+
+/// A digest identifies bytes. A separate receipt identifies their origin.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Import {
+    pub alias: str, pub run: str, pub source: str, pub job: str, pub attempt: str,
+    pub slot: str, pub artifact: Artifact,
+    @std.Json(omit_empty) pub members: Vec<str> = [],
+}
+
+pub fn receipt_for(alias: str, run: str, source: str, graph: Graph, id: str) -> Option<Import> {
+    // Guest and trial products have local operator custody only. Do not
+    // turn an experiment into a downstream or delegated grant.
+    if graph.guest.is_some() || graph.trial.is_some() { return .None }
+    if !token(alias) || !token(run) || !digest(source) || conclusion(graph) != .Some(.Succeeded) { return .None }
+    let .Some(job) = producer(graph, id, graph.stages.len()) else { return .None }
+    let .Finished { attempt, outcome: .Succeeded } = job.phase else { return .None }
+    let .Some(report) = job.report else { return .None }
+    let .Some(artifact) = report.artifact else { return .None }
+    .Some(Import {
+        alias: alias.clone(), run: run.clone(), source: source.clone(), job: id.clone(),
+        attempt: attempt.clone(), slot: job.artifact.clone(), artifact: artifact.clone(),
+        members:job.artifact_files.clone(),
+    })
+}
+
+priv fn valid_import(entry: Import) -> bool {
+    token(entry.alias) && token(entry.run) && token(entry.job) && token(entry.slot) &&
+        token(entry.attempt) && digest(entry.source) && digest(entry.artifact.digest) &&
+        entry.artifact.bytes <= ARTIFACT_LIMIT && (entry.members.is_empty() || valid_members(entry.members))
+}
+
+priv fn valid_guest_import(entry: Import) -> bool {
+    valid_import(entry) && entry.members.is_empty() && entry.artifact.bytes > 0 && entry.artifact.bytes <= 32768
+}
+
+/// File sets require a separate profile. No path, package metadata or
+/// executable flag is accepted at this boundary, even for trusted builds.
+pub fn wheel_modules(names: [str]) -> bool {
+    if !valid_members(names) { return false }
+    let init = false
+    for name in names {
+        if name == "__init__.py" { init = true }
+        if name.len() > 24 { return false }
+        let stem = std.text.strip_suffix(name,".py") ?? return false
+        if stem.is_empty() { return false }
+        for i in 0..stem.len() {
+            let c = stem.byte(i)
+            if !(c == '_' || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9')) { return false }
+        }
+    }
+    init
+}
+
+priv fn guest_material(entry: Import, service: Option<GuestService>) -> bool {
+    if service != .Some(.WheelFiles) { return valid_guest_import(entry) }
+    valid_import(entry) && entry.artifact.bytes > 0 && entry.artifact.bytes <= 32768 && wheel_modules(entry.members)
+}
+
+test "only a module profile accepts flat, exact Python source declarations" {
+    let entry = Import { alias:"probe",run:"parent",job:"pack",source:std.text.repeat("b",64),
+        attempt:"one",slot:"module",artifact:guest_fixture(),members:["__init__.py","helper_1.py"] }
+    assert guest_material(entry,.Some(.WheelFiles))
+    assert !guest_material(entry,.None) && !guest_material(entry,.Some(.Sqlite)) && !guest_material(entry,.Some(.Wheel))
+    entry.artifact.bytes = 32769
+    assert !guest_material(entry,.Some(.WheelFiles))
+    assert !wheel_modules(["helper.py"]) && !wheel_modules(["__init__.py","__init__.py"])
+    for name in ["pkg/a.py","setup.cfg","pyproject.toml","name.extra.py","util-1.py","util.py/","tool.so","very_long_module_name_9.py"] {
+        assert !wheel_modules(["__init__.py",name.clone()])
+    }
+    assert !wheel_modules(["1.py","__init__.py"]) && !wheel_modules([".py","__init__.py"])
+}
+
+/// A proposal may name slots. Only the original admission can supply
+/// bindings, and later passes may use only those bindings.
+pub fn bound_imports(graph: Graph) -> bool {
+    if graph.imports.len() > 8 { return false }
+    let used: Vec<str> = []
+    for stage in graph.stages {
+        for job in stage.jobs {
+            for name in job.imports {
+                let granted = for entry in graph.imports {
+                    if entry.alias == name {
+                        if !entry.members.is_empty() && job.scratch.is_some() { break false }
+                        if graph.guest is .Some(route) { break guest_material(entry,route.service) }
+                        break true
+                    }
+                } else { false }
+                if !granted { return false }
+                used.push(name.clone())
+            }
+        }
+    }
+    for i in 0..graph.imports.len() {
+        let entry = graph.imports[i]
+        if !valid_import(entry) || (graph.guest.is_some() && entry.artifact.bytes > 32768) { return false }
+        for j in 0..i { if graph.imports[j].alias == entry.alias { return false } }
+        let present = for name in used { if name == entry.alias { break true } } else { false }
+        if !present { return false }
+    }
+    true
+}

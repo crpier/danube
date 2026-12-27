@@ -1,0 +1,351 @@
+namespace local
+
+pub shareable service Channel {
+    fn request(query: flow.Query, inventory_wait: u64) -> flow.Reply fails { Problem };
+    fn access(change: flow.AccessChange) -> flow.AccessReceipt fails { Problem };
+    fn sessions(action: flow.SessionAction) -> flow.SessionReceipt fails { Problem };
+    fn origin() -> Option<str>;
+    fn storage() -> str fails { Problem };
+}
+
+pub fn Channel.call(query: flow.Query) -> flow.Reply needs { Channel } fails { Problem } {
+    Channel.request(query,0)?
+}
+
+priv fn hold_state(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let handle = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail problem("Cannot open private state")
+    if (try std.sys.Fs.lock(handle, .SharedNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move handle)
+        fail problem("State is offline for maintenance")
+    }
+    move handle
+}
+
+priv fn private_dir(state: str, create: bool) needs { std.sys.Fs } fails { Problem } {
+    if !state.starts_with("/") { fail problem("Expected an absolute local state directory") }
+    if create && !(std.sys.Fs.exists(state) ?? fail problem("Cannot check local state")) {
+        if (try std.sys.Fs.create_dir_mode(state, 0o700)).is_err() && !(std.sys.Fs.exists(state) ?? false) {
+            fail problem("Cannot create private $state; check its parent directory")
+        }
+    }
+    let stat = std.sys.Fs.lstat(state) ?? fail problem("Missing local state at $state")
+    if !(stat.kind is .Dir) || (stat.mode & 0o077u16) != 0 { fail problem("Expected a private state directory (0700)") }
+    if std.sys.Fs.exists("$state/.restoring") ?? fail problem("Cannot check restore state") {
+        fail problem("Refusing incomplete restore")
+    }
+}
+
+/// An authenticated remote observation can require the signer and six
+/// bounded HTTPS requests, including revocation, before a fresh admission.
+priv fn git_decision(query: flow.Query) -> bool {
+    match query {
+        .Commit(.Submit { graph, .. }) => graph.checkout.is_some() || graph.trial.is_some(),
+        .Route(_) => true,
+        .Tick(t) => t.admission.is_some(),
+        _ => false,
+    }
+}
+
+/// The compiler and Casket jobs never receive this service. The standalone
+/// client speaks to the controller on private pipes and opens no listener.
+pub layer Standalone(move backend: str, move state: str, move evaluator: str, move library: str,
+    move scratch: str, move previous: str, move wrapping: str, move git_history: str): Channel needs { std.sys.Fs, std.sys.Process } {
+    fn origin() -> Option<str> { .None }
+    fn storage() -> str fails { Problem } { state.clone() }
+    fn access(_change: flow.AccessChange) -> flow.AccessReceipt fails { Problem } {
+        fail problem("Set DANUBE_PORT to manage access on a live controller")
+    }
+    fn sessions(_action: flow.SessionAction) -> flow.SessionReceipt fails { Problem } {
+        fail problem("Set DANUBE_PORT to manage check sessions on a live controller")
+    }
+
+    fn request(query: flow.Query, inventory_wait: u64) -> flow.Reply fails { Problem } {
+        if inventory_wait != 0 { fail problem("Set DANUBE_PORT to wait for live inventory") }
+        if !backend.starts_with("/") || !state.starts_with("/") {
+            fail problem("Set DANUBE_BACKEND and an absolute user state directory for standalone execution")
+        }
+        private_dir(state, query is .Commit(.Submit { .. }))?
+        let cmd = std.sys.command("$backend/danube-controller")
+        cmd.cwd = state.clone()
+        let evaluate = match query {
+            .Commit(.Expand { .. }) | .Commit(.Reject { .. }) | .Commit(.Rerun { .. }) => true,
+            .Commit(.Submit { graph, .. }) => flow.needs_snapshot(graph),
+            .Route(route) => route.admission.is_some(),
+            .Tick(tick) => tick.admission.is_some(),
+            _ => false,
+        }
+        let vars: Vec<str> = []
+        if evaluate {
+            // The child runs in the state directory. Never resolve a
+            // relative temporary path there or inherit the caller's env.
+            if !scratch.starts_with("/") { fail problem("Expected absolute temporary directory") }
+            vars = ["DANUBE_EVALUATOR=$evaluator","DANUBE_WASMTIME_LIB=$library","TMPDIR=$scratch"]
+            if !previous.is_empty() && (query is .Commit(.Expand { .. }) || query is .Commit(.Reject { .. })) {
+                vars.push("DANUBE_REPLAY_EVALUATOR=$previous")
+            }
+        }
+        if git_decision(query) && !wrapping.is_empty() {
+            vars.push("DANUBE_GIT_WRAP_KEY=$wrapping")
+            vars.push("DANUBE_GIT_HISTORY=$git_history")
+        }
+        cmd.env = .Some(vars)
+        cmd.args = ["stdio"]
+        cmd.timeout_ns = if query is .GitHubCheck(_) { 90_000_000_000 }
+            else if git_decision(query) { 70_000_000_000 } else { 10_000_000_000 }
+        let child = std.sys.spawn_stdin(cmd) ?? fail problem("Cannot start the local controller")
+        let data = std.json.encode(query)
+        if (try child.write_all(data)) is .Err(_) {
+            child.abort()
+            fail problem("Cannot send controller request")
+        }
+        let out = child.close() ?? fail problem("Controller reply unavailable")
+        if out.timed_out || !(out.status is .Code { code: 0 }) { fail problem("Local controller failed: ${out.stderr}") }
+        std.json.decode<flow.Reply>(out.stdout) ?? fail problem("Invalid local controller reply")
+    }
+}
+
+priv fn local_state() -> str needs { std.sys.Env } {
+    std.sys.Env.var("DANUBE_STATE") ?? match std.sys.state_dir() {
+        .Some(dir) => "$dir/danube",
+        .None => "",
+    }
+}
+
+priv fn connection(state: str) -> flow.Connection needs { std.sys.Fs } fails { Problem } {
+    private_dir(state, false)?
+    // A hard-killed server may leave its last file behind. Do not send
+    // credentials to the old port when nobody owns this state directory.
+    let lock = statefiles.lock_file("$state/server.lock",false) ?? fail problem("Missing server lock")
+    defer std.sys.Fs.close_quiet(move lock)
+    let .Err(error) = try std.sys.Fs.lock(lock, .SharedNonBlocking) else { fail problem("Controller is not serving this directory") }
+    if !(error.kind is .WouldBlock) { fail problem("Cannot verify controller ownership") }
+    let path = "$state/${flow.CONNECTION}"
+    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail problem("Missing controller connection record")
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = statefiles.inspect(file,path) ?? fail problem("Invalid controller connection record")
+    let bytes = std.bytes.Bytes.new()
+    let size = std.sys.Fs.read_at(file,0,513,mut bytes) ?? fail problem("Cannot read controller connection record")
+    if size != stat.len || size > 512 { fail problem("Invalid controller connection record") }
+    let data = bytes.into_str() ?? fail problem("Invalid controller connection record")
+    let access = std.json.decode<flow.Connection>(data) ?? fail problem("Invalid controller connection record")
+    if access.port < 1 || access.port > 65535 || !flow.digest(access.worker) ||
+        !flow.digest(access.viewer) || access.worker == access.viewer {
+        fail problem("Invalid controller connection record")
+    }
+    access
+}
+
+/// Only the explicit view command prints a private link. Ordinary run
+/// output, logs and errors never include a credential.
+priv fn view_link(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.len() > 2 || (args.len() == 2 && !flow.token(args[1])) { fail problem("Usage: danube view [RUN] | view --rotate") }
+    let access = connection(local_state())?
+    let path = if args.len() == 2 { "orgs/local/runs/${args[1]}" } else { "" }
+    std.sys.Stdio.write_out("http://127.0.0.1:${access.port}/$path#viewer=${access.viewer}\n")
+        ?? fail problem("Cannot write private viewer link")
+    0
+}
+
+priv fn rotate_viewer() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { Problem } {
+    let current = connection(local_state())?
+    let change = flow.RotateViewer { expected:flow.viewer_id(current.viewer) }
+    let request = http.ClientRequest.post("http://127.0.0.1:${current.port}/dev/viewer/rotate").with_json(change)
+    let auth = request.with_header("Authorization","Bearer ${current.worker}") ?? fail problem("Invalid authorization header")
+    let response = http.Client.execute(auth) ?? fail problem("Viewer rotation response lost; verify the current connection")
+    if response.status != 204 { fail problem("Viewer rotation failed: HTTP ${response.status}") }
+    let next = connection(local_state())?
+    if next.port != current.port || next.worker != current.worker || next.viewer == current.viewer {
+        fail problem("Cannot confirm viewer rotation")
+    }
+    std.sys.Stdio.eprintln("Previous viewer links revoked. Use danube view for a new link.")
+    0
+}
+
+/// Simple polls can share the gate because the controller bounds their
+/// evaluator queue. Keep an exclusive turn for all other Git decisions.
+priv fn git_request(state: str, expected: flow.Connection, move request: http.ClientRequest, shared: bool)
+    -> http.ClientResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let locks = "$state/locks"
+    private_dir(locks,false)?
+    let gate = statefiles.lock_file("$locks/git-admission",true) ?? fail problem("Cannot open Git admission lock")
+    defer std.sys.Fs.close_quiet(move gate)
+    let start = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if now < start || now-start >= 5_000_000_000 { fail problem("Git admission busy; request not sent") }
+        let .Err(error) = try std.sys.Fs.lock(gate,if shared { .SharedNonBlocking } else { .ExclusiveNonBlocking }) else { break }
+        if !(error.kind is .WouldBlock) { fail problem("Cannot lock Git admission") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let current = connection(state)?
+    if current.port != expected.port || current.worker != expected.worker {
+        fail problem("Controller changed while waiting for Git admission")
+    }
+    http.Client.execute(request) ?? fail problem("Cannot reach the local controller")
+}
+
+pub layer Loopback(port: i64, move state: str): Channel needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    fn origin() -> Option<str> { .Some("http://127.0.0.1:$port") }
+    fn sessions(action: flow.SessionAction) -> flow.SessionReceipt fails { Problem } {
+        let current = connection(state)?
+        if current.port != port { fail problem("Controller port changed") }
+        let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/sessions").with_json(action)
+        req.max_response_bytes = SESSION_LIMIT
+        let authorized = req.with_header("Authorization", "Bearer ${current.worker}") ?? fail problem("Invalid authorization header")
+        let response = http.Client.execute(authorized) ?? fail problem("Session response lost; list sessions before retrying")
+        if response.status != 200 { fail problem("Session request failed: HTTP ${response.status}") }
+        response.json<flow.SessionReceipt>() ?? fail problem("Invalid session receipt")
+    }
+    fn access(change: flow.AccessChange) -> flow.AccessReceipt fails { Problem } {
+        let current = connection(state)?
+        if current.port != port { fail problem("Controller port changed") }
+        let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/access").with_json(change)
+        let authorized = req.with_header("Authorization", "Bearer ${current.worker}") ?? fail problem("Invalid authorization header")
+        let response = http.Client.execute(authorized) ?? fail problem("Access response lost; list grants before retrying")
+        if response.status != 200 { fail problem("Access request failed: HTTP ${response.status}") }
+        response.json<flow.AccessReceipt>() ?? fail problem("Invalid access receipt")
+    }
+    fn storage() -> str fails { Problem } {
+        let access = connection(state)?
+        if port != access.port { fail problem("DANUBE_PORT does not match the controller in DANUBE_STATE") }
+        state.clone()
+    }
+
+    fn request(query: flow.Query, inventory_wait: u64) -> flow.Reply fails { Problem } {
+        if inventory_wait > 60 || (inventory_wait != 0 && !(query is .ExpireArtifact(_) || query is .PruneArtifact(_))) {
+            fail problem("Invalid inventory wait")
+        }
+        let access = connection(state)?
+        if port != access.port { fail problem("DANUBE_PORT does not match the controller in DANUBE_STATE") }
+        let host = "http://127.0.0.1:$port"
+        let poll = query is .Commit(command) && flow.branch_poll(command)
+        let req = match query {
+            .Commit(cmd) => http.ClientRequest.post(if poll { "$host/dev/polls" } else { "$host/dev/commands" }).with_json(cmd),
+            .Work(run) => http.ClientRequest.get("$host/dev/runs/$run/work"),
+            .Evidence(run) => http.ClientRequest.get("$host/dev/runs/$run/evidence"),
+            .Logs(attempt) => http.ClientRequest.get("$host/dev/logs/$attempt"),
+            .Follow(attempt) => http.ClientRequest.get("$host/dev/logs/$attempt/follow"),
+            .Tail { attempt, lines } => http.ClientRequest.get("$host/dev/logs/$attempt/tail/$lines"),
+            .Messages(id) => http.ClientRequest.get("$host/dev/runs/$id/messages"),
+            .Shares(id) => http.ClientRequest.get("$host/dev/runs/$id/shares"),
+            .Timing(id) => http.ClientRequest.get("$host/dev/runs/$id/timings"),
+            .TestHistory { run,job } => http.ClientRequest.get("$host/dev/runs/$run/tests/$job"),
+            .Diagnose { run,job } => http.ClientRequest.get("$host/dev/runs/$run/diagnose/$job"),
+            .DiagnoseRun(id) => http.ClientRequest.get("$host/dev/runs/$id/diagnosis"),
+            .Estimates(id) => http.ClientRequest.get("$host/dev/runs/$id/timings/estimates"),
+            .Queue(after) => http.ClientRequest.get("$host/dev/queue/$after"),
+            .Runs(q) => http.ClientRequest.post("$host/dev/run-history").with_json(q),
+            .Route(route) => http.ClientRequest.post("$host/dev/deliveries").with_json(route),
+            .Tick(tick) => http.ClientRequest.post("$host/dev/ticks").with_json(tick),
+            .Occurrences(q) => http.ClientRequest.post("$host/dev/occurrences").with_json(q),
+            .Trials(q) => http.ClientRequest.post("$host/dev/trials").with_json(q),
+            .Previews(q) => http.ClientRequest.post("$host/dev/trials/previews").with_json(q),
+            .Tips(q) => http.ClientRequest.post("$host/dev/tips").with_json(q),
+            .Products(q) => http.ClientRequest.post("$host/dev/products").with_json(q),
+            .Updates(q) => http.ClientRequest.post("$host/dev/updates").with_json(q),
+            .SuiteTests(q) => http.ClientRequest.post("$host/dev/suite-tests").with_json(q),
+            .Health => http.ClientRequest.get("$host/dev/health"),
+            .Search(q) => http.ClientRequest.post("$host/dev/search").with_json(q),
+            .Output(q) => http.ClientRequest.post("$host/dev/log-pages").with_json(q),
+            .Notify(q) => http.ClientRequest.post("$host/dev/notifications").with_json(q),
+            .Workers(q) => http.ClientRequest.post("$host/dev/workers").with_json(q),
+            .Budget(pin) => http.ClientRequest.get("$host/dev/workers/$pin/budget"),
+            .Reservations(pin) => http.ClientRequest.get("$host/dev/workers/$pin/reservations"),
+            .Pool(name) => http.ClientRequest.get("$host/dev/pools/$name"),
+            .Cleanup(q) => http.ClientRequest.post("$host/dev/workers/cleanup").with_json(q),
+            .Renew(q) => http.ClientRequest.post("$host/dev/workers/renew").with_json(q),
+            .Probe(q) => http.ClientRequest.post("$host/dev/workers/probes").with_json(q),
+            .GuestPreview(q) => http.ClientRequest.post("$host/dev/workers/guest-preview").with_json(q),
+            .GuestBuild(q) => http.ClientRequest.post("$host/dev/workers/guest-build").with_json(q),
+            .Inbox(q) => http.ClientRequest.post("$host/dev/inbox").with_json(q),
+            .Acknowledge(q) => http.ClientRequest.post("$host/dev/inbox/ack").with_json(q),
+            .Verdict(q) => http.ClientRequest.post("$host/dev/verdict").with_json(q),
+            .GitHubCheck(q) => http.ClientRequest.post("$host/dev/github-check").with_json(q),
+            .GroupReports(q) => http.ClientRequest.post("$host/dev/github-check/groups").with_json(q),
+            .UnknownReports(q) => http.ClientRequest.post("$host/dev/github-check/unknown").with_json(q),
+            .PushHistory(q) => http.ClientRequest.post("$host/dev/push-history").with_json(q),
+            .Coverage(q) => http.ClientRequest.post("$host/dev/check-coverage").with_json(q),
+            .Holds(q) => http.ClientRequest.post("$host/dev/artifact-holds").with_json(q),
+            .ExpireArtifact(q) => http.ClientRequest.post("$host/dev/expire-artifact").with_json(q),
+            .PruneArtifact(q) => http.ClientRequest.post("$host/dev/prune-artifact").with_json(q),
+            .ServiceUsage(id) => http.ClientRequest.get("$host/dev/job-services/$id"),
+            .Delivery(id) => http.ClientRequest.get("$host/dev/deliveries/${id.registration}/${id.delivery}"),
+            .ExplainDelivery(id) => http.ClientRequest.get("$host/dev/deliveries/${id.registration}/${id.delivery}/explain"),
+            .Pushes(q) => {
+                let page = http.ClientRequest.get("$host/dev/pushes/${q.registration}/${q.activation}")
+                if !q.delivery.is_empty() {
+                    page.with_header("Danube-Delivery",q.delivery) ?? fail problem("Invalid GitHub delivery")
+                } else if !q.after.is_empty() {
+                    page.with_header("Danube-After",q.after) ?? fail problem("Invalid GitHub cursor")
+                } else { page }
+            },
+        }
+        if git_decision(query) { req.timeout = http.ClientTimeout { total_ms:70000 } }
+        if query is .GitHubCheck(_) { req.timeout = http.ClientTimeout { total_ms:90000 } }
+        if query is .ServiceUsage(_) || query is .SuiteTests(_) { req.max_response_bytes = 524288 }
+        if query is .Logs(_) || query is .Tail { .. } { req.max_response_bytes = 7 * 1024 * 1024 }
+        let authenticated = req.with_header("Authorization", "Bearer ${access.worker}") ?? fail problem("Invalid authorization header")
+        let response = if inventory_wait != 0 { wait_inventory(state,access,authenticated,inventory_wait)? }
+            else if git_decision(query) { git_request(state,access,move authenticated,poll)? }
+            else { http.Client.execute(authenticated) ?? fail problem("Cannot reach the local controller") }
+        if response.status == 409 || (response.status == 410 && query is .Output(_)) { return .Conflict }
+        if response.status == 404 { return .Missing }
+        if response.status == 507 && (query is .Route(_) || query is .Tick(_)) { return .SourceHistoryFull }
+        if !response.is_ok() { fail problem("Controller returned HTTP ${response.status}") }
+        match query {
+            .Commit(_) => {
+                let receipt = response.json<flow.Ack>() ?? fail problem("Invalid command receipt")
+                if response.status == 201 { .Accepted(receipt) } else if response.status == 200 {
+                    .Replayed(receipt)
+                } else { fail problem("Invalid receipt status") }
+            },
+            .Work(_) | .Evidence(_) => .Work(response.json<flow.Work>() ?? fail problem("Invalid run snapshot")),
+            .Logs(_) => .Logs(response.json<flow.Logs>() ?? fail problem("Invalid log response")),
+            .Follow(_) => .Follow(response.json<flow.FollowTarget>() ?? fail problem("Invalid log target")),
+            .Tail { .. } => .Tail(response.json<flow.LogTail>() ?? fail problem("Invalid log tail")),
+            .Messages(_) => .Messages(response.json<flow.PipelineLog>() ?? fail problem("Invalid pipeline log response")),
+            .Shares(_) => .Shares(response.json<flow.ShareHistory>() ?? fail problem("Invalid share history")),
+            .Timing(_) | .Estimates(_) => .Timing(response.json<flow.RunTiming>() ?? fail problem("Invalid timing response")),
+            .TestHistory { .. } => .TestHistory(response.json<flow.TestHistory>() ?? fail problem("Invalid test history")),
+            .Diagnose { .. } => .Diagnosis(response.json<flow.JobDiagnosis>() ?? fail problem("Invalid job diagnosis")),
+            .DiagnoseRun(_) => .RunDiagnosis(response.json<flow.RunDiagnosis>() ?? fail problem("Invalid run diagnosis")),
+            .Queue(_) => .Queue(response.json<flow.Page>() ?? fail problem("Invalid queue response")),
+            .Runs(_) => .Runs(response.json<flow.RunPage>() ?? fail problem("Invalid run history")),
+            .Tick(_) => .Calendar(response.json<flow.Calendar>() ?? fail problem("Invalid schedule response")),
+            .Occurrences(_) => .Occurrences(response.json<flow.Occurrences>() ?? fail problem("Invalid schedule history")),
+            .Trials(_) => .Trials(response.json<flow.TrialPage>() ?? fail problem("Invalid trial history")),
+            .Previews(_) => .Previews(response.json<flow.PreviewPage>() ?? fail problem("Invalid preview history")),
+            .Tips(_) => .Tips(response.json<flow.TipPage>() ?? fail problem("Invalid tip history")),
+            .Products(_) => .Products(response.json<flow.ProductPage>() ?? fail problem("Invalid product history")),
+            .Updates(_) => .Updates(response.json<flow.ProductUpdates>() ?? fail problem("Invalid import updates")),
+            .SuiteTests(_) => .SuiteTests(response.json<flow.SuitePage>() ?? fail problem("Invalid suite tests")),
+            .ExplainDelivery(_) => .ExplainedDelivery(response.json<flow.DeliveryExplanation>() ?? fail problem("Invalid delivery explanation")),
+            .Health => .Health(response.json<flow.Health>() ?? fail problem("Invalid health response")),
+            .Search(_) => .Search(response.json<flow.LogPage>() ?? fail problem("Invalid log search response")),
+            .Output(_) => .Output(response.json<flow.OutputPage>() ?? fail problem("Invalid output page")),
+            .Notify(_) => .Notices(response.json<flow.Notices>() ?? fail problem("Invalid notification response")),
+            .Workers(_) => .Fleet(response.json<flow.Fleet>() ?? fail problem("Invalid worker policy")),
+            .Budget(_) => .Budget(response.json<flow.Budget>() ?? fail problem("Invalid worker budget")),
+            .Reservations(_) => .Reservations(response.json<flow.WorkerReservations>() ?? fail problem("Invalid worker reservations")),
+            .Pool(_) => .Pool(response.json<flow.PoolStatus>() ?? fail problem("Invalid worker pool")),
+            .Cleanup(_) => .Cleaned(response.json<flow.Cleanup>() ?? fail problem("Invalid worker cleanup receipt")),
+            .Renew(_) => .Renewed(response.json<flow.Lease>() ?? fail problem("Invalid renewal receipt")),
+            .Probe(_) => .Probe(response.json<flow.ProbeReceipt>() ?? fail problem("Invalid probe receipt")),
+            .GuestPreview(_) => .GuestPreview(response.json<flow.ProbeId>() ?? fail problem("Invalid guest preview")),
+            .GuestBuild(_) => .GuestBuild(response.json<flow.GuestBuild>() ?? fail problem("Invalid guest build receipt")),
+            .Inbox(_) => .Inbox(response.json<flow.InboxPage>() ?? fail problem("Invalid inbox response")),
+            .Acknowledge(_) => .Acknowledged(response.json<flow.InboxItem>() ?? fail problem("Invalid acknowledgement")),
+            .Verdict(q) => decode_verdict(response,q)?,
+            .GitHubCheck(_) => .GitHubCheck(response.json<flow.CheckResult>() ?? fail problem("Invalid GitHub check receipt")),
+            .GroupReports(_) => .GroupTurn(response.json<flow.ReportTurn>() ?? fail problem("Invalid GitHub group turn")),
+            .UnknownReports(_) => .UnknownTurn(response.json<flow.ReportTurn>() ?? fail problem("Invalid GitHub reconciliation turn")),
+            .Route(_) | .Delivery(_) => .Delivery(response.json<flow.Delivery>() ?? fail problem("Invalid delivery receipt")),
+            .Pushes(_) => .Pushes(response.json<flow.Pushes>() ?? fail problem("Invalid push queue")),
+            .PushHistory(_) => .PushHistory(response.json<flow.PushHistory>() ?? fail problem("Invalid push history")),
+            .Coverage(_) => .Coverage(response.json<flow.CheckCoverage>() ?? fail problem("Invalid check coverage")),
+            .Holds(_) | .ExpireArtifact(_) => .Holds(response.json<flow.ArtifactHolds>() ?? fail problem("Invalid artifact holds")),
+            .PruneArtifact(_) => .PrunePlan(response.json<flow.PrunePlan>() ?? fail problem("Invalid prune inventory")),
+            .ServiceUsage(_) => .ServiceUsage(response.json<flow.ServiceUsage>() ?? fail problem("Invalid service usage")),
+        }
+    }
+}

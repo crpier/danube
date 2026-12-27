@@ -1,0 +1,179 @@
+namespace controller
+
+/// Publication locks exclude offline capture during an upload. Once
+/// observed, even a partial transfer is immutable. A later GET may
+/// confirm the same transfer, and tag observations may be appended.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PublicationPin {
+    revision: str, verified: bool, samples: u64, checksum: str,
+    @std.Json(omit_empty) rollout: str = "",
+    @std.Json(omit_empty) receipt: str = "",
+    @std.Json(omit_empty) visibility: Option<VisibilityPin> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VisibilityPin { samples: u64, checksum: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReleaseHistory {
+    reviews: Vec<ReviewPointer> = [], publications: Vec<PublicationPin> = [],
+    @std.Json(omit_empty) suites: Option<Vec<str>> = .None,
+}
+
+priv fn valid_releases(records: ReleaseHistory) -> bool {
+    if records.reviews.len() + records.publications.len() > 8192 { return false }
+    if records.suites is .Some(ids) && (ids.len() > 8192 || !sorted_digests(ids)) { return false }
+    if records.reviews.is_empty() { return records.publications.is_empty() }
+    let last = ""
+    for head in records.reviews {
+        if !flow.digest(head.revision) || last.cmp(head.revision) != .Less { return false }
+        last = head.revision.clone()
+    }
+    last = ""
+    for pin in records.publications {
+        if !flow.digest(pin.revision) || last.cmp(pin.revision) != .Less || !flow.digest(pin.checksum) ||
+            pin.samples > flow.MAX_TAG_SAMPLES || (pin.samples > 0 && !pin.verified) { return false }
+        if !pin.rollout.is_empty() && (!pin.verified || !flow.digest(pin.rollout)) { return false }
+        if !pin.receipt.is_empty() && (pin.rollout.is_empty() || !flow.digest(pin.receipt)) { return false }
+        if pin.visibility is .Some(v) {
+            if v.samples == 0 || v.samples > flow.VISIBILITY_LIMIT || !flow.digest(v.checksum) { return false }
+        }
+        last = pin.revision.clone()
+    }
+    true
+}
+
+priv fn publication_pin(record: flow.Publication, samples: [flow.TagSample], prior: Option<PublicationPin>)
+    -> PublicationPin fails { BackupError } {
+    let sum = flow.publication_binding(record)
+    let prefix = sum.clone()
+    for i in 0..samples.len() {
+        sum = sha("danube-tag-sample-v1:$sum:${std.json.encode(samples[i])}")
+        if prior is .Some(old) && old.samples == i+1 { prefix = sum.clone() }
+    }
+    if prior is .Some(old) {
+        if old.revision != record.revision || old.checksum != prefix || old.samples > samples.len() ||
+            (old.verified && !record.verified_once) { fail refuse("History divergence: publication or tag observations") }
+    }
+    PublicationPin { revision:record.revision.clone(),verified:record.verified_once,samples:samples.len(),checksum:sum }
+}
+
+/// Walk the already audited chain newest first, including each ballot
+/// prefix. No fresh publication may be inserted before the observed head.
+/// A closed head may be replaced, but cannot acquire another decision.
+priv fn review_prefix(head: ReviewPointer, mut previous: std.Map<str,bool>, fresh: std.Set<str>)
+    needs { std.sys.Fs } fails { BackupError } {
+    let revision = head.revision.clone()
+    let older = false
+    for _ in 0..flow.MAX_REVIEWS_PER_TARGET {
+        let text = object(revision)?.into_str() ?? fail refuse("Invalid review encoding")
+        let review = std.json.decode<flow.Review>(text) ?? fail refuse("Invalid review record")
+        let index = review.events.len()
+        loop {
+            let id = if index == review.events.len() { revision.clone() } else { review.events[index].revision.clone() }
+            let closed = previous.remove(id)
+            if closed == .Some(true) {
+                if index != review.events.len() || (head.revision == id && !head.closed) {
+                    fail refuse("History divergence: closed review reopened")
+                }
+                older = true
+            }
+            if older && fresh.contains(id) { fail refuse("History divergence: publication under retired review") }
+            if closed.is_some() { older = true }
+            if index == 0 { break }
+            index -= 1
+        }
+        if review.previous == "new" { return }
+        revision = review.previous.clone()
+    }
+    fail refuse("Review history exceeds backup limit")
+}
+
+/// audit_publications already verified membership, signatures, transfer
+/// timing and canonical tag journals under this same maintenance lock.
+priv fn release_history(previous: Option<ReleaseHistory>) -> ReleaseHistory
+    needs { std.sys.Fs } fails { BackupError } {
+    let heads: std.Map<str,bool> = std.Map.new()
+    let prior: std.Map<str,PublicationPin> = std.Map.new()
+    if previous is .Some(old) {
+        for head in old.reviews { heads.insert_str_view(head.revision,head.closed) }
+        for pin in old.publications { prior.insert_str_view(pin.revision,pin.clone()) }
+    }
+    let result = ReleaseHistory { suites:.Some(suite_heads(previous)?) }
+    let fresh: std.Set<str> = std.Set.new()
+    for entry in listing("publications")? {
+        if visibility_id(entry.name).is_some() { continue }
+        let id = entry.name
+        let raw = bounded("publications/$id",.Publication)?.into_str() ?? fail refuse("Invalid publication encoding")
+        let record = std.json.decode<flow.Publication>(raw) ?? fail refuse("Invalid publication")
+        let samples: Vec<flow.TagSample> = []
+        let path = "tag-observations/$id"
+        if std.sys.Fs.exists(path) ?? fail refuse("Cannot inspect tag history") {
+            let text = bounded(path,.Tags)?.into_str() ?? fail refuse("Invalid tag history")
+            let journal = std.json.decode<flow.TagJournal>(text) ?? fail refuse("Invalid tag history")
+            samples = journal.history.samples
+        }
+        let earlier = prior.remove(id)
+        let pin = publication_pin(record,samples.view_of(),earlier)?
+        if visibility_file(id)? is .Some(text) {
+            let journal = std.json.decode<flow.VisibilityJournal>(text) ?? fail refuse("Invalid visibility history")
+            if earlier is .Some(old) {
+                if old.visibility is .Some(v) {
+                    if flow.visibility_prefix(journal.history,v.samples) != .Some(v.checksum.clone()) {
+                        fail refuse("History divergence: registry visibility")
+                    }
+                }
+            }
+            pin.visibility = .Some(VisibilityPin { samples:journal.history.samples.len(),checksum:journal.checksum })
+        }
+        if rollout_evidence(id)? is .Some(r) {
+            pin.rollout = flow.rollout_digest(r.decision)
+            if flow.service_outcome(r) is .Some(done) { pin.receipt = done.receipt.clone() }
+        }
+        if earlier is .Some(old) {
+            if old.visibility.is_some() && pin.visibility.is_none() { fail refuse("History divergence: registry visibility missing") }
+            if (!old.rollout.is_empty() && old.rollout != pin.rollout) ||
+                (!old.receipt.is_empty() && old.receipt != pin.receipt) { fail refuse("History divergence: service rollout") }
+            if old.rollout.is_empty() && !pin.rollout.is_empty() { let _ = fresh.insert_str_view(id) }
+        } else { let _ = fresh.insert_str_view(id) }
+        result.publications.push(pin)
+    }
+    if !prior.is_empty() { fail refuse("History divergence: publication missing") }
+    for entry in listing("reviews")? {
+        let head = review_pointer("reviews/${entry.name}")?
+        if !heads.is_empty() { review_prefix(head,mut heads,fresh)? }
+        result.reviews.push(head)
+    }
+    if !heads.is_empty() { fail refuse("History divergence: review decision missing") }
+    result.reviews.sort_by(|a: ReviewPointer,b: ReviewPointer| -> std.Ordering { a.revision.cmp(b.revision) })
+    result.publications.sort_by(|a: PublicationPin,b: PublicationPin| -> std.Ordering { a.revision.cmp(b.revision) })
+    result
+}
+
+test "a captured registry handoff permits read-back and tag appends but freezes even incomplete uploads" {
+    let id = sha("review")
+    let transfer = flow.Transfer { roster:sha("roster"),at:"2026-12-24T00:00:00Z",missing:[sha("manifest")] }
+    let record = flow.Publication { target:"stage",revision:id.clone(),candidate:sha("pair"),manifest:sha("manifest"),
+        registry:flow.TestRegistry { port:5000,repository:"example" },verified_once:false,transfer:.Some(transfer.clone()) }
+    let samples: Vec<flow.TagSample> = []
+    let pending = publication_pin(record,samples.view_of(),.None)?
+    transfer.issued.push(transfer.at.clone())
+    let changed = record.clone()
+    changed.transfer = .Some(transfer)
+    assert (try publication_pin(changed,samples.view_of(),.Some(pending.clone()))).is_err()
+    record.verified_once = true
+    let verified = publication_pin(record,samples.view_of(),.Some(pending))?
+    samples.push(flow.TagSample { tags:[flow.TagObservation { name:"latest",state:.Missing,at:"2026-12-24T01:00:00Z" }] })
+    let first = publication_pin(record,samples.view_of(),.Some(verified.clone()))?
+    samples.push(samples[0].clone())
+    let next = publication_pin(record,samples.view_of(),.Some(first.clone()))?
+    assert next.samples == 2 && next.checksum != first.checksum
+    samples[0].tags[0].state = .Unavailable
+    assert (try publication_pin(record,samples.view_of(),.Some(first))).is_err()
+    record.verified_once = false
+    samples = []
+    assert (try publication_pin(record,samples.view_of(),.Some(verified))).is_err()
+}

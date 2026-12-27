@@ -1,0 +1,123 @@
+namespace flow
+
+/// Authorize the decision itself. Ordinary invitation signatures only
+/// authorize a claim and cannot be submitted as this command.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RetryOrder { pub installation: InstallationId, pub invitation: Invitation }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SignedRetry { pub order: RetryOrder, pub signature: str }
+
+pub fn valid_retry_order(order: RetryOrder) -> bool {
+    let p = order.invitation.permission
+    valid_invitation(order.invitation) && digest(order.installation.id) &&
+        p.scope.retry.is_some() && p.scope.organization.is_some() &&
+        p.recipient is .Some(who) && who.kind == .Person
+}
+
+/// The permission ID commits to the invitation challenge. Signing the
+/// ID instead of the challenge allows replay without retaining a claim.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RetrySignature {
+    pub port: i64, pub signature: str,
+    @std.Json(omit_empty) pub session: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum RetryMethod { Signed, Browser }
+
+pub fn retry_method(proof: Option<RetrySignature>) -> Option<RetryMethod> {
+    let p = proof ?? return .None
+    if p.session.is_empty() { return .Some(.Signed) }
+    .Some(.Browser)
+}
+
+pub fn valid_retry_signature(proof: RetrySignature) -> bool {
+    proof.port >= 1 && proof.port <= 65535 && (proof.session.is_empty() || digest(proof.session)) &&
+        proof.signature.len() <= 1024 && proof.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") &&
+        proof.signature.ends_with("-----END SSH SIGNATURE-----\n")
+}
+
+@derive(std.Json)
+priv struct RetryStatement {
+    installation: InstallationId, port: i64, permission: Permission,
+    @std.Json(omit_empty) session: str = "",
+    @std.Json(omit_empty) login: Option<CheckLogin> = .None,
+}
+
+pub fn retry_statement(installation: InstallationId, port: i64, permission: Permission,
+    session: str, login: Option<CheckLogin>) -> str {
+    let statement = RetryStatement { installation:installation.clone(),port,permission:permission.clone(),
+        session:session.clone(),login:login.clone() }
+    "${std.json.encode(statement)}\n"
+}
+
+pub fn retry_packet(order: RetryOrder) -> str {
+    retry_statement(order.installation,order.invitation.port,order.invitation.permission,"",.None)
+}
+
+pub fn retry_digest(order: RetryOrder) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(retry_packet(order))))
+}
+
+pub fn matches_retry(scope: Observation, ack: Ack) -> bool {
+    let .Some(grant) = scope.retry else { return false }
+    ack.run == scope.run && ack.attempt == .Some(grant.attempt.clone()) &&
+        ack.revision > grant.decision && ack.revision <= 64 && ack.launch.is_none() && ack.launch_signature.is_empty()
+}
+
+test "a decision endorsement needs the signed delegation key and a bounded public handle" {
+    let id = std.text.repeat("e",64)
+    let key = "retry-signed-$id"
+    let signed = RetrySignature { port:47000,signature:"-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----\n" }
+    let sealed = Option.Some(signed.clone())
+    assert valid_command(.Decide { key:key.clone(),run:"run",job:"job",attempt:"a",decision:4,
+        choice:.Retry,delegation:id.clone(),endorsement:sealed.clone() })
+    assert !valid_command(.Decide { key:key.clone(),run:"run",job:"job",attempt:"a",decision:4,
+        choice:.Retry,delegation:id.clone() })
+    assert !valid_command(.Decide { key:key.clone(),run:"run",job:"job",attempt:"a",decision:4,
+        choice:.Retry,endorsement:sealed.clone() })
+    assert !valid_command(.Decide { key:"retry-grant-$id",run:"run",job:"job",attempt:"a",decision:4,
+        choice:.Retry,delegation:id.clone(),endorsement:sealed })
+    signed.session = "bad"
+    assert !valid_retry_signature(signed)
+    signed.session = id
+    assert valid_retry_signature(signed) && retry_method(.Some(signed.clone())) == .Some(.Browser)
+    signed.port = 65536
+    assert !valid_retry_signature(signed)
+}
+
+test "a signed retry names one organization person, installation and exact retry-only invitation" {
+    let nonce = std.text.repeat("c",64)
+    let scope = Observation { run:"run",job:"suite",client:"review",seconds:60,
+        organization:.Some(OrganizationId { name:"north" }),retry:.Some(RetryGrant { attempt:"first",decision:4 }) }
+    let who = Recipient { member:"ada",kind:.Person,roster:nonce.clone() }
+    let invite = Invitation { purpose:invitation_purpose(scope),port:47000,challenge:nonce.clone(),
+        permission:Permission { id:invitation_id(nonce),scope:scope.clone(),expires:"2026-12-01T00:01:00Z",
+            pending:true,recipient:.Some(who.clone()),rule:"one" } }
+    let order = RetryOrder { installation:InstallationId { id:nonce },invitation:invite.clone() }
+    assert valid_retry_order(order)
+    let packet = retry_packet(order)
+    assert !packet.contains("\"challenge\"") && packet.contains(invite.permission.id)
+    assert !packet.contains("\"session\"") && !packet.contains("\"login\"")
+    let pin = retry_digest(order)
+    order.installation.id = std.text.repeat("d",64)
+    assert retry_digest(order) != pin
+    order.invitation.permission.scope.logs = true
+    assert !valid_retry_order(order)
+    order.invitation = invite.clone()
+    order.invitation.permission.scope.organization = .None
+    assert !valid_retry_order(order)
+    order.invitation = invite.clone()
+    who.kind = .Service
+    order.invitation.permission.recipient = .Some(who)
+    assert !valid_retry_order(order)
+    let ack = Ack { run:"run",attempt:.Some("first"),revision:5 }
+    assert matches_retry(scope,ack)
+    ack.attempt = .Some("second")
+    assert !matches_retry(scope,ack)
+}

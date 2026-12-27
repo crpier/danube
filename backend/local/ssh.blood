@@ -1,0 +1,284 @@
+namespace local
+
+priv const WORKER_VERSION: u64 = 6
+priv const WORKER_COMMAND: str = "danube-worker-v6"
+// Up to 1 MiB of large build inputs, base64 encoded, in addition to
+// the original 1 MiB assignment. Only a product transfer needs this room.
+priv const PREPARE_LIMIT: u64 = 2560 * 1024
+priv const COLLECT_LIMIT: u64 = 2304 * 1024
+// Bulk collection carries at most one inline MiB in base64, up to six
+// JSON bytes per diagnostic byte, and the report and signature envelopes.
+priv const BULK_COLLECT_LIMIT: u64 = 8 * 1024 * 1024
+// Only legacy large-build requests allow an 8 MiB payload. Leave room for
+// independent base64 padding on up to eight products in one preparation.
+priv const LARGE_COLLECT_LIMIT: u64 = ((flow.LARGE_ARTIFACT_LIMIT+2)/3)*4 + 1048576
+priv const LARGE_PREPARE_LIMIT: u64 = LARGE_COLLECT_LIMIT + 32
+// Base64 for 8 MiB plus paths and independent padding for 1024 members.
+priv const PROJECT_FRAME_BYTES: u64 = 12 * 1024 * 1024
+
+/// Static operator enrollment for cooperative Linux workers. Only the
+/// fingerprint of the endpoint and public host key enters a run snapshot.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Endpoint { host: str, port: i64, user: str, worker: str }
+
+priv enum Target {
+    Local { root: str, image: str, budget: Option<NativeBudget> },
+    Enrolled { root: str, dir: str, worker: str, pin: str, image: str },
+    Linked { dir: str, worker: str, pin: str, image: str, budget: Option<flow.EnrollmentBudget> },
+    Remote { endpoint: Endpoint, dir: str, pin: str, record: str, image: str },
+}
+
+priv fn target_image(target: Target) -> str {
+    match target { .Local { image, .. } | .Remote { image, .. } | .Enrolled { image, .. } | .Linked { image, .. } => image.clone() }
+}
+
+priv fn transfer_limit(target: Target) -> u64 {
+    match target {
+        .Local { .. } => flow.ARTIFACT_LIMIT,
+        .Linked { budget, .. } => flow.linked_artifact_limit(budget),
+        .Enrolled { .. } | .Remote { .. } => flow.BUILD_ARTIFACT_LIMIT,
+    }
+}
+
+priv fn identity(target: Target) -> str {
+    match target { .Local { .. } => "", .Remote { pin, .. } | .Enrolled { pin, .. } | .Linked { pin, .. } => pin.clone() }
+}
+
+/// Endpoint pins distinguish routes. Both routes into a single worker
+/// must still refer to the same enrollment for capacity accounting.
+priv fn enrollment_id(target: Target) -> str {
+    match target {
+        .Local { .. } => "",
+        .Remote { endpoint, .. } => endpoint.worker.clone(),
+        .Enrolled { worker, .. } | .Linked { worker, .. } => worker.clone(),
+    }
+}
+
+priv fn destination() -> Target needs { std.sys.Env, std.sys.Fs, Channel } fails { Problem } {
+    let budget = local_budget()?
+    let root = std.sys.Env.var("DANUBE_NATIVE_DIR")
+    let image = configured_image()?
+    if snapshots.bulk_image(image) && !bulk_budget(budget) && std.sys.Env.var("DANUBE_LINK_DIR").is_none() {
+        fail problem("Selected runtime requires DANUBE_LOCAL_BUDGET=bulk-build or a bulk-build worker link")
+    }
+    if std.sys.Env.var("DANUBE_LINK_DIR") is .Some(dir) {
+        if root.is_some() || std.sys.Env.var("DANUBE_ENROLLMENT").is_some() || std.sys.Env.var("DANUBE_WORKER_DIR").is_some() {
+            fail problem("Choose only DANUBE_LINK_DIR for a worker-initiated connection")
+        }
+        let route = link_route(dir)?
+        if snapshots.bulk_image(image) && route.budget != .Some(.BulkBuild) {
+            fail problem("Selected runtime requires a bulk-build worker link")
+        }
+        if worker_policy(.Show)?.generation.is_empty() { fail problem("Run danube workers restrict before using worker links") }
+        let pin = link_pin(route)?
+        return .Linked { dir: dir.clone(), worker: route.worker, pin, image, budget: route.budget }
+    }
+    if std.sys.Env.var("DANUBE_ENROLLMENT") is .Some(dir) {
+        if std.sys.Env.var("DANUBE_WORKER_DIR").is_some() { fail problem("Choose a local enrollment or SSH worker") }
+        let path = root ?? fail problem("Local enrollment requires DANUBE_NATIVE_DIR")
+        private_dir(dir, false)?
+        let current = enrollment(dir)?
+        if !current.launch_key.is_empty() { fail problem("Use the worker-initiated link for this enrollment") }
+        if current.state == .Revoked || current.image != image { fail problem("Inactive or incompatible local enrollment") }
+        let pin = hash("local-worker-v1:${current.id}:${current.engine}")
+        return .Enrolled { root: path.clone(), dir: dir.clone(), worker: current.id, pin, image }
+    }
+    let .Some(dir) = std.sys.Env.var("DANUBE_WORKER_DIR") else { return .Local { root: root ?? "", image, budget } }
+    if root.is_some() { fail problem("Choose DANUBE_WORKER_DIR or DANUBE_NATIVE_DIR") }
+    let (endpoint,record,public) = ssh_endpoint(dir,"danube-worker")?
+    let pin = hash("${std.json.encode(endpoint)}\n$public")
+    .Remote { endpoint, dir: dir.clone(), pin, record, image }
+}
+
+priv fn ssh_endpoint(dir: str, alias: str) -> (Endpoint,str,str) needs { std.sys.Fs } fails { Problem } {
+    private_dir(dir, false)?
+    let endpoint = std.json.decode<Endpoint>(read_file("$dir/endpoint.json", 1024)?) ?? fail problem("Invalid worker endpoint")
+    if !flow.digest(endpoint.worker) { fail problem("Invalid worker address") }
+    let (record,public) = ssh_files(dir,alias,endpoint.host,endpoint.port,endpoint.user)?
+    (endpoint,record,public)
+}
+
+priv fn ssh_files(dir: str, alias: str, host: str, port: i64, user: str) -> (str,str) needs { std.sys.Fs } fails { Problem } {
+    if port < 1 || port > 65535 || !flow.token(user) || host.is_empty() || host.len() > 253 { fail problem("Invalid SSH address") }
+    for label in std.text.split(host, ".") {
+        if !flow.token(label) || label.len() > 63 || label.ends_with("-") { fail problem("Invalid SSH hostname") }
+    }
+    let key = std.sys.Fs.lstat("$dir/identity") ?? fail problem("Missing SSH identity")
+    if !(key.kind is .File) || (key.mode & 0o077u16) != 0 { fail problem("Expected a private SSH identity file") }
+    let record = read_file("$dir/known_hosts", 256)?
+    let raw = std.text.strip_prefix(record, "$alias ssh-ed25519 ") ?? fail problem("Invalid SSH host pin")
+    let public = std.text.trim_end(raw)
+    let decoded = std.enc.base64_decode_vec(public, .Standard) ?? fail problem("Invalid SSH host key")
+    if decoded.len() != 51 || std.enc.base64_str(decoded, .Standard) != public { fail problem("Invalid SSH host key") }
+    (record,public.clone())
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    version: u64, image: str, worker: str, op: Operation,
+    @std.Json(omit_empty) launch_signature: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Response { request: str, answer: Answer }
+
+priv struct SshService { alias: str, command: str }
+
+priv fn ssh_command(dir: str, endpoint: Endpoint, pin: str, alias: str, command: str) -> std.sys.Command {
+    pinned_ssh(dir,endpoint.host,endpoint.port,endpoint.user,pin,SshService { alias:alias.clone(),command:command.clone() })
+}
+
+priv fn pinned_ssh(dir: str, host: str, port: i64, user: str, pin: str, service: SshService) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.env = .Some(["PATH=/usr/bin", "HOME=/nonexistent"])
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 45_000_000_000
+    // No ambient config, agent, interactive prompts, forwarding or user
+    // chosen shell command. Both credential paths are relative to cwd.
+    cmd.args = [
+        "-T", "-F", "none", "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oIdentityAgent=none",
+        "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no", "-oControlMaster=no",
+        "-oConnectTimeout=5", "-oConnectionAttempts=1", "-oServerAliveInterval=5", "-oServerAliveCountMax=2",
+        "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no", "-oHostKeyAlias=${service.alias}",
+        "-oHostKeyAlgorithms=ssh-ed25519", "-oUserKnownHostsFile=host-$pin", "-oGlobalKnownHostsFile=/dev/null",
+        "-oPreferredAuthentications=publickey", "-i", "identity", "-p", "$port", "-l", user.clone(),
+        host.clone(), service.command.clone(),
+    ]
+    cmd
+}
+
+priv fn exchange(target: Target, op: Operation) -> Answer needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    if op is .Start { .. } { fail problem("Expected timed worker dispatch") }
+    if target is .Enrolled { root, dir, worker, image, .. } {
+        return enrolled_operation(root, dir, Request { version: WORKER_VERSION, worker: worker.clone(), image: image.clone(), op: op.clone() })?
+    }
+    if target is .Local { root, image, .. } {
+        if root.is_empty() { fail problem("Set DANUBE_NATIVE_DIR, DANUBE_WORKER_DIR or DANUBE_LINK_DIR") }
+        return perform(root, op, "", image, 2)?
+    }
+    remote_exchange(target,op)?
+}
+
+priv fn valid_request_size(op: Operation, bytes: u64, limit: u64, blocks: bool = false) -> bool {
+    if op is .InputBlock { .. } { return blocks && bytes <= BLOCK_FRAME_LIMIT }
+    let extra = match op {
+        .Prepare { assignment, .. } if assignment.project == .Some(true) => PROJECT_FRAME_BYTES,
+        .OfferInputs(offer) if blocks && offer.assignment.project == .Some(true) => PROJECT_FRAME_BYTES,
+        _ => 0u64,
+    }
+    let transfer = op is .Prepare { products, .. } && !products.is_empty()
+    if transfer { return limit > 1048576 && bytes <= limit+extra }
+    bytes <= 1048576+extra
+}
+
+priv fn remote_exchange(target: Target, op: Operation) -> Answer needs { std.sys.Process } fails { Problem } {
+    let request = std.json.encode(Request { version: WORKER_VERSION, image: target_image(target), worker: enrollment_id(target), op: op.clone() })
+    let limit = if target is .Linked { budget, .. } { preparation_limit(budget) } else { PREPARE_LIMIT }
+    let blocks = target is .Linked { budget, .. } && flow.block_transfer(budget)
+    if !valid_request_size(op,request.len(),limit,blocks) { fail problem("Oversized worker request") }
+    if target is .Linked { dir, pin, .. } { return link_exchange(dir,pin,request)? }
+    let .Remote { endpoint, dir, pin, .. } = target else { fail problem("Missing worker") }
+    let cmd = ssh_command(dir,endpoint,pin,"danube-worker",WORKER_COMMAND)
+    // Collection can wait for an enrolled build to exit. Reserve enough
+    // space for JSON-escaped diagnostics plus the bounded binary envelope.
+    let collecting = op is .Collect { .. } || op is .CollectService { .. }
+    if collecting { cmd.timeout_ns = casket_timeout(native_limits(.Some(.EnrolledBuild))) + 20_000_000_000 }
+    let reply_limit = if collecting { COLLECT_LIMIT } else { 131072u64 }
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem("Cannot start OpenSSH")
+    if (try child.write_all(request)) is .Err(_) {
+        child.abort()
+        fail problem("Worker transport interrupted")
+    }
+    let out = child.close() ?? fail problem("Worker reply unavailable")
+    if out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout.len() > reply_limit {
+        let action = match op {
+            .Enroll(_) => "enrollment",
+            .Certify(_) => "retirement",
+            .Witness(_) | .WitnessParts(_) | .ResultBlock { .. } => "signed collection",
+            .OfferInputs(_) | .InputBlock { .. } | .PrepareInputs { .. } => "input transfer",
+            .Watch(_) | .Extend { .. } => "lease renewal",
+            .Prove(_) => "preparation proof",
+            .Probe | .TimedProbe => "preflight", .Prepare { .. } => "preparation", .Start { .. } => "start", .Stop(_) => "stop",
+            .Locate { .. } => "inspection", .Collect { .. } | .CollectService { .. } => "collection", .Remove { .. } => "cleanup",
+            .List { .. } => "inventory", .Discard(_) => "discard",
+            .CloseUnbound { .. } => "unbound cancellation",
+            .ConfirmUnstarted { .. } => "pre-start verification",
+            .RemoveRebooted { .. } => "reboot cleanup",
+        }
+        let cause = if out.timed_out { "timeout" } else if out.status is .Code { code: 2 } { "operation refused" } else { "transport unavailable" }
+        fail problem("SSH worker $action failed: $cause; check enrollment, Casket and attempt state")
+    }
+    let response = std.json.decode<Response>(out.stdout) ?? fail problem("Invalid worker response")
+    if response.request != hash(request) { fail problem("Worker response belongs to a different request") }
+    response.answer
+}
+
+/// The SSH key is restricted to this entry point on a dedicated worker.
+/// The controller chooses neither the root nor any host path.
+priv fn respond(root: str, state: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    private_dir(state, false)?
+    let extra = if enrollment(state)?.budget.is_some() { PROJECT_FRAME_BYTES } else { 0u64 }
+    let bytes = std.sys.Stdio.read_all_bytes(PREPARE_LIMIT+extra) ?? fail problem("Invalid worker input")
+    let data = bytes.into_str() ?? fail problem("Invalid worker encoding")
+    let req = std.json.decode<Request>(data) ?? fail problem("Invalid worker request")
+    if !valid_request_size(req.op,data.len(),PREPARE_LIMIT) {
+        fail problem("Oversized worker request")
+    }
+    if !enrollment(state)?.launch_key.is_empty() { fail problem("Linked enrollment refuses inbound commands") }
+    let answer = if req.op is .Start { .. } { enrolled_start(root,state,req,.None)? }
+        else { enrolled_operation(root, state, req)? }
+    let reply = Response { request: hash(data), answer }
+    std.sys.Stdio.write_out(std.json.encode(reply)) ?? fail problem("Cannot send worker reply")
+}
+
+priv fn check_enrolled_collection(root: str, state: str, req: Request, policy: Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if req.version != WORKER_VERSION || !supported_image(req.image) || !flow.digest(req.worker) { fail problem("Unsupported worker protocol or image") }
+    let lock = worker_lock(state)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,_) = authorize_worker(state,root,req)?
+    check_collection(state,current,req.op,policy)?
+}
+
+/// Never hold the enrollment lock through a long wait. Preserve the
+/// verified bytes until the transport selects inline or block encoding.
+priv fn checked_collection(root: str, state: str, req: Request, policy: Option<str>) -> Finished
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    check_enrolled_collection(root,state,req,policy)?
+    let done = collect_bound(root,req.op,req.worker,req.image)?
+    check_enrolled_collection(root,state,req,policy)?
+    done
+}
+
+priv fn enrolled_operation(root: str, state: str, req: Request) -> Answer
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if req.op is .Collect { .. } || req.op is .CollectService { .. } {
+        return inline_result(checked_collection(root,state,req,.None)?)?
+    }
+    if req.version != WORKER_VERSION || !supported_image(req.image) || !flow.digest(req.worker) { fail problem("Unsupported worker protocol or image") }
+    // Serialize admission, start and removal against administrative changes.
+    let lock = worker_lock(state)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,daemon) = authorize_worker(state,root,req)?
+    if current.state == .Draining && req.op is .Prepare { .. } { fail problem("Worker draining") }
+    if req.op is .Probe || req.op is .TimedProbe {
+        let free = available_slots(state,root,current)?
+        return .Available(Capacity { state: current.state, slots: current.slots, free,
+            sample_ns:if req.op is .TimedProbe { .Some(std.sys.Clock.wall().ns) } else { .None },
+            daemon, budget:current.budget })
+    }
+    worker_mutation(state,root,current,req.op)?
+}
+
+priv fn worker(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if args.len() != 3 || std.sys.Env.var("SSH_ORIGINAL_COMMAND") != .Some(WORKER_COMMAND) {
+        std.sys.Stdio.eprintln("Expected a restricted SSH worker command")
+        return 2
+    }
+    try { respond(args[1], args[2])?; 0u8 } catch {
+        Problem { .. } => { std.sys.Stdio.eprintln("Worker request refused"); 2u8 },
+    }
+}

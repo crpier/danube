@@ -1,0 +1,129 @@
+namespace flow
+
+/// These are controller observations. Neither a binding nor the passage
+/// of the maximum lease duration establishes the worker's physical state.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SlotHistory {
+    pub run: str, pub revision: u64, pub job: str, pub attempt: str,
+    pub phase: HolderPhase, pub assigned: str,
+    @std.Json(omit_empty) pub bound: str = "",
+    @std.Json(omit_empty) pub cleanup: str = "",
+    pub clock_regressed: bool, pub phase_ms: Option<i64> = .None,
+    @std.Json(omit_empty) pub lease_limit_seconds: Option<i64> = .None,
+    @std.Json(omit_empty) pub past_lease_limit: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerReservations {
+    pub pin: str, pub generation: str, pub revision: u64, pub approved: bool,
+    pub observed: str, pub held: Vec<SlotHistory> = [],
+}
+
+priv fn lease_seconds(budget: Option<EnrollmentBudget>) -> i64 {
+    (lease_limit(budget).to_i64()+2)*LEASE_STEP_NS/1000000000
+}
+
+priv fn slot_stamp(text: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(text) ?? return .None
+    if t.ns <= 0 || std.time.format_rfc3339(t) != text { return .None }
+    .Some(t.ns)
+}
+
+priv fn measure_slot(mut h: SlotHistory, now: i64) -> bool {
+    if !token(h.run) || !token(h.job) || !token(h.attempt) || h.revision < 2 || h.revision > 64 ||
+        (h.phase == .Cleanup) != !h.cleanup.is_empty() || (h.phase == .Assigned && !h.bound.is_empty()) ||
+        (h.phase == .Bound && h.bound.is_empty()) { return false }
+    let start = slot_stamp(h.assigned) ?? return false
+    for text in [h.bound.clone(),h.cleanup.clone()] {
+        if text.is_empty() { continue }
+        let next = slot_stamp(text) ?? return false
+        if next < start { h.clock_regressed = true }
+        start = next
+    }
+    if now < start { h.clock_regressed = true }
+    h.phase_ms = if h.clock_regressed { .None } else { .Some((now-start)/1000000) }
+    h.past_lease_limit = .None
+    if h.lease_limit_seconds is .Some(limit) {
+        if h.phase != .Bound || (limit != lease_seconds(.None) && limit != lease_seconds(.Some(.Build))) { return false }
+        if !h.clock_regressed { h.past_lease_limit = .Some(now-start >= limit*1000000000) }
+    }
+    true
+}
+
+/// Use the first transition out of this attempt for cleanup. A later
+/// retry, cancellation or sibling job cannot reset the cleanup age.
+pub fn slot_history(timing: RunTiming, attempt: str, phase: HolderPhase, placement: Placement, now: i64)
+    -> Option<SlotHistory> {
+    if now <= 0 || !valid_timing(timing.run,timing) { return .None }
+    for job in timing.jobs {
+        for i in 0..job.steps.len() {
+            let step = job.steps[i]
+            if step.phase != .Assigned || step.attempt != attempt { continue }
+            let h = SlotHistory { run:timing.run.clone(),revision:timing.revision,job:job.job.clone(),
+                attempt:attempt.clone(),phase,assigned:timing.recorded[step.from-1].clone(),
+                clock_regressed:timing.clock_regressed || now < (slot_stamp(timing.recorded[timing.revision-1]) ?? return .None) }
+            let j = i+1
+            if j < job.steps.len() && job.steps[j].phase == .Bound {
+                if job.steps[j].attempt != attempt { return .None }
+                h.bound = timing.recorded[job.steps[j].from-1].clone()
+                j += 1
+            }
+            if j < job.steps.len() { h.cleanup = timing.recorded[job.steps[j].from-1].clone() }
+            if phase == .Bound && !placement.launch_key.is_empty() {
+                h.lease_limit_seconds = .Some(lease_seconds(placement.link_budget))
+            }
+            if !measure_slot(mut h,now) { return .None }
+            return .Some(h)
+        }
+    }
+    .None
+}
+
+pub fn valid_worker_reservations(pin: str, view: WorkerReservations) -> bool {
+    let now = slot_stamp(view.observed) ?? return false
+    if !digest(pin) || view.pin != pin || !digest(view.generation) || view.revision < 1 ||
+        view.revision > 128 || view.held.len() > 2 { return false }
+    let seen: Vec<str> = []
+    for item in view.held {
+        let h = item.clone()
+        if seen.contains(h.attempt) || !measure_slot(mut h,now) || h != item { return false }
+        seen.push(h.attempt.clone())
+    }
+    true
+}
+
+test "a slot distinguishes the maximum lease window from verified retirement" {
+    let a = std.text.repeat("a",64)
+    let start = "2026-12-01T00:00:00Z"
+    let due = "2026-12-01T00:00:32Z"
+    let t = slot_stamp(due) ?? 0
+    let worker = Placement { pin:a.clone(),image:a.clone(),slots:1,launch_key:"key" }
+    let timing = RunTiming { run:"run",revision:3,terminal:false,recorded:[start.clone(),start.clone(),start.clone()],
+        jobs:[JobTiming { job:"build",steps:[TimingStep { phase:.Queued,from:1 },
+            TimingStep { phase:.Assigned,from:2,attempt:"one" },TimingStep { phase:.Bound,from:3,attempt:"one" }] }] }
+    assert measure_run(mut timing)
+    let .Some(h) = slot_history(timing,"one",.Bound,worker,t) else { assert false; return }
+    assert h.phase_ms == .Some(32000) && h.past_lease_limit == .Some(true)
+    let view = WorkerReservations { pin:a.clone(),generation:a.clone(),revision:2,approved:false,observed:due.clone(),held:[h.clone()] }
+    assert valid_worker_reservations(a,view)
+    view.held[0].past_lease_limit = .Some(false)
+    assert !valid_worker_reservations(a,view)
+    view.held = [h.clone(),h.clone()]
+    assert !valid_worker_reservations(a,view)
+    worker.link_budget = .Some(.Build)
+    let .Some(long) = slot_history(timing,"one",.Bound,worker,t) else { assert false; return }
+    assert long.lease_limit_seconds == .Some(144) && long.past_lease_limit == .Some(false)
+    assert slot_history(timing,"one",.Cleanup,worker,t).is_none()
+    timing.recorded.push(due.clone())
+    timing.jobs[0].steps.push(TimingStep { phase:.AwaitingRetry,from:4,attempt:"one" })
+    timing.recorded.push("2026-12-01T00:00:33Z")
+    timing.jobs[0].steps.push(TimingStep { phase:.Queued,from:5 })
+    timing.revision = 5
+    assert measure_run(mut timing)
+    let .Some(clean) = slot_history(timing,"one",.Cleanup,worker,t+2000000000) else { assert false; return }
+    assert clean.cleanup == due && clean.phase_ms == .Some(2000) && clean.lease_limit_seconds.is_none()
+    let .Some(back) = slot_history(timing,"one",.Cleanup,worker,t) else { assert false; return }
+    assert back.clock_regressed && back.phase_ms.is_none()
+}

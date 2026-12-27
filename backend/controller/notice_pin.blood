@@ -1,0 +1,97 @@
+namespace controller
+
+/// A drained run cannot gain another notification or change the causes
+/// in its failure summary. Delivery and acknowledgment can still advance.
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NoticeStep {
+    state: flow.NoticeState, attempts: i64,
+    @std.Json(omit_empty) next: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NoticeHistory {
+    checksum: str = "", steps: Vec<NoticeStep> = [], acknowledged: Vec<bool> = [],
+}
+
+priv fn valid_notice_history(history: NoticeHistory, runs: u64) -> bool {
+    if history.acknowledged.len() > runs || history.steps.len() > runs*64 { return false }
+    if history.steps.is_empty() && history.acknowledged.is_empty() { return history.checksum.is_empty() }
+    if !flow.digest(history.checksum) { return false }
+    for step in history.steps {
+        if !flow.notice_progress(step.state,step.attempts,step.next) { return false }
+        if step.next is .Some(at) && (try instant(at)).is_err() { return false }
+    }
+    true
+}
+
+/// A stopped sender cannot have an authenticated refusal in flight.
+/// The only supported progress from an observed unknown is a lookup
+/// confirming acceptance of that same attempt.
+priv fn follows_notice(prior: NoticeStep, current: NoticeStep) -> bool {
+    if current == prior { return true }
+    match prior.state {
+        .Pending => true,
+        .Scheduled => current.attempts > prior.attempts ||
+            (current.attempts == prior.attempts && current.state == .Suppressed),
+        .Unknown => current.attempts == prior.attempts && current.state == .Accepted,
+        .Accepted | .Failed | .Suppressed => false,
+    }
+}
+
+/// Bind the exact set for each prior run, including those with no
+/// notifications. A row ID already commits to the origin, route and
+/// purpose. Never expose the destination fingerprint or recipient.
+priv fn pin_notices(tx: sql.Tx, prior: Option<HistoryPin>) -> Option<NoticeHistory>
+    needs { sql.Db } fails { sql.Error } {
+    let history = NoticeHistory {}
+    let route = notice_route(tx)?
+    let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs ORDER BY number LIMIT 4097")?
+    if keys.len() > 4096 { fail sql.Error.Usage }
+    for i in 0..keys.len() {
+        let run = keys[i].id
+        let rows = tx.query_as<NoticeRow>(sql"SELECT seq,id,run,purpose,revision,route,destination,state,attempts,due FROM notices WHERE run=$run ORDER BY seq LIMIT 65")?
+        if rows.len() > 64 { fail sql.Error.Decode }
+        for row in rows {
+            let item = notice(tx,row,route)?
+            let step = NoticeStep { state:item.state,attempts:item.attempts,next:item.next.clone() }
+            let index = history.steps.len()
+            if prior is .Some(old) && i < old.runs && old.notices is .Some(before) {
+                if index >= before.steps.len() || !follows_notice(before.steps[index],step) { return .None }
+            }
+            history.checksum = sha("danube-notice-history-v1:${history.checksum}:${row.seq}:${item.event.id}")
+            history.steps.push(step)
+        }
+        let summary = tx.query_opt<InboxRow>(sql"SELECT seq,run,purpose,revision,body,unread FROM inbox WHERE run=$run AND purpose='failure'")?
+        if summary is .Some(entry) {
+            let index = history.acknowledged.len()
+            if prior is .Some(old) && i < old.runs && old.notices is .Some(before) {
+                if index >= before.acknowledged.len() || (before.acknowledged[index] && entry.unread != 0) { return .None }
+            }
+            history.checksum = sha("danube-inbox-history-v1:${history.checksum}:$run:${entry.seq}:${entry.revision}:${entry.body}")
+            history.acknowledged.push(entry.unread == 0)
+        }
+        if prior is .Some(old) && i+1 == old.runs && old.notices is .Some(before) {
+            if history.checksum != before.checksum || history.steps.len() != before.steps.len() ||
+                history.acknowledged.len() != before.acknowledged.len() { return .None }
+        }
+    }
+    .Some(history)
+}
+
+test "observed delivery progression permits suppression, later attempts and exact reconciliation only" {
+    let scheduled = NoticeStep { state:.Scheduled,attempts:1,next:.Some("2026-12-24T00:00:00Z") }
+    let lost = NoticeStep { state:.Unknown,attempts:2 }
+    let accepted = NoticeStep { state:.Accepted,attempts:2 }
+    let closed = NoticeStep { state:.Suppressed,attempts:1 }
+    assert follows_notice(scheduled,closed) && follows_notice(scheduled,lost)
+    assert follows_notice(lost,accepted) && follows_notice(accepted,accepted)
+    assert !follows_notice(lost,scheduled) && !follows_notice(closed,scheduled)
+    assert !follows_notice(accepted,lost) && !follows_notice(lost,closed)
+    accepted.attempts = 3
+    assert !follows_notice(lost,accepted)
+    let changed = scheduled.clone()
+    changed.next = .Some("2026-12-24T00:00:01Z")
+    assert !follows_notice(scheduled,changed)
+}

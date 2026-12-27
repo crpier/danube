@@ -1,0 +1,15 @@
+{
+  "roots": [
+    { "name": "tool", "kind": "read", "source": "/uv", "at": "/uv" },
+    { "name": "project", "kind": "read", "source": "/seed", "at": "/project" },
+    { "name": "tmp", "kind": "empty", "at": "/tmp" },
+    { "name": "out", "kind": "output", "at": "/out" }
+  ],
+  "cwd": { "root": "project" },
+  "argv": [{ "root": "tool" }, { "text": "build-backend" }, { "text": "build-wheel" }, { "root": "out" }],
+  "env": [
+    { "name": "HOME", "value": { "text": "/tmp" } },
+    { "name": "UV_OFFLINE", "value": { "text": "1" } }
+  ],
+  "network": "off"
+}

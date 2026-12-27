@@ -1,0 +1,86 @@
+namespace local
+
+/// Linux x86-64 libsodium combined mode. Fixed buffers restrict the ABI
+/// to 32-byte keys, 24-byte public nonces and a 16-byte authenticator.
+@repr(C) @derive(Copy)
+priv struct Key32 { bytes: [u8;32] = [0u8;32] }
+@repr(C) @derive(Copy)
+priv struct Nonce24 { bytes: [u8;24] = [0u8;24] }
+@repr(C) @derive(Copy)
+priv struct Cipher48 { bytes: [u8;48] = [0u8;48] }
+
+priv extern service KeyStore {
+    fn init() -> i32 = "sodium_init";
+    fn wipe(mut key: Key32, size: u64) = "sodium_memzero";
+    fn seal(mut out: Cipher48, mut written: u64, message: [u8], context: [u8],
+        reserved: Option<std.ffi.Ptr<()>>, nonce: Nonce24, key: Key32) -> i32 = "crypto_aead_xchacha20poly1305_ietf_encrypt";
+    fn open(mut out: Key32, mut written: u64, reserved: Option<std.ffi.Ptr<()>>,
+        ciphertext: [u8], context: [u8], nonce: Nonce24, key: Key32) -> i32 = "crypto_aead_xchacha20poly1305_ietf_decrypt";
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct KeyBox { nonce: str, ciphertext: str }
+
+priv fn ready_store() -> bool needs { KeyStore } {
+    std.mem.size_of<Key32>() == 32 && std.mem.size_of<Nonce24>() == 24 &&
+        std.mem.size_of<Cipher48>() == 48 && KeyStore.init() >= 0
+}
+
+priv fn seal_key(key: Key32, value: Key32, context: str) -> KeyBox
+    needs { KeyStore, std.sys.Random } fails { Problem } {
+    let random = std.sys.Random.bytes(24) ?? fail problem("Cannot allocate notification nonce")
+    let nonce = Nonce24 {}
+    for i in 0..24 { nonce.bytes[i] = random[i] }
+    let out = Cipher48 {}
+    let n = 0u64
+    if KeyStore.seal(mut out,mut n,value.bytes,std.bytes.of_str(context),.None,nonce,key) != 0 || n != 48 {
+        fail problem("Cannot seal notification credential")
+    }
+    KeyBox { nonce:std.enc.hex_str(nonce.bytes),ciphertext:std.enc.hex_str(out.bytes) }
+}
+
+priv fn open_key(key: Key32, sealed: KeyBox, context: str, mut value: Key32) -> bool needs { KeyStore } {
+    let nonce = Nonce24 {}
+    let cipher = Cipher48 {}
+    if sealed.nonce.len() != 48 || sealed.ciphertext.len() != 96 ||
+        !std.enc.is_lower_hex(sealed.nonce) || !std.enc.is_lower_hex(sealed.ciphertext) { return false }
+    if (std.enc.hex_decode(sealed.nonce,mut nonce.bytes) ?? 0u64) != 24 ||
+        (std.enc.hex_decode(sealed.ciphertext,mut cipher.bytes) ?? 0u64) != 48 { return false }
+    let n = 0u64
+    KeyStore.open(mut value,mut n,.None,cipher.bytes,std.bytes.of_str(context),nonce,key) == 0 && n == 32
+}
+
+test "notification keys authenticate the operation, recipient and ciphertext" {
+    provide { KeyStore, std.sys.Host } {
+        assert ready_store()
+        let wrapping = Key32 {}
+        let original = Key32 {}
+        original.bytes[31] = 123
+        let recovered = Key32 {}
+        let sealed = seal_key(wrapping,original,"notify:recipient")?
+        assert open_key(wrapping,sealed,"notify:recipient",mut recovered)
+        assert std.crypto.ct_eq(original.bytes,recovered.bytes)
+        assert !open_key(wrapping,sealed,"other:recipient",mut recovered)
+        assert !open_key(original,sealed,"notify:recipient",mut recovered)
+        sealed.ciphertext = std.text.repeat("a",96)
+        assert !open_key(wrapping,sealed,"notify:recipient",mut recovered)
+        KeyStore.wipe(mut original,32)
+        assert original.bytes[31] == 0
+    }
+}
+
+test "notification boxes open the libsodium combined-mode fixture" {
+    provide { KeyStore } {
+        assert ready_store()
+        // Generated through the system C API outside Blood. Byte sequences
+        // start at 0 for key and nonce, and at 32 for the plaintext.
+        let sealed = KeyBox { nonce:"000102030405060708090a0b0c0d0e0f1011121314151617",
+            ciphertext:"bee32d5cb4f7ab891b6d0ce5e77f86c77b761a96c9e32bdc4723058d0190cb667550119c1844a84677ad382ef734ab8a" }
+        let key = Key32 {}
+        let value = Key32 {}
+        for i in 0..32 { key.bytes[i] = i.to_u8() }
+        assert open_key(key,sealed,"notify:recipient",mut value)
+        for i in 0..32 { assert value.bytes[i] == (32+i).to_u8() }
+    }
+}

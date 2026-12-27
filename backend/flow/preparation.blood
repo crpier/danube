@@ -1,0 +1,177 @@
+namespace flow
+
+/// Only hashes and public graph identities cross into controller history.
+/// Duplicate mounts remain separate observations in recipe order.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum PreparedInput {
+    Workspace { observed: Workspace },
+    Output { job: str, digest: str },
+    Product { job: str, slot: str, artifact: Artifact },
+    Import { alias: str, artifact: Artifact },
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PreparationProof {
+    pub request: str, pub signature: str,
+    @std.Json(omit_empty) pub inputs: Vec<PreparedInput> = [],
+}
+
+/// Earlier preparations lack a workspace observation. Preserve them for
+/// historical verification only; every fresh binding must include one.
+pub fn workspace_of(inputs: [PreparedInput]) -> Option<Workspace> {
+    if !inputs.is_empty() && inputs[0] is .Workspace { observed } { return .Some(observed.clone()) }
+    .None
+}
+
+/// The transfer allowance is per mount, including repeated use of the
+/// same object. Small products share the ordinary inline workspace.
+pub fn linked_inputs(budget: Option<EnrollmentBudget>, inputs: [PreparedInput]) -> bool {
+    let remaining = linked_artifact_limit(budget)
+    for input in inputs {
+        match input {
+            .Product { artifact, .. } | .Import { artifact, .. } => {
+                if artifact.bytes > remaining && artifact.bytes > 32768 { return false }
+                if artifact.bytes > 32768 { remaining -= artifact.bytes }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+test "signed product and import mounts share one large input budget" {
+    let file = Artifact { digest:std.text.repeat("d",64),bytes:BUILD_ARTIFACT_LIMIT/2 }
+    let inputs: Vec<PreparedInput> = [.Product { job:"build",slot:"dist",artifact:file.clone() },
+        .Import { alias:"other",artifact:file.clone() }]
+    assert !linked_inputs(.None,inputs) && !linked_inputs(.Some(.Build),inputs)
+    assert linked_inputs(.Some(.BuildArtifacts),inputs)
+    file.bytes = 32768
+    inputs.push(.Import { alias:"small",artifact:file.clone() })
+    assert linked_inputs(.Some(.BuildArtifacts),inputs)
+    file.bytes += 1
+    inputs.push(.Import { alias:"extra",artifact:file })
+    assert !linked_inputs(.Some(.BuildArtifacts),inputs)
+    assert linked_inputs(.Some(.LargeBuild),inputs)
+    let large = PreparedInput.Import { alias:"big",artifact:Artifact { digest:std.text.repeat("d",64),bytes:ARTIFACT_LIMIT } }
+    assert !linked_inputs(.Some(.LargeBuild),[large.clone()])
+    assert linked_inputs(.Some(.BulkBuild),[large.clone()])
+    assert !linked_inputs(.Some(.BulkBuild),[large.clone(),large.clone()])
+    assert linked_artifact_limit(.Some(.LargeBuild)) == 8388608
+}
+
+/// Reconstruct the edges using the same ordering as ci.graph. An output
+/// and a product may both refer to the same job. Reuse retains the original
+/// report. Expiry never changes the receipt used by historical replay.
+pub fn matches_preparation(graph: Graph, task: Job, inputs: [PreparedInput]) -> bool {
+    let deps: Vec<str> = []
+    let aliases: Vec<str> = []
+    let mounts = 0u64
+    for i in 0..inputs.len() {
+        match inputs[i] {
+            .Workspace { observed } => {
+                if i != 0 || !valid_workspace(observed) { return false }
+            },
+            .Output { job, digest } => {
+                if mounts != 0 || deps.contains(job) { return false }
+                let .Some(origin) = producer(graph,job,graph.stages.len()) else { return false }
+                let .Some(report) = origin.report else { return false }
+                if origin.stdout.is_some() || !successful(origin) || std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(report.stdout))) != digest {
+                    return false
+                }
+                deps.push(job.clone())
+            },
+            .Product { job, slot, artifact } => {
+                let .Some(origin) = producer(graph,job,graph.stages.len()) else { return false }
+                let .Some(report) = origin.report else { return false }
+                if !successful(origin) || origin.artifact != slot || report.artifact != .Some(artifact.clone()) { return false }
+                if !deps.contains(job) { deps.push(job.clone()) }
+                mounts += 1
+            },
+            .Import { alias, artifact } => {
+                let granted = for entry in graph.imports {
+                    if entry.alias == alias && entry.artifact == artifact { break true }
+                } else { false }
+                if !granted { return false }
+                if !aliases.contains(alias) { aliases.push(alias.clone()) }
+                mounts += 1
+            },
+        }
+    }
+    mounts <= 8 && deps == task.dependencies && aliases == task.imports
+}
+
+@derive(std.Json)
+priv struct PreparedTask {
+    job: str, recipe: str, testing: Option<Testing>, shard: Option<Shard>,
+    @std.Json(omit_empty) inputs: Vec<PreparedInput>,
+}
+
+pub fn prepared_scope(job: str, recipe: str, testing: Option<Testing>, shard: Option<Shard>, inputs: Vec<PreparedInput>) -> str {
+    let task = PreparedTask { job: job.clone(), recipe: recipe.clone(), testing: testing.clone(), shard: shard.clone(), inputs: inputs.clone() }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(task))))
+}
+
+@derive(std.Json)
+pub struct Preparation {
+    pub pin: str, pub run: str, pub attempt: str, pub source: str, pub image: str,
+    pub container: str, pub scope: str, pub request: str,
+}
+
+pub fn preparation_packet(value: Preparation) -> str { "${std.json.encode(value)}\n" }
+
+test "observed outputs and artifact bytes must match every declared producer and import" {
+    let graph = example()
+    let file = Artifact { digest: std.text.repeat("d",64), bytes: 42 }
+    let report = Report { image: std.text.repeat("f",64), code: 0, stdout: "ok", stderr: "", artifact: .Some(file.clone()) }
+    graph.stages[0].jobs[0].phase = .Reused { attempt: "a" }
+    graph.stages[0].jobs[0].report = .Some(report.clone())
+    graph.stages[0].jobs[0].artifact = "wheel"
+    graph.stages[0].jobs[1].phase = .Finished { attempt: "b", outcome: .Succeeded }
+    graph.stages[0].jobs[1].report = .Some(report.clone())
+    graph.imports = [Import { alias: "external", job: "pack", attempt: "c", slot: "wheel", run: "origin",
+        source: std.text.repeat("a",64), artifact: file.clone() }]
+    let task = graph.stages[1].jobs[0].clone()
+    task.imports = ["external"]
+    let values: Vec<PreparedInput> = [
+        .Output { job: "api", digest: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("ok"))) },
+        .Output { job: "web", digest: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("ok"))) },
+        .Product { job: "api", slot: "wheel", artifact: file.clone() },
+        .Import { alias: "external", artifact: file.clone() },
+    ]
+    assert matches_preparation(graph,task,values)
+    graph.stages[0].jobs[0].stdout = .Some(.Log)
+    assert !matches_preparation(graph,task,values)
+    let files = task.clone()
+    files.dependencies = ["web","api"]
+    assert matches_preparation(graph,files,[values[1].clone(),values[2].clone(),values[3].clone()])
+    graph.stages[0].jobs[0].stdout = .None
+    assert !matches_preparation(graph,task,[])
+    let changed = values.clone()
+    changed[0] = values[1].clone()
+    changed[1] = values[0].clone()
+    assert !matches_preparation(graph,task,changed)
+    changed = values.clone()
+    changed[0] = .Output { job: "api", digest: std.text.repeat("b",64) }
+    assert !matches_preparation(graph,task,changed)
+    changed = values.clone()
+    changed[2] = .Product { job: "api", slot: "wrong", artifact: file.clone() }
+    assert !matches_preparation(graph,task,changed)
+    changed = values.clone()
+    file.bytes += 1
+    changed[3] = .Import { alias: "external", artifact: file.clone() }
+    assert !matches_preparation(graph,task,changed)
+}
+
+test "preparation distinguishes recipe, job, test policy and acceptance ordinal" {
+    let digest = std.text.repeat("e",64)
+    let tests = Testing { role: .Required, format: .Json }
+    let shard = Shard { target: "lab", generation: "one", session: digest.clone(), ordinal: 1, count: 2 }
+    let expected = prepared_scope("suite",digest,.Some(tests.clone()),.Some(shard.clone()),[])
+    assert expected != prepared_scope("unit",digest,.Some(tests.clone()),.Some(shard.clone()),[])
+    assert expected != prepared_scope("suite",std.text.repeat("a",64),.Some(tests.clone()),.Some(shard.clone()),[])
+    assert expected != prepared_scope("suite",digest,.None,.Some(shard.clone()),[])
+    shard.ordinal = 2
+    assert expected != prepared_scope("suite",digest,.Some(tests.clone()),.Some(shard.clone()),[])
+}

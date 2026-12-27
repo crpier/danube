@@ -1,0 +1,118 @@
+namespace flow
+
+/// Stable across roster observations, suspension and verified restore.
+/// A pending invitation is specific to one revision of this installation.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InstallationId { pub id: str }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum LoginPolicy { Member }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LoginInvitation {
+    pub installation: InstallationId, pub roster: str, pub person: PersonId,
+    pub key: str, pub nonce: str, pub issued: str, pub expires: str,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub member_key: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LoginEnrollment {
+    pub invitation: LoginInvitation, pub signature: str,
+    @std.Json(omit_empty) pub authorization: str = "",
+}
+
+pub fn enrollment_packet(invitation: LoginInvitation) -> str { "${std.json.encode(invitation)}\n" }
+
+/// Bind approval to the proposed credential, the installation and the
+/// exact one-use offer. Possession of that credential is checked separately.
+pub fn login_authorization_packet(invitation: LoginInvitation) -> str {
+    "danube-login-authorization-v1\n${enrollment_packet(invitation)}"
+}
+
+pub fn login_authorizer(roster: Roster, person: PersonId) -> Option<str> {
+    if roster.login_policy.is_none() { return .Some("") }
+    let who = member(roster,person.name) ?? return .None
+    if who.kind != .Person || !who.active { return .None }
+    .Some(who.key.clone())
+}
+
+pub fn enrollment_authorized(roster: Roster, proof: LoginEnrollment) -> bool {
+    let key = login_authorizer(roster,proof.invitation.person) ?? return false
+    key == proof.invitation.member_key && key.is_empty() == proof.authorization.is_empty() &&
+        proof.authorization.len() <= 1024
+}
+
+/// Adoption requires explicit retirement, including dormant credentials.
+/// A later resumption cannot weaken the original decision.
+priv fn login_policy_successor(old: RosterRecord, next: RosterRecord) -> bool {
+    if old.roster.login_policy == next.roster.login_policy { return true }
+    old.roster.login_policy.is_none() && next.guard.is_some() && next.unlock.is_some() &&
+        !has_active_login(next.roster)
+}
+
+pub fn live_invitation(invitation: LoginInvitation, now: i64) -> bool {
+    let start = std.time.parse_rfc3339(invitation.issued) ?? return false
+    let end = std.time.parse_rfc3339(invitation.expires) ?? return false
+    start.ns >= 0 && start.ns <= now && now < end.ns && end.ns-start.ns <= 300_000_000_000 &&
+        std.time.format_rfc3339(start) == invitation.issued && std.time.format_rfc3339(end) == invitation.expires &&
+        digest(invitation.installation.id) && digest(invitation.roster) && digest(invitation.nonce) &&
+        (invitation.generation.is_empty() || digest(invitation.generation)) &&
+        token(invitation.person.name) && reviewer_key(invitation.key) &&
+        (invitation.member_key.is_empty() || (reviewer_key(invitation.member_key) && invitation.key != invitation.member_key))
+}
+
+/// Construct the only directory change a proof can authorize. In
+/// particular preserve the observation time, teams and signing identity.
+pub fn enroll_login(old: RosterRecord, invitation: LoginInvitation, now: i64) -> Option<(Roster, Vec<str>)> {
+    let installed = std.time.parse_rfc3339(old.installed) ?? return .None
+    let .Some(end) = roster_deadline(old.roster) else { return .None }
+    if old.installation != .Some(invitation.installation.clone()) || old.number >= 1024 || old.generation != invitation.generation ||
+        !live_invitation(invitation,now) || login_authorizer(old.roster,invitation.person) != .Some(invitation.member_key.clone()) {
+        return .None
+    }
+    let issued = std.time.parse_rfc3339(invitation.issued) ?? return .None
+    let expires = std.time.parse_rfc3339(invitation.expires) ?? return .None
+    if issued.ns < installed.ns || expires.ns > end { return .None }
+    if old.guard is .Some(guard) && (invitation.key == guard.first.key || invitation.key == guard.second.key) {
+        return .None
+    }
+    let roster = old.roster.clone()
+    for i in 0..roster.members.len() {
+        if roster.members[i].id != invitation.person.name { continue }
+        if roster.members[i].kind != .Person || !roster.members[i].active { return .None }
+        for reader in roster.check_readers {
+            if reader.approval.is_some() && check_relationship(roster,reader,roster.members[i]).is_some() { return .None }
+        }
+        let count = roster.members[i].logins.len()
+        if count > 0 { roster.members[i].logins[count-1].state = .Retired }
+        roster.members[i].logins.push(LoginKey { key:invitation.key.clone(),state:.Active })
+        // Keep ordinary enrollments byte-compatible. If the member's
+        // list or the membership file would overflow, reserve the entire
+        // previous list in the immutable record in its original order.
+        let retired = old.retired_logins.clone()
+        if count == 8 || std.json.encode(roster).len() > 32768 {
+            for entry in old.roster.members[i].logins { retired.push(entry.key.clone()) }
+            roster.members[i].logins = [LoginKey { key:invitation.key.clone(),state:.Active }]
+            if std.json.encode(roster).len() > 32768 { return .None }
+        }
+        if !valid_credentials(roster,retired,old.retired_services) { return .None }
+        return .Some((roster,retired))
+    }
+    .None
+}
+
+/// A normal membership observation can retire a key. Never introduce
+/// one, including for a new person or when upgrading a legacy roster.
+priv fn no_new_logins(old: Roster, next: Roster) -> bool {
+    for who in next.members {
+        if who.logins.is_empty() { continue }
+        let .Some(prior) = member(old,who.id) else { return false }
+        if prior.logins.len() != who.logins.len() { return false }
+    }
+    true
+}

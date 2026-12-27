@@ -1,0 +1,139 @@
+namespace local
+
+priv fn request_service(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    if args.len() != 5 || args[1] != "request" || !args[2].starts_with("/") || !flow.token(args[3]) || !flow.token(args[4]) {
+        fail problem("Usage: danube services request /roster.json SERVICE PERSON")
+    }
+    let head = roster_head()?
+    if !head.suspension.is_empty() { fail problem("Resume membership before requesting service approval") }
+    let prior = read_roster(head.revision)?
+    let .Some(site) = prior.installation else { fail problem("Expected a current installation") }
+    let roster = std.json.decode<flow.Roster>(read_file(args[2],32768)?) ?? fail problem("Invalid roster input")
+    for who in roster.members {
+        if who.id == args[3] && who.job_service is .Some(job) && job.approval.is_some() {
+            fail problem("Expected an unsigned job service")
+        }
+    }
+    let q = flow.service_request(site,head.generation,head.revision,roster,args[3],flow.PersonId { name:args[4].clone() })
+        ?? fail problem("Expected an active team-managed service and owner")
+    if !flow.service_predecessor(prior,q) { fail problem("Install owner membership first") }
+    std.sys.Stdio.write_out("${std.json.encode(q)}\n") ?? fail problem("Cannot print service request")
+    0
+}
+
+@derive(std.Json)
+priv struct ReaderPlan { digest: str, request: flow.ReaderRequest }
+@derive(std.Json)
+priv struct ServicePlan { digest: str, request: flow.ServiceRequest }
+@derive(std.Json)
+priv struct MembershipPlan { digest: str, request: flow.MembershipRequest }
+
+priv fn request_membership(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let scoped = args.len() == 7 && args[5] == "--team" && flow.token(args[6])
+    if (args.len() != 5 && !scoped) || args[1] != "request" || !args[2].starts_with("/") || !flow.token(args[3]) || !flow.token(args[4]) {
+        fail problem("Usage: danube memberships request /roster.json ORGANIZATION PERSON [--team TEAM]")
+    }
+    let head = roster_head()?
+    if !head.suspension.is_empty() { fail problem("Resume membership before requesting approval") }
+    let prior = read_roster(head.revision)?
+    let roster = std.json.decode<flow.Roster>(read_file(args[2],32768)?) ?? fail problem("Invalid roster input")
+    let org = flow.OrganizationId { name:args[3].clone() }
+    let scope: Option<flow.TeamId> = if scoped { .Some(flow.TeamId { name:args[6].clone() }) } else { .None }
+    for entry in roster.check_organizations {
+        if entry.id != org { continue }
+        if !scoped && entry.membership_approval.is_some() { fail problem("Expected unsigned membership changes") }
+        for rule in entry.managed_teams {
+            if scoped && rule.team.name == args[6] && rule.approval.is_some() { fail problem("Expected unsigned team changes") }
+        }
+    }
+    let q = flow.membership_request(prior,head.revision,roster,org,flow.PersonId { name:args[4].clone() },scope)
+        ?? fail problem("Expected new membership or teams for existing people and an independent membership manager")
+    std.sys.Stdio.write_out("${std.json.encode(q)}\n") ?? fail problem("Cannot print membership request")
+    0
+}
+
+/// No operator state. The command fixes the packet type and the SSH
+/// signature namespace independently of the untrusted file.
+priv fn sign_owner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let scoped = args[0] == "memberships" && args.len() >= 7 && args[5] == "--team" && flow.token(args[6])
+    let at = if scoped { 7u64 } else { 5u64 }
+    let preview = args.len() == at+1 && args[at] == "--plan"
+    let signing = args.len() == at+4 && args[at] == "--expect" && flow.digest(args[at+1]) &&
+        args[at+2] == "--key" && args[at+3].starts_with("/")
+    if (!preview && !signing) || !args[4].starts_with("/") {
+        let scope = if args[0] == "memberships" { " [--team TEAM]" } else { "" }
+        fail problem("Usage: danube ${args[0]} sign INSTALLATION PERSON /request.json$scope --plan|--expect DIGEST --key /private/key")
+    }
+    let raw = read_file(args[4],16384)?
+    let now = std.sys.Clock.wall().ns
+    let result = if args[0] == "memberships" {
+        let q = std.json.decode<flow.MembershipRequest>(raw) ?? fail problem("Invalid membership request")
+        let scope: Option<flow.TeamId> = if scoped { .Some(flow.TeamId { name:args[6].clone() }) } else { .None }
+        if q.team != scope || !flow.valid_membership_request(q) || q.installation.id != args[2] || q.owner.person.name != args[3] {
+            fail problem("Unexpected membership request or signing identity")
+        }
+        let digest = approval_digest(q.observed,now,flow.membership_packet(q),args[at..])?
+        if preview {
+            let plan = MembershipPlan { digest,request:q }
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print membership plan")
+            return 0
+        }
+        let signature = signatures.sign_membership(args[at+3],q) ?? fail problem("Cannot sign with the expected membership manager key")
+        flow.TeamApproval { person:q.owner.person.clone(),roster:q.roster.clone(),signature }
+    } else if args[0] == "services" {
+        let q = std.json.decode<flow.ServiceRequest>(raw) ?? fail problem("Invalid service request")
+        if !flow.valid_service_request(q) || q.installation.id != args[2] || q.owner.person.name != args[3] {
+            fail problem("Unexpected service request or signing identity")
+        }
+        let expiry = std.time.parse_rfc3339(q.expires) ?? fail problem("Invalid service expiry")
+        if now >= expiry.ns || expiry.ns-now > 2_592_000_000_000_000 { fail problem("Invalid service lifetime") }
+        let digest = approval_digest(q.observed,now,flow.service_packet(q),args[at..])?
+        if preview {
+            let plan = ServicePlan { digest,request:q }
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print service plan")
+            return 0
+        }
+        let signature = signatures.sign_service(args[8],q) ?? fail problem("Cannot sign with the expected owner key")
+        flow.TeamApproval { person:q.owner.person.clone(),roster:q.roster.clone(),signature }
+    } else {
+        let q = std.json.decode<flow.ReaderRequest>(raw) ?? fail problem("Invalid reader request")
+        if !flow.valid_reader_request(q) || q.installation.id != args[2] || q.owner.person.name != args[3] {
+            fail problem("Unexpected reader request or signing identity")
+        }
+        let digest = approval_digest(q.observed,now,flow.reader_packet(q),args[at..])?
+        if preview {
+            let plan = ReaderPlan { digest,request:q }
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print reader plan")
+            return 0
+        }
+        let signature = signatures.sign_reader(args[8],q) ?? fail problem("Cannot sign with the expected owner key")
+        flow.TeamApproval { person:q.owner.person.clone(),roster:q.roster.clone(),signature }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print owner signature")
+    0
+}
+
+priv fn approval_digest(observed: str, now: i64, packet: str, args: [str]) -> str fails { Problem } {
+    let end = flow.roster_deadline(flow.Roster { observed:observed.clone(),members:[] }) ?? fail problem("Invalid observation")
+    if now < end-86_400_000_000_000 || now >= end { fail problem("Stale or future approval request") }
+    let digest = hash(packet)
+    if args[0] == "--expect" && digest != args[1] { fail problem("Owner request differs from preview") }
+    digest
+}
+
+priv fn check_service_signatures(record: flow.RosterRecord)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    for who in record.roster.members {
+        let .Some(job) = who.job_service else { continue }
+        let .Some(proof) = job.approval else { continue }
+        let q = flow.approved_service(record,who) ?? fail problem("Invalid service approval")
+        let dir = verification_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let signer = signatures.Signer { id:q.owner.person.name.clone(),key:q.owner.key.clone() }
+        if !signatures.verify(dir,.JobService,signer,flow.service_packet(q),proof.signature) {
+            fail problem("Invalid job service signature")
+        }
+    }
+}

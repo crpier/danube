@@ -1,0 +1,304 @@
+namespace local
+
+@derive(std.Json)
+priv struct ConnectionPlan {
+    preview: bool, id: str, connection: snapshots.RepositoryConnection, inventory: Discovery,
+}
+
+/// Read a direct local branch, never HEAD, a tag or a symbolic alias.
+priv fn connection_tip(branch: str) -> str needs { std.sys.Process } fails { Problem } {
+    let reference = "refs/heads/$branch"
+    let raw = git(["for-each-ref","--format=%(objectname) %(refname) %(symref)",reference.clone()],512)?
+    let id = std.text.strip_suffix(raw," $reference \n") ?? fail problem("Expected a direct branch")
+    if !oid(id) || commit_id(id)? != id { fail problem("Expected a direct branch commit") }
+    id
+}
+
+priv fn connected_tip(c: snapshots.RepositoryConnection) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    proposal_tip(c,c.branch)?
+}
+
+priv fn confirm_connection(c: snapshots.RepositoryConnection, definition: str)
+    needs { Channel, std.sys.Process, std.sys.Fs } fails { Problem } {
+    if connection_record(c.project)?.connection != c || connected_tip(c)? != definition {
+        fail problem("Connected branch changed during activation")
+    }
+}
+
+priv fn proposal_tip(c: snapshots.RepositoryConnection, branch: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if repository()? != c.repository { fail problem("Connection belongs to another repository") }
+    let tip = connection_tip(branch)?
+    if tip != c.initial {
+        let _ = git(["merge-base","--is-ancestor",c.initial.clone(),tip.clone()],128)
+            ?? fail problem("Branch must descend from the connected commit")
+    }
+    tip
+}
+
+priv fn check_entry(id: str, pipeline: str, c: snapshots.RepositoryConnection)
+    needs { Channel, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let inventory = pipeline_inventory(id)?
+    let found = for item in inventory.entries { if item.name == pipeline { break true } } else { false }
+    if !found { fail problem("Expected a discovered entry on the connected branch") }
+    let target = destination()?
+    if identity(target) != c.worker || target_image(target) != c.image { fail problem("Connection worker or image changed") }
+}
+
+/// Resolve the branch before invoking the compiler. Only explicit inputs
+/// and local helpers from that same commit may enter a trial.
+priv fn trial_options(args: [str]) -> (Options,flow.Trial)
+    needs { Channel, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    if args.len() < 6 || !flow.token(args[1]) || !flow.token(args[2]) || args[3] != "--ref" || !flow.branch(args[4]) {
+        fail problem("Usage: danube trial PROJECT PIPELINE --ref BRANCH [--library NAME ...] (--describe | [--parameters JSON] [--input FILE | --tree DIR ...] --plan [--record] | --expect SOURCE [--key TOKEN])")
+    }
+    let options = parse_options(args,5,.Trial)?
+    if options.record_preview && (!options.explain || options.describe) { fail problem("Use --record with trial --plan only") }
+    if options.describe && (options.explain || !options.expect.is_empty() || !options.parameters.is_empty() ||
+        !options.allowed.is_empty() || !options.trees.is_empty() || options.queue_seconds.is_some() || !options.key.is_empty()) {
+        fail problem("Use --describe with only local helpers")
+    }
+    if (!options.describe && !options.explain && options.expect.is_empty()) || options.scope != .Local || !options.pipeline.is_empty() ||
+        !options.guest.is_empty() || !options.grants.is_empty() || !options.candidate.is_empty() ||
+        (options.explain && !options.key.is_empty()) {
+        fail problem("Trial requires --plan or --expect SOURCE with only local commit inputs")
+    }
+    for lib in options.helpers {
+        if !(lib.source is .Local) { fail problem("Trial requires local helpers") }
+    }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let r = connection_record(args[1])?
+    let commit = proposal_tip(r.connection,args[4])?
+    check_entry(commit,args[2],r.connection)?
+    let generation = current_generation()?
+    let trial = flow.Trial { project:args[1].clone(),connection:r.id.clone(),pipeline:args[2].clone(),
+        branch:args[4].clone(),commit:commit.clone(),generation }
+    if !options.parameters.is_empty() { trial.parameters = hash(options.parameters) }
+    options.scope = .Commit
+    options.since = commit
+    options.pipeline = args[2].clone()
+    if options.key.is_empty() { options.key = flow.trial_request_key(options.expect) }
+    (options,trial)
+}
+
+@derive(std.Json)
+priv struct TrialDescription {
+    trial: flow.Trial, entry_digest: str, libraries: Vec<snapshots.Library>,
+    description_module: str, evaluator: snapshots.Evaluator, form: ci.Form,
+}
+
+priv fn describe_trial(t: flow.Trial, path: str, entry: str, move libraries: Vec<snapshots.Library>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let info = try { planning.describe(path)? } catch { e => fail problem(e.message) }
+    if connection_tip(t.branch)? != t.commit { fail problem("Trial branch moved during description") }
+    let result = TrialDescription { trial:t.clone(),entry_digest:entry.clone(),libraries,
+        description_module:info.module,evaluator:info.evaluator,form:info.form }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print trial description")
+    0
+}
+
+priv fn connection_record(project: str) -> snapshots.ConnectedRepository needs { Channel, std.sys.Fs } fails { Problem } {
+    if !flow.token(project) { fail problem("Invalid connection name") }
+    let dir = "${Channel.storage()?}/connections"
+    private_dir(dir,false)?
+    let raw = read_file("$dir/$project",32768) ?? fail problem("Missing repository connection")
+    snapshots.connected_repository(project,raw) ?? fail problem("Invalid repository connection")
+}
+
+@derive(std.Json)
+priv struct ConnectedEntry {
+    name: str, activation: str, paused: bool, connection: str, pipeline: str,
+    definition: str, subject: str, entry: gittransport.EntryHistory,
+    @std.Json(omit_empty) suspension: Option<flow.EntrySuspension> = .None,
+}
+
+priv fn inspect_entry(reg: snapshots.Registration) -> (str,gittransport.EntryHistory)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let .Some(c) = reg.connection else { fail problem("Expected a connected registration") }
+    let id = connected_tip(c)?
+    let .Some(history) = gittransport.entry_history(reg,id) else {
+        fail problem("Branch must descend from the activated definition through at most 1024 readable first parents")
+    }
+    if connection_tip(c.branch)? != id { fail problem("Branch moved during entry inspection") }
+    (id,history)
+}
+
+priv fn show_entry(name: str, head: flow.RegistrationHead) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let reg = registered(name,head.activation)?
+    let .Some(c) = reg.connection else { fail problem("Expected a connected registration") }
+    let _ = activated_snapshot(reg)?
+    let (subject,entry) = inspect_entry(reg)?
+    let result = ConnectedEntry { name:name.clone(),activation:head.activation.clone(),paused:head.paused,
+        suspension:head.suspension.clone(),
+        connection:snapshots.connection_id(c),pipeline:reg.pipeline.clone(),definition:reg.definition.clone(),subject,entry }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print connected entry")
+    0
+}
+
+priv fn trial_selector(args: [str], mut q: flow.TrialQuery) -> bool {
+    if args.len() == 6 {
+        if args[5].is_empty() { return false }
+        if args[4] == "--run" { q.run = args[5].clone() }
+        else if args[4] == "--key" { q.key = .Some(args[5].clone()) }
+        else { return false }
+    } else if args.len() != 4 && args.len() != 5 { return false }
+    flow.valid_trial_query(q)
+}
+
+priv fn trial_history(args: [str]) -> u8 needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let q = flow.TrialQuery { project:args[1].clone(),pipeline:args[2].clone() }
+    if !trial_selector(args,mut q) {
+        fail problem("Usage: danube trial PROJECT PIPELINE --history [BEFORE | --run RUN | --key TOKEN]")
+    }
+    show_trials(q,args)?
+}
+
+priv fn registration_trials(args: [str]) -> u8 needs { Channel, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let usage = "Usage: danube registration NAME (--trials ACTIVATION [BEFORE | --run RUN | --key TOKEN] | --previews ACTIVATION [BEFORE])"
+    if args.len() < 4 || !flow.digest(args[3]) || (args[2] == "--previews" && args.len() > 5) { fail problem(usage) }
+    let reg = registered(args[1],args[3])?
+    let .Some(c) = reg.connection else { fail problem("Expected a connected registration") }
+    let v = flow.BranchValidator { registration:args[1].clone(),activation:args[3].clone() }
+    let q = flow.TrialQuery { project:c.project.clone(),pipeline:reg.pipeline.clone(),compare:.Some(v.clone()) }
+    if !trial_selector(args,mut q) { fail problem(usage) }
+    if args[2] == "--previews" {
+        if args.len() == 5 {
+            q.before = std.num.parse_i64(args[4]) ?? fail problem("Invalid preview cursor")
+            if q.before <= 0 || "${q.before}" != args[4] { fail problem("Invalid preview cursor") }
+        }
+        let page = if before_first_submission()? {
+            let target = initial_target(c,q.pipeline,v)?
+            preview_feedback(c,q.pipeline,target,q.before.to_u64(),std.sys.Clock.wall().ns,"")?
+        } else {
+            let .Previews(result) = Channel.call(.Previews(q.clone()))? else { fail problem("Preview history unavailable") }
+            result
+        }
+        let .Some(b) = page.baseline else { fail problem("Missing preview baseline") }
+        if b.validator != v || b.definition != reg.definition || page.connection != snapshots.connection_id(c) {
+            fail problem("Unexpected preview baseline")
+        }
+        for item in page.items {
+            if item.trial.connection != page.connection || item.trial.project != q.project || item.trial.pipeline != q.pipeline ||
+                (item.comparison.is_some() && item.result != .Planned) { fail problem("Unexpected preview history") }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot print preview history")
+        return 0
+    }
+    show_trials(q,args)?
+}
+
+/// Connections and activations can predate SQL initialization. In that
+/// case only the filesystem can establish the baseline, under the CLI's
+/// registration lock. Refuse any record that would require recovery data.
+priv fn initial_target(c: snapshots.RepositoryConnection, pipeline: str, v: flow.BranchValidator)
+    -> snapshots.PreviewTarget needs { Channel, std.sys.Fs } fails { Problem } {
+    let id = pointer("${Channel.storage()?}/registrations/${v.registration}")?.activation
+    for _ in 0..snapshots.MAX_ACTIVATIONS {
+        let reg = registered(v.registration,id)?
+        if reg.connection != .Some(c.clone()) || reg.pipeline != pipeline ||
+            reg.renewal.is_some() || !reg.connection_generation.is_empty() { break }
+        if id == v.activation {
+            return snapshots.PreviewTarget { validator:v.clone(),template:activated_snapshot(reg)? }
+        }
+        if reg.previous.is_empty() { break }
+        id = reg.previous.clone()
+    }
+    fail problem("Trial history unavailable")
+}
+
+priv fn empty_trials(q: flow.TrialQuery) -> flow.TrialPage needs { Channel, std.sys.Fs } fails { Problem } {
+    let c = connection_record(q.project)?
+    let page = flow.TrialPage { connection:c.id.clone() }
+    if q.compare is .Some(v) {
+        let target = initial_target(c.connection,q.pipeline,v)?
+        page.baseline = .Some(flow.TrialBaseline { validator:v.clone(),definition:target.template.base.clone() })
+    }
+    page
+}
+
+priv fn show_trials(query: flow.TrialQuery, args: [str]) -> u8 needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let q = query.clone()
+    if args.len() == 5 {
+        q.before = std.num.parse_i64(args[4]) ?? fail problem("Invalid trial cursor")
+        if q.before <= 0 || "${q.before}" != args[4] { fail problem("Invalid trial cursor") }
+    }
+    let page = if before_first_submission()? {
+        let maintenance = hold_state(Channel.storage()?)?
+        defer std.sys.Fs.close_quiet(move maintenance)
+        empty_trials(q)?
+    } else {
+        let .Trials(result) = Channel.call(.Trials(q.clone()))? else { fail problem("Trial history unavailable") }
+        result
+    }
+    if page.baseline.is_some() != q.compare.is_some() ||
+        (page.baseline is .Some(b) && q.compare != .Some(b.validator.clone())) { fail problem("Unexpected trial baseline") }
+    if (!q.run.is_empty() || q.key.is_some()) && (page.before.is_some() || page.items.len() > 1 ||
+        (!q.run.is_empty() && !page.items.is_empty() && page.items[0].run != q.run)) { fail problem("Unexpected trial selection") }
+    for row in page.items {
+        if row.trial.connection != page.connection || row.trial.project != q.project || row.trial.pipeline != q.pipeline ||
+            row.comparison.is_some() != q.compare.is_some() { fail problem("Unexpected trial history") }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot print trial history")
+    0
+}
+
+priv fn print_connection(r: snapshots.ConnectedRepository, inventory: Discovery, preview: bool) -> u8
+    needs { std.sys.Stdio } fails { Problem } {
+    let report = ConnectionPlan { preview,id:r.id.clone(),connection:r.connection.clone(),inventory:inventory.clone() }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot print repository connection")
+    0
+}
+
+priv fn propose_connection(project: str, branch: str) -> snapshots.ConnectedRepository
+    needs { Channel, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let route = destination()?
+    let c = snapshots.RepositoryConnection { project:project.clone(),repository:repository()?,branch:branch.clone(),
+        initial:connection_tip(branch)?,worker:identity(route),image:target_image(route) }
+    let r = snapshots.ConnectedRepository { id:snapshots.connection_id(c),connection:c.clone() }
+    if snapshots.connected_repository(project,std.json.encode(r)).is_none() { fail problem("Invalid repository connection") }
+    r
+}
+
+priv fn connect_repository(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let scan = args.len() == 3 && args[2] == "--scan"
+    let preview = args.len() == 4 && args[3] == "--plan"
+    let commit = args.len() == 5 && args[3] == "--expect" && flow.digest(args[4])
+    if (!scan && !preview && !commit) || !flow.token(args[1]) || (!scan && !flow.branch(args[2])) {
+        fail problem("Usage: danube connect --repository PROJECT (BRANCH --plan | BRANCH --expect DIGEST | --scan)")
+    }
+    let project = args[1]
+    let state = Channel.storage()?
+    if preview {
+        let r = propose_connection(project,args[2])?
+        return print_connection(r,pipeline_inventory(r.connection.initial)?,true)?
+    }
+    private_dir(state,commit)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let dir = "$state/connections"
+    private_dir(dir,commit)?
+    let lock = state_lock("connections",commit)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "$dir/$project"
+    if scan || (std.sys.Fs.exists(path) ?? fail problem("Cannot inspect repository connection")) {
+        let r = connection_record(project)?
+        if !scan && (args[4] != r.id || args[2] != r.connection.branch) { fail problem("Project already connected") }
+        let tip = connected_tip(r.connection)?
+        return print_connection(r,pipeline_inventory(tip)?,false)?
+    }
+    let listing = std.sys.Fs.list_lossless(dir) ?? fail problem("Cannot inspect repository connections")
+    if !listing.invalid.is_empty() || listing.entries.len() >= snapshots.MAX_CONNECTIONS {
+        fail problem("Invalid or full repository connection inventory")
+    }
+    let r = propose_connection(project,args[2])?
+    let c = r.connection
+    let raw = std.json.encode(r)
+    if r.id != args[4] { fail problem("Connection differs from preview") }
+    let inventory = pipeline_inventory(c.initial)?
+    if connected_tip(c)? != c.initial { fail problem("Branch moved during connection") }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state)) ?? fail problem("Cannot sync connections directory")
+    std.sys.Fs.write_durable(path,raw,.Stable) ?? fail problem("Cannot save repository connection")
+    print_connection(r,inventory,false)?
+}

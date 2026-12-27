@@ -1,0 +1,43 @@
+namespace controller
+
+/// Bound both open files and the space that an unlink can leave allocated.
+/// A failed open unwinds all earlier pins before the caller exits.
+priv const MAX_BACKUP_PINS: u64 = 128
+
+priv fn close_backup_pins(move pins: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    Vec.drain_with<std.os.Fd>(move pins, |move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+}
+
+/// Inventory has already verified every digest, including expired and
+/// unreferenced objects. Acquire all descriptors under both state locks.
+priv fn pin_backup_artifacts(archive: Archive, mut pins: Vec<std.os.Fd>)
+    needs { std.sys.Fs } fails { BackupError } {
+    for part in archive.parts {
+        if part.area != .Artifact { continue }
+        if pins.len_linear() >= MAX_BACKUP_PINS { fail refuse("Cannot pin more than 128 artifacts; use ordinary backup") }
+        let path = location(.Artifact,part.name)?
+        let file = flow.Artifact { digest:part.name.clone(),bytes:part.bytes }
+        let fd = stored_product(file) ?? fail refuse("Cannot pin backup artifact")
+        pins.push_linear(move fd)
+        let stat = statefiles.inspect(pins.view_linear()[pins.len_linear()-1],path) ?? fail refuse("Unsafe backup artifact")
+        if stat.len != part.bytes || part.digest != part.name { fail refuse("Backup artifact changed") }
+    }
+}
+
+/// Pruning may unlink the original at any point. The held descriptor
+/// still selects its original inode, even if that digest is published
+/// again. Reject extra aliases, length changes and in-place edits.
+priv fn pinned_metadata(fd: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_fd(fd) ?? return false
+    stat.kind is .File && stat.nlink <= 1 && stat.len == size
+}
+
+priv fn write_pinned_part(dir: str, index: u64, part: Part, fd: std.os.Fd)
+    needs { std.sys.Fs } fails { BackupError } {
+    let invalid = "Pinned backup artifact changed"
+    if !pinned_metadata(fd,part.bytes) { fail refuse(invalid) }
+    let file = flow.Artifact { digest:part.digest.clone(),bytes:part.bytes }
+    let (data,_,_) = verified_window(fd,file,0,0,file.bytes,[]) ?? fail refuse(invalid)
+    if !pinned_metadata(fd,part.bytes) { fail refuse(invalid) }
+    write_part(dir,index,part,data.view_of())?
+}

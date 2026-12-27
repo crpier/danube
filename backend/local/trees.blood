@@ -1,0 +1,158 @@
+namespace local
+
+priv fn workspace_paths(task: ci.Task, trees: [snapshots.Tree]) -> Vec<str> fails { Problem } {
+    try { snapshots.workspace_paths(task,trees)? } catch { e => fail problem(e.message) }
+}
+
+priv fn captured_paths(task: ci.Task, trees: [snapshots.Tree]) -> Vec<str> fails { Problem } {
+    try { snapshots.captured_paths(task,trees)? } catch { e => fail problem(e.message) }
+}
+
+priv fn selected_trees(plan: ci.Plan, trees: [snapshots.Tree]) -> Vec<snapshots.Tree> {
+    let result: Vec<snapshots.Tree> = []
+    for tree in trees {
+        let used = false
+        for stage in plan.stages {
+            for task in stage.tasks {
+                for root in task.trees { if root == tree.root { used = true } }
+            }
+        }
+        if used { result.push(tree.clone()) }
+    }
+    result
+}
+
+priv fn tree_names(root: str, data: str) -> Vec<str> fails { Problem } {
+    if !data.is_empty() && !data.ends_with("\0") { fail problem("Incomplete directory inventory") }
+    let names: Vec<str> = []
+    for name in std.text.split(data, "\0") {
+        if name.is_empty() { continue }
+        if !name.starts_with("$root/") || !ci.file_path(name) { fail problem("Unsafe path in directory: $root") }
+        if names.len() >= snapshots.PROJECT_FILES { fail problem("Directory inventory exceeds ${snapshots.PROJECT_FILES} entries") }
+        names.push(name.clone())
+    }
+    names
+}
+
+/// A missing tracked path represents a worktree deletion. Check parents
+/// before inspecting children; never descend through a symlink.
+priv fn present_path(name: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    let parts = std.text.split(name, "/")
+    let path = "."
+    for i in 0..parts.len() {
+        path = "$path/${parts[i]}"
+        let stat = match (try std.sys.Fs.lstat(path)) {
+            .Err(err) => {
+                if err.kind is .NotFound { return false }
+                fail problem("Cannot inspect directory member: $path")
+            },
+            .Ok(info) => info,
+        }
+        if i + 1 == parts.len() {
+            if !(stat.kind is .File) { fail problem("Expected regular directory member: $path") }
+        } else if !(stat.kind is .Dir) { fail problem("Expected a real input directory: $path") }
+    }
+    true
+}
+
+priv fn tree_at(root: str, scope: snapshots.Scope, mut view: View, project: Option<bool>) -> snapshots.Tree
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let inventory_bytes = snapshots.PROJECT_FILES * 193
+    let base: Vec<str> = []
+    if !view.base.is_empty() {
+        let raw = git_at(view.definition_root, ["ls-tree", "-r", "-z", "--name-only", view.base.clone(), "--", root.clone()], inventory_bytes)?
+        base = tree_names(root, raw)?
+    }
+    let paths: Vec<str> = []
+    let untracked: Vec<str> = []
+    if scope == .Commit || scope == .Staged {
+        // Overlay the pinned change records; never consult the live index
+        // again after capturing the pipeline and its staged inputs.
+        for path in base {
+            let replaced = for entry in view.staged { if entry.name == path { break true } } else { false }
+            if !replaced { paths.push(path.clone()) }
+        }
+        for entry in view.staged {
+            if entry.mode == "000000" || !entry.name.starts_with("$root/") { continue }
+            if !ci.file_path(entry.name) { fail problem("Unsafe staged directory member") }
+            paths.push(entry.name.clone())
+        }
+    } else {
+        let raw = git(["ls-files", "-z", "--cached", "--", root.clone()], inventory_bytes)?
+        for path in tree_names(root, raw)? {
+            if present_path(path)? { paths.push(path.clone()) }
+        }
+        let extra = git(["ls-files", "-z", "--others", "--exclude-standard", "--", root.clone()], inventory_bytes)?
+        for path in tree_names(root, extra)? {
+            if !present_path(path)? { fail problem("Untracked directory member disappeared") }
+            paths.push(path.clone())
+            untracked.push(path.clone())
+        }
+        // Git's diff may omit an assume-unchanged or skip-worktree deletion.
+        for path in base {
+            let present = for name in paths { if name == path { break true } } else { false }
+            if !present { view.paths.push(path.clone()) }
+        }
+    }
+    let limit = if project == .Some(true) { snapshots.PROJECT_FILES } else { 64u64 }
+    if paths.is_empty() || paths.len() > limit { fail problem("Expected 1 to $limit files under $root") }
+    paths.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    snapshots.Tree { root: root.clone(), paths, untracked, project }
+}
+
+priv fn inventory(plan: ci.Plan, options: Options, mut view: View) -> Vec<snapshots.Tree>
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let trees: Vec<snapshots.Tree> = []
+    for stage in plan.stages {
+        for task in stage.tasks {
+            for root in task.trees {
+                let granted = for path in options.trees { if root == path { break true } } else { false }
+                if !granted { fail problem("Directory not explicitly allowed: $root. Review danube tasks before granting --tree, --project-tree or --binary-tree") }
+                let known = for tree in trees { if tree.root == root { break true } } else { false }
+                if known { continue }
+                let deferred = for path in view.branch_trees { if path == root { break true } } else { false }
+                let project: Option<bool> = if options.projects.contains(root) { .Some(true) } else { .None }
+                let binary: Option<bool> = if options.binary_trees.contains(root) { .Some(true) } else { .None }
+                if deferred {
+                    if options.scope != .Commit { fail problem("Expected a Git activation") }
+                    trees.push(snapshots.Tree { root: root.clone(), paths: [], project, binary })
+                    continue
+                }
+                if trees.is_empty() && options.scope == .Local && git(["rev-parse", "--show-prefix"], 4096)? != "\n" {
+                    fail problem("Use directory grants from the repository root")
+                }
+                let tree = tree_at(root, options.scope, mut view,project)?
+                tree.binary = binary
+                trees.push(tree)
+            }
+        }
+    }
+    trees
+}
+
+/// Branch directories are still unbound when compiling an activation.
+/// Only the template capture may omit them; dispatch always requires
+/// a concrete nonempty inventory for every declared root.
+priv fn template_inputs(task: ci.Task, trees: [snapshots.Tree], deferred: [str]) -> Vec<str> fails { Problem } {
+    if deferred.is_empty() { return captured_paths(task, trees)? }
+    let copy = task.clone()
+    copy.trees = []
+    for root in task.trees {
+        let later = for path in deferred { if path == root { break true } } else { false }
+        if !later { copy.trees.push(root.clone()) }
+    }
+    captured_paths(copy, trees)?
+}
+
+test "directory inventories stay inside an exact grant and never include sibling grants" {
+    let task = ci.Task { id: "job", label: "Job", script: "true", trees: ["src"] }
+    let tree = snapshots.Tree { root: "src", paths: ["src/a", "src/b"] }
+    assert workspace_paths(task, [tree.clone(), snapshots.Tree { root: "cfg", paths: ["cfg/data"] }])? == tree.paths
+    assert (try workspace_paths(task, [])).is_err()
+    assert (try tree_names("src", "src2/data\0")).is_err()
+    assert (try tree_names("src", "src/data")).is_err()
+    assert (try tree_names("src", "src/.env\0")).is_err()
+    tree.paths = ["src/b", "src/a"]
+    assert (try workspace_paths(task, [tree])).is_err()
+    assert (try parse_options(["--tree", "src", "--tree", "src/sub"], 0)).is_err()
+}

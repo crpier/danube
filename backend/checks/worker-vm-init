@@ -1,0 +1,174 @@
+#!/bin/bash
+# PID 1 inside the test VM. Delegate a cgroup to the unprivileged user
+# manager and leave the worker's own resource and isolation checks intact.
+set -euo pipefail
+[[ $$ = 1 && -d /home/runner/native && -f /etc/allowed ]] || exit 1
+export PATH=/usr/bin
+if [[ -d /newroot ]]; then
+    mount -t proc proc /proc
+    mount -t sysfs sys /sys
+    mount -t devtmpfs dev /dev
+    mount -t tmpfs -o mode=0755 tmpfs /run
+    mount -t tmpfs -o mode=0755 tmpfs /newroot
+    mkdir /newroot/{proc,sys,dev,run,tmp}
+    shopt -s nullglob
+    tar -cf - init bin lib lib64 etc home usr var net-*.ko | tar -C /newroot -xf -
+    exec switch_root /newroot /init
+fi
+mount -t tmpfs tmpfs /tmp
+mount -t cgroup2 none /sys/fs/cgroup
+mkdir -p /run/{systemd/system,systemd/mount-rootfs,user/1729,sshd} /dev/pts /dev/shm /root
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+for module in /net-*.ko; do
+    if [[ -f $module ]]; then insmod "$module"; fi
+done
+ip link set lo up
+ip addr add 10.0.2.15/24 dev eth0
+ip link set eth0 up
+boot=$(cat /proc/sys/kernel/random/boot_id)
+echo "${boot//-/}" > /etc/machine-id
+# The emulated RTC can be almost a second behind. Use only the private
+# serial console for UTC setup and the pre-assignment skew exercise.
+set_utc() {
+    [[ $1 =~ ^[0-9]{10}\.[0-9]{3}$ ]]
+    date -u -s "@$1" >/dev/null
+    echo "Clock: $EPOCHREALTIME"
+}
+echo 'UTC requested'
+read -r utc budget disk
+set_utc "$utc"
+options=()
+if [[ $budget != default ]]; then
+    [[ $budget = build ]]
+    options=(--budget build)
+fi
+if [[ -n $disk ]]; then
+    mkdir /disk
+    mount -t ext4 -o nodev,nosuid /dev/vda /disk
+    if [[ $disk = fresh ]]; then
+        [[ ! -e /disk/runner ]]
+        tar -C /home -cf - runner | tar -C /disk -xf -
+        ssh-keygen -q -t ed25519 -N '' -f /disk/host
+    else
+        [[ $disk = reopen && -f /disk/runner/worker/enrollment.json ]]
+    fi
+    mount --bind /disk/runner /home/runner
+    cp /disk/host{,.pub} /run/
+else
+    ssh-keygen -q -t ed25519 -N '' -f /run/host
+fi
+if [[ $disk != reopen ]]; then
+    sha256sum /proc/sys/kernel/random/uuid | cut -d' ' -f1 > /home/runner/native/identity
+    chown -R runner:runner /home/runner
+fi
+chown runner:runner /run/user/1729
+chmod 0700 /home/runner /run/user/1729
+base=/sys/fs/cgroup
+echo '+cpu +pids +memory' > "$base/cgroup.subtree_control"
+mkdir "$base/runner"
+chown runner:runner "$base/runner" "$base/runner"/cgroup.{procs,threads,subtree_control}
+run=(setpriv --reuid=1729 --regid=1729 --clear-groups env HOME=/home/runner XDG_RUNTIME_DIR=/run/user/1729)
+(
+    echo "$BASHPID" > "$base/runner/cgroup.procs"
+    exec "${run[@]}" /usr/lib/systemd/systemd --user --log-target=console --log-level=warning
+) &
+for i in {1..100}; do
+    [[ -S /run/user/1729/systemd/private ]] && break
+    sleep .05
+done
+admin() { "${run[@]}" danube worker-admin /home/runner/worker "$@"; }
+if [[ $disk = reopen ]]; then
+    record=$(admin status)
+else
+    record=$(admin init /home/runner/native --slots 1 "${options[@]}")
+    if [[ $disk = fresh ]]; then sync -f /disk; fi
+fi
+echo "Boot: $boot $("${run[@]}" id -u)"
+echo "Key: $(cut -d' ' -f1-2 /run/host.pub)"
+echo "Enrollment: $record"
+/usr/bin/sshd -t -f /etc/sshd_config
+/usr/bin/sshd -D -e -f /etc/sshd_config &
+while read -r line; do
+    if [[ $disk = reopen && $line =~ ^fault:(missing|restore|result|clear|block|release):([0-9a-f]{64})$ ]]; then
+        fault=${BASH_REMATCH[1]}
+        id=${BASH_REMATCH[2]}
+        live=/home/runner/native/attempts/$id
+        trash=/home/runner/native/reboot-$id
+        case "$fault" in
+            missing) mv "$live/consumed" /disk/marker ;;
+            restore) mv /disk/marker "$live/consumed" ;;
+            result) [[ ! -e $live/result ]]; echo incomplete > "$live/result" ;;
+            clear) rm "$live/result" ;;
+            # The runner can detach the sandbox, but cannot finish erasing it.
+            block) mkdir -m 0700 "$live/blocked"; echo retained > "$live/blocked/file"; sync -f /disk ;;
+            release)
+                [[ ! -e $live && -f $trash/blocked/file ]]
+                chown -R runner:runner "$trash/blocked"
+                ;;
+        esac
+        echo "Fault: $fault"
+        continue
+    fi
+    if [[ -n $disk && $line = admin:* ]]; then
+        read -ra args <<< "${line#admin:}"
+        case "${args[0]}" in
+            attempt|status|drain|enable) ;;
+            confirm-reboot) args+=(/home/runner/native) ;;
+            *) exit 1 ;;
+        esac
+        if reply=$(admin "${args[@]}" 2>/tmp/admin-err); then
+            echo "Admin: $reply"
+        else
+            echo "Admin: refused"
+        fi
+        continue
+    fi
+    if [[ $line = running ]]; then
+        shopt -s nullglob
+        attempts=(/home/runner/native/attempts/*)
+        if [[ ${#attempts[@]} = 1 && -f ${attempts[0]}/consumed && ! -e ${attempts[0]}/result ]]; then
+            echo "Running: ${attempts[0]##*/}"
+        else
+            echo 'Running: none'
+        fi
+        continue
+    fi
+    if [[ -n $disk && $line =~ ^client:([0-9a-f]{64})$ ]]; then
+        # A consumed launch precedes the actual command. Verify that the
+        # service passed readiness and its client reached the long sleep.
+        container=${BASH_REMATCH[1]}
+        found=no
+        for task in /proc/[0-9]*; do
+            [[ -f $task/comm ]] || continue
+            if [[ $(cat "$task/comm" 2>/dev/null) = sleep &&
+                  $(cat "$task/cgroup" 2>/dev/null) = */danube-"$container".service ]]; then
+                args=()
+                mapfile -d '' -t args < "$task/cmdline" || continue
+                if [[ ${args[*]} = 'sleep 10' ]]; then found=yes; break; fi
+            fi
+        done
+        echo "Client: $found"
+        continue
+    fi
+    if [[ $line = utc:* ]]; then
+        shopt -s nullglob
+        records=(/home/runner/worker/attempt-*.json)
+        [[ ${#records[@]} = 0 ]]
+        set_utc "${line#utc:}"
+        continue
+    fi
+    [[ $line = inventory ]] || continue
+    shopt -s nullglob
+    attempts=(/home/runner/native/attempts/*)
+    echo "Attempts: ${#attempts[@]}"
+    detached=(/home/runner/native/reboot-*)
+    echo "Detached: ${#detached[@]}"
+    echo "Status: $("${run[@]}" danube worker-admin /home/runner/worker status)"
+    records=(/home/runner/worker/attempt-*.json)
+    echo "Records: ${#records[@]}"
+    for path in "${records[@]}"; do
+        name=${path##*/attempt-}
+        echo "Record: $("${run[@]}" danube worker-admin /home/runner/worker attempt "${name%.json}")"
+    done
+done

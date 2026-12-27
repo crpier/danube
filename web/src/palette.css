@@ -1,0 +1,151 @@
+/* Shared with the offline study. Slate surfaces, limestone selections. */
+:root,
+.app {
+  color-scheme: light;
+  --canvas: #f7f7f4;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --step-line: #889498;
+  --step-current: #855427;
+  --step-complete: var(--green);
+  --step-check: #ffffff;
+  --pending: #65757e;
+  --bg: #ffffff;
+  --faint: #f6f7f7;
+  --ink: #212a2e;
+  --sub: #526169;
+  --border: #d7dddf;
+  --grid: #dfe3e3;
+  --link: #385865;
+  --accent: #805125;
+  --tint: #f5ebdc;
+  --focus: #94612f;
+  --primary: #e4c69f;
+  --primary-hover: #d5b385;
+  --primary-ink: #382918;
+  --primary-border: #91673b;
+
+  --nav: #242d32;
+  --nav-ink: #dbe0e1;
+  --nav-sub: #b6c0c5;
+  --nav-line: #465157;
+  --nav-field: #333f45;
+  --nav-accent: #dbb68a;
+  --chosen: #3d4140;
+  --chosen-ink: #ffe5c4;
+  --foot: #192125;
+  --terminal: #171e22;
+  --live: #8edfc1;
+
+  --running: #215fb4;
+  --queued: #704eaa;
+  --green: #0c7049;
+  --mint: #e3f6eb;
+  --red: #b51a32;
+  --rose: #fdf4f5;
+  --amber: #914400;
+  --cream: #fff9ed;
+  --pass-dot: #107c50;
+  --warn-dot: #ac5800;
+  --fail-dot: #c62840;
+  accent-color: var(--accent);
+}
+:root.night .app,
+.night {
+  color-scheme: dark;
+  --canvas: #141a1e;
+  --surface: #20282d;
+  --raised: #29333a;
+  --step-line: #7d8c93;
+  --step-current: #e8bb84;
+  --pending: #a7b6be;
+  --bg: #20282d;
+  --faint: #1c2226;
+  --ink: #f4f6f6;
+  --sub: #c2cdd2;
+  --border: #414d54;
+  --grid: #30393e;
+  --link: #e9c398;
+  --accent: #efbf8a;
+  --tint: #463a2e;
+  --focus: #e9c398;
+  --primary: #dfc5a2;
+  --primary-hover: #f0d7b6;
+  --primary-border: #dfc5a2;
+  --nav: #11171b;
+  --nav-field: #283237;
+  --nav-line: #39444a;
+  --foot: #111719;
+  --green: #6bd5a0;
+  --mint: #18392e;
+  --red: #ff959c;
+  --rose: #32252a;
+  --amber: #ffbd6d;
+  --cream: #302b26;
+  --running: #8ac2ff;
+  --queued: #d4bdff;
+}
+/* These surfaces stay dark even in light mode. */
+aside,
+footer,
+.terminal,
+.log {
+  --running: #8ac2ff;
+  --queued: #d4bdff;
+  --focus: #e9c398;
+}
+
+/* Blood uses bone for a clean result, vermilion for failure, and a
+   slate blue current for activity. Keep the shared semantic token names. */
+:root.blood .app,
+.blood {
+  color-scheme: dark;
+  --bg: #0d0a0b;
+  --step-line: #776467;
+  --step-current: var(--sandstone);
+  --step-complete: var(--sandstone);
+  --step-check: var(--bg);
+  --crimson: #bc0022;
+  --sandstone: #cca47b;
+  --faint: #171213;
+  --ink: #f0e7df;
+  --sub: #d3c4be;
+  --border: #302729;
+  --grid: #282425;
+  --link: #e7bf96;
+  --accent: #f68074;
+  --tint: #292021;
+  --focus: #f39786;
+  --primary: #352e2b;
+  --primary-hover: #473932;
+  --primary-ink: #fff9f4;
+  --primary-border: #8f7863;
+  --nav: #120e0f;
+  --nav-ink: #eee1da;
+  --nav-sub: #cdbeb9;
+  --nav-line: #302729;
+  --nav-field: #1e1819;
+  --nav-accent: #d86d63;
+  --chosen: #2b2323;
+  --chosen-ink: #fff3ec;
+  --foot: #120e0f;
+  --terminal: #0d090a;
+  --live: #dacec1;
+  --running: #a5c9df;
+  --queued: #bcb4b7;
+  --green: #f4e3d3;
+  --mint: #2d2925;
+  --red: #ff9b8c;
+  --rose: #31191b;
+  --amber: #ebc486;
+  --cream: #34291c;
+  --pass-dot: #f3deca;
+  --pass-mark: #40140e;
+  --warn-dot: #ebc486;
+  --fail-dot: #bf3124;
+}
+.blood :is(aside,footer,.terminal,.log) {
+  --focus: #f39786;
+  --running: #a5c9df;
+  --queued: #bcb4b7;
+}

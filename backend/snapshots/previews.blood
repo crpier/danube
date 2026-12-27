@@ -1,0 +1,257 @@
+namespace snapshots
+
+/// Observations made by the operator's local compiler. No raw arguments,
+/// compiler output or source bytes belong in this journal. A planned
+/// source is a comparison digest, never evidence of admission or custody.
+pub const MAX_PREVIEWS: u64 = 256
+pub const PREVIEW_BYTES: u64 = 524288
+priv const WEEK: i64 = 604800000000000
+
+/// Retain only comparison digests, including the exact order of helpers,
+/// sample files and directories. No component is an object-store reference.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PreviewEvidence {
+    pub entry: str, pub libraries: str, pub module: str, pub evaluator: str, pub plan: str, pub inputs: str,
+}
+
+pub fn preview_evidence(snap: Snapshot) -> PreviewEvidence {
+    PreviewEvidence {
+        entry:snap.definition.clone(),libraries:hash(std.json.encode(snap.libraries)),module:snap.module.clone(),
+        evaluator:hash(std.json.encode(snap.evaluator)),plan:hash(std.json.encode(snap.plan)),
+        inputs:hash("danube-preview-inputs-v1:${std.json.encode(snap.files)}:${std.json.encode(snap.trees)}"),
+    }
+}
+
+priv fn valid_evidence(e: PreviewEvidence) -> bool {
+    flow.digest(e.entry) && flow.digest(e.libraries) && flow.digest(e.module) &&
+        flow.digest(e.evaluator) && flow.digest(e.plan) && flow.digest(e.inputs)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Preview {
+    pub trial: flow.Trial, pub request: str, pub result: flow.PreviewResult,
+    @std.Json(omit_empty) pub source: str = "",
+    @std.Json(omit_empty) pub evidence: Option<PreviewEvidence> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PreviewEvent {
+    pub at: str,
+    @std.Json(omit_empty) pub preview: Option<Preview> = .None,
+    @std.Json(omit_empty) pub close: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PreviewJournal { pub events: Vec<PreviewEvent> = [], pub checksum: str = "" }
+
+/// Prefixes include closures. Items retain the sequence and digest at
+/// creation, so a later closure never renumbers a page or changes an ID.
+pub struct PreviewRow { pub item: flow.PreviewItem, evidence: Option<PreviewEvidence> }
+pub struct PreviewIndex { pub prefixes: Vec<str> = [], pub rows: Vec<PreviewRow> = [] }
+
+pub struct PreviewTarget { pub validator: flow.BranchValidator, pub template: Snapshot }
+
+pub fn preview_page(index: PreviewIndex, c: RepositoryConnection, pipeline: str, before: u64,
+    compare: Option<PreviewTarget> = .None) -> Option<flow.PreviewPage> {
+    let page = flow.PreviewPage { connection:connection_id(c) }
+    let baseline: Option<PreviewEvidence> = .None
+    let deferred = false
+    if compare is .Some(target) {
+        page.baseline = .Some(flow.TrialBaseline { validator:target.validator.clone(),definition:target.template.base.clone() })
+        baseline = .Some(preview_evidence(target.template))
+        deferred = unresolved_inputs(target.template)
+    }
+    let i = index.rows.len()
+    while i > 0 {
+        i -= 1
+        let item = index.rows[i].item
+        if item.trial.project != c.project { continue }
+        if item.trial.connection != page.connection || item.trial.commit.len() != c.initial.len() { return .None }
+        if item.trial.pipeline != pipeline || (before != 0 && item.sequence >= before) { continue }
+        if page.items.len() == 16 {
+            page.before = .Some(page.items[15].sequence)
+            break
+        }
+        let row = item.clone()
+        if baseline is .Some(a) && index.rows[i].evidence is .Some(b) && page.baseline is .Some(v) {
+            row.comparison = .Some(flow.TrialComparison {
+                same_commit:row.trial.commit == v.definition,same_entry:a.entry == b.entry,
+                same_libraries:a.libraries == b.libraries,same_module:a.module == b.module,
+                same_evaluator:a.evaluator == b.evaluator,same_initial_plan:a.plan == b.plan,
+                inputs:if deferred { .Deferred } else if a.inputs == b.inputs { .Same } else { .Different },
+            })
+        }
+        page.items.push(row)
+    }
+    .Some(page)
+}
+
+priv fn preview_digest(previous: str, e: PreviewEvent) -> str {
+    hash("danube-preview-v1:$previous:${std.json.encode(e)}")
+}
+
+pub fn preview_index(j: PreviewJournal, now: i64, generation: str) -> Option<PreviewIndex> {
+    if j.events.len() > MAX_PREVIEWS*2 { return .None }
+    let result = PreviewIndex {}
+    let last = 0i64
+    let checksum = ""
+    for event in j.events {
+        let at = flow.hold_time(event.at)
+        if at <= 0 || at < last { return .None }
+        last = at
+        checksum = preview_digest(checksum,event)
+        result.prefixes.push(checksum.clone())
+        if event.preview is .Some(p) {
+            if !event.close.is_empty() || result.rows.len() >= MAX_PREVIEWS || !flow.valid_trial(p.trial) ||
+                !flow.digest(p.request) || at > 9223372036854775807-WEEK { return .None }
+            if p.result == .Planned {
+                if !flow.digest(p.source) { return .None }
+                // Older journals predate comparison evidence.
+                if p.evidence is .Some(e) && !valid_evidence(e) { return .None }
+            } else if !p.source.is_empty() || p.evidence.is_some() { return .None }
+            let end = at+WEEK
+            let item = flow.PreviewItem {
+                id:checksum.clone(),sequence:result.prefixes.len(),at:event.at.clone(),
+                expires:std.time.format_rfc3339(std.time.Timestamp { ns:end }),
+                trial:p.trial.clone(),request:p.request.clone(),result:p.result,source:p.source.clone(),
+                state:if now >= end { .Expired } else { .Open },archived:p.trial.generation != generation,
+            }
+            result.rows.push(PreviewRow { item,evidence:p.evidence.clone() })
+        } else {
+            let i = for k in 0..result.rows.len() {
+                if result.rows[k].item.id == event.close { break k }
+            } else { return .None }
+            if !result.rows[i].item.closed.is_empty() || at >= flow.hold_time(result.rows[i].item.expires) { return .None }
+            result.rows[i].item.state = .Closed
+            result.rows[i].item.closed = event.at.clone()
+        }
+    }
+    if j.checksum != checksum { return .None }
+    .Some(result)
+}
+
+pub fn preview_journal(raw: str) -> Option<PreviewJournal> {
+    if raw.len() > PREVIEW_BYTES { return .None }
+    let j = std.json.decode<PreviewJournal>(raw) ?? return .None
+    if j.events.is_empty() || std.json.encode(j) != raw { return .None }
+    .Some(j)
+}
+
+pub fn append_preview(mut journal: PreviewJournal, event: PreviewEvent) -> Option<str> {
+    let next = journal.clone()
+    next.checksum = preview_digest(journal.checksum,event)
+    next.events.push(event.clone())
+    if preview_index(next,0,"").is_none() { return .None }
+    let raw = std.json.encode(next)
+    if raw.len() > PREVIEW_BYTES { return .None }
+    journal = next
+    .Some(raw)
+}
+
+test "preview IDs bind a prefix, closure is unique and expiry preserves history" {
+    let digest = std.text.repeat("c",64)
+    let t = flow.Trial { project:"catalog",pipeline:"check",branch:"main",connection:digest.clone(),commit:std.text.repeat("a",40) }
+    let event = PreviewEvent { at:"2026-01-01T00:00:00Z",
+        preview:.Some(Preview { trial:t,request:digest.clone(),result:.CompileFailed }) }
+    let j = PreviewJournal {}
+    let .Some(raw) = append_preview(mut j,event) else { assert false; return }
+    assert preview_journal(raw).is_some() && preview_journal("$raw\n").is_none()
+    let end = flow.hold_time("2026-01-08T00:00:00Z")
+    let .Some(live) = preview_index(j,end-1,"") else { assert false; return }
+    let .Some(prior) = preview_index(j,end,digest) else { assert false; return }
+    assert live.rows[0].item.state == .Open && !live.rows[0].item.archived
+    assert prior.rows[0].item.state == .Expired && prior.rows[0].item.archived
+    let close = PreviewEvent { at:"2026-01-08T00:00:00Z",close:j.checksum.clone() }
+    let late = j.clone()
+    assert append_preview(mut late,close).is_none()
+    close.at = "2026-01-02T00:00:00Z"
+    assert append_preview(mut j,close).is_some()
+    let .Some(done) = preview_index(j,end,"") else { assert false; return }
+    assert done.rows[0].item.state == .Closed && done.prefixes[0] == live.rows[0].item.id
+    assert append_preview(mut j,close).is_none()
+    assert j.events.len() == 2
+}
+
+test "legacy planned observations retain their exact prefix without invented evidence" {
+    let a = std.text.repeat("a",64)
+    let t = flow.Trial { project:"catalog",connection:a.clone(),pipeline:"check",branch:"main",commit:std.text.repeat("b",40) }
+    let j = PreviewJournal {}
+    let p = Preview { trial:t,request:a.clone(),result:.Planned,source:a.clone() }
+    let at = "2026-01-01T00:00:00Z"
+    assert append_preview(mut j,PreviewEvent { at:at.clone(),preview:.Some(p.clone()) }).is_some()
+    assert j.checksum == "a66d24dfb08ac0b4a1d59dd06ce6b253d2265ed27befee0f45bb27b4b293bb28"
+    let e = PreviewEvidence { entry:a.clone(),libraries:a.clone(),module:a.clone(),evaluator:a.clone(),plan:a.clone(),inputs:"bad" }
+    p.evidence = .Some(e.clone())
+    assert append_preview(mut j,PreviewEvent { at:at.clone(),preview:.Some(p.clone()) }).is_none()
+    e.inputs = a.clone()
+    p.evidence = .Some(e)
+    p.result = .CaptureFailed
+    p.source = ""
+    assert append_preview(mut j,PreviewEvent { at,preview:.Some(p) }).is_none()
+}
+
+test "preview comparisons agree with admitted trial comparisons, including deferred tree inventories" {
+    let a = std.text.repeat("a",64)
+    let c = RepositoryConnection { project:"catalog",repository:"/repo/.git",branch:"main",
+        initial:std.text.repeat("b",40),worker:"",image:ALPINE }
+    let t = flow.Trial { project:c.project.clone(),connection:connection_id(c),pipeline:"check",branch:"main",commit:c.initial.clone() }
+    let snap = Snapshot { scope:.Commit,base:t.commit.clone(),module:a.clone(),definition:a.clone(),image:ALPINE,
+        plan:ci.Plan { stages:[] },files:[Input { name:"version",text:"one" }] }
+    let j = PreviewJournal {}
+    let p = Preview { trial:t,request:a.clone(),result:.Planned,source:a.clone() }
+    let at = "2026-01-01T00:00:00Z"
+    assert append_preview(mut j,PreviewEvent { at:at.clone(),preview:.Some(p.clone()) }).is_some()
+    p.evidence = .Some(preview_evidence(snap))
+    assert append_preview(mut j,PreviewEvent { at,preview:.Some(p) }).is_some()
+    let .Some(index) = preview_index(j,0,"") else { assert false; return }
+    let target = PreviewTarget { validator:flow.BranchValidator { registration:"verify",activation:a.clone() },template:snap.clone() }
+    for i in 0..3 {
+        if i == 1 {
+            target.template.files[0].text = "two"
+            target.template.evaluator = .Some(Evaluator { executable:a.clone(),wasmtime:a.clone() })
+            target.template.libraries.push(Library { name:"other",digest:a.clone(),pinned:false })
+        }
+        if i == 2 { target.template.trees.push(Tree { root:"src",paths:[] }) }
+        let .Some(page) = preview_page(index,c,"check",0,.Some(target.clone())) else { assert false; return }
+        assert page.items[0].comparison == .Some(compare_trial(target.template,snap))
+        assert page.items[1].comparison.is_none()
+    }
+}
+
+test "a full preview history preserves room for closures and stable reverse pagination" {
+    let c = RepositoryConnection { project:std.text.repeat("p",96),repository:"/repo/.git",branch:"main",
+        initial:std.text.repeat("a",64),worker:"",image:ALPINE }
+    let t = flow.Trial { project:c.project.clone(),connection:connection_id(c),pipeline:std.text.repeat("x",96),
+        branch:std.text.repeat("b",160),commit:c.initial.clone(),parameters:c.initial.clone(),generation:c.initial.clone() }
+    let a = c.initial.clone()
+    let evidence = PreviewEvidence { entry:a.clone(),libraries:a.clone(),module:a.clone(),evaluator:a.clone(),plan:a.clone(),inputs:a.clone() }
+    let preview = Preview { trial:t.clone(),request:c.initial.clone(),result:.Planned,source:c.initial.clone(),evidence:.Some(evidence) }
+    let event = PreviewEvent { at:"2026-01-01T00:00:00.123456789Z",preview:.Some(preview) }
+    let j = PreviewJournal {}
+    let ids: Vec<str> = []
+    for _ in 0..MAX_PREVIEWS {
+        j.checksum = preview_digest(j.checksum,event)
+        j.events.push(event.clone())
+        ids.push(j.checksum.clone())
+    }
+    assert append_preview(mut j,event).is_none()
+    for id in ids {
+        let close = PreviewEvent { at:"2026-01-02T00:00:00Z",close:id.clone() }
+        j.checksum = preview_digest(j.checksum,close)
+        j.events.push(close)
+    }
+    let raw = std.json.encode(j)
+    assert preview_journal(raw).is_some()
+    let .Some(index) = preview_index(j,0,t.generation) else { assert false; return }
+    let .Some(page) = preview_page(index,c,t.pipeline,0) else { assert false; return }
+    assert page.items.len() == 16 && page.before == .Some(MAX_PREVIEWS-15)
+    assert page.items[0].state == .Closed && page.items[0].id == ids[MAX_PREVIEWS-1]
+    let .Some(next) = preview_page(index,c,t.pipeline,MAX_PREVIEWS-15) else { assert false; return }
+    assert next.items[0].id == ids[MAX_PREVIEWS-17]
+    c.repository = "/other/.git"
+    assert preview_page(index,c,t.pipeline,0).is_none()
+}

@@ -1,0 +1,79 @@
+namespace local
+
+@derive(std.Json)
+priv struct ImportDelivery {
+    alias: str, producer: str, job: str, delivery: str, received: bool,
+}
+
+@derive(std.Json)
+priv struct ImportBatch {
+    registration: str, activation: str, commit: str, run: Option<str> = .None,
+    archived: bool = false, items: Vec<ImportDelivery> = [],
+    @std.Json(omit_empty) expect: str = "",
+}
+
+/// Read under the consumer registration lock. Concurrent deliveries may
+/// advance a preview; the writer compares the whole set again at commit.
+priv fn import_batch(events: [flow.SourceEvent]) -> ImportBatch needs { Channel } fails { Problem } {
+    if events.is_empty() { fail problem("Expected at least one approved import") }
+    let first = events[0]
+    let result = ImportBatch { registration:first.id.registration.clone(),activation:first.activation.clone(),
+        commit:first.subject.clone() }
+    for event in events {
+        let .Some(input) = event.upstream else { fail problem("Missing import receipt") }
+        let item = ImportDelivery { alias:input.alias.clone(),producer:input.run.clone(),job:input.job.clone(),
+            delivery:event.id.delivery.clone(),received:false }
+        match Channel.call(.ExplainDelivery(event.id.clone()))? {
+            .Missing => {},
+            .ExplainedDelivery(view) => {
+                let .Some(run) = view.receipt.run else { fail problem("Missing consumer validation") }
+                let .Some(evidence) = view.result else { fail problem("Missing consumer evidence") }
+                if view.reason != .PinnedImport || !flow.same_delivery(view.receipt,event) || !flow.matches_product_link(view) ||
+                    (result.run.is_some() && (result.run != view.receipt.run || result.archived != evidence.archived)) {
+                    fail problem("Import delivery conflict for ${input.alias}")
+                }
+                result.run = .Some(run.clone())
+                result.archived = evidence.archived
+                item.received = true
+            },
+            _ => fail problem("Cannot verify previous import delivery"),
+        }
+        result.items.push(item)
+    }
+    result
+}
+
+priv fn print_import_batch(result: ImportBatch) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print import deliveries")
+    0
+}
+
+priv fn deliver_all_imports(args: [str], path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let head = pointer(path)?
+    let reg = published_activation(args[1],head,args[2])?
+    if reg.github.is_some() || reg.remote.is_some() || reg.tag.is_some() { fail problem("Expected a local consumer branch") }
+    if reg.definition.len() != args[3].len() { fail problem("Expected a commit matching the consumer repository format") }
+    let template = activated_snapshot(reg)?
+    if template.imports.is_empty() || before_first_submission()? { fail problem("No registered imports") }
+    let events = flow.import_events(reg.name,args[2],args[3],template.imports)
+        ?? fail problem("Expected a nonzero commit and distinct producer jobs; choose one alias for a repeated receipt")
+    let result = import_batch(events)?
+    for i in 0..events.len() {
+        if !result.items[i].received {
+            let expected = if flow.reading_period(head,args[2]) is .Some(resumes) && !result.archived {
+                flow.import_expect(reg.name,args[2],args[3],resumes,current_generation()?)
+            } else { "" }
+            if args.len() == 6 {
+                result.expect = expected.clone()
+                return print_import_batch(result)?
+            }
+            if head.activation != args[2] { fail problem("Stale activation") }
+            if result.archived { fail problem("Cannot extend archived import deliveries") }
+            if expected.is_empty() { fail problem("Registration is paused") }
+            if args.len() == 7 && args[6] != expected { fail problem("Import delivery differs from preview") }
+            return poll(reg.name,path,.Delivery(events[i].clone()),expected)?
+        }
+    }
+    print_import_batch(result)?
+}

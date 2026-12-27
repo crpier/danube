@@ -1,0 +1,129 @@
+namespace controller
+
+test "timed holds close atomically at the last deadline and replay at the recorded decision time" {
+    let file = flow.Artifact { digest:std.text.repeat("d",64),bytes:42 }
+    let record = Custody { run:"r",job:"pack",attempt:"a",artifact:file.clone() }
+    let start = "2026-01-01T00:00:00Z"
+    let last = "2026-01-02T00:00:00Z"
+    let before = "2026-01-01T23:59:59.999999999Z"
+    let add = ChangeOfCustody { action:.Hold,reason:"qa",recorded:start.clone(),until:start.clone() }
+    assert !apply_change(mut record,add)
+    add.until = "2027-01-01T00:00:00.000000001Z"
+    assert !apply_change(mut record,add)
+    add.until = before.clone()
+    assert apply_change(mut record,add)
+    assert custody_decision(record,0,.Hold,"qa",before) == .Replay
+    assert custody_decision(record,0,.Hold,"qa") == .Stale
+    assert custody_decision(record,0,.Hold,"qa",last) == .Stale
+    add.reason = "review"
+    add.until = ""
+    assert apply_change(mut record,add)
+    let finish = ChangeOfCustody { action:.Expire,reason:"cleanup",recorded:last.clone(),elapsed:.Some(2) }
+    assert !apply_change(mut record,finish)
+    assert apply_change(mut record,ChangeOfCustody { action:.Release,reason:"review",recorded:start })
+    add.until = last.clone()
+    assert apply_change(mut record,add)
+    finish.recorded = before.clone()
+    let prior = std.json.encode(record)
+    assert !apply_change(mut record,finish)
+    assert std.json.encode(record) == prior
+    finish.recorded = last
+    finish.elapsed = .None
+    assert !apply_change(mut record,finish)
+    finish.elapsed = .Some(2)
+    assert apply_change(mut record,finish)
+    assert record.revision == 5 && record.holds.is_empty() && record.deadlines.is_empty() && record.expired
+    assert custody_decision(record,4,.Expire,"cleanup","",.Some(2)) == .Replay
+    assert custody_decision(record,4,.Expire,"cleanup") == .Stale
+    let row = CustodyRow { run:"r",job:"pack",attempt:"a",digest:file.digest.clone(),history:std.json.encode(record.history) }
+    assert std.json.encode(replay_custody(row,"a",file)?) == std.json.encode(record)
+    record.history[4].recorded = before
+    row.history = std.json.encode(record.history)
+    assert (try replay_custody(row,"a",file)).is_err()
+}
+
+test "each named hold must close before irreversible expiry" {
+    let record = Custody { run: "r", job: "pack", attempt: "a",
+        artifact: flow.Artifact { digest: std.text.repeat("d", 64), bytes: 42 } }
+    let change = ChangeOfCustody { action: .Hold, reason: "inspection", recorded: START_RETRY }
+    assert apply_change(mut record, change)
+    assert !apply_change(mut record, change)
+    change.reason = "review"
+    assert apply_change(mut record, change)
+    change.action = .Release
+    assert apply_change(mut record, change)
+    assert record.holds == ["inspection"]
+    change.action = .Expire
+    assert !apply_change(mut record, change)
+    change.reason = "inspection"
+    change.action = .Release
+    assert apply_change(mut record, change)
+    change.action = .Expire
+    assert apply_change(mut record, change)
+    assert record.revision == 5 && record.history.len() == 5 && record.expired
+    change.action = .Hold
+    assert !apply_change(mut record, change)
+}
+
+test "an unavailable catalog rolls back report admission and consumer readiness" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let digest = std.text.repeat("d", 64)
+        let graph = flow.Graph { stages: [
+            flow.Stage { label: "Build", jobs: [
+                flow.Job { id: "pack", label: "Pack", dependencies: [], phase: .Queued, recipe: digest.clone(), artifact: "payload" },
+            ] },
+            flow.Stage { label: "Test", jobs: [
+                flow.Job { id: "check", label: "Check", dependencies: ["pack"], phase: .Waiting, recipe: digest.clone() },
+            ] },
+        ] }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "claim", run: "r", job: "pack", revision: 1 }, "a", START_RETRY)?
+        let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", START_RETRY)?
+        let result = flow.Report { image: digest.clone(), code: 0, stdout: "", stderr: "", memory: .Some(.NoKill),
+            artifact: .Some(flow.Artifact { digest, bytes: 0 }) }
+        let cmd = flow.Command.Report { key: "done", run: "r", job: "pack", attempt: "a", result }
+        sql.exec_script("DROP TABLE custody")?
+        assert (try commit(cmd, "", START_RETRY)).is_err()
+        let .Some(prior) = read_run("r")? else { assert false; return }
+        assert prior.revision == 3 && prior.graph.stages[1].jobs[0].phase == .Waiting
+        sql.tx_write { mut tx: sql.Tx => custody_table(tx)? }?
+        assert commit(cmd, "", START_RETRY)? is .Accepted { .. }
+        assert commit(cmd, "", START_RETRY)? is .Replayed(_)
+        assert sql.scalar<i64>("SELECT count(*) FROM custody", [])? == 1
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let producer = run.graph.stages[0].jobs[0]
+        let held = sql.tx { mut tx: sql.Tx => disposition(tx,"r",run.graph,producer)? }?
+        let stale = held.clone()
+        let reset = held.clone()
+        assert custody_decision(held,0,.Hold,"audit") == .Apply
+        assert sql.tx_write { mut tx: sql.Tx => append_custody(tx,mut held,.Hold,"audit")? }?
+        assert custody_decision(held,0,.Hold,"audit") == .Replay
+        assert custody_decision(held,0,.Hold,"other") == .Stale
+        let racing = try sql.tx_write { mut tx: sql.Tx => append_custody(tx,mut stale,.Hold,"other")? }
+        assert racing.is_err()
+        let final = sql.tx { mut tx: sql.Tx => disposition(tx,"r",run.graph,producer)? }?
+        assert final.revision == 1 && final.holds == ["audit"]
+        sql.exec_script("UPDATE custody SET history='[]'")?
+        let missing = try sql.tx { mut tx: sql.Tx => disposition(tx,"r",run.graph,producer)? }
+        assert missing.is_err()
+        let altered = try sql.tx_write { mut tx: sql.Tx => append_custody(tx,mut reset,.Hold,"other")? }
+        assert altered.is_err()
+        assert sql.scalar<str>("SELECT history FROM custody",[])? == "[]"
+        // A canonical release without a prior hold must not become a
+        // trusted baseline, even on the fenced restore path.
+        sql.exec_script("DROP TABLE access_head; DROP TABLE custody_heads; UPDATE installation SET format='danube-dev-19'")?
+        let changes: Vec<ChangeOfCustody> = [ChangeOfCustody { action:.Release,reason:"audit",recorded:START_RETRY }]
+        let text = std.json.encode(changes)
+        sql.tx_write { mut tx: sql.Tx => let _ = tx.exec(sql"UPDATE custody SET history=$text")? }?
+        let invalid: Option<str> = try restore_format()
+        assert invalid.is_none()
+        assert sql.scalar<str>("SELECT format FROM installation",[])? == flow.HISTORY_PREDECESSOR
+        assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name IN ('access_head','custody_heads')",[])? == 0
+        sql.exec_script("UPDATE custody SET history='[]',attempt='other'")?
+        assert (try upgrade()).is_err()
+        sql.exec_script("UPDATE custody SET attempt='a'")?
+        assert restore_format()? == flow.HISTORY_PREDECESSOR
+        assert sql.tx { mut tx: sql.Tx => disposition(tx,"r",run.graph,producer)?.revision }? == 0
+    }
+}

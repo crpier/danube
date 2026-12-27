@@ -1,0 +1,385 @@
+namespace flow
+
+/// A replacement group may reuse a commit. A group ref may move.
+/// A reader needs both coordinates in addition to the activation.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GroupCheck { pub name: str, pub commit: str }
+
+/// Listing a validator reveals its name and activation even when the
+/// person does not already know them. Require an explicit owner grant.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum DirectoryAccess { Registrations }
+
+/// Permission to learn commits from new branch admissions.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum BranchAccess { Latest }
+
+/// Also expose older pending commits, their job counts, and the most
+/// recently admitted check that has reached a final decision.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum WorkAccess { Concurrent }
+
+/// Dedicated augments concurrent checks. SlotsOnly is a separate grant
+/// with no verdict, queue, discovery or diagnostic authority.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum CapacityAccess { Dedicated, SlotsOnly }
+
+/// Existing rules cover only non-group verdicts. A group rule never
+/// grants the branch verdict, even at the same commit.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckReader {
+    pub subject: ObserverSubject, pub validator: BranchValidator,
+    @std.Json(omit_empty) pub group: Option<GroupCheck> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    @std.Json(omit_empty) pub diagnostic: Option<DiagnosticRule> = .None,
+    @std.Json(omit_empty) pub directory: Option<DirectoryAccess> = .None,
+    @std.Json(omit_empty) pub follow: Option<BranchAccess> = .None,
+    @std.Json(omit_empty) pub work: Option<WorkAccess> = .None,
+    @std.Json(omit_empty) pub capacity: Option<CapacityAccess> = .None,
+    @std.Json(omit_empty) pub approval: Option<TeamApproval> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckLogin {
+    pub person: str,
+    @std.Json(omit_empty) pub check: Option<ValidationSubject> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    @std.Json(omit_empty) pub diagnostic: Option<DiagnosticRequest> = .None,
+    @std.Json(omit_empty) pub installation: Option<InstallationId> = .None,
+    @std.Json(omit_empty) pub browser: str = "",
+    /// Additional exact verdicts for one browser and organization. A
+    /// diagnostic or retry session always has a single subject.
+    @std.Json(omit_empty) pub watch: Vec<ValidationSubject> = [],
+    @std.Json(omit_empty) pub directory: Option<DirectoryAccess> = .None,
+    @std.Json(omit_empty) pub follow: Vec<BranchValidator> = [],
+    @std.Json(omit_empty) pub work: Option<WorkAccess> = .None,
+    @std.Json(omit_empty) pub capacity: Option<CapacityAccess> = .None,
+    /// A signed opt-in to present a separately endorsed retry in this inspection.
+    /// Not an observer grant. Old inspection packets remain read-only.
+    @std.Json(omit_empty) pub invited_retry: Option<bool> = .None,
+    @std.Json(omit_empty) pub inspect_latest: Option<bool> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckChallenge {
+    pub login: CheckLogin, pub port: i64, pub challenge: str, pub expires: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckSession {
+    pub login: CheckLogin, pub expires: str, pub secret: str, pub scope: str,
+}
+
+pub fn check_packet(challenge: CheckChallenge) -> str { "${std.json.encode(challenge)}\n" }
+
+@derive(Eq)
+pub enum CheckIntent { SignIn, SignOutAll, Sessions(ReaderAction) }
+
+/// A full sidebar signs every activation in display order. Keep 16
+/// complete historical session summaries within the original 128 KiB.
+pub const ACTIVITY_LOGIN_BYTES: u64 = 7168
+pub const ACTIVITY_BRANCHES: u64 = 50
+
+pub fn valid_check_login(login: CheckLogin) -> bool {
+    if !token(login.person) { return false }
+    if login.inspect_latest.is_some() && (login.inspect_latest != .Some(true) || login.browser.is_empty() ||
+        login.directory.is_none() || login.follow.is_empty() || login.check.is_some() || login.work.is_some() ||
+        login.capacity.is_some() || login.diagnostic.is_some() || login.invited_retry.is_some()) { return false }
+    if login.invited_retry.is_some() {
+        let .Some(d) = login.diagnostic else { return false }
+        if login.invited_retry != .Some(true) || d.access != .Inspection || login.browser.is_empty() ||
+            !login.follow.is_empty() || login.directory.is_some() || !login.watch.is_empty() { return false }
+    }
+    if !login.browser.is_empty() && (login.installation.is_none() || !check_origin(login.browser)) { return false }
+    if login.installation is .Some(i) && (login.organization.is_none() || !digest(i.id)) { return false }
+    if login.organization is .Some(org) && !token(org.name) { return false }
+    // Non-browser discovery signs exactly one question. It cannot
+    // select a result, join a watch, or open a diagnostic session.
+    if login.browser.is_empty() && (login.directory.is_some() || !login.follow.is_empty()) {
+        if login.installation.is_none() || login.check.is_some() || login.diagnostic.is_some() ||
+            !login.watch.is_empty() || login.work.is_some() || login.capacity.is_some() { return false }
+        if login.directory.is_some() { return login.follow.is_empty() }
+        return login.follow.len() == 1 && token(login.follow[0].registration) && digest(login.follow[0].activation)
+    }
+    if login.diagnostic is .Some(d) {
+        let comparison = d.access == .Timings || d.access == .TestHistory
+        if d.access == .Jobs && (!login.browser.is_empty() || login.installation.is_none() || !d.job.is_empty()) { return false }
+        if d.access == .Artifact && (!login.browser.is_empty() || login.installation.is_none()) { return false }
+        if d.download is .Some(pin) && (d.access != .Artifact || !valid_artifact_grant(pin)) { return false }
+        if d.access == .Diagnosis && !login.browser.is_empty() { return false }
+        if d.access == .DetailedInspection && (login.browser.is_empty() || login.work.is_some() ||
+            (!login.follow.is_empty() && login.directory.is_none())) { return false }
+        if (d.access == .Live || d.access == .LiveHistory || d.access == .Inspection || comparison) && login.browser.is_empty() { return false }
+        if comparison && (!login.follow.is_empty() || login.directory.is_some()) { return false }
+        if !d.baseline.is_empty() {
+            let .Some(target) = login.check else { return false }
+            if !comparison || d.baseline.len() > 4 || std.json.encode(login).len() > 1536 { return false }
+            for i in 0..d.baseline.len() {
+                let id = d.baseline[i]
+                if !git_object_id(id) || id.len() != target.commit.len() || id == target.commit { return false }
+                for j in 0..i { if d.baseline[j] == id { return false } }
+            }
+        }
+    }
+    if login.capacity == .Some(.SlotsOnly) {
+        if login.follow.is_empty() || login.follow.len() > 2 || login.directory.is_some() ||
+            login.check.is_some() || login.diagnostic.is_some() || login.work.is_some() { return false }
+    } else if login.capacity.is_some() && (login.work.is_none() || login.follow.len() > 2) { return false }
+    if login.work.is_some() && (login.directory.is_none() || login.follow.is_empty() || login.follow.len() > 3) {
+        return false
+    }
+    if !login.follow.is_empty() {
+        if login.browser.is_empty() || !login.watch.is_empty() || login.follow.len() > ACTIVITY_BRANCHES { return false }
+        let wide = login.follow.len() > 4
+        if wide && login.directory.is_none() { return false }
+        let limit = if wide { ACTIVITY_LOGIN_BYTES } else { 1536u64 }
+        if std.json.encode(login).len() > limit { return false }
+        for i in 0..login.follow.len() {
+            let v = login.follow[i]
+            if !token(v.registration) || !digest(v.activation) { return false }
+            for j in 0..i { if v.registration == login.follow[j].registration { return false } }
+        }
+        // A selected run stays on its signed commit, even if a newer
+        // admission takes its place in the branch summary.
+        let .Some(selected) = login.check else { return login.diagnostic.is_none() }
+        if !selected.merge_group.is_empty() || !login.follow.contains(BranchValidator {
+            registration:selected.registration.clone(),activation:selected.activation.clone() }) { return false }
+    }
+    if login.directory.is_some() && login.follow.is_empty() {
+        return !login.browser.is_empty() && login.check.is_none() && login.watch.is_empty() && login.diagnostic.is_none()
+    }
+    let .Some(check) = login.check else { return false }
+    if login.diagnostic is .Some(d) && (login.organization.is_none() || !check.merge_group.is_empty() ||
+        (d.access != .Jobs && !token(d.job)) || d.job.len() > 32) { return false }
+    if !login.watch.is_empty() {
+        if login.browser.is_empty() || login.diagnostic.is_some() || login.watch.len() > 3 { return false }
+        for i in 0..login.watch.len() {
+            let q = login.watch[i]
+            if q.registration == check.registration || !valid_event(validation_event(q)) { return false }
+            for j in 0..i { if q.registration == login.watch[j].registration { return false } }
+        }
+        // Keep 64 active session summaries within the shared response
+        // limit, including the surrounding SSH reader receipt.
+        if std.json.encode(login).len() > 1536 { return false }
+    }
+    valid_event(validation_event(check))
+}
+
+pub fn signed_subject(login: CheckLogin, subject: ValidationSubject) -> bool {
+    (login.directory.is_none() || !login.follow.is_empty()) &&
+        (login.check == .Some(subject.clone()) || login.watch.contains(subject))
+}
+
+/// Older loopback logins did not pin the installation. A supplied pin
+/// must match the roster that authorized this exact sign-in.
+pub fn login_installation(login: CheckLogin, actual: Option<InstallationId>) -> bool {
+    login.installation.is_none() || login.installation == actual
+}
+
+priv fn valid_reader_scope(reader: CheckReader) -> bool {
+    if !token(reader.validator.registration) || !digest(reader.validator.activation) { return false }
+    if reader.work.is_some() && reader.follow.is_none() { return false }
+    if reader.capacity == .Some(.SlotsOnly) {
+        if reader.organization.is_none() || reader.group.is_some() || reader.directory.is_some() ||
+            reader.follow.is_some() || reader.work.is_some() || reader.diagnostic.is_some() { return false }
+    } else if reader.capacity.is_some() && reader.work.is_none() { return false }
+    if (reader.directory.is_some() || reader.follow.is_some()) &&
+        (reader.organization.is_none() || reader.group.is_some()) { return false }
+    if reader.diagnostic is .Some(d) && (reader.organization.is_none() || reader.group.is_some() ||
+        !token(d.job) || d.job.len() > 32 || !digest(d.recipe) || d.diagnosis == .Some(false) || d.listed == .Some(false) ||
+        d.artifact == .Some(false) || (d.live.is_some() && (!d.logs || d.live != .Some(true))) || d.timings == .Some(false) ||
+        (d.live_history.is_some() && (d.live != .Some(true) || d.live_history != .Some(true))) ||
+        (d.test_history.is_some() && (!d.tests || d.test_history != .Some(true)))) { return false }
+    if reader.group is .Some(group) && (!token(group.name) || !git_object_id(group.commit)) { return false }
+    match reader.subject { .Member { id } | .Team { id } => token(id) }
+}
+
+priv fn valid_check_readers(roster: Roster) -> bool {
+    // The browser's shared latest-result verification is bounded by this
+    // rule count even with twenty independent 50-row subscriptions.
+    if roster.check_readers.len() > 64 { return false }
+    for i in 0..roster.check_readers.len() {
+        let reader = roster.check_readers[i]
+        if !valid_reader_scope(reader) || check_owner(roster,reader.validator.registration) != reader.organization { return false }
+        if reader.subject is .Member { id } {
+            let .Some(who) = member(roster,id) else { return false }
+            if who.kind != .Person { return false }
+            if reader.organization.is_some() && check_relationship(roster,reader,who).is_none() { return false }
+        }
+        for j in 0..i {
+            let prior = roster.check_readers[j]
+            if reader.subject == prior.subject && reader.validator == prior.validator && reader.group == prior.group &&
+                reader.diagnostic == prior.diagnostic &&
+                (reader.capacity == .Some(.SlotsOnly)) == (prior.capacity == .Some(.SlotsOnly)) { return false }
+        }
+    }
+    true
+}
+
+priv fn check_recipient(roster: Roster, reader: CheckReader, who: Member) -> bool {
+    enrolled_login(who).is_some() && check_relationship(roster,reader,who).is_some()
+}
+
+pub fn check_account(roster: Roster, login: CheckLogin) -> Option<OpenSshLogin> {
+    if login.directory.is_some() || !login.follow.is_empty() {
+        if !valid_check_login(login) { return .None }
+        let who = member(roster,login.person) ?? return .None
+        let identity = enrolled_login(who) ?? return .None
+        let org = login.organization ?? return .None
+        let period = organization_period(roster,org,.Member { id:who.id.clone() },who) ?? return .None
+        // A live session needs at least one current listing grant. Build
+        // and sort the authorized directory only when projecting it.
+        if login.directory.is_some() {
+            let listed = for rule in roster.check_readers {
+                if lists_validator(roster,login,who,rule) { break true }
+            } else { false }
+            if !listed { return .None }
+        }
+        for v in login.follow {
+            let allowed = for rule in roster.check_readers {
+                if rule.organization != login.organization || rule.group.is_some() || rule.validator != v ||
+                    check_relationship(roster,rule,who) != .Some(period) { continue }
+                if login.capacity == .Some(.SlotsOnly) {
+                    if rule.capacity == .Some(.SlotsOnly) { break true }
+                    continue
+                }
+                if rule.follow == .Some(.Latest) && rule.capacity != .Some(.SlotsOnly) &&
+                    (login.work.is_none() || rule.work == login.work) &&
+                    (login.capacity.is_none() || rule.capacity == login.capacity) { break true }
+            } else { false }
+            if !allowed { return .None }
+        }
+        identity.membership_period = .Some(period)
+        if login.check.is_some() && reader_account(roster,login,.None) != .Some(identity.clone()) { return .None }
+        return .Some(identity)
+    }
+    let identity = reader_account(roster,login,.None) ?? return .None
+    if !login.watch.is_empty() {
+        let target = login.clone()
+        target.watch = []
+        for subject in login.watch {
+            target.check = .Some(subject.clone())
+            let other = reader_account(roster,target,.None) ?? return .None
+            if identity != other { return .None }
+        }
+    }
+    .Some(identity)
+}
+
+priv fn lists_validator(roster: Roster, login: CheckLogin, who: Member, rule: CheckReader) -> bool {
+    rule.capacity != .Some(.SlotsOnly) && rule.directory == login.directory &&
+        rule.organization == login.organization && rule.group.is_none() &&
+        check_relationship(roster,rule,who).is_some()
+}
+
+/// Return only registration coordinates authorized by this roster.
+/// The controller intersects this list with live activation pointers.
+pub fn listed_validators(roster: Roster, login: CheckLogin) -> Vec<BranchValidator> {
+    if !valid_check_login(login) || login.directory.is_none() { return [] }
+    let .Some(who) = member(roster,login.person) else { return [] }
+    if enrolled_login(who).is_none() { return [] }
+    let validators: Vec<BranchValidator> = []
+    for rule in roster.check_readers {
+        if !lists_validator(roster,login,who,rule) || validators.contains(rule.validator) { continue }
+        validators.push(rule.validator.clone())
+    }
+    validators.sort_by(|a: BranchValidator,b: BranchValidator| -> std.Ordering { a.registration.cmp(b.registration) })
+    validators
+}
+
+/// During sign-in the commit can still be missing. Before any job read
+/// require the same rule to cover the actual first-pass recipe as well.
+priv fn reader_account(roster: Roster, login: CheckLogin, recipe: Option<str>, listed_job: str = "") -> Option<OpenSshLogin> {
+    if !valid_check_login(login) { return .None }
+    let .Some(check) = login.check else { return .None }
+    let .Some(who) = member(roster,login.person) else { return .None }
+    let .Some(identity) = enrolled_login(who) else { return .None }
+    for reader in roster.check_readers {
+        if reader.capacity == .Some(.SlotsOnly) || reader.validator.registration != check.registration || reader.validator.activation != check.activation ||
+            reader.organization != login.organization { continue }
+        let .Some(period) = check_relationship(roster,reader,who) else { continue }
+        if login.diagnostic is .Some(request) {
+            let .Some(rule) = reader.diagnostic else { continue }
+            if !permits_diagnostic(rule,request) { continue }
+            if request.access == .Jobs && recipe.is_some() && rule.job != listed_job { continue }
+            if recipe is .Some(pin) && rule.recipe != pin { continue }
+        }
+        let matches = match reader.group {
+            .None => check.merge_group.is_empty(),
+            .Some(group) => group.name == check.merge_group && group.commit == check.commit,
+        }
+        if matches {
+            if period != 0 { identity.membership_period = .Some(period) }
+            return .Some(identity)
+        }
+    }
+    .None
+}
+
+test "a group reader cannot follow the ref or the commit into a different check" {
+    let target = BranchValidator { registration:"queue",activation:std.text.repeat("d",64) }
+    let group = GroupCheck { name:"pr-8",commit:std.text.repeat("a",40) }
+    let subject = ValidationSubject {
+        registration:"queue",activation:target.activation.clone(),commit:group.commit.clone(),merge_group:"pr-8" }
+    let login = CheckLogin { person:"ada",check:.Some(subject.clone()) }
+    let rule = CheckReader { subject:.Member { id:"ada" },validator:target,group:.Some(group) }
+    let roster = Roster { observed:"",members:[Member { id:"ada",kind:.Person,active:true,key:"",
+        logins:[LoginKey { key:"login",state:.Active }] }],check_readers:[rule] }
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    let branch = roster.clone()
+    branch.check_readers[0].group = .None
+    assert check_account(branch,login).is_none()
+    assert roster_delta(roster,branch).check_readers[0].members == ["ada"]
+    assert roster_delta(branch,roster).check_readers[0].members == ["ada"]
+    subject.merge_group = ""
+    login.check = .Some(subject.clone())
+    assert check_account(roster,login).is_none() && check_account(branch,login).is_some()
+    subject.merge_group = "pr-9"
+    login.check = .Some(subject.clone())
+    assert check_account(roster,login).is_none()
+    subject.merge_group = "pr-8"
+    subject.commit = std.text.repeat("b",40)
+    login.check = .Some(subject.clone())
+    assert check_account(roster,login).is_none()
+    roster.check_readers[0].group = .Some(GroupCheck { name:"",commit:subject.commit.clone() })
+    assert !valid_check_readers(roster)
+    roster.check_readers[0].group = .Some(GroupCheck { name:"pr-8",commit:"invalid" })
+    assert !valid_check_readers(roster)
+}
+
+test "a branch check login requires an active person and the exact activation, including through teams" {
+    let target = BranchValidator { registration:"build",activation:std.text.repeat("d",64) }
+    let subject = ValidationSubject {
+        registration:"build",activation:target.activation.clone(),commit:std.text.repeat("1",40) }
+    let login = CheckLogin { person:"ada",check:.Some(subject.clone()) }
+    let roster = Roster { observed:"",members:[
+        Member { id:"ada",kind:.Person,active:true,key:"",teams:["ci"],logins:[LoginKey { key:"login",state:.Active }] },
+        Member { id:"bot",kind:.Service,active:true,key:"",teams:["ci"] },
+    ],check_readers:[CheckReader { subject:.Team { id:"ci" },validator:target }] }
+    assert valid_check_readers(roster) && check_account(roster,login).is_some()
+    let prior = roster.clone()
+    roster.members[0].active = false
+    assert check_account(roster,login).is_none()
+    assert roster_delta(prior,roster).check_readers[0].members == ["ada"]
+    login.person = "bot"
+    assert check_account(prior,login).is_none()
+    roster.check_readers[0].subject = .Member { id:"bot" }
+    assert !valid_check_readers(roster)
+    login.person = "ada"
+    subject.merge_group = "one"
+    login.check = .Some(subject.clone())
+    assert check_account(prior,login).is_none()
+    subject.merge_group = ""
+    subject.activation = std.text.repeat("b",64)
+    login.check = .Some(subject)
+    assert check_account(prior,login).is_none()
+}

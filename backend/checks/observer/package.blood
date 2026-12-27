@@ -1,0 +1,5 @@
+Package {
+    name: "observer"
+    entry: "observer.main"
+    caps: [.Env, .Fs, .Stdio]
+}

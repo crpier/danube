@@ -1,0 +1,60 @@
+namespace local
+
+priv fn collection_digest(job: str, testing: Option<flow.Testing>) -> str {
+    hash("danube-collection-v1:$job:${std.json.encode(testing)}")
+}
+
+/// Sign only evidence read from the exact Casket container on this host.
+/// The driver separately normalizes the test report. Any disagreement
+/// changes the packet reconstructed by the controller.
+priv fn witness_result(host: LinkHost, req: Request, q: Collection, mut source: Option<BlockSource>) -> Answer
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !flow.token(q.job) || (q.testing is .Some(policy) && !flow.valid_testing(policy)) {
+        fail problem("Invalid result request")
+    }
+    let read = Request { version: req.version, worker: req.worker.clone(), image: req.image.clone(),
+        op: collect_operation(q) }
+    let expected = collection_digest(q.job,q.testing)
+    let Finished { report,product,raw,.. } = checked_collection(host.root,host.dir,read,.Some(expected.clone()))?
+    let normalized = report.clone()
+    let _ = seal_diagnostic(q,mut normalized)?
+    normalized.tests = parse_tests(q.testing,raw,host.backend)?
+    if !flow.passed(normalized) { normalized.artifact = .None }
+    if !flow.valid_report(normalized) || !flow.linked_output(host.route.budget,normalized) { fail problem("Invalid worker observation") }
+    let segmented = req.op is .WitnessParts(_) && report.artifact is .Some(file) && file.bytes > TRANSFER_BLOCK
+    let blocks: Vec<str> = []
+    let content = if segmented { "" } else { match product {
+        .Inline(data) => std.enc.base64_str(data,.Standard),
+        .Blocks(_) => {
+            // An older driver explicitly requested a single Witness frame.
+            let .Some(file) = report.artifact else { fail problem("Missing stored worker product") }
+            let bytes = captured_bytes("${host.root}/attempts/${q.bound.container}",file)?
+            std.enc.base64_str(bytes.view_of(),.Standard)
+        },
+        .Direct => fail problem("Unexpected direct product"),
+    } }
+    let lock = worker_lock(host.dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,daemon) = authorize_worker(host.dir,host.root,req)?
+    let r = bound_attempt(host.dir,current,q.bound)?
+    let .Some(lease) = r.launch else { fail problem("Missing launch record") }
+    if current.id != host.route.worker || daemon != host.route.daemon || r.phase != .StartIssued ||
+        current.slots != 1 || current.launch_key != host.route.launch_key ||
+        current.budget != host.route.budget || r.collection != expected { fail problem("Worker collection policy changed") }
+    let packet = flow.result_packet(link_pin(host.route)?,q.bound.source,q.job,lease,normalized)
+    let .Signed(signature) = link_signature(host,.WorkerResult,packet)?
+        else { fail problem("No worker result signature") }
+    let observed = report.clone()
+    observed.signature = signature.clone()
+    if segmented {
+        let .Some(file) = observed.artifact else { fail problem("Missing worker result") }
+        let payload: WorkerPayload = match product {
+            .Inline(data) => { blocks = block_digests(data.view_of()); .Legacy(data) },
+            .Blocks(stored) => { blocks = stored.clone(); .Stored(stored) },
+            .Direct => fail problem("Unexpected direct product"),
+        }
+        source = .Some(BlockSource { transfer:result_transfer(link_pin(host.route)?,q,file),
+            query:q.clone(),launch:lease.clone(),file:file.clone(),payload })
+    }
+    .Completed { report:observed,content,raw,blocks }
+}

@@ -1,0 +1,39 @@
+{
+  "kind": "design-example",
+  "case": "Installation operator inspecting the activity and run 184 examples",
+  "activity": "activity.json",
+  "workers": [
+    {"id": 1, "location": "Local", "pool": "cooperative", "isolation": "Rootless Docker", "cpu": 4, "gib": 8, "slots": 2},
+    {"id": 2, "location": "Remote", "pool": "isolated", "isolation": "Disposable VM", "cpu": 8, "gib": 16, "slots": 2},
+    {"id": 3, "location": "Remote", "pool": "isolated", "isolation": "Disposable VM", "cpu": 8, "gib": 16, "slots": 2}
+  ],
+  "capacity": "Allocatable after host headroom. All workers run Linux x86-64. Values describe reservations, not measured usage.",
+  "events": [
+    {"at": "14:30:00", "message": "Docs #31 queued for docs-preview"},
+    {"at": "14:32:00", "message": "Store #184 · Attempt 1 failed the checkout assertion"},
+    {"at": "14:32:05", "message": "worker-2 disconnected · No new assignments"},
+    {"at": "14:32:07", "message": "Store #190 · Two assignments on worker-3"},
+    {"at": "14:34:00", "message": "Store #184 · Retry queued for an isolated worker"},
+    {"at": "14:34:03", "message": "worker-2 reconnected · Inventory verified · Attempt 2 assigned"},
+    {"at": "14:35:00", "message": "Store #184 · Attempt 2 passed · Cleanup verified"}
+  ],
+  "assignments": [
+    {"worker": 3, "run": 190, "job": "acceptance[1]", "cpu": 4, "gib": 8, "from": "14:32:07"},
+    {"worker": 3, "run": 190, "job": "acceptance[2]", "cpu": 4, "gib": 8, "from": "14:32:07"},
+    {"worker": 2, "run": 184, "job": "build[web]", "cpu": 4, "gib": 8, "from": "14:34:03", "until": "14:35:00"}
+  ],
+  "queue": {
+    "docs": {"run": 31, "job": "check-links", "ready": "14:30:00", "cpu": 1, "gib": 2, "requires": "docs-preview", "reason": "cleanup_pending", "assignment": null},
+    "retry": {"run": 184, "job": "build[web]", "ready": "14:34:00", "cpu": 4, "gib": 8, "reason": "capacity_unavailable", "assignment": null}
+  },
+  "reservation": {"id": "docs-preview", "owner": 30, "state": "cleanup_pending", "since": "14:16:32", "capacity": 1, "workersHeld": 0},
+  "health": {"storageGiB": 256, "usedGiB": 92, "backupAt": "12:00 UTC", "restoreTest": "18 Dec · 09:00 UTC", "generation": "g4"},
+  "expect": [
+    "A free cooperative slot cannot run either branch check.",
+    "An offline worker contributes no available capacity. Run 184 failed before the disconnection.",
+    "Draining worker-3 leaves two running assignments and disables new offers until resumed.",
+    "At 14:34:00 two jobs wait for different reasons. Neither holds compute.",
+    "At 14:34:03 only Docs is queued. The retry has its first assignment for attempt 2.",
+    "Production review alone holds neither a worker nor the production target."
+  ]
+}

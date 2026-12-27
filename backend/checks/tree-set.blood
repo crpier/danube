@@ -1,0 +1,31 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let package = ci.Task {
+        id:"pack",label:"Build tree",artifact:"dist",reuse:ci.reusable(),
+        artifact_files:["bin/tool","data/blank","data/pkg/app.bin","data/pkg/version","empty/"],
+        script:r#"cd "$DANUBE_ARTIFACT"
+            mkdir -p bin data/pkg empty
+            echo 'echo ready' > bin/tool
+            chmod 751 bin/tool
+            touch data/blank
+            { printf '\377'; head -c 65535 /dev/zero; } > data/pkg/app.bin
+            echo 1.0 > data/pkg/version
+            echo unrelated > data/pkg/extra"#,
+    }
+    let verify = ci.Task {
+        id:"verify",label:"Read tree",
+        mounts:[ci.materialize_files(ci.file_set(package),"dist")],
+        script:r#"cd dist
+            test ! -e data/pkg/extra
+            test -d empty && test -z "$(ls -A empty)"
+            test -f data/blank && test ! -s data/blank
+            test "$(stat -c %a bin/tool)" = 700
+            test "$(sh bin/tool)" = ready
+            grep -qx 1.0 data/pkg/version
+            { printf '\377'; head -c 65535 /dev/zero; } | cmp - data/pkg/app.bin
+            echo verified"#,
+    }
+    plan.stages.push(ci.Stage { label:"Build",tasks:[package] })
+    plan.stages.push(ci.Stage { label:"Test",tasks:[verify] })
+}

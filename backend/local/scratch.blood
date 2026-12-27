@@ -1,0 +1,85 @@
+namespace local
+
+/// Keep command output as bytes through EOF. Invalid UTF-8 must still
+/// produce a durable failure and a collectable attempt.
+priv fn poll_output(mut child: std.sys.IoChild, mut stdout: std.bytes.Bytes, mut stderr: std.bytes.Bytes)
+    -> Option<std.sys.Exit> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let out = try child.read_stdout_within(mut stdout,0)
+    if out is .Err(err) && !(err.kind is .TimedOut) { fail err.clone() }
+    let err = try child.read_stderr_within(mut stderr,0)
+    if err is .Err(e) && !(e.kind is .TimedOut) { fail e.clone() }
+    if out is .Ok(0) && err is .Ok(0) { return child.wait_within(5_000_000)? }
+    if out.is_err() && err.is_err() { std.sys.Clock.sleep(std.time.millis(5)) }
+    else if out is .Ok(0) || err is .Ok(0) { std.sys.Clock.sleep(std.time.millis(1)) }
+    .None
+}
+
+/// A large assignment contains only the digest. Verify the worker copy
+/// before publishing preparation and again at the point of execution.
+priv fn scratch_app(dir: str, a: Assignment, budget: Option<NativeBudget>) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    let .Some(task) = a.task else { fail problem("Missing scratch recipe") }
+    let .Some(image) = task.scratch else { fail problem("Missing image identity") }
+    let data = if (try std.text.strip_prefix(a.files[1],"@")) is .Ok(id) {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/input0",native_limits(budget).artifact_bytes)
+            ?? fail problem("Cannot read staged scratch application")
+        if bytes.len() <= 32768 || hash(bytes.view_of()) != id { fail problem("Scratch input digest mismatch") }
+        bytes.into_vec()
+    } else { std.enc.base64_decode_vec(a.files[1],.Standard) ?? fail problem("Invalid image executable") }
+    if !verify_scratch(image,a.header,data) { fail problem("Scratch image integrity failure") }
+    data
+}
+
+/// Casket requires a rooted working directory. Supply the same empty,
+/// non-executable /tmp as ordinary jobs and no toolchain mounts. This
+/// file is private to the attempt and removed by normal retirement.
+priv fn scratch_action(dir: str, a: Assignment, budget: Option<NativeBudget>) -> Action needs { std.sys.Fs } fails { Problem } {
+    let data = scratch_app(dir,a,budget)?
+    let path = "$dir/app"
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? fail problem("Cannot create private image entry point")
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) ?? fail problem("Cannot stage image executable")
+    std.sys.set_file_mode(fd,0o755) ?? fail problem("Cannot set image executable mode")
+    let check = std.sys.Fs.read_regular_bounded_nofollow(path,data.len()) ?? fail problem("Cannot inspect image executable")
+    if !check.view_of().eq(data) { fail problem("Image entry point changed") }
+    Action {
+        roots: [Root { name: "app", kind: "read", at: "/app", source: path },
+            Root { name: "work", kind: "empty", at: "/tmp" }],
+        cwd: Arg { root: "work" }, argv: [Arg { root: "app" }], network: "off",
+        env: [Variable { name: "PATH", value: Arg { text: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" } }],
+    }
+}
+
+priv fn verify_scratch(image: flow.Scratch, header: str, data: [u8]) -> bool {
+    snapshots.matches_scratch(image,header,data)
+}
+
+priv fn capture_images(snap: snapshots.Snapshot, grants: [Grant]) -> Vec<snapshots.ImageInput>
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let result: Vec<snapshots.ImageInput> = []
+    for entry in snap.imports {
+        let dir = for g in grants { if g.alias == entry.alias { break g.layout.clone() } } else { "" }
+        let needed: Option<flow.Scratch> = .None
+        for stage in snap.plan.stages {
+            for task in stage.tasks {
+                for mount in task.mounts {
+                    if !mount.producer.is_empty() || mount.name != entry.alias { continue }
+                    if task.scratch.is_some() == dir.is_empty() {
+                        fail problem("Use --scratch only for scratch checks and --import only for file inputs")
+                    }
+                    if needed.is_some() && needed != task.scratch { fail problem("Conflicting scratch image pins") }
+                    needed = task.scratch.clone()
+                }
+            }
+        }
+        let .Some(image) = needed else { continue }
+        let bytes = imported_bytes(snap.imports,entry.alias)?
+        let packed = check_scratch("./$dir",entry,bytes.view_of())?
+        if image.manifest != packed.manifest || image.index != packed.index { fail problem("Scratch image pin mismatch") }
+        let digest = std.text.strip_prefix(packed.layer,"sha256:") ?? fail problem("Invalid layer digest")
+        let layer = checked_object("./$dir/blobs/sha256",digest,snapshots.LAYER_LIMIT)?
+        let header = std.enc.base64_str(layer.view_of()[0..512],.Standard)
+        if !verify_scratch(image,header,bytes.view_of()) { fail problem("Expected a Linux AMD64 scratch executable") }
+        result.push(snapshots.ImageInput { alias: entry.alias.clone(), header })
+    }
+    result
+}

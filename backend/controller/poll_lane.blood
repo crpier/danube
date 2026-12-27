@@ -1,0 +1,184 @@
+namespace controller
+
+priv const POLL_ROUTE: u32 = 110
+priv const POLL_LIMIT: u64 = 8
+
+/// One owned command crosses both boundaries. Only this process can
+/// construct the completion; no proof, proposal or ticket goes on the wire.
+priv struct PendingPoll { cmd: flow.Command, period: u64, start: u64 }
+priv enum PollResult {
+    Reply(http.Response),
+    Evaluated { poll: PendingPoll, started: u64, finished: u64, valid: bool },
+}
+priv linear struct PollJob { poll: PendingPoll, job: http.OffloadJob<PollResult> }
+
+/// Check the active registration and all source bindings before admitting
+/// any work to the sandbox. Never send a transaction or reader to a task.
+priv fn poll_capture(cmd: flow.Command, expected: Option<u64>) -> Option<(u64,snapshots.Registration,snapshots.Snapshot)>
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let .Submit { source,graph,.. } = cmd else { return .None }
+    let .Some(c) = graph.checkout else { return .None }
+    let (head,reg) = current_registration(c.registration,c.activation) ?? return .None
+    let period = flow.reading_period(head,c.activation) ?? return .None
+    if expected.is_some() && expected != .Some(period) { return .None }
+    let snap = git_capture(reg,source,graph) ?? return .None
+    if !library_signatures(snap.libraries) { return .None }
+    .Some((period,reg,snap))
+}
+
+priv fn prepare_poll(req: http.Request, host: str, worker: str) -> Result<PendingPoll,http.Response>
+    needs { std.sys.Fs, sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
+    if req.header("host") != .Some(host.clone()) || req.header("origin").is_some() ||
+        req.header("sec-fetch-site").is_some() || !unique_headers(req,["authorization","content-type","host"]) {
+        return .Err(http.Response.status(403))
+    }
+    let token = bearer_token(req.header("authorization") ?? "") ?? return .Err(http.Response.status(401))
+    if !std.crypto.ct_eq(token,worker) { return .Err(http.Response.status(401)) }
+    if req.header("content-type") != .Some("application/json") { return .Err(http.Response.status(415)) }
+    if req.body_span.len > 32768 { return .Err(http.Response.status(413)) }
+    let cmd = req.json<flow.Command>() ?? return .Err(http.Response.status(400))
+    if !flow.valid_command(cmd) || !flow.branch_poll(cmd) { return .Err(http.Response.status(400)) }
+    let .Submit { graph,key,.. } = cmd else { return .Err(http.Response.status(400)) }
+    let .Some(c) = graph.checkout else { return .Err(http.Response.status(400)) }
+    let previous = sql.tx { mut tx: sql.Tx => prior_decision(tx,key,std.json.encode(cmd))? }?
+    if previous is .Some(.Replayed(receipt)) { return .Err(http.Response.json(200,receipt)) }
+    let conflict = http.Response.status(409)
+    if previous.is_some() || !submission_key(graph,key) { return .Err(conflict) }
+    let reader = registration_reader(c.registration) ?? return .Err(conflict)
+    defer std.sys.Fs.close_quiet(move reader)
+    let (period,_,_) = poll_capture(cmd,.None) ?? return .Err(conflict)
+    .Ok(PendingPoll { cmd,period,start:std.sys.Clock.now() })
+}
+
+/// The task can only independently verify immutable, digest-addressed
+/// inputs. No SQL, Git, registration decisions, leases or notifications.
+priv fn evaluate_poll(cmd: flow.Command) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let .Submit { source,graph,.. } = cmd else { return false }
+    if (try folder("objects")).is_err() { return false }
+    let snap = captured_inputs(source) ?? return false
+    let wasm = object(snap.module) ?? return false
+    planning.admits(wasm.view_of(),snap,graph)
+}
+
+priv fn poll_worker(requests: std.sync.Channel<PollJob>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    loop {
+        let PollJob { poll,job } = requests.recv() ?? return
+        if requests.is_closed() { job.cancel(); continue }
+        let started = std.sys.Clock.now()
+        let valid = evaluate_poll(poll.cmd)
+        let finished = std.sys.Clock.now()
+        let _ = job.complete(.Evaluated { poll,started,finished,valid })
+    }
+}
+
+/// Reacquire the reader and hold through commit. The same activation
+/// after pause/resume is a different period. Always re-open the capture,
+/// module and template, recheck signatures and confirm the current Git tip.
+priv fn finish_poll(poll: PendingPoll, valid: bool) -> Decision
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, AttemptVerifier, GitReader, ControllerTimings } fails { sql.Error } {
+    let cmd = poll.cmd
+    if !valid || !flow.branch_poll(cmd) { return replay_or_refuse(cmd)? }
+    let .Submit { graph,.. } = cmd else { return .Conflict }
+    let .Some(c) = graph.checkout else { return .Conflict }
+    let reader = registration_reader(c.registration) ?? return replay_or_refuse(cmd)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let (_,reg,snap) = poll_capture(cmd,.Some(poll.period)) ?? return replay_or_refuse(cmd)?
+    if (try object(snap.module)).is_err() || !GitReader.confirms(reg,"",c.subject,.Some(snap)) {
+        return replay_or_refuse(cmd)?
+    }
+    let fresh = std.Uuid.v4() ?? fail sql.Error.Internal
+    validation_write(cmd,fresh.text(),.None,.Some(reg),.None)?
+}
+
+priv fn answer_poll(result: PollResult) -> http.Response
+    needs { sql.Db, http.SseHub, CheckReaders, InboxFeed, std.sys.Fs, std.sys.Clock, std.sys.Random,
+        AttemptVerifier, GitReader, ControllerTimings } fails { sql.Error } {
+    match result {
+        .Reply(response) => response.clone(),
+        .Evaluated { poll,started,finished,valid } => {
+            ControllerTimings.interval("poll_wait",poll.start,started)
+            ControllerTimings.interval("evaluate",started,finished)
+            let start = std.sys.Clock.now()
+            sweep(std.time.format_rfc3339(std.sys.Clock.wall()))?
+            ControllerTimings.elapsed("command_sweep",start)
+            command_reply(poll.cmd,finish_poll(poll,valid)?,poll.start)
+        },
+    }
+}
+
+/// One lane per listener. The HTTP library owns the wake and generation
+/// checks on replies. A disconnected request may still commit; the exact
+/// request key recovers its receipt. Shutdown discards uncommitted results.
+priv struct PollQueue { owner: Option<u64> = .None, completions: http.OffloadQueue<PollResult> }
+
+priv fn release_polls(move state: std.sync.Mutex<PollQueue>) {
+    let PollQueue { completions,.. } = std.sync.Mutex.into_inner(move state)
+    completions.release()
+}
+
+priv fn cancel_poll(move work: PollJob) {
+    let PollJob { job,.. } = move work
+    job.cancel()
+}
+
+priv layer PollLane(state: std.sync.Mutex<PollQueue>, requests: std.sync.Channel<PollJob>, host: str, worker: str): http.WorkerLane
+    needs { sql.Db, http.SseHub, CheckReaders, InboxFeed, std.sys.Fs, std.sys.Clock, std.sys.Random,
+        AttemptVerifier, GitReader, ControllerTimings } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { requests.is_closed() }
+    fn max_response_bytes() -> u64 { 4096 }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        defer wake.release()
+        std.sync.Mutex.with<PollQueue,bool>(state,|mut s: PollQueue| -> bool {
+            if s.owner.is_some() || requests.is_closed() { return false }
+            let queue = http.OffloadQueue.with_wake<PollResult>(http.OffloadOptions { max_in_flight:POLL_LIMIT },wake.share())
+            let old = std.mem.replace(mut s.completions,move queue)
+            old.release()
+            s.owner = .Some(id)
+            true
+        })
+    }
+    fn release_reactor(id: u64) {
+        std.sync.Mutex.with<PollQueue,()>(state,|mut s: PollQueue| {
+            if s.owner == .Some(id) { requests.close(); s.completions.close(); s.owner = .None }
+        })
+    }
+    fn in_flight() -> u64 {
+        std.sync.Mutex.with<PollQueue,u64>(state,|mut s: PollQueue| -> u64 { s.completions.in_flight() })
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody)
+        -> Result<(),(http.Overloaded,http.Request)> {
+        let busy = http.Overloaded { in_flight:POLL_LIMIT,max_in_flight:POLL_LIMIT,retry_after_secs:.Some(1) }
+        if meta.route_id != POLL_ROUTE || meta.conn_id != conn { return .Err((busy,req)) }
+        let held = std.sync.Mutex.with<PollQueue,Option<http.OffloadJob<PollResult>>>(state,
+            |mut s: PollQueue| -> Option<http.OffloadJob<PollResult>> {
+                if s.owner != .Some(id) { return .None }
+                .Some(s.completions.try_submit(conn) ?? return .None)
+            })
+        let .Some(job) = move held else { return .Err((busy,req)) }
+        let prepared = prepare_poll(req,host,worker) ?? Result.Err(http.Response.status(503))
+        match move prepared {
+            .Err(response) => { let _ = job.complete(.Reply(response)) },
+            .Ok(poll) => {
+                match requests.try_send(PollJob { poll,job }) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { cancel_poll(move item); return .Err((busy,req)) },
+                }
+            },
+        }
+        .Ok(())
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let ready: Vec<http.OffloadResult<PollResult>> = []
+        let count = std.sync.Mutex.with<PollQueue,u64>(state,|mut s: PollQueue| -> u64 {
+            if s.owner != .Some(id) { return 0 }
+            s.completions.drain_into(mut ready)
+        })
+        for result in ready {
+            let response = answer_poll(result.value) ?? http.Response.status(503)
+            out.push(http.OffloadResult { conn:result.conn,value:http.Outcome.Reply(response.with_header("Cache-Control","no-store")) })
+        }
+        count
+    }
+}

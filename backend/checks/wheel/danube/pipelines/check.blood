@@ -1,0 +1,36 @@
+namespace pipeline
+
+fn suite(distributions: ci.ArtifactRef<ci.FileSet>, name: str) -> ci.Task {
+    ci.Task {
+        id: name.clone(), label: "Test $name", runtime: .Some(.Python313Uv),
+        files: ["tests/$name.py", "tests/fixture.txt"],
+        mounts: [ci.materialize_files(distributions, "dist")],
+        testing: ci.json_tests(.Required),
+        script: r#"test ! -e src
+            tar -tzf dist/river-0.1.0.tar.gz | grep -qx 'river-0.1.0/src/river/generated.py'
+            PYTHONPATH=dist/river-0.1.0-py3-none-any.whl python -B "tests/$0.py"
+            printf '[{"name":"%s","result":"passed"}]' "$0" > "$DANUBE_REPORT"
+            echo "$0 passed""#,
+    }
+}
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let generate = ci.Task {
+        id: "generate", label: "Generate module", runtime: .Some(.Python313Uv),
+        artifact: "module", files: ["name.txt"], reuse: ci.reusable(),
+        script: r#"python -c 'from pathlib import Path; print("NAME =", repr(Path("name.txt").read_text().strip()))' > "$DANUBE_ARTIFACT""#,
+    }
+    let build = ci.Task {
+        id: "build", label: "Build distributions", runtime: .Some(.Python313Uv),
+        files: ["pyproject.toml", "src/river/__init__.py", "src/river/py.typed"],
+        mounts: [ci.materialize(ci.artifact(generate), "src/river/generated.py")],
+        artifact: "distributions", reuse: ci.reusable(),
+        artifact_files: ["river-0.1.0-py3-none-any.whl", "river-0.1.0.tar.gz"],
+        script: r#"HOME=/tmp UV_CONCURRENT_BUILDS=1 uv build --offline --no-python-downloads --no-cache --out-dir "$DANUBE_ARTIFACT""#,
+    }
+    let distributions = ci.file_set(build)
+    let tests: Vec<ci.Task> = [suite(distributions, "greeting"), suite(distributions, "package")]
+    plan.stages.push(ci.Stage { label: "Generate", tasks: [generate] })
+    plan.stages.push(ci.Stage { label: "Build", tasks: [build] })
+    plan.stages.push(ci.Stage { label: "Verify", tasks: tests })
+}

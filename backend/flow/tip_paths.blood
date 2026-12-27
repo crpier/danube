@@ -1,0 +1,101 @@
+namespace flow
+
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrackedPath { pub path: str, pub tree: bool }
+
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PathEntry { pub path: str, pub mode: str, pub object: str }
+
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PathObservation {
+    pub entries: Vec<PathEntry>,
+    /// Null starts a period. An empty comparison records a filtered tip.
+    pub changed: Option<Vec<str>>,
+    @std.Json(omit_empty) pub checksum: str = "",
+}
+
+pub fn valid_tracked_paths(policy: [TrackedPath]) -> bool {
+    if policy.is_empty() || policy.len() > 8 { return false }
+    let paths: Vec<str> = []
+    for p in policy { paths.push(p.path.clone()) }
+    distinct_paths(paths)
+}
+
+pub fn valid_path_entries(entries: [PathEntry], width: u64) -> bool {
+    if entries.is_empty() || entries.len() > 8 || (width != 40 && width != 64) { return false }
+    let paths: Vec<str> = []
+    for entry in entries {
+        if (entry.mode != "040000" && entry.mode != "100644" && entry.mode != "100755") ||
+            entry.object.len() != width || !std.enc.is_lower_hex(entry.object) ||
+            entry.object == std.text.repeat("0",width) { return false }
+        paths.push(entry.path.clone())
+    }
+    distinct_paths(paths)
+}
+
+/// A receipt must cover the approved names, types and declaration order.
+pub fn matches_tip_paths(t: TipChange, policy: [TrackedPath]) -> bool {
+    let .Some(paths) = t.paths else { return policy.is_empty() }
+    if policy.is_empty() || paths.entries.len() != policy.len() { return false }
+    for i in 0..policy.len() {
+        let entry = paths.entries[i]
+        if entry.path != policy[i].path || (entry.mode == "040000") != policy[i].tree { return false }
+    }
+    true
+}
+
+pub fn path_filtered(event: SourceEvent) -> bool {
+    event.tip is .Some(t) && t.paths is .Some(paths) && paths.changed is .Some(names) && names.is_empty()
+}
+
+/// The same comparison drives CLI planning, writer checks and offline
+/// verification. Never infer continuity across a pause or restoration.
+pub fn compare_paths(t: TipChange, entries: [PathEntry], prior: TipChange) -> Option<Vec<str>> {
+    if t.resumes != prior.resumes || t.generation != prior.generation { return .None }
+    let .Some(old) = prior.paths else { return .None }
+    if entries.len() != old.entries.len() { return .None }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        if old.entries[i] != entries[i] { names.push(entries[i].path.clone()) }
+    }
+    .Some(names)
+}
+
+priv fn valid_comparison(paths: PathObservation, sequence: u64) -> bool {
+    let .Some(names) = paths.changed else { return true }
+    if sequence == 1 || names.len() > paths.entries.len() { return false }
+    let count = 0u64
+    for entry in paths.entries {
+        if count < names.len() && names[count] == entry.path { count += 1 }
+    }
+    count == names.len()
+}
+
+/// Cover the full decision, including the writer's timestamp. The checksum
+/// detects damaged rows; independent history pins cover journal rollback.
+pub fn path_checksum(event: SourceEvent) -> str {
+    let .Some(t) = event.tip else { return "" }
+    let .Some(paths) = t.paths else { return "" }
+    let copy = event.clone()
+    let change = t.clone()
+    let evidence = paths.clone()
+    evidence.checksum = ""
+    change.paths = .Some(evidence)
+    copy.tip = .Some(change)
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-tip-paths-v1:${std.json.encode(copy)}")))
+}
+
+priv fn follows_paths(current: TipChange, prior: TipChange) -> bool {
+    let .Some(paths) = current.paths else { return prior.paths.is_none() }
+    let .Some(old) = prior.paths else { return false }
+    if paths.entries.len() != old.entries.len() { return false }
+    for i in 0..paths.entries.len() {
+        let a = paths.entries[i]
+        let b = old.entries[i]
+        if a.path != b.path || (a.mode == "040000") != (b.mode == "040000") { return false }
+    }
+    paths.changed == compare_paths(current,paths.entries,prior)
+}

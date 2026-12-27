@@ -1,0 +1,202 @@
+namespace controller
+
+priv fn recovery_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE recovery (singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL)")?
+    let _ = tx.exec(sql"INSERT INTO recovery VALUES(1,'')")?
+}
+
+priv fn read_recovery(tx: sql.Tx) -> Option<flow.Recovery> needs { sql.Db } fails { sql.Error } {
+    let text = tx.scalar<str>(sql"SELECT body FROM recovery WHERE singleton=1")?
+    if text.is_empty() { return .None }
+    let receipt = std.json.decode<flow.Recovery>(text) ?? fail sql.Error.Decode
+    if !flow.valid_recovery(receipt) || std.json.encode(receipt) != text { fail sql.Error.Decode }
+    .Some(receipt)
+}
+
+priv fn recovery() -> Option<flow.Recovery> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx => read_recovery(tx)? }?
+}
+
+priv fn recovery_floor(restored: Option<flow.Recovery>) -> i64 fails { sql.Error } {
+    let .Some(receipt) = restored else { return 0 }
+    receipt.through_run ?? fail sql.Error.Decode
+}
+
+priv fn archived_run(restored: Option<flow.Recovery>, number: i64) -> Option<str> fails { sql.Error } {
+    if number < 1 { fail sql.Error.Decode }
+    if number > recovery_floor(restored)? { return .None }
+    let .Some(receipt) = restored else { fail sql.Error.Decode }
+    .Some(receipt.generation.clone())
+}
+
+test "the restore boundary includes the last admitted run and requires a known floor" {
+    let time = "2026-12-01T00:00:00Z"
+    let r = flow.Recovery { generation:std.text.repeat("e",64),manifest:std.text.repeat("b",64),
+        capture:flow.CaptureTime { snapshot:time.clone(),copied:time.clone() }, started:time.clone(),verified:time,
+        elapsed_ms:0,max_age_seconds:60,through_run:.Some(2) }
+    assert archived_run(.None,1)?.is_none()
+    assert archived_run(.Some(r.clone()),1)? == .Some(r.generation.clone())
+    assert archived_run(.Some(r.clone()),2)? == .Some(r.generation.clone())
+    assert archived_run(.Some(r.clone()),3)?.is_none()
+    r.through_run = .Some(0)
+    assert archived_run(.Some(r.clone()),1)?.is_none()
+    assert (try archived_run(.Some(r.clone()),0)).is_err()
+    r.through_run = .None
+    assert (try archived_run(.Some(r),1)).is_err()
+}
+
+priv fn recovery_generation(tx: sql.Tx) -> str needs { sql.Db } fails { sql.Error } {
+    match read_recovery(tx)? { .Some(r) => r.generation.clone(), .None => "" }
+}
+
+priv fn recovery_checksum(receipt: flow.Recovery) -> str {
+    match receipt.binding {
+        .None => "",
+        .Some(.FleetV1) => sha("danube-recovery-v1:${std.json.encode(receipt)}"),
+    }
+}
+
+/// This external pin covers exactly the restore command's standard output.
+/// The internal fleet checksum has its own domain and never substitutes for it.
+priv fn recovery_output(receipt: flow.Recovery) -> str { "${std.json.encode(receipt)}\n" }
+
+priv fn recovery_audit(args: [str]) -> Option<str> {
+    if args.len() != 3 || args[0] != "audit" || args[1] != "--recovery" || !flow.digest(args[2]) {
+        return .None
+    }
+    .Some(args[2].clone())
+}
+
+test "a cold recovery audit requires one independent restore receipt digest" {
+    let id = std.text.repeat("e",64)
+    assert recovery_audit(["audit","--recovery",id.clone()]) == .Some(id.clone())
+    assert recovery_audit(["audit","--recovery"]).is_none()
+    assert recovery_audit(["audit","--recovery","new"]).is_none()
+    assert recovery_audit(["audit","--recovery",id.clone(),"--history"]).is_none()
+    assert recovery_audit(["restore","--recovery",id]).is_none()
+}
+
+/// Only a digest-verified copy in a fenced restore directory may take
+/// this additive migration. Never migrate the archive or a live database.
+priv fn restore_format() -> str needs { sql.Db } fails { BackupError, sql.Error } {
+    let version = sql.scalar<str>("SELECT format FROM installation WHERE singleton=1",[])?
+    if version == flow.STATE_FORMAT { return "" }
+    if !flow.supported_predecessor(version) { fail refuse("Unsupported backup database version") }
+    upgrade()?
+    version
+}
+
+/// Keep .restoring in place across both the file and SQL portions. A
+/// subsequent restore always creates new IDs, even from the same archive.
+priv fn finish_restore(trusted: BackupEvidence, capture: flow.CaptureTime, started: i64, tick: u64, limit: i64, upgraded_from: str)
+    -> flow.Recovery needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BackupError, sql.Error } {
+    let generation = credential() ?? fail refuse("Cannot allocate recovery generation")
+    let route = std.Uuid.v4() ?? fail refuse("Cannot allocate notification revision")
+    if std.sys.Fs.exists("roster.json") ?? fail refuse("Cannot inspect restored roster") {
+        let text = bounded("roster.json", .Roster)?.into_str() ?? fail refuse("Invalid roster pointer")
+        let head = std.json.decode<flow.RosterHead>(text) ?? fail refuse("Invalid roster pointer")
+        head.suspension = credential() ?? fail refuse("Cannot fence restored roster")
+        head.generation = generation.clone()
+        if directory_root()? == "1" {
+            std.sys.Fs.write_durable("roster.required", "1", .Stable) ?? fail refuse("Cannot require restored roster")
+        }
+        std.sys.Fs.write_durable("roster.json", std.json.encode(head), .Stable) ?? fail refuse("Cannot suspend restored roster")
+    }
+    retire_restored_suites()?
+    let now = std.sys.Clock.now()
+    if now < tick { fail refuse("Invalid elapsed clock") }
+    let receipt = flow.Recovery {
+        generation, manifest: trusted.manifest.clone(), capture: capture.clone(), started: utc(started),
+        upgraded_from:upgraded_from.clone(),history:trusted.history.clone(),witness_head:trusted.witness_head.clone(),
+        through_run: .Some(sql.scalar<i64>("SELECT COALESCE(max(number),0) FROM runs", [])?),binding:.Some(.FleetV1),
+        verified: utc(std.sys.Clock.wall().ns), elapsed_ms: (now - tick) / 1000000, max_age_seconds: limit,
+    }
+    if !flow.valid_recovery(receipt) { fail refuse("Invalid recovery times") }
+    let body = std.json.encode(receipt)
+    sql.tx_write { mut tx: sql.Tx =>
+        set_route(tx, route.text(), "")?
+        reset_fleet(tx,receipt.generation,recovery_checksum(receipt))?
+        if tx.exec(sql"UPDATE recovery SET body=$body WHERE singleton=1")? != 1 { fail sql.Error.Decode }
+        let _ = current_fleet(tx)?
+    }?
+    receipt
+}
+
+/// Reopen after the recovery transaction has committed and SQLite has
+/// closed. Ordinary audit permits later reauthorization; at this boundary
+/// every restored authority must still be disabled.
+priv fn audit_restored(expected: flow.Recovery, fences: RestoreFences) -> flow.Health
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Process, AttemptVerifier }
+    fails { BackupError, sql.Error } {
+    verify()?
+    verify_worker_proofs(true)?
+    let _ = audit(.Offline)?
+    let _ = candidate_holds("", "")?
+    check_restrictions(expected,.Some(fences.clone()))?
+}
+
+/// Called only after the offline inventory and full replay, under exclusive
+/// locks. A cold boot need not have the archive or its private inputs mounted.
+priv fn cold_recovery(digest: str) -> flow.Health
+    needs { sql.Db, std.sys.Fs } fails { BackupError, sql.Error } {
+    let receipt = recovery()? ?? fail refuse("Missing recovery receipt")
+    if receipt.binding != .Some(.FleetV1) || sha(recovery_output(receipt)) != digest {
+        fail refuse("Expected the pinned restore receipt")
+    }
+    check_restrictions(receipt,.None)?
+}
+
+priv fn check_restrictions(expected: flow.Recovery, inventory: Option<RestoreFences>) -> flow.Health
+    needs { sql.Db, std.sys.Fs } fails { BackupError, sql.Error } {
+    let state = health()?
+    let (fleet,route) = sql.tx { mut tx: sql.Tx => (current_fleet(tx)?,notice_route(tx)?) }?
+    if state.active != 0 || state.recovery != .Some(expected.clone()) ||
+        expected.through_run != .Some(sql.scalar<i64>("SELECT COALESCE(max(number),0) FROM runs",[])?) ||
+        fleet.revision != 0 || !fleet.allowed.is_empty() || !fleet.history.is_empty() ||
+        route.revision == "new" || !route.destination.is_empty() || route.split.is_some() ||
+        sql.scalar<i64>("SELECT count(*) FROM notices WHERE due>0",[])? != 0 {
+        fail refuse("Restored database did not retain recovery restrictions")
+    }
+    let roster = std.sys.Fs.exists("roster.json") ?? fail refuse("Cannot inspect restored roster")
+    let registrations = listing("registrations")?
+    let reviews = listing("reviews")?
+    let suites = listing("suites")?
+    if inventory is .Some(fences) {
+        if roster != fences.roster || registrations.len() != fences.registrations ||
+            reviews.len() != fences.reviews || suites.len() != fences.suites {
+            fail refuse("Restored authority inventory changed")
+        }
+    }
+    if roster && roster_pointer()?.suspension.is_empty() { fail refuse("Restored roster is active") }
+    for entry in registrations {
+        if !registration_head(entry.name)?.paused { fail refuse("Restored registration is active") }
+    }
+    for entry in reviews {
+        if !review_pointer("reviews/${entry.name}")?.closed { fail refuse("Restored review is open") }
+    }
+    for entry in suites {
+        let revision = bounded("suites/${entry.name}",.Suite)?.into_str() ?? fail refuse("Invalid suite pointer")
+        let text = object(revision)?.into_str() ?? fail refuse("Invalid restored suite")
+        let record = std.json.decode<flow.SuiteRecord>(text) ?? fail refuse("Invalid restored suite")
+        if record.state == .Passed { fail refuse("Restored acceptance is still eligible") }
+    }
+    state
+}
+
+@derive(std.Json)
+priv struct Rehearsal {
+    format: str, archive: BackupInspection, state: flow.Health,
+    elapsed_ms: u64, reopen_ms: u64, fenced: bool,
+}
+
+priv fn recovery_intervals(start: u64, reopen: u64, checked: u64, end: u64) -> (u64,u64) fails { BackupError } {
+    if start > reopen || reopen > checked || checked > end { fail refuse("Invalid recovery clock") }
+    ((end-start)/1000000,(checked-reopen)/1000000)
+}
+
+test "rehearsal times include the final commit, reopen and witness checks" {
+    assert recovery_intervals(500000,2000000,4200000,8499999)? == (7u64,2u64)
+    assert (try recovery_intervals(2,1,3,4)).is_err()
+    assert (try recovery_intervals(1,3,2,4)).is_err()
+    assert (try recovery_intervals(1,2,4,3)).is_err()
+}

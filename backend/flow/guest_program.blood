@@ -1,0 +1,104 @@
+namespace flow
+
+/// A publisher may replace the built-in smoke fixture with one reviewed
+/// executable. The same canonical pin is baked into the guest and signed
+/// in its manifest. It contains no executable bytes or launch arguments.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestProgram {
+    pub artifact: Artifact, pub image: Scratch, pub line: str,
+    @std.Json(omit_empty) pub builder: Option<GuestBuilder> = .None,
+}
+
+pub fn valid_program(p: GuestProgram) -> bool {
+    if p.builder is .Some(b) && !valid_builder(b) { return false }
+    digest(p.artifact.digest) && p.artifact.bytes >= 64 && p.artifact.bytes <= 32768 &&
+        valid_scratch(p.image) && token(p.line) && p.line.len() <= 32
+}
+
+pub fn program_packet(p: GuestProgram) -> str { "${std.json.encode(p)}\n" }
+
+pub fn decode_program(raw: str) -> Option<GuestProgram> {
+    if raw.len() > 512 { return .None }
+    let p = std.json.decode<GuestProgram>(raw) ?? return .None
+    if !valid_program(p) || program_packet(p) != raw { return .None }
+    .Some(p)
+}
+
+pub fn program_id(p: GuestProgram) -> str { guest_hash(program_packet(p)) }
+
+pub fn smoke_program(pin: Option<GuestProgram>) -> GuestProgram {
+    if pin is .Some(p) { return p.clone() }
+    GuestProgram { artifact:guest_fixture(),image:guest_image(),line:"scratch" }
+}
+
+/// Only an explicit execution grant can name an expected line. A data
+/// transfer stays a data transfer even for an exact match of the bytes.
+pub fn probe_program(id: ProbeId) -> Option<GuestProgram> {
+    let .Some(image) = id.scratch else { return .None }
+    let .Some(entry) = id.input else { return .None }
+    if id.line.is_empty() { return .None }
+    let program = GuestProgram { artifact:entry.artifact.clone(),image:image.clone(),line:id.line.clone() }
+    if id.linked_source is .Some(link) { program.builder = .Some(guest_builder(id.generation,link)) }
+    .Some(program)
+}
+
+pub fn guest_permits(bundle: GuestBundle, id: ProbeId) -> bool {
+    if id.service == .Some(.Wheel) && bundle.wheel != WHEEL_TOOL { return false }
+    if id.service == .Some(.WheelFiles) && bundle.wheel_files != WHEEL_TOOL { return false }
+    if (!bundle.wheel.is_empty() || !bundle.wheel_files.is_empty()) &&
+        (id.scratch.is_some() || id.service == .Some(.Sqlite)) { return false }
+    id.profile == guest_profile(bundle) && (id.scratch.is_none() || probe_program(id) == bundle.program)
+}
+
+pub fn smoke_stdout(id: ProbeId) -> str {
+    if id.line.is_empty() { "scratch\n" } else { "${id.line}\n" }
+}
+
+test "one publisher program is canonical and cannot add arguments or multiple output lines" {
+    let p = smoke_program(.None)
+    assert decode_program(program_packet(p)) == .Some(p.clone())
+    assert decode_program(std.json.encode(p)).is_none()
+    let original = program_id(p)
+    p.line = "checked"
+    assert program_id(p) != original
+    p.line = "checked\n"
+    assert decode_program(program_packet(p)).is_none()
+    p.line = std.text.repeat("x",33)
+    assert !valid_program(p)
+    p.line = "ok"
+    p.artifact.bytes = 32769
+    assert !valid_program(p)
+}
+
+test "a publisher pin binds the linked builder generation and exact approval without extending old pins" {
+    let generation = std.text.repeat("c",64)
+    let link = LinkedSource { pin:std.text.repeat("d",64),approval:128 }
+    let program = smoke_program(.None)
+    program.artifact.bytes = 32768
+    program.line = std.text.repeat("x",32)
+    let original = program_id(program)
+    program.builder = .Some(guest_builder(generation,link))
+    assert program_id(program) != original && program_packet(program).len() <= 512
+    assert decode_program(program_packet(program)) == .Some(program.clone())
+    let scope = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222",revision:.Some(1) }
+    let id = ProbeId { generation,profile:std.text.repeat("a",64),domain:"11111111-1111-1111-1111-111111111111",
+        scope:.Some(scope.clone()),input:.Some(Import { alias:"probe",run:"parent",job:"pack",source:std.text.repeat("b",64),
+            attempt:"test",slot:"app",artifact:program.artifact.clone() }),scratch:.Some(program.image.clone()),
+        line:program.line.clone(),linked_source:.Some(link.clone()) }
+    assert valid_probe_request(.Reserve { id:id.clone() }) && probe_program(id) == .Some(program.clone())
+    let route = GuestRoute { qualification:id.domain.clone(),profile:id.profile.clone(),scope,program:.Some(program.clone()) }
+    assert guest_placement(route).is_none()
+    route.linked_source = id.linked_source.clone()
+    assert guest_placement(route).is_some()
+    id.generation = std.text.repeat("e",64)
+    assert probe_program(id) != .Some(program.clone())
+    link.approval = 127
+    route.linked_source = .Some(link)
+    assert guest_placement(route).is_none()
+    id.line = ""
+    id.input = .Some(Import { alias:"probe",run:"parent",job:"pack",source:std.text.repeat("b",64),
+        attempt:"test",slot:"app",artifact:guest_fixture() })
+    assert !valid_probe_request(.Reserve { id })
+}

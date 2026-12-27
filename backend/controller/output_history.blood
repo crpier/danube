@@ -1,0 +1,113 @@
+namespace controller
+
+/// Bound the walk to the bytes observed at the tail. A running command
+/// may append to either stream between reads. Never combine two attempts,
+/// a preview and a report, or pages from different browser sessions.
+priv struct OutputHistory { scope: str = "", launch: str = "" }
+@derive(Copy)
+priv struct OutputBoundary { stdout: u64, stderr: u64, out: u64, err: u64 }
+
+priv fn output_boundary(raw: str) -> Option<OutputBoundary> {
+    let parts = std.text.split(raw,".")
+    if parts.len() != 5 || !flow.digest(parts[4]) { return .None }
+    let b = OutputBoundary {
+        stdout:std.num.parse_u64(parts[0]) ?? return .None,stderr:std.num.parse_u64(parts[1]) ?? return .None,
+        out:std.num.parse_u64(parts[2]) ?? return .None,err:std.num.parse_u64(parts[3]) ?? return .None }
+    if !flow.log_sizes(b.stdout,b.stderr) || b.out > flow.LOG_LINES || b.err > flow.LOG_LINES || b.out+b.err == 0 { return .None }
+    .Some(b)
+}
+
+priv fn earlier_output(pin: str, b: OutputBoundary) -> str {
+    let fields = "${b.stdout}.${b.stderr}.${b.out}.${b.err}"
+    let digest = sha(std.bytes.of_str("danube-earlier-output-v1:$pin:$fields"))
+    "$fields.$digest"
+}
+
+priv fn output_history(mut frame: OutputSnapshot, history: OutputHistory, data: flow.Preview, before: str) -> bool {
+    let id = frame.attempt ?? return false
+    let live = frame.state == "provisional"
+    if live && !flow.digest(history.launch) { return false }
+    if !live && (frame.state != "committed" || !history.launch.is_empty()) { return false }
+    let b = OutputBoundary { stdout:data.stdout.len(),stderr:data.stderr.len(),out:0,err:0 }
+    if !before.is_empty() {
+        b = output_boundary(before) ?? return false
+        if b.stdout > data.stdout.len() || b.stderr > data.stderr.len() { return false }
+        if live {
+            if (b.stdout > 0 && data.stdout.byte(b.stdout-1) != 10) ||
+                (b.stderr > 0 && data.stderr.byte(b.stderr-1) != 10) { return false }
+        } else if b.stdout != data.stdout.len() || b.stderr != data.stderr.len() { return false }
+    }
+    // A provisional prefix ends after ASCII LF; a committed one is the
+    // complete stream. Both offsets are UTF-8 boundaries.
+    let out_bytes = data.stdout[0..b.stdout]
+    let err_bytes = data.stderr[0..b.stderr]
+    let stdout = sha(out_bytes)
+    let stderr = sha(err_bytes)
+    let pin = "${history.scope}:${frame.run}:${frame.job}:$id:${frame.state}:${history.launch}:$stdout:$stderr"
+    if !before.is_empty() && earlier_output(pin,b) != before { return false }
+    frame.stdout = output_suffix(out_bytes,.Stdout,if before.is_empty() { .None } else { .Some(b.out) }) ?? return false
+    frame.stderr = output_suffix(err_bytes,.Stderr,if before.is_empty() { .None } else { .Some(b.err) }) ?? return false
+    b.out = frame.stdout.total-frame.stdout.records.len()
+    b.err = frame.stderr.total-frame.stderr.records.len()
+    if b.out+b.err > 0 { frame.earlier = earlier_output(pin,b) }
+    true
+}
+
+test "browser output pages retain both prefixes through append and refuse rewrites and replacement" {
+    let q = OutputRequest { run:"run",job:"build" }
+    let h = OutputHistory { scope:"one",launch:std.text.repeat("d",64) }
+    let data = flow.Preview { stdout:std.text.repeat("λ\r\n",201),stderr:std.text.repeat("\n",101) }
+    let tail = output_snapshot(q,.Some("a"),"provisional",data,h) ?? { assert false; return }
+    assert tail.stdout.records[0].id == "stdout-102" && !tail.earlier.is_empty()
+    q.before = tail.earlier.clone()
+    data.stdout.push("new\n")
+    data.stderr.push("later\n")
+    let page = output_snapshot(q,.Some("a"),"provisional",data,h) ?? { assert false; return }
+    assert page.stdout.total == 101 && page.stdout.records[0].id == "stdout-2"
+    assert page.stderr.total == 1 && page.stderr.records[0].text == ""
+    q.before = page.earlier.clone()
+    let first = output_snapshot(q,.Some("a"),"provisional",data,h) ?? { assert false; return }
+    assert first.stdout.records.len() == 1 && first.stderr.total == 0 && first.earlier.is_empty()
+    assert output_snapshot(q,.Some("b"),"provisional",data,h).is_none()
+    assert output_snapshot(q,.Some("a"),"waiting",data).is_none()
+    assert output_snapshot(q,.Some("a"),"committed",data,OutputHistory { scope:"one" }).is_none()
+    h.scope = "two"
+    assert output_snapshot(q,.Some("a"),"provisional",data,h).is_none()
+    h.scope = "one"
+    h.launch = std.text.repeat("a",64)
+    assert output_snapshot(q,.Some("a"),"provisional",data,h).is_none()
+    h.launch = std.text.repeat("d",64)
+    data.stderr = "x${std.text.repeat("\n",100)}later\n"
+    assert output_snapshot(q,.Some("a"),"provisional",data,h).is_none()
+    data.stderr = ""
+    assert output_snapshot(q,.Some("a"),"provisional",data,h).is_none()
+}
+
+test "browser history retains five-digit line numbers without growing the tail" {
+    let data = flow.Preview { stdout:std.text.repeat("one\n",flow.LOG_LINES),stderr:std.text.repeat("two\n",flow.LOG_LINES) }
+    let q = OutputRequest { run:"run",job:"build" }
+    let h = OutputHistory { scope:"scope" }
+    let tail = output_snapshot(q,.Some("a"),"committed",data,h) ?? { assert false; return }
+    assert tail.stdout.total == flow.LOG_LINES && tail.stdout.records.len() == 100
+    assert tail.stdout.records[99].id == "stdout-16384"
+    q.before = tail.earlier.clone()
+    let page = output_snapshot(q,.Some("a"),"committed",data,h) ?? { assert false; return }
+    assert page.stderr.records[99].id == "stderr-16284"
+}
+
+test "earlier output handles worst case JSON expansion and a final line without LF" {
+    let q = OutputRequest { run:std.text.repeat("r",96),job:std.text.repeat("j",32) }
+    let h = OutputHistory { scope:"scope" }
+    let worst = std.text.repeat("\x01",2048)
+    let a = std.text.repeat("a",512)
+    let b = std.text.repeat("b",512)
+    let data = flow.Preview { stdout:"$a\n$worst",stderr:"$b\n$worst" }
+    let id = std.text.repeat("a",96)
+    let last = output_snapshot(q,.Some(id.clone()),"committed",data,h) ?? { assert false; return }
+    assert last.stdout.records.len() == 1 && last.stderr.records.len() == 1 && output_view(q,last).is_some()
+    q.before = last.earlier.clone()
+    let first = output_snapshot(q,.Some(id.clone()),"committed",data,h) ?? { assert false; return }
+    assert first.stdout.records[0].text == a && first.stderr.records[0].text == b && first.earlier.is_empty()
+    data.stderr = "$b\n${std.text.repeat("x",2048)}"
+    assert output_snapshot(q,.Some(id.clone()),"committed",data,h).is_none()
+}

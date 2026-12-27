@@ -1,0 +1,321 @@
+namespace controller
+
+/// A separate scrape credential. Read the same descriptor whose mode we
+/// checked, and never cache a successful read across token rotation.
+priv fn metrics_token(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || (std.sys.Fs.resolve(path) ?? return .None) != path { return .None }
+    let text = statefiles.private_text(path,65) ?? return .None
+    defer std.text.zeroize(mut text)
+    let token = std.text.strip_suffix(text,"\n") ?? text.clone()
+    if !flow.digest(token) { return .None }
+    .Some(token)
+}
+
+/// Per-process timings, independent of the command journal. Only internal
+/// call sites select a phase. Never use a request path or identity as a label.
+priv struct Timing {
+    phase: str, count: u64 = 0, ns: u64 = 0,
+    buckets: [u64; 7] = [0u64; 7],
+}
+priv struct Timings {
+    samples: Vec<Timing> = [], lease_expirations: u64 = 0,
+    activity_overflows: u64 = 0, activity_timeouts: u64 = 0,
+}
+priv const BUCKET_MS: [u64; 7] = [1,5,10,25,50,100,500]
+
+priv fn observe(mut values: Timings, phase: str, ns: u64) {
+    let i = for index in 0..values.samples.len() {
+        if values.samples[index].phase == phase { break index }
+    } else {
+        values.samples.push(Timing { phase:phase.clone() })
+        values.samples.len()-1
+    }
+    values.samples[i].count += 1
+    values.samples[i].ns += ns
+    for j in 0..BUCKET_MS.len() {
+        if ns <= BUCKET_MS[j]*1000000 { values.samples[i].buckets[j] += 1 }
+    }
+}
+
+priv service ControllerTimings {
+    fn tick() -> u64;
+    fn interval(phase: str, start: u64, stop: u64);
+    fn elapsed(phase: str, start: u64);
+    fn lease_expired();
+    fn activity_closed(reason: http.StreamCloseReason);
+    fn render() -> str;
+}
+
+priv layer ProcessTimings: ControllerTimings needs { std.sys.Clock } {
+    let state: std.sync.Mutex<Timings> = std.sync.Mutex.new(Timings {})
+    fn tick() -> u64 { std.sys.Clock.now() }
+    fn interval(phase: str, start: u64, stop: u64) {
+        if stop < start { return }
+        std.sync.Mutex.with<Timings,()>(state,|mut values: Timings| { observe(mut values,phase,stop-start) })
+    }
+    fn elapsed(phase: str, start: u64) {
+        let stop = std.sys.Clock.now()
+        if stop < start { return }
+        std.sync.Mutex.with<Timings,()>(state,|mut values: Timings| { observe(mut values,phase,stop-start) })
+    }
+    fn lease_expired() {
+        std.sync.Mutex.with<Timings,()>(state,|mut values: Timings| { values.lease_expirations += 1 })
+    }
+    fn activity_closed(reason: http.StreamCloseReason) {
+        std.sync.Mutex.with<Timings,()>(state,|mut values: Timings| {
+            if reason == .Overflow { values.activity_overflows += 1 }
+            if reason == .WriteTimeout { values.activity_timeouts += 1 }
+        })
+    }
+    fn render() -> str {
+        std.sync.Mutex.with<Timings,str>(state,|mut values: Timings| -> str { render_timings(values) })
+    }
+}
+
+/// Deterministic writes used by replay, deadline processing and tests
+/// never need a clock or contribute HTTP command samples.
+priv layer Unmeasured: ControllerTimings {
+    fn tick() -> u64 { 0 }
+    fn interval(_phase: str, _start: u64, _stop: u64) {}
+    fn elapsed(_phase: str, _start: u64) {}
+    fn lease_expired() {}
+    fn activity_closed(_reason: http.StreamCloseReason) {}
+    fn render() -> str { "" }
+}
+
+priv fn metric_seconds(ns: u64) -> str {
+    let fraction = "${ns%1000000000}"
+    "${ns/1000000000}.${std.text.repeat("0",9-fraction.len())}$fraction"
+}
+
+priv fn render_timings(values: Timings) -> str {
+    let name = "danube_controller_phase_seconds"
+    let out = "# HELP $name Time spent in completed controller operations since startup.\n# TYPE $name histogram\n"
+    for t in values.samples {
+        let label = "phase=\"${t.phase}\""
+        for j in 0..BUCKET_MS.len() {
+            let le = metric_seconds(BUCKET_MS[j]*1000000)
+            out.push("${name}_bucket{$label,le=\"$le\"} ${t.buckets[j]}\n")
+        }
+        out.push("${name}_bucket{$label,le=\"+Inf\"} ${t.count}\n")
+        out.push("${name}_count{$label} ${t.count}\n${name}_sum{$label} ${metric_seconds(t.ns)}\n")
+    }
+    let losses = "danube_execution_lease_expirations_total"
+    out.push("# HELP $losses Newly committed HTTP reports of execution lease expiry since startup.\n# TYPE $losses counter\n$losses ${values.lease_expirations}\n")
+    let overflow = "danube_activity_overflows_total"
+    out.push("# HELP $overflow Browser activity streams closed on queue overflow since startup.\n# TYPE $overflow counter\n$overflow ${values.activity_overflows}\n")
+    let timeout = "danube_activity_write_timeouts_total"
+    out.push("# HELP $timeout Browser activity streams closed on write timeout since startup.\n# TYPE $timeout counter\n$timeout ${values.activity_timeouts}\n")
+    out
+}
+
+test "activity stream backpressure counters exclude disconnects and explicit closures" {
+    provide { std.sys.Clock.Fixed, ProcessTimings } {
+        ControllerTimings.activity_closed(.Closed)
+        ControllerTimings.activity_closed(.PeerClosed)
+        ControllerTimings.activity_closed(.Overflow)
+        ControllerTimings.activity_closed(.Overflow)
+        ControllerTimings.activity_closed(.WriteTimeout)
+        let report = ControllerTimings.render()
+        assert report.contains("\ndanube_activity_overflows_total 2\n")
+        assert report.contains("\ndanube_activity_write_timeouts_total 1\n")
+    }
+}
+
+/// Bound queue replay on the single writer. Omit the queue series if a
+/// complete answer would exceed this budget. Do not report a partial count.
+priv struct QueueSample { queued: u64 = 0, oldest: i64 = 0, capacity: CapacitySample = CapacitySample {} }
+
+priv fn sample_queue(tx: sql.Tx, fleet: flow.Fleet, held: u64) -> Option<QueueSample> needs { sql.Db } fails { sql.Error } {
+    let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE active=1 ORDER BY number LIMIT 65")?
+    if keys.len() > 64 { return .None }
+    let result = QueueSample {}
+    let seen: Vec<ObservedBudget> = []
+    let revisions = 0i64
+    for key in keys {
+        let .Some(run) = load(tx,key.id)? else { fail sql.Error.Decode }
+        if !run.graph.supervised || !has_queued_job(run.graph) { continue }
+        revisions += run.revision
+        if revisions > 256 { return .None }
+        let jobs = project_jobs(tx,run)?
+        sample_capacity(tx,fleet,run,jobs.len(),held,mut seen,mut result.capacity)?
+        result.queued += jobs.len()
+        for job in jobs {
+            let sequence = job.sequence
+            let at = instant(tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE rowid=$sequence")?)?
+            if result.oldest == 0 || at < result.oldest { result.oldest = at }
+        }
+    }
+    .Some(result)
+}
+
+priv fn gauge(mut out: str, name: str, help: str, value: str) {
+    out.push("# HELP danube_$name $help\n# TYPE danube_$name gauge\ndanube_$name $value\n")
+}
+
+priv fn decisions_remaining(count: i64) -> str {
+    if count >= SOURCE_DECISIONS { return "0" }
+    "${SOURCE_DECISIONS-count}"
+}
+
+@derive(sql.Row)
+priv struct HeldSample { pin: str, generation: str, run: str, attempt: str, recorded: str }
+
+/// Count outstanding assignments independently of current approval.
+/// A missing assignment timestamp must fail the scrape, never drop a row.
+priv fn reservation_gauges(tx: sql.Tx, fleet: flow.Fleet, now: i64, mut out: str) -> u64
+    needs { sql.Db } fails { sql.Error } {
+    let held = tx.query_as<HeldSample>(sql"SELECT r.pin,r.generation,r.run,r.attempt,t.recorded FROM reservations r LEFT JOIN transitions t ON t.rowid=r.reserved AND t.run=r.run AND t.revision=r.revision AND t.attempt=r.attempt WHERE r.released=0 LIMIT 129")?
+    if held.len() > 128 { fail sql.Error.Decode }
+    let assigned = 0u64
+    let bound = 0u64
+    let cleanup = 0u64
+    let withdrawn = 0u64
+    let oldest = now
+    for row in held {
+        let .Some(run) = load(tx,row.run)? else { fail sql.Error.Decode }
+        if row.generation != fleet.generation || row.pin != run.graph.worker { fail sql.Error.Decode }
+        let phase = flow.holder_phase(run.graph,row.attempt) ?? fail sql.Error.Decode
+        match phase {
+            .Assigned => assigned += 1,
+            .Bound => bound += 1,
+            .Cleanup => cleanup += 1,
+        }
+        if !approved_pin(fleet,row.pin) { withdrawn += 1 }
+        let start = instant(row.recorded)?
+        if start < oldest { oldest = start }
+    }
+    gauge(mut out,"reservations","Unreleased worker reservations including withdrawn placements.","${held.len()}")
+    gauge(mut out,"assigned_reservations","Reservations awaiting a binding.","$assigned")
+    gauge(mut out,"bound_reservations","Bound reservations awaiting a terminal attempt decision.","$bound")
+    gauge(mut out,"cleanup_reservations","Reservations awaiting cleanup after an attempt ended.","$cleanup")
+    gauge(mut out,"withdrawn_reservations","Reservations on pins without current worker approval.","$withdrawn")
+    gauge(mut out,"oldest_reservation_seconds","Time since the oldest unreleased assignment.",metric_seconds((now-oldest).to_u64()))
+    held.len()
+}
+
+@derive(sql.Row)
+priv struct NoticeCount { purpose: str, state: str, total: i64 }
+
+/// Keep the old totals and both queues on one snapshot. Emit only
+/// fixed labels, including zeroes when a purpose has no destination.
+priv fn notice_gauges(tx: sql.Tx, now: i64, mut out: str) needs { sql.Db } fails { sql.Error } {
+    let settings = notice_settings(tx)?
+    let rows = tx.query_as<NoticeCount>(sql"SELECT purpose,state,count(*) AS total FROM notices WHERE state IN ('pending','scheduled','unknown','failed') GROUP BY purpose,state LIMIT 9")?
+    if rows.len() > 8 || now < 0 { fail sql.Error.Decode }
+    let failed = 0i64
+    let unknown = 0i64
+    let name = "danube_notification_intents"
+    out.push("# HELP $name Outstanding or failed deliveries by purpose and state.\n# TYPE $name gauge\n")
+    for purpose in ["failure","retry"] {
+        for state in ["pending","scheduled","unknown","failed"] {
+            let count = 0i64
+            for row in rows {
+                if row.purpose == purpose && row.state == state { count = row.total }
+            }
+            if state == "failed" { failed += count }
+            if state == "unknown" { unknown += count }
+            out.push("$name{purpose=\"$purpose\",state=\"$state\"} $count\n")
+        }
+    }
+    let pause = "danube_notification_pause_seconds"
+    out.push("# HELP $pause Remaining authenticated delivery pause by purpose.\n# TYPE $pause gauge\n")
+    for (purpose,until) in [("failure",settings.resume),("retry",settings.retry_resume)] {
+        let left = if until > now { (until-now).to_u64() } else { 0u64 }
+        out.push("$pause{purpose=\"$purpose\"} ${metric_seconds(left)}\n")
+    }
+    let bound = "danube_notification_credential_bound"
+    let remaining = "danube_notification_credential_remaining_seconds"
+    out.push("# HELP $bound One for a recipient with a sealed credential.\n# TYPE $bound gauge\n")
+    out.push("# HELP $remaining Time left in the current credential window, zero outside it.\n# TYPE $remaining gauge\n")
+    for kind in [flow.Purpose.Failure,flow.Purpose.Retry] {
+        let purpose = label_for(kind)
+        let key = flow.for_purpose(settings.route,kind).credential
+        let configured = if key.is_some() { "1" } else { "0" }
+        let left = 0u64
+        if key is .Some(c) && live_credential(tx,key,now)? {
+            left = (flow.hold_time(c.until)-now).to_u64()
+        }
+        out.push("$bound{purpose=\"$purpose\"} $configured\n")
+        out.push("$remaining{purpose=\"$purpose\"} ${metric_seconds(left)}\n")
+    }
+    gauge(mut out,"notifications_failed","Notification intents in failed state.","$failed")
+    gauge(mut out,"notifications_unknown","Notification intents with uncertain delivery.","$unknown")
+}
+
+priv fn metric_gauges(now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let out = ""
+        let active = tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE active=1")?
+        gauge(mut out,"active_runs","Runs with an open execution graph.","$active")
+        let deliveries = tx.scalar<i64>(sql"SELECT count(*) FROM deliveries")?
+        let occurrences = tx.scalar<i64>(sql"SELECT count(*) FROM occurrences")?
+        gauge(mut out,"delivery_decisions_remaining","Unused delivery history entries.",decisions_remaining(deliveries))
+        gauge(mut out,"schedule_decisions_remaining","Unused schedule history entries.",decisions_remaining(occurrences))
+        let fleet = current_fleet(tx)?
+        guest_gauges(tx,fleet,now,mut out)?
+        let held = reservation_gauges(tx,fleet,now,mut out)?
+        let queued = sample_queue(tx,fleet,held)?
+        gauge(mut out,"queue_sample_available","One when the complete queue fits the scrape budget.",
+            if queued.is_some() { "1" } else { "0" })
+        if queued is .Some(q) {
+            let age = if q.oldest == 0 || q.oldest > now { 0u64 } else { (now-q.oldest).to_u64() }
+            gauge(mut out,"queued_jobs","Supervised jobs in the queued phase, including blocked placements.","${q.queued}")
+            gauge(mut out,"oldest_queued_job_seconds","Time continuously queued for the oldest supervised job.",metric_seconds(age))
+        }
+        capacity_gauges(mut out,queued)
+        let slots = 0u64
+        let guest = false
+        for target in fleet.allowed {
+            if target.guest.is_some() {
+                if guest { continue }
+                guest = true
+            }
+            slots += target.slots
+        }
+        gauge(mut out,"approved_slots","Sum of configured slots on approved placements.","$slots")
+        let unread = tx.scalar<i64>(sql"SELECT count(*) FROM inbox WHERE unread=1")?
+        gauge(mut out,"inbox_unread","Unread operator inbox entries.","$unread")
+        notice_gauges(tx,now,mut out)?
+        out
+    }?
+}
+
+priv fn output_counter(mut out: str, suffix: str, help: str, count: u64) {
+    let name = "danube_browser_output_${suffix}_total"
+    out.push("# HELP $name $help\n# TYPE $name counter\n$name $count\n")
+}
+
+priv fn metrics_response(path: str, req: http.Request, viewers: std.sync.Mutex<ViewerState>) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db, ControllerTimings, CheckReaders } {
+    if path.is_empty() { return http.Response.status(404) }
+    let denied = http.Response.status(401)
+    if req.body_span.len != 0 || req.trailers.len != 0 || !unique_headers(req,["host","authorization"]) { return denied }
+    let token = req.bearer() ?? return denied
+    if !flow.digest(token) || !std.crypto.ct_eq(token,metrics_token(path) ?? return denied) { return denied }
+    let unavailable = http.Response.status(503)
+    let free = require_space(0) ?? return unavailable
+    let out = metric_gauges(std.sys.Clock.wall().ns) ?? return unavailable
+    let streams = std.sync.Mutex.with<ViewerState,u64>(viewers,|mut s: ViewerState| -> u64 { s.streams.len() })
+    gauge(mut out,"state_available_bytes","Bytes available to the controller on the state filesystem.","$free")
+    gauge(mut out,"streams","Charged HTTP event streams including pending closes.","$streams")
+    let counts = CheckReaders.output_counts()
+    output_counter(mut out,"supplemented_lines","Lines queued in supplements between consecutive previews.",counts.supplemented)
+    output_counter(mut out,"omitted_lines","Lines omitted between consecutive previews after supplements.",counts.omitted)
+    output_counter(mut out,"history_pages","Successful requests for earlier output windows.",counts.pages)
+    out.push(ControllerTimings.render())
+    http.Response.text(200,out).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
+test "controller timing buckets include exact boundaries and keep phase totals separate" {
+    let values = Timings {}
+    observe(mut values,"assign",1000000)
+    observe(mut values,"assign",1000001)
+    observe(mut values,"publish",2000000010)
+    let text = render_timings(values)
+    assert text.contains("_bucket{phase=\"assign\",le=\"0.001000000\"} 1\n")
+    assert text.contains("_bucket{phase=\"assign\",le=\"0.005000000\"} 2\n")
+    assert text.contains("_sum{phase=\"assign\"} 0.002000001\n")
+    assert text.contains("_sum{phase=\"publish\"} 2.000000010\n")
+    assert text.contains("_bucket{phase=\"publish\",le=\"+Inf\"} 1\n")
+}

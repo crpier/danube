@@ -1,0 +1,55 @@
+namespace controller
+
+priv fn test_row(run: Run, job: flow.Job) -> flow.TestRun fails { sql.Error } {
+    let row = flow.test_run(run.id,job,run.source,run.revision,run.started) ?? fail sql.Error.Decode
+    row.parent = run.graph.parent.clone()
+    if run.graph.checkout is .Some(c) { row.commit = c.subject.clone() }
+    if run.graph.trial is .Some(t) { row.commit = t.commit.clone() }
+    row
+}
+
+priv fn same_test_job(target: Run, job: flow.Job, previous: Run, other: flow.Job) -> bool {
+    target.graph.worker == previous.graph.worker && target.graph.image == previous.graph.image &&
+        other.id == job.id && other.recipe == job.recipe && other.testing == job.testing &&
+        other.service == job.service && other.scratch == job.scratch && other.dependencies == job.dependencies
+}
+
+/// Same recipe and placement only. Preserve incomplete coverage, process
+/// failures and advisory results; never infer equivalence of individual cases.
+priv fn previous_tests(tx: sql.Tx, target: Run, job: flow.Job, floor: i64,
+    mut result: flow.TestHistory, mut proofs: Vec<HostProof>) needs { sql.Db } fails { sql.Error } {
+    let .Some(samples) = sample_window(tx,target,floor)? else { return }
+    let revisions = 0i64
+    let added = 0u64
+    for i in 0..samples.keys.len() {
+        if i == 64 || result.previous.len() == 4 { result.truncated = true; break }
+        let .Some(run) = previous_sample(tx,samples,samples.keys[i].id)? else { continue }
+        let .Some(other) = flow.producer(run.graph,job.id,run.graph.stages.len()) else { continue }
+        if !same_test_job(target,job,run,other) || other.phase is .Reused { .. } ||
+            (other.failure.is_none() && other.report.is_none()) { continue }
+        revisions += run.revision
+        if revisions > 256 { result.truncated = true; break }
+        let replay = replay_run(tx,run,false)?
+        added += replay.proofs.len()
+        if added > 24 { result.truncated = true; break }
+        for proof in replay.proofs { proofs.push(proof.clone()) }
+        result.previous.push(test_row(run,other)?)
+    }
+}
+
+priv fn test_history(id: str, name: str) -> flow.Reply needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let checked = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,id)? else { return Option.None }
+        let replay = replay_run(tx,run,false)?
+        let .Some(job) = flow.producer(run.graph,name,run.graph.stages.len()) else { return Option.None }
+        let .Some(policy) = job.testing else { return Option.None }
+        let floor = recovery_floor(read_recovery(tx)?)?
+        let view = flow.TestHistory { job:name.clone(),recipe:job.recipe.clone(),policy:policy.clone(),
+            current:test_row(run,job)?,archived:run.number <= floor }
+        previous_tests(tx,run,job,floor,mut view,mut replay.proofs)?
+        Option.Some((view,replay.proofs))
+    }?
+    let .Some((view,proofs)) = checked else { return .Missing }
+    verify_attempts(proofs)?
+    .TestHistory(view.clone())
+}

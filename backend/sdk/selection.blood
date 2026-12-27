@@ -1,0 +1,179 @@
+namespace ci
+
+/// Select a task and the transitive closure of its prerequisites. A stage
+/// never implicitly adds a sibling or a dependency.
+pub fn select(plan: Plan, target: str) -> Option<Plan> {
+    let .Some(selection) = choose(plan, target, .None) else { return .None }
+    .Some(selection.plan)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Reason { All, Named, Input, Downstream, Prerequisite, UnknownImpact, Discovery, Skipped }
+
+@derive(Eq, Show, std.Json)
+pub struct Choice {
+    pub job: str,
+    pub reason: Reason,
+    @std.Json(omit_empty) pub via: str = "",
+}
+
+pub struct Selection { pub plan: Plan, pub choices: Vec<Choice> }
+
+/// Affected jobs propagate forward through data edges. Only after that
+/// walk do we add prerequisites, so pulling in a producer cannot select
+/// its other consumers. An empty change set is distinct from full scope.
+pub fn choose(plan: Plan, target: str, changes: Option<Vec<str>>) -> Option<Selection> {
+    if target.is_empty() { return choose_many(plan,[],changes) }
+    choose_many(plan,[target.clone()],changes)
+}
+
+/// Take the union before walking dependencies. Preserve declaration order
+/// and require every requested name to appear exactly once.
+pub fn choose_many(plan: Plan, targets: [str], changes: Option<Vec<str>>) -> Option<Selection> {
+    if targets.len() > 16 || (!targets.is_empty() && changes.is_some()) || graph(plan).is_none() { return .None }
+    let direct: Vec<str> = []
+    let choices: Vec<Choice> = []
+    let widen = false
+    let dynamic = false
+    if changes is .Some(paths) {
+        dynamic = !paths.is_empty() && plan.waiting.is_some()
+        for path in paths {
+            // A definition or imported helper can change any recipe, even
+            // when the same file is also an explicitly granted task input.
+            if path.starts_with("danube/pipelines/") || path.starts_with("danube/lib/") { widen = true; break }
+            let known = false
+            for stage in plan.stages {
+                for task in stage.tasks {
+                    if contains(sources(task), path) || in_tree(task, path) { known = true }
+                }
+            }
+            if !known { widen = true; break }
+        }
+    }
+    for stage in plan.stages {
+        for task in stage.tasks {
+            let choice = Choice { job: task.id.clone(), reason: .Skipped }
+            if !targets.is_empty() {
+                if contains(targets,task.id) { choice.reason = .Named }
+            } else if widen {
+                choice.reason = .UnknownImpact
+            } else if dynamic {
+                choice.reason = .Discovery
+            } else if changes is .Some(paths) {
+                for file in sources(task) {
+                    if contains(paths, file) {
+                        choice.reason = .Input
+                        choice.via = file.clone()
+                        break
+                    }
+                }
+                if choice.reason == .Skipped {
+                    for path in paths {
+                        if in_tree(task, path) {
+                            choice.reason = .Input
+                            choice.via = path.clone()
+                            break
+                        }
+                    }
+                }
+                if choice.reason == .Skipped {
+                    for dep in prerequisites(task) {
+                        if contains(direct, dep) {
+                            choice.reason = .Downstream
+                            choice.via = dep.clone()
+                            break
+                        }
+                    }
+                }
+            } else { choice.reason = .All }
+            if choice.reason != .Skipped { direct.push(task.id.clone()) }
+            choices.push(choice)
+        }
+    }
+    if !targets.is_empty() && direct.len() != targets.len() { return .None }
+    if direct.is_empty() {
+        if changes.is_none() { return .None }
+        return .Some(Selection { plan: Plan { stages: [] }, choices })
+    }
+    let selected = direct.clone()
+    let index = plan.stages.len()
+    while index > 0 {
+        index -= 1
+        for task in plan.stages[index].tasks {
+            if !contains(selected, task.id) { continue }
+            for dep in prerequisites(task) {
+                if contains(selected, dep) { continue }
+                selected.push(dep.clone())
+                for i in 0..choices.len() {
+                    if choices[i].job == dep {
+                        choices[i].reason = .Prerequisite
+                        choices[i].via = task.id.clone()
+                    }
+                }
+            }
+        }
+    }
+    let stages: Vec<Stage> = []
+    for stage in plan.stages {
+        let tasks: Vec<Task> = []
+        for task in stage.tasks {
+            if contains(selected, task.id) { tasks.push(task.clone()) }
+        }
+        if !tasks.is_empty() { stages.push(Stage { label: stage.label.clone(), tasks, on_failure: stage.on_failure }) }
+    }
+    let result = if targets.is_empty() && plan.waiting.is_some() { plan.clone() } else {
+        Plan { stages, messages: plan.messages.clone(),parameters:plan.parameters.clone(),form:plan.form.clone() }
+    }
+    .Some(Selection { plan: result, choices })
+}
+
+test "named goals share prerequisites without adding other consumers or resuming discovery" {
+    let plan = Plan { waiting:.Some("input"), stages:[
+        Stage { label:"First", tasks:[Task { id:"input",label:"Input",script:"true" }] },
+        Stage { label:"Next", tasks:[
+            Task { id:"a",label:"A",script:"true",dependencies:["input"] },
+            Task { id:"b",label:"B",script:"true",dependencies:["input"] },
+            Task { id:"c",label:"C",script:"true",dependencies:["input"] },
+        ] },
+    ] }
+    let .Some(s) = choose_many(plan,["b","a"],.None) else { assert false; return }
+    assert s.plan.waiting.is_none() && s.plan.stages[0].tasks.len() == 1
+    assert s.plan.stages[1].tasks.len() == 2 && s.plan.stages[1].tasks[0].id == "a"
+    assert s.choices[0].reason == .Prerequisite && s.choices[0].via == "a"
+    assert s.choices[1].reason == .Named && s.choices[2].reason == .Named && s.choices[3].reason == .Skipped
+    let .Some(t) = choose_many(plan,["input","a"],.None) else { assert false; return }
+    assert t.choices[0].reason == .Named && t.choices[0].via.is_empty()
+    assert choose_many(plan,["a","a"],.None).is_none()
+    assert choose_many(plan,["a","unknown"],.None).is_none()
+    assert choose_many(plan,["a","b"],.Some([])).is_none()
+}
+
+test "affected consumers pull in prerequisites without spreading to unrelated consumers" {
+    let plan = Plan { stages: [
+        Stage { label: "Inputs", tasks: [
+            Task { id: "a", label: "A", script: "true", input: "api" },
+            Task { id: "b", label: "B", script: "true", input: "web" },
+        ] },
+        Stage { label: "Tests", tasks: [
+            Task { id: "both", label: "Both", script: "true", dependencies: ["a", "b"] },
+            Task { id: "other", label: "Other", script: "true", dependencies: ["b"] },
+        ] },
+    ] }
+    let .Some(s) = choose(plan, "", .Some(["api"])) else { assert false; return }
+    assert s.plan.stages[1].tasks.len() == 1
+    assert s.choices[0].reason == .Input && s.choices[0].via == "api"
+    assert s.choices[1].reason == .Prerequisite && s.choices[1].via == "both"
+    assert s.choices[2].reason == .Downstream && s.choices[2].via == "a"
+    assert s.choices[3].reason == .Skipped
+    let .Some(wide) = choose(plan, "", .Some(["api", "new"])) else { assert false; return }
+    assert wide.plan == plan && wide.choices[0].reason == .UnknownImpact
+    let .Some(empty) = choose(plan, "", .Some([])) else { assert false; return }
+    assert empty.plan.stages.is_empty()
+    assert choose(plan, "a", .Some([])).is_none()
+    plan.waiting = .Some("a")
+    let .Some(pending) = choose(plan, "", .Some(["web"])) else { assert false; return }
+    assert pending.plan == plan && pending.choices[0].reason == .Discovery
+    let .Some(named) = choose(plan, "a", .None) else { assert false; return }
+    assert named.plan.waiting.is_none()
+}

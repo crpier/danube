@@ -1,0 +1,101 @@
+namespace flow
+
+/// One stream per activated branch. Sequence orders observations even
+/// when the clock moves backwards or the branch returns to an old tip.
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TipChange {
+    pub sequence: u64, pub previous: str, pub resumes: u64, pub generation: str,
+    @std.Json(omit_empty) pub decided: str = "",
+    /// Last GitHub delivery in this activation and recovery generation
+    /// when the writer committed. An empty string records an empty inbox.
+    @std.Json(omit_empty) pub intake: Option<str> = .None,
+    @std.Json(omit_empty) pub paths: Option<PathObservation> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TipQuery {
+    pub registration: str, pub activation: str, pub before: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TipPage { pub items: Vec<Delivery> = [], pub before: Option<u64> = .None }
+
+pub const SOURCE_DECISIONS: i64 = 16384
+
+pub fn valid_tip_query(q: TipQuery) -> bool {
+    token(q.registration) && digest(q.activation) && q.before <= SOURCE_DECISIONS.to_u64()
+}
+
+/// Fixed width keeps the existing delivery primary key in sequence order.
+pub fn tip_id(activation: str, sequence: u64) -> str {
+    if sequence == 0 || sequence > SOURCE_DECISIONS.to_u64() { return "" }
+    let number = "$sequence"
+    "tip.$activation.${std.text.repeat("0",5-number.len())}$number"
+}
+
+priv fn tip_token(id: str) -> bool {
+    let tail = std.text.strip_prefix(id,"tip.") ?? return false
+    let pair = std.text.split_once(tail,".") ?? return false
+    if !digest(pair.before) || pair.after.len() != 5 { return false }
+    let n = std.num.parse_u64(pair.after) ?? return false
+    tip_id(pair.before,n) == id
+}
+
+priv fn valid_tip(event: SourceEvent, t: TipChange) -> bool {
+    if t.paths is .Some(paths) {
+        if t.intake.is_some() || !valid_path_entries(paths.entries,event.subject.len()) ||
+            !valid_comparison(paths,t.sequence) { return false }
+        if t.decided.is_empty() {
+            if !paths.checksum.is_empty() { return false }
+        } else if paths.checksum != path_checksum(event) { return false }
+    }
+    if t.intake is .Some(id) && (t.decided.is_empty() || !github_sha(event.subject) ||
+        (!id.is_empty() && !push_id(id))) { return false }
+    if t.sequence == 0 || t.sequence > SOURCE_DECISIONS.to_u64() || t.resumes > 9007199254740991 ||
+        (!t.generation.is_empty() && !digest(t.generation)) || (!t.decided.is_empty() && hold_time(t.decided) <= 0) ||
+        event.id.delivery != tip_id(event.activation,t.sequence) || event.subject == std.text.repeat("0",event.subject.len()) ||
+        !event.merge_group.is_empty() || event.branches.is_some() || event.external.is_some() || event.upstream.is_some() {
+        return false
+    }
+    if t.sequence == 1 { return t.previous.is_empty() }
+    t.previous.len() == event.subject.len() && std.enc.is_lower_hex(t.previous) &&
+        t.previous != std.text.repeat("0",t.previous.len())
+}
+
+/// A resume opens a new observation period even for an unchanged tip.
+/// The previous subject across that gap makes no statement about pushes.
+pub fn follows_tip(current: SourceEvent, prior: Option<SourceEvent>) -> bool {
+    let .Some(t) = current.tip else { return false }
+    if !valid_event(current) { return false }
+    let .Some(old) = prior else { return t.sequence == 1 }
+    let .Some(p) = old.tip else { return false }
+    valid_event(old) && !p.decided.is_empty() && follows_paths(t,p) && old.id.registration == current.id.registration &&
+        old.activation == current.activation && t.sequence == p.sequence+1 && t.previous == old.subject &&
+        (t.resumes > p.resumes || (t.resumes == p.resumes && t.generation == p.generation && current.subject != old.subject))
+}
+
+test "tracked tip identities order returns, reject gaps and distinguish resumptions" {
+    let a = std.text.repeat("a",64)
+    let sha = std.text.repeat("b",40)
+    let first = SourceEvent { id:DeliveryId { registration:"check",delivery:tip_id(a,1) },activation:a.clone(),
+        subject:sha.clone(),tip:.Some(TipChange { sequence:1,previous:"",generation:"",resumes:0,decided:"2026-01-01T00:00:00Z" }) }
+    assert follows_tip(first,.None) && delivery_id(first.id.delivery)
+    assert !delivery_id("tip.$a.1") && !delivery_id("tip.$a.00000") && !delivery_id("tip.$a.16385")
+    assert tip_id(a,99).cmp(tip_id(a,100)) == .Less
+    let next = first.clone()
+    let change = TipChange { sequence:2,previous:sha.clone(),generation:"",resumes:0 }
+    next.tip = .Some(change.clone())
+    next.id.delivery = tip_id(a,2)
+    assert !follows_tip(next,.Some(first.clone()))
+    next.subject = std.text.repeat("c",40)
+    assert follows_tip(next,.Some(first.clone())) && !follows_tip(next,.None)
+    next.subject = sha
+    change.resumes = 1
+    next.tip = .Some(change)
+    assert follows_tip(next,.Some(first.clone()))
+    next.id.delivery = tip_id(a,3)
+    assert !valid_event(next)
+}

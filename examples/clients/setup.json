@@ -1,0 +1,54 @@
+{
+  "kind": "client-scenario",
+  "version": 1,
+  "case": "An empty installation, independent of the populated workspace",
+  "sources": ["repository.json", "server.json", "access.json"],
+  "installation": {
+    "id": "i1",
+    "address": "https://ci.example",
+    "operator": "Pat",
+    "organization": "Harbor",
+    "invitation": {"issued": "09:00", "expires": "09:10", "replacementExpires": "09:20", "uses": 1},
+    "os": "Linux x86-64",
+    "pool": "isolated",
+    "local": "local-1",
+    "remote": "remote-1",
+    "cpu": 8,
+    "gib": 16,
+    "slots": 2,
+    "smoke": {"name": "smoke.json", "payload": "{\"check\":\"smoke\",\"result\":\"passed\"}\n"},
+    "backup": {"policy": "Daily at 02:00 UTC", "destination": "Off-host storage", "snapshot": "B1", "retry": "B2"}
+  },
+  "firstCheck": {
+    "number": 1,
+    "repository": "repo-304",
+    "commit": "C16",
+    "definition": "D7",
+    "jobs": [{"name": "API", "seconds": 32}, {"name": "Importer", "seconds": 46}],
+    "releaseEligible": false
+  },
+  "scenarios": {
+    "new": {"title": "New installation", "phase": "enroll"},
+    "expired": {"title": "Invite expired", "phase": "expired"},
+    "used": {"title": "Invite used", "phase": "used"},
+    "missing": {"title": "Missing volume", "phase": "missing"},
+    "isolation": {"title": "No local KVM", "phase": "worker"},
+    "incomplete": {"title": "Backup incomplete", "phase": "incomplete"},
+    "access": {"title": "Source access", "phase": "connect"},
+    "finished": {"title": "First check passed", "phase": "passed"}
+  },
+  "expect": [
+    "No enrollment or empty replacement store on missing state.",
+    "Local reissue invalidates the first invitation. Used invitations never grant a second identity.",
+    "Operator activation does not create an organization or a project grant.",
+    "An unverified worker cannot accept a job. No weaker placement on missing KVM.",
+    "Reconnect reconciles the original worker. Smoke output and restore evidence are separate.",
+    "An incomplete copy cannot become a recovery point.",
+    "Connecting the existing repository starts zero jobs.",
+    "Explicit confirmation starts one run, two isolated attempts and zero deployments."
+  ],
+  "existingDemo": {
+    "operator": "Pat",
+    "cliSession": {"id": "cli-2", "lastUsed": "14:20 UTC", "expires": "14:50 UTC", "scope": "Worker availability · Read only"}
+  }
+}

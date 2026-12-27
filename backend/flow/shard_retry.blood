@@ -1,0 +1,82 @@
+namespace flow
+
+/// Keep the signed decision in the run's command history. The shard's
+/// session digest authenticates this exact suite, including its observer.
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShardApproval { pub suite: Suite, pub signature: str }
+
+@derive(std.Json)
+priv struct ShardRetryPacket {
+    action: str, suite: Suite, shard: Shard, run: str, source: str, job: str, recipe: str,
+    attempt: str, decision: i64, deadline: str, failure: str,
+}
+
+/// Only an ordinary test failure with the entire inventory present
+/// qualifies. A missing marker, partial execution or failed process
+/// closes the shard immediately.
+pub fn failed_inventory(cases: [Case], ordinal: u64) -> bool {
+    let failed = false
+    let marker = false
+    for item in cases {
+        if item.result == .Skipped { return false }
+        if item.name.starts_with("shard-") {
+            if marker || item.name != "shard-$ordinal" || item.result != .Passed { return false }
+            marker = true
+        } else if item.result == .Failed { failed = true }
+    }
+    failed && marker
+}
+
+pub fn retryable_shard(report: Report, ordinal: u64) -> bool {
+    let .Some(t) = report.tests else { return false }
+    report.code == 0 && report.memory == .Some(.NoKill) && report.service.is_none() &&
+        t.policy.role == .Required && t.policy.inventory.is_some() && t.coverage == .Complete &&
+        valid_tests(t) && failed_inventory(t.cases,ordinal)
+}
+
+/// Reproduce the original packet after a lost reply. The approval is
+/// recorded separately, so only the mutable decision is cleared here.
+pub fn shard_retry_packet(suite: Suite, run: str, source: str, graph: Graph) -> Option<str> {
+    let .Some(shard) = graph.shard else { return .None }
+    if suite.retry.is_none() || !reviewer_key(suite.observer) || suite_id(suite) != shard.session ||
+        suite.candidate != graph.candidate || suite.target != shard.target || suite.generation != shard.generation ||
+        suite.count != shard.count || graph.stages.len() != 1 || graph.stages[0].jobs.len() != 1 ||
+        !token(run) || !digest(source) { return .None }
+    let job = graph.stages[0].jobs[0]
+    let .Some(first) = job.failure else { return .None }
+    if job.retry != suite.retry || job.interrupted.is_some() || !retryable_shard(first.report,shard.ordinal) ||
+        !matches_policy(job,first.report) || (first.choice.is_some() && first.choice != .Some(.Retry)) { return .None }
+    let original = first.clone()
+    original.choice = .None
+    let packet = ShardRetryPacket {
+        action:"retry",suite:suite.clone(),shard:shard.clone(),run:run.clone(),source:source.clone(),
+        job:job.id.clone(),recipe:job.recipe.clone(),attempt:first.attempt.clone(),decision:first.decision,
+        deadline:first.deadline.clone(),failure:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(original)))),
+    }
+    .Some("${std.json.encode(packet)}\n")
+}
+
+test "only a complete ordinary failure with the correct passing marker opens a shard decision" {
+    let t = Tests { policy:Testing { format:.Json,role:.Required,inventory:.Some(["api","shard-2"]) },
+        coverage:.Complete,cases:[Case { name:"api",result:.Failed },Case { name:"shard-2",result:.Passed }] }
+    let r = Report { code:0,stdout:"",stderr:"",image:std.text.repeat("b",64),memory:.Some(.NoKill),tests:.Some(t.clone()) }
+    assert retryable_shard(r,2) && !retryable_shard(r,1)
+    r.code = 1
+    assert !retryable_shard(r,2)
+    r.code = 0
+    r.memory = .Some(.OutOfMemory)
+    assert !retryable_shard(r,2)
+    r.memory = .Some(.NoKill)
+    t.cases[1].result = .Failed
+    r.tests = .Some(t.clone())
+    assert !retryable_shard(r,2)
+    t.cases[1].result = .Passed
+    t.cases[0].result = .Skipped
+    r.tests = .Some(t.clone())
+    assert !retryable_shard(r,2)
+    t.cases[0].result = .Failed
+    t.policy.inventory = .None
+    r.tests = .Some(t)
+    assert !retryable_shard(r,2)
+}

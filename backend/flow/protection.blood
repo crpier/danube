@@ -1,0 +1,74 @@
+namespace flow
+
+/// One continuously queued job and its already pinned placement. Every
+/// field is reconstructed by the controller before honoring a request.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WaitingJob {
+    pub run: str, pub first: ReadyJob, pub since: str, pub worker: str,
+    pub generation: str, pub revision: u64, pub period: u64,
+    pub pool: str, pub project: str, pub registration: str, pub units: u64,
+    pub shared: bool,
+}
+
+/// This observation can delay competing work. It grants no capacity
+/// and cannot substitute for an assignment, binding or cleanup receipt.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Standby { pub job: WaitingJob, pub at: i64, pub tick: u64 }
+
+pub fn live_standby(s: Standby, now: i64, tick: u64) -> bool {
+    s.at > 0 && now >= s.at && now-s.at < 4_000_000_000 &&
+        tick >= s.tick && tick-s.tick < 4_000_000_000
+}
+
+pub fn shares_capacity(a: WaitingJob, b: WaitingJob) -> bool {
+    a.pool == b.pool || (a.shared && b.shared && a.project == b.project)
+}
+
+/// Only subtract from resources the two jobs actually share. A project
+/// cap in another pool is independent even when the fleet cap is shared.
+pub fn encroaches(p: PoolUsage, registration: str, worker: str, free: u64, hold: WaitingJob) -> bool {
+    let both = (p.weight ?? 1u64) + hold.units
+    let same = p.project == hold.project
+    if same && hold.shared && p.fleet_project is .Some(f) && f.limit-f.reserved < both { return true }
+    if p.name != hold.pool { return false }
+    if worker == hold.worker && free <= 1 { return true }
+    if p.limit-p.reserved < both { return true }
+    if same && p.per_project is .Some(cap) {
+        let used = for row in p.projects { if row.project == hold.project { break row.reserved } } else { 0u64 }
+        if cap-used < both { return true }
+    }
+    if registration == hold.registration && p.per_registration is .Some(cap) {
+        let used = for row in p.registrations { if row.registration == registration { break row.reserved } } else { 0u64 }
+        if cap-used < both { return true }
+    }
+    false
+}
+
+test "weighted protection preserves only shared capacity and expires at either clock boundary" {
+    let hold = WaitingJob { run:"large",first:ReadyJob { job:"build",sequence:10 },since:"2026-12-01T00:00:00Z",
+        worker:"large",generation:"g",revision:2,period:0,pool:"linux",project:"tools",registration:"build",units:4,shared:true }
+    let s = Standby { job:hold.clone(),at:100,tick:200 }
+    assert !live_standby(s,99,201) && !live_standby(s,101,199)
+    assert live_standby(s,4000000099,4000000199)
+    assert !live_standby(s,4000000100,201) && !live_standby(s,101,4000000200)
+    let p = PoolUsage { name:"linux",limit:10,reserved:4,weight:.Some(2),project:"tools",per_project:.Some(8),
+        per_registration:.Some(5),projects:[ProjectUsage { project:"tools",reserved:2 }] }
+    assert !encroaches(p,"test","small",1,hold)
+    assert encroaches(p,"build","small",1,hold)
+    assert encroaches(p,"test","large",1,hold)
+    p.projects[0].reserved = 3
+    assert encroaches(p,"test","small",1,hold)
+    p.project = "api"
+    assert !encroaches(p,"test","small",1,hold)
+    p.reserved = 5
+    assert encroaches(p,"test","small",1,hold)
+    p.name = "mac"
+    p.fleet_project = .Some(FleetProjectUsage { limit:8,reserved:3 })
+    assert !encroaches(p,"test","small",1,hold)
+    p.project = "tools"
+    assert encroaches(p,"test","small",1,hold)
+    p.fleet_project = .Some(FleetProjectUsage { limit:8,reserved:2 })
+    assert !encroaches(p,"test","small",1,hold)
+}

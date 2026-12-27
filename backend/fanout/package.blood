@@ -1,0 +1,5 @@
+Package {
+    name: "pipeline"
+    caps: []
+    deps: [Dep { name: "example", caps: [] }, Dep { name: "ci", caps: [] }]
+}

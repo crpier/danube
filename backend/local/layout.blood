@@ -1,0 +1,164 @@
+namespace local
+
+priv extern service ImageExport {
+    fn publish(from_dir: i32, from: std.ffi.CStr, to_dir: i32, to: std.ffi.CStr, flags: u32) -> i32 = "renameat2";
+}
+
+priv fn stage_layout(root: str) -> str needs { std.sys.Random, std.sys.Fs } fails { Problem } {
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate image staging name")
+    let staging = "$root/.danube-image-${id.text()}"
+    std.sys.Fs.create_dir_mode(staging,0o700) ?? fail problem("Cannot stage image export")
+    staging
+}
+
+/// Never fall back to a check-then-rename if the filesystem lacks
+/// RENAME_NOREPLACE. Both directories must be on the same filesystem.
+priv fn publish_new(staging: str, dest: str) -> bool needs { ImageExport } fails { Problem } {
+    provide { std.mem.Arena } {
+        let from = std.ffi.CStr.from_str(staging) ?? fail problem("Invalid staging path")
+        let to = std.ffi.CStr.from_str(dest) ?? fail problem("Invalid destination")
+        ImageExport.publish(-100,from,-100,to,1u32) == 0
+    }
+}
+
+priv fn publish_layout(staging: str, dest: str, kind: str = "image") needs { ImageExport } fails { Problem } {
+    if !publish_new(staging,dest)? { fail problem("Cannot publish $kind; expected a new directory") }
+}
+
+/// One OCI 1.1 artifact in a private, single-use image layout. It contains
+/// the reviewed files and their evidence, with no executable image config.
+priv const MANIFEST_TYPE: str = flow.MANIFEST_TYPE
+priv const LAYOUT: str = r#"{"imageLayoutVersion":"1.0.0"}"#
+
+@derive(std.Json)
+priv struct Index {
+    @std.Json(rename: "schemaVersion") version: u64 = 2,
+    manifests: Vec<flow.Descriptor>,
+}
+
+@derive(std.Json)
+priv struct LayoutReceipt {
+    target: str, revision: str, candidate: str, manifest: str, components: u64,
+    @std.Json(omit_empty) index: str = "",
+}
+
+priv struct Bundle { blobs: str, names: Vec<str>, receipt: LayoutReceipt }
+
+/// Verification derives every filename and descriptor from the trusted
+/// local records. Never interpret paths or URLs from the destination.
+priv fn layout_part(path: str, data: [u8], create: bool) needs { std.sys.Fs } fails { Problem } {
+    if create {
+        std.sys.Fs.write_durable(path, data, .Stable) ?? fail problem("Cannot write OCI layout entry")
+    }
+    let copy = std.sys.Fs.read_regular_bounded_nofollow(path, data.len())
+        ?? fail problem("Missing or unsafe OCI layout entry")
+    if !copy.view_of().eq(data) { fail problem("OCI layout content mismatch") }
+}
+
+priv fn inventory_matches(dir: str, expected: [str]) needs { std.sys.Fs } fails { Problem } {
+    let listing = std.sys.Fs.list_lossless(dir) ?? fail problem("Cannot inspect OCI directory")
+    if !listing.invalid.is_empty() || listing.entries.len() != expected.len() { fail problem("Unexpected OCI inventory") }
+    for entry in listing.entries {
+        let found = for name in expected { if entry.name == name { break true } } else { false }
+        if !found { fail problem("Unexpected OCI entry") }
+    }
+}
+
+priv fn layout_blob(dir: str, data: [u8], create: bool, mut names: Vec<str>) -> flow.Descriptor
+    needs { std.sys.Fs } fails { Problem } {
+    let digest = hash(data)
+    let present = for name in names { if name == digest { break true } } else { false }
+    if !present { names.push(digest.clone()) }
+    layout_part("$dir/$digest", data, create && !present)?
+    flow.Descriptor { media: "application/octet-stream", digest: "sha256:$digest", size: data.len() }
+}
+
+priv fn sync_layout_dir(dir: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail problem("Cannot sync OCI directory")
+}
+
+/// The review lock remains held from signature replay to directory publication.
+/// A lost response can be reconciled by reading an identical complete layout.
+/// Never add missing files to, or overwrite, any existing destination.
+priv fn layout(name: str, review: flow.Review, value: flow.Candidate, statements: [str],
+    image: Option<snapshots.ScratchContent>, export: bool, timing: ReviewTiming) -> Bundle
+    needs { ImageExport, Channel, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if !ci.file_path(name) || name.contains("/") { fail problem("Expected a visible directory name in the current directory") }
+    let root = std.sys.Fs.resolve(".") ?? fail problem("Cannot resolve export directory")
+    let state = std.sys.Fs.resolve(Channel.storage()?) ?? fail problem("Cannot resolve private state")
+    if root == state || root.starts_with("$state/") { fail problem("Choose a destination outside Danube state") }
+    let dest = "$root/$name"
+    let create = export && !(std.sys.Fs.exists(dest) ?? fail problem("Cannot inspect export directory"))
+    let dir = if create { stage_layout(root)? } else { dest.clone() }
+    let published = false
+    defer { if create && !published { std.sys.Fs.remove_tree(dir) ?? () } }
+    let blobs = "$dir/blobs/sha256"
+    private_dir(dir, false)?
+    for path in ["$dir/blobs", blobs.clone()] {
+        if create { std.sys.Fs.create_dir_mode(path, 0o700) ?? fail problem("Cannot create new OCI directory") }
+        private_dir(path, false)?
+    }
+    let names: Vec<str> = []
+    let (manifest,index) = if image is .Some(content) {
+        // The signed image must remain byte-identical to the smoke input.
+        // Keep all review metadata in Danube, outside the image manifest.
+        let _ = layout_blob(blobs,content.layer.view_of(),create,mut names)?
+        let _ = layout_blob(blobs,std.bytes.of_str(content.config),create,mut names)?
+        let desc = layout_blob(blobs,std.bytes.of_str(content.manifest),create,mut names)?
+        (desc.digest,content.index.clone())
+    } else { data_layout(blobs,review,value,statements,create,mut names)? }
+    let receipt = LayoutReceipt {
+        target: review.policy.target.clone(), revision: hash(std.json.encode(review)), candidate: flow.candidate_id(value),
+        manifest, components: value.components.len(),
+    }
+    if review.policy.scratch is .Some(proof) {
+        receipt.index = "sha256:${hash(index)}"
+        if receipt.index != proof.image.index || receipt.manifest != proof.image.manifest {
+            fail problem("Reviewed image changed")
+        }
+    } else if image.is_some() { fail problem("Missing image authorization") }
+    inventory_matches(blobs, names)?
+    inventory_matches("$dir/blobs", ["sha256"])?
+    layout_part("$dir/oci-layout", std.bytes.of_str(LAYOUT), create)?
+    layout_part("$dir/index.json", std.bytes.of_str(index), create)?
+    inventory_matches(dir, ["blobs", "oci-layout", "index.json"])?
+    if create {
+        sync_layout_dir(blobs)?
+        sync_layout_dir("$dir/blobs")?
+        sync_layout_dir(dir)?
+        let now = std.sys.Clock.wall().ns
+        if now < timing.checked_at || now >= timing.deadline { fail problem("Review expired before export") }
+        publish_layout(dir,dest)?
+        published = true
+        sync_layout_dir(root)?
+    }
+    Bundle { blobs: "$root/$name/blobs/sha256", names, receipt }
+}
+
+priv fn data_layout(blobs: str, review: flow.Review, value: flow.Candidate, statements: [str], create: bool,
+    mut names: Vec<str>) -> (str,str) needs { Channel, std.sys.Fs } fails { Problem } {
+    let raw = std.json.encode(review)
+    let _ = layout_blob(blobs, std.bytes.of_str(raw), create, mut names)?
+    let candidate = std.json.encode(value)
+    let _ = layout_blob(blobs, std.bytes.of_str(candidate), create, mut names)?
+    for entry in value.components {
+        let bytes = imported_bytes(value.components, entry.alias)?
+        if bytes.view_of().len() != entry.artifact.bytes { fail problem("Component size changed") }
+        let _ = layout_blob(blobs, bytes.view_of(), create, mut names)?
+    }
+    for packet in statements {
+        let _ = layout_blob(blobs, std.bytes.of_str(packet), create, mut names)?
+    }
+    let suite = ""
+    if review.policy.acceptance is .Some(rule) {
+        let data = checked_object(objects(false)?, rule.revision)?
+        let _ = layout_blob(blobs, data.view_of(), create, mut names)?
+        suite = data.into_str() ?? fail problem("Invalid acceptance evidence")
+    }
+    let manifest = flow.data_manifest(review,value,statements,suite) ?? fail problem("Invalid review manifest")
+    let descriptor = layout_blob(blobs, std.bytes.of_str(manifest), create, mut names)?
+    descriptor.media = MANIFEST_TYPE
+    let digest = descriptor.digest.clone()
+    let index = std.json.encode(Index { manifests: [descriptor] })
+    (digest,index)
+}

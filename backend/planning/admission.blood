@@ -1,0 +1,83 @@
+namespace planning
+
+/// A validation always runs the entire activated plan. Local named checks
+/// and impact selection may omit tasks, preserving every remaining recipe,
+/// stage boundary, message and dependency. ci.matches checks closure.
+priv fn selected(full: ci.Plan, plan: ci.Plan, registered: bool, goals: Vec<str> = []) -> bool {
+    if !goals.is_empty() {
+        if registered || goals.len() < 2 { return false }
+        let .Some(selection) = ci.choose_many(full,goals,.None) else { return false }
+        return selection.plan == plan
+    }
+    if full == plan { return true }
+    if registered || full.form != plan.form || full.parameters != plan.parameters ||
+        plan.waiting.is_some() || !plan.reads.is_empty() || full.messages != plan.messages ||
+        plan.stages.is_empty() { return false }
+    // Without an explicit goal list, only a single named closure may
+    // stop a dynamic first pass.
+    if full.waiting.is_some() {
+        let last = plan.stages[plan.stages.len() - 1]
+        return last.tasks.len() == 1 && ci.select(full,last.tasks[0].id) == .Some(plan.clone())
+    }
+    let keep: Vec<str> = []
+    for stage in plan.stages {
+        for task in stage.tasks { keep.push(task.id.clone()) }
+    }
+    let index = 0u64
+    for stage in full.stages {
+        let tasks: Vec<ci.Task> = []
+        for task in stage.tasks {
+            if keep.contains(task.id) { tasks.push(task.clone()) }
+        }
+        if tasks.is_empty() { continue }
+        if index >= plan.stages.len() { return false }
+        let accepted = plan.stages[index]
+        if stage.label != accepted.label || stage.on_failure != accepted.on_failure || tasks != accepted.tasks { return false }
+        index += 1
+    }
+    index == plan.stages.len()
+}
+
+/// The controller owns the evaluator and opens the module by digest.
+/// The driver sends neither executable paths nor an evaluator response.
+pub fn admits(wasm: [u8], snap: snapshots.Snapshot, graph: flow.Graph) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let .Some(pin) = snap.evaluator else { return false }
+    if !snapshots.matches_submission(snap,graph) { return false }
+    let (result,_) = evaluate(wasm,snap.module,.Admission(pin.clone()),[],snap.plan.parameters) ?? return false
+    let .Proposed(p) = result else { return false }
+    selected(p.plan,snap.plan,snap.checkout.is_some() || snap.trial.is_some(),snap.goals)
+}
+
+test "a local subset cannot edit a recipe, move a task or omit a registered job" {
+    let a = ci.Task { id:"a",label:"One",script:"true" }
+    let b = ci.Task { id:"b",label:"Two",script:"true" }
+    let full = ci.Plan { stages:[ci.Stage { label:"First",tasks:[a.clone(),b.clone()] }] }
+    let .Some(part) = ci.select(full,"b") else { assert false; return }
+    assert selected(full,part,false) && !selected(full,part,true)
+    let changed = part.clone()
+    changed.form = .Some(ci.Form { defaults:r#"{"seconds":5}"#,fields:[ci.integer("seconds","Time",1,10)] })
+    assert !selected(full,changed,false)
+    changed = part.clone()
+    changed.stages[0].tasks[0].script = "false"
+    assert !selected(full,changed,false)
+    changed = part.clone()
+    changed.stages[0].label = "Second"
+    assert !selected(full,changed,false)
+    changed = full.clone()
+    changed.stages[0].tasks = [b,a]
+    assert !selected(full,changed,false)
+    full.waiting = .Some("a")
+    assert selected(full,part,false) && !selected(full,part,true)
+    assert selected(full,full,true)
+    changed = full.clone()
+    changed.waiting = .None
+    assert !selected(full,changed,false)
+    assert selected(full,changed,false,["a","b"])
+    assert !selected(full,changed,true,["a","b"])
+    assert !selected(full,part,false,["a","b"])
+    assert !selected(full,changed,false,["a","a"])
+    assert !selected(full,full,false,["a","b"])
+    changed.stages[0].tasks[1].script = "false"
+    assert !selected(full,changed,false,["a","b"])
+}

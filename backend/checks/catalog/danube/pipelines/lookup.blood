@@ -1,0 +1,14 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let task = ci.Task {
+        id:"lookup",label:"Check price",shard:ci.shard(),
+        mounts:[ci.materialize(ci.imported("prices"),"catalog.tsv")],
+        testing:ci.inventory(.Json,["price"]),
+        script:r#"awk -v n="$1" -v total="$2" 'NR == n && $1 == "sku-" n && $2 > 0 { print; hit=1 }
+            END { if (!hit || NR != total) exit 1 }' catalog.tsv
+            if [ "$3" = missing ]; then exit 0; fi
+            printf '[{"name":"price","result":"passed"},{"name":"shard-%s","result":"passed"}]' "$1" > "$DANUBE_REPORT""#,
+    }
+    plan.stages.push(ci.Stage { label:"Acceptance",tasks:[task] })
+}

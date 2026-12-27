@@ -1,0 +1,28 @@
+namespace vmprobe
+
+/// This lab observer takes no packet, path, domain or key from the host
+/// request. Reconstruct the one held offer from a separate controller
+/// read and inspect the private session before signing its exact state.
+priv fn witness() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let slot = std.sys.Fs.open("$HOME/slot.lock",.ReadNonBlockNoFollow) ?? fail error("Missing guest lock")
+    defer std.sys.Fs.close_quiet(move slot)
+    let .Err(io) = try std.sys.Fs.lock(slot,.SharedNonBlocking) else { fail error("Guest slot has no owner") }
+    if !(io.kind is .WouldBlock) { fail error("Cannot verify guest ownership") }
+    let guard = decision_lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let .Some(local) = read_slot()? else { fail error("Missing guest journal") }
+    let .Some(o) = retirement_target(local)? else { fail error("No pending retirement") }
+    if o.id.scope.is_some() { fail error("Expected an external scope observer") }
+    if signatures.public_key("/tmp/observer.pub") != .Some(o.observer.clone()) { fail error("Unexpected observer key") }
+    let _ = check_scope()?
+    if !inactive()? { fail error("Guest activity remains") }
+    let dir = std.sys.Fs.list_lossless(HOME) ?? fail error("Cannot inspect guest channels")
+    if !dir.invalid.is_empty() { fail error("Invalid guest inventory") }
+    for entry in dir.entries {
+        if entry.name.ends_with(".sock") { fail error("Guest channel remains") }
+    }
+    let signature = signatures.sign("/tmp",.GuestRetirement,flow.guest_retirement(o))
+        ?? fail error("Cannot sign guest retirement")
+    std.sys.Stdio.write_out(signature) ?? fail error("Cannot return retirement proof")
+    0
+}

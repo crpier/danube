@@ -1,0 +1,74 @@
+namespace local
+
+/// Hold worker.lock from the inventory check through permanent closure.
+/// A delayed preparation must either arrive first and be removed here,
+/// or encounter the terminal record. A temporary discard stays resumable.
+priv fn cancel_unbound(dir: str, root: str, current: Enrollment, bound: Binding, request: str)
+    -> Answer needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !bound.container.is_empty() && request.is_empty() { fail problem("Missing cancelled preparation identity") }
+    match worker_locate(dir,root,current,bound,request)? {
+        .Absent => (),
+        .Located { container,state } => {
+            if request.is_empty() || state != "created" { fail problem("Uncertain cancelled preparation") }
+            let exact = bound.clone()
+            exact.container = container.clone()
+            let .Ok = worker_remove(dir,root,current,exact,true,true)? else { fail problem("Unconfirmed discard") }
+        },
+        _ => fail problem("Missing cancelled worker inventory"),
+    }
+    close_unbound(dir,enrollment(dir)?,bound)?
+    .Ok
+}
+
+/// Absence must remain true even when preparation was never delivered.
+priv fn close_unbound(dir: str, current: Enrollment, bound: Binding)
+    needs { std.sys.Fs } fails { Problem } {
+    if current.held.contains(bound.attempt) { fail problem("Worker reservation still held") }
+    clear_attempt_inputs(dir,current,bound)?
+    if read_attempt(dir,current,bound.attempt)? is .Some(r) {
+        if r.bound.run != bound.run || r.bound.source != bound.source || r.start_issued ||
+            (r.phase != .Discarded && r.phase != .Preparing && r.phase != .Closed) {
+            fail problem("Cannot close a bound attempt")
+        }
+        if r.phase == .Closed { return }
+        let closed = r.clone()
+        closed.phase = .Closed
+        write_attempt(dir,closed)?
+    } else {
+        if !bound.container.is_empty() { fail problem("Missing cancelled worker record") }
+        write_attempt(dir,WorkerAttempt {
+            worker: current.id.clone(), engine: current.engine.clone(), image: current.image.clone(),
+            bound: bound.clone(), request: "", phase: .Closed, start_issued: false,
+            exporting: false, testing: false, service: "",
+        })?
+    }
+}
+
+priv fn certify_retirement(host: LinkHost, req: Request, record: flow.Retirement) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let q = record.cleanup
+    if req.version != WORKER_VERSION || !flow.valid_cleanup(q) || !q.signature.is_empty() ||
+        !flow.digest(record.source) || req.image != record.image || q.pin != link_pin(host.route)? {
+        fail problem("Invalid worker retirement request")
+    }
+    let lock = worker_lock(host.dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,daemon) = authorize_worker(host.dir,host.root,req)?
+    if current.held.contains(q.attempt) || daemon != host.route.daemon || current.id != host.route.worker {
+        fail problem("Worker retirement unavailable")
+    }
+    let bound = Binding { run: q.run.clone(), source: record.source.clone(),
+        attempt: q.attempt.clone(), container: q.container.clone() }
+    if !(locate(host.root,bound,"",current.id,current.image)? is .Absent) {
+        fail problem("Worker attempt still present")
+    }
+    if q.container.is_empty() {
+        if record.reason != .Cancelled { fail problem("Expected cancellation of unbound attempt") }
+        close_unbound(host.dir,current,bound)?
+    } else {
+        let r = bound_attempt(host.dir,current,bound)?
+        if r.phase != .Retired || (record.reason == .Reported && !r.start_issued) ||
+            (record.reason == .Interrupted && r.start_issued) { fail problem("Worker retirement state mismatch") }
+    }
+    link_signature(host,.Retirement,flow.retirement_packet(record))?
+}

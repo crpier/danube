@@ -1,0 +1,68 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum ServicePhase { Baseline, Operation, Current, Inspection }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceProof { pub nonce: str, pub signature: str }
+
+@derive(std.Json)
+priv struct ServicePacket {
+    service: str, operation: str, phase: ServicePhase, parent: str, nonce: str, body: str,
+}
+
+/// Bind the preflight to the proposed update, the operation read to
+/// the durable decision, and the final service read to that operation
+/// response. Identical task sets at different times are not interchangeable.
+pub fn service_parent(update: ServiceUpdate) -> str { review_hash(std.json.encode(update)) }
+pub fn operation_parent(proof: ServiceProof) -> str { review_hash(std.json.encode(proof)) }
+
+pub fn service_observation_packet(s: TestService, p: Publication, phase: ServicePhase, parent: str, nonce: str, body: str) -> str {
+    let packet = ServicePacket { service:service_path(s,p.target),operation:p.revision.clone(),phase,
+        parent:parent.clone(),nonce:nonce.clone(),body:review_hash(body) }
+    "${std.json.encode(packet)}\n"
+}
+
+priv fn valid_service_proof(proof: ServiceProof) -> bool {
+    digest(proof.nonce) && observation_signature(proof.signature)
+}
+
+priv fn service_proofs_present(r: Rollout) -> bool {
+    let d = r.decision
+    if d.service.observer.is_empty() {
+        if d.preflight.is_some() { return false }
+        let .Some(done) = r.receipt else { return true }
+        return done.operation.is_none() && done.current.is_none()
+    }
+    let first = d.preflight ?? return false
+    if !valid_service_proof(first) { return false }
+    let .Some(done) = r.receipt else { return true }
+    let a = done.operation ?? return false
+    let b = done.current ?? return false
+    valid_service_proof(a) && valid_service_proof(b) && a.nonce != b.nonce &&
+        a.nonce != first.nonce && b.nonce != first.nonce
+}
+
+pub fn service_observed(s: TestService, p: Publication, phase: ServicePhase, parent: str, proof: ServiceProof, body: str)
+    -> bool needs { ReviewWitness } {
+    valid_service_proof(proof) &&
+        ReviewWitness.observed(s.observer,service_observation_packet(s,p,phase,parent,proof.nonce,body),proof.signature)
+}
+
+/// The legacy format may be read under its original policy. New issues
+/// require a pinned observer, and a chain cannot drop or replace its key.
+pub fn attested_rollout(r: Rollout) -> bool needs { ReviewWitness } {
+    if !service_proofs_present(r) { return false }
+    let d = r.decision
+    let s = d.service
+    let p = d.publication
+    if s.observer.is_empty() { return true }
+    if !service_observed(s,p,.Baseline,service_parent(service_update(s,p)),d.preflight ?? return false,
+        baseline_text(d)) { return false }
+    let .Some(done) = r.receipt else { return true }
+    let op = done.operation ?? return false
+    service_observed(s,p,.Operation,rollout_digest(d),op,std.json.encode(done.deployment)) &&
+        service_observed(s,p,.Current,operation_parent(op),done.current ?? return false,std.json.encode(done.deployment.current))
+}

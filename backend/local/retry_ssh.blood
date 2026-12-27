@@ -1,0 +1,85 @@
+namespace local
+
+priv const RETRY_COMMAND: str = "danube-retry-v2"
+priv const RETRY_INTERRUPTED: str = "Remote retry refused or interrupted; inspect the check or repeat the same signed order"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RetryReply { digest: str, receipt: flow.Ack }
+
+/// This command can forward one signed decision only. No shell,
+/// configurable HTTP operation, check session or job credential.
+priv fn serve_retry(args: [str]) -> u8
+    needs { std.os.Libc, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if args.len() != 5 || !args[1].starts_with("/") || std.sys.Env.var("SSH_ORIGINAL_COMMAND") != .Some(RETRY_COMMAND) {
+        fail problem("Expected a restricted SSH retry command")
+    }
+    let raw = link_read(0,8192,5)?
+    let request = std.json.decode<flow.SignedRetry>(raw) ?? fail problem(RETRY_INTERRUPTED)
+    let order = request.order
+    let p = order.invitation.permission
+    let .Some(who) = p.recipient else { fail problem(RETRY_INTERRUPTED) }
+    if !flow.valid_retry_order(order) || std.json.encode(request) != raw || request.signature.len() > 1024 ||
+        who.member != args[2] || p.scope.organization != .Some(flow.OrganizationId { name:args[3].clone() }) ||
+        order.installation.id != args[4] { fail problem(RETRY_INTERRUPTED) }
+    let port = announced_port(args[1])?
+    if order.invitation.port != port { fail problem(RETRY_INTERRUPTED) }
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/dev/job/retry-signed").with_json(request)
+    req.max_response_bytes = 1024
+    req.timeout = http.ClientTimeout { total_ms:10000 }
+    let response = http.Client.execute(req) ?? fail problem(RETRY_INTERRUPTED)
+    let digest = flow.retry_digest(order)
+    if (response.status != 200 && response.status != 201) ||
+        response.headers.get_all("Danube-Retry") != [digest.clone()] { fail problem(RETRY_INTERRUPTED) }
+    let receipt = response.json<flow.Ack>() ?? fail problem(RETRY_INTERRUPTED)
+    if !flow.matches_retry(p.scope,receipt) { fail problem(RETRY_INTERRUPTED) }
+    let result = RetryReply { digest,receipt }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem(RETRY_INTERRUPTED)
+    0
+}
+
+@derive(std.Json)
+priv struct RetryPreview {
+    installation: flow.InstallationId, permission: flow.Permission, port: i64,
+    host: str, ssh_port: i64, user: str, host_key: str, transport: str, digest: str = "",
+}
+
+priv fn remote_retry(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube access retry FILE --ssh /private/directory (--plan | --expect DIGEST --key /private/member)"
+    let preview = args.len() == 6 && args[5] == "--plan"
+    if (!preview && (args.len() != 9 || args[5] != "--expect" || !flow.digest(args[6]) ||
+        args[7] != "--key" || !args[8].starts_with("/"))) || !args[4].starts_with("/") { fail problem(usage) }
+    let raw = read_file(args[2],4096)?
+    let invite = std.json.decode<flow.Invitation>(raw) ?? fail problem("Invalid retry invitation")
+    let dir = args[4]
+    let service = SshService { alias:"danube-retry",command:RETRY_COMMAND }
+    let link = user_connection(dir,service.alias)?
+    let endpoint = link.endpoint
+    let order = flow.RetryOrder { installation:endpoint.installation.clone(),invitation:invite.clone() }
+    if !flow.valid_retry_order(order) || flow.invitation_packet(invite) != raw { fail problem("Expected an organization retry invitation") }
+    let plan = RetryPreview { installation:order.installation.clone(),permission:invite.permission.clone(),
+        port:invite.port,host:endpoint.host.clone(),ssh_port:endpoint.port,user:endpoint.user.clone(),
+        host_key:link.host_key.clone(),transport:link.transport.clone() }
+    plan.digest = hash("danube-retry-preview-v2:${flow.retry_digest(order)}:${std.json.encode(plan)}")
+    if preview {
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print retry preview")
+        return 0
+    }
+    if plan.digest != args[6] { fail problem("Retry invitation or SSH destination changed") }
+    let cmd = user_ssh(dir,link,service,args[8])?
+    let signature = signatures.sign_retry(args[8],order) ?? fail problem("Cannot sign retry decision")
+    let request = flow.SignedRetry { order:order.clone(),signature }
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem("Cannot start OpenSSH")
+    if (try child.write_all("${std.json.encode(request)}\n")).is_err() {
+        child.abort()
+        fail problem(RETRY_INTERRUPTED)
+    }
+    let out = child.close() ?? fail problem(RETRY_INTERRUPTED)
+    if out.timed_out || !(out.status is .Code { code:0 }) || out.stdout.len() > 2048 { fail problem(RETRY_INTERRUPTED) }
+    let result = std.json.decode<RetryReply>(out.stdout) ?? fail problem(RETRY_INTERRUPTED)
+    if out.stdout != "${std.json.encode(result)}\n" || result.digest != flow.retry_digest(order) ||
+        !flow.matches_retry(invite.permission.scope,result.receipt) { fail problem("Unexpected retry receipt") }
+    std.sys.Stdio.write_out("${std.json.encode(result.receipt)}\n") ?? fail problem("Cannot print retry receipt")
+    0
+}

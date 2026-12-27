@@ -1,0 +1,152 @@
+namespace local
+
+priv const DOWNLOAD_CHUNK: u64 = 262144
+
+/// Keep early checkpoints for smaller artifacts, then amortize full
+/// object verification on larger files.
+priv fn download_window(offset: u64) -> u64 {
+    if offset < 1048576 { DOWNLOAD_CHUNK } else { 1048576 }
+}
+
+/// Accept only the requested interval, clamped to the exact final byte.
+/// Never derive an allocation from the server's declared total.
+priv fn range_total(header: str, offset: u64, length: u64) -> Option<u64> {
+    let window = download_window(offset)
+    if offset >= flow.ARTIFACT_LIMIT || offset%window != 0 || length == 0 || length > window { return .None }
+    let pair = std.text.split_once(header,"/") ?? return .None
+    let total = std.num.parse_u64(pair.after) ?? return .None
+    let end = offset+length
+    if total > flow.ARTIFACT_LIMIT || end > total || (end < total && length != window) ||
+        header != "bytes $offset-${end-1}/$total" { return .None }
+    .Some(total)
+}
+
+priv fn checkpoint_name(id: str, offset: u64) -> str {
+    if offset == 0 { "$id.part" } else { "$id.part-$offset" }
+}
+
+priv fn checkpoint_limit() -> u64 {
+    let offset = 0u64
+    let count = 0u64
+    loop {
+        offset += download_window(offset)
+        if offset >= flow.ARTIFACT_LIMIT { return count }
+        count += 1
+    }
+}
+
+/// A pre-existing .part can be a cumulative checkpoint from an older
+/// client. All subsequent files must be single contiguous ranges. Derive
+/// the next name from the verified length, never from a directory entry.
+priv fn load_checkpoints(dir: str, id: str, mut data: std.bytes.Bytes) -> Vec<str>
+    needs { std.sys.Fs } fails { Problem } {
+    let listing = std.sys.Fs.list_lossless(dir) ?? fail problem("Cannot inspect partial download")
+    let paths: Vec<str> = []
+    if !listing.invalid.is_empty() || listing.entries.len() > checkpoint_limit() {
+        fail problem("Unexpected partial download entries")
+    }
+    let names: std.Set<str> = std.Set.new()
+    for entry in listing.entries { let _ = names.insert_str_view(entry.name) }
+    for _ in listing.entries {
+        let offset = data.len()
+        let name = checkpoint_name(id,offset)
+        if !names.contains(name) {
+            fail problem("Use an empty private directory or the matching partial download")
+        }
+        let path = "$dir/$name"
+        let stat = std.sys.Fs.lstat(path) ?? fail problem("Cannot inspect partial download file")
+        if !statefiles.single(stat) { fail problem("Unsafe partial download file") }
+        let max = if offset == 0 { flow.ARTIFACT_LIMIT-1 } else { download_window(offset) }
+        let chunk = std.sys.Fs.read_regular_bounded_nofollow(path,max) ?? fail problem("Cannot load partial download")
+        let end = offset+chunk.len()
+        if chunk.len() == 0 || end >= flow.ARTIFACT_LIMIT || end%download_window(end) != 0 ||
+            (offset > 0 && chunk.len() != max) { fail problem("Invalid partial download length") }
+        data.push_bytes(chunk.view_of())
+        paths.push(path)
+    }
+    paths
+}
+
+/// The caller supplies a dedicated private directory. Only an incomplete
+/// prefix can be reused. Even the final byte requires a fresh live read.
+priv fn resume_download(base: str, expected: flow.Permission, pin: flow.ArtifactGrant, dir: str) -> u8
+    needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let secret = claim_secret(expected)?
+    private_dir(dir,false)?
+    let lock = std.sys.Fs.open(dir,.ReadNonBlockNoFollow) ?? fail problem("Cannot open partial download directory")
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking) ?? fail problem("Partial download directory busy")
+    let scope = expected.scope
+    let id = if pin.member.is_some() {
+        hash("danube-member-partial-v1:${scope.run}:${scope.job}:${std.json.encode(pin)}")
+    } else { hash("danube-partial-v1:${scope.run}:${scope.job}:${pin.attempt}:${pin.digest}") }
+    let data = std.bytes.Bytes.new()
+    let paths = load_checkpoints(dir,id,mut data)?
+    let running = std.crypto.Sha256.new()
+    running.update(data.view_of())
+    let total = 0u64
+    let expected_digest = flow.download_digest(pin)
+    let tag = "\"$expected_digest\""
+    loop {
+        let offset = data.len()
+        let window = download_window(offset)
+        let start = http.ClientRequest.get("$base/artifact/${pin.attempt}")
+        let ranged = start.with_header("Range","bytes=$offset-${offset+window-1}") ?? fail problem(READ_USAGE)
+        let req = ranged.with_header("If-Range",tag) ?? fail problem(READ_USAGE)
+        req.max_response_bytes = window
+        req.timeout = http.ClientTimeout { total_ms:10000 }
+        let response = http.Client.execute(authenticated_read(move req,expected,secret)?)
+            ?? fail problem("Artifact transfer interrupted; retry with the same directory")
+        if response.status != 206 { fail problem("Artifact range refused: HTTP ${response.status}") }
+        let ranges = response.headers.get_all("Content-Range")
+        if response.headers.get_all("Danube-Grant") != [flow.grant_digest(expected)] ||
+            response.headers.get_all("Content-Type") != ["application/octet-stream"] ||
+            response.headers.get_all("ETag") != [tag.clone()] || ranges.len() != 1 {
+            fail problem("Unexpected artifact response")
+        }
+        let size = range_total(ranges[0],offset,response.bytes().len()) ?? fail problem("Unexpected artifact range")
+        if total != 0 && total != size { fail problem("Artifact length changed") }
+        total = size
+        data.push_bytes(response.bytes())
+        running.update(response.bytes())
+        let snapshot = running
+        let digest = std.enc.hex_32(snapshot.finish())
+        if response.headers.get_all("Danube-Prefix-SHA256") != [digest.clone()] {
+            fail problem("Artifact prefix mismatch; restart in an empty private directory")
+        }
+        if data.len() == total {
+            if digest != expected_digest { fail problem("Artifact differs from invitation") }
+            // Remove the newest first so a stopped cleanup leaves a prefix.
+            let i = paths.len()
+            while i > 0 {
+                i -= 1
+                std.sys.Fs.remove(paths[i]) ?? fail problem("Cannot remove partial download")
+            }
+            if !paths.is_empty() { std.sys.Fs.sync(lock,.Stable) ?? fail problem("Cannot sync partial download directory") }
+            std.sys.Stdio.write_out(data.view_of()) ?? fail problem("Cannot write artifact")
+            return 0
+        }
+        let path = "$dir/${checkpoint_name(id,offset)}"
+        std.sys.Fs.write_durable(path,response.bytes(),.Stable) ?? fail problem("Cannot save partial download")
+        paths.push(path)
+    }
+}
+
+test "artifact resume checks exact offsets, short final chunks and bounded totals" {
+    assert checkpoint_limit() == 34
+    assert checkpoint_name("id",0) == "id.part"
+    assert checkpoint_name("id",DOWNLOAD_CHUNK) == "id.part-262144"
+    assert range_total("bytes 0-262143/262145",0,DOWNLOAD_CHUNK) == .Some(262145)
+    assert range_total("bytes 262144-262144/262145",DOWNLOAD_CHUNK,1) == .Some(262145)
+    for wrong in ["bytes 0-0/2","bytes 0-0/01","bytes 1-1/1","bytes 0-0/1048577","bytes 0-0/0"] {
+        assert range_total(wrong,0,1).is_none()
+    }
+    assert range_total("bytes 0-262143/8388608",0,DOWNLOAD_CHUNK) == .Some(flow.LARGE_ARTIFACT_LIMIT)
+    assert range_total("bytes 0-262143/33554433",0,DOWNLOAD_CHUNK).is_none()
+    assert range_total("bytes 1048576-2097151/33554432",1048576,1048576) == .Some(flow.ARTIFACT_LIMIT)
+    assert range_total("bytes 32505856-33554431/33554432",32505856,1048576) == .Some(flow.ARTIFACT_LIMIT)
+    assert range_total("bytes 1048576-1048576/1048577",1048576,1) == .Some(1048577)
+    assert range_total("bytes 1310720-1310720/1310721",1310720,1).is_none()
+    assert range_total("bytes 1048576-1310719/8388608",1048576,DOWNLOAD_CHUNK).is_none()
+    assert range_total("bytes 0-262143/262144",DOWNLOAD_CHUNK,DOWNLOAD_CHUNK).is_none()
+}

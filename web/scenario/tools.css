@@ -1,0 +1,45 @@
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.replay {
+  background: none;
+  color: var(--link);
+  font-size: 13px;
+  font-weight: 600;
+  min-height: 34px;
+}
+.login-case {
+  max-width: 380px;
+  margin: 20px 0;
+}
+main.page > .tools {
+  display: block;
+}
+.login-case .button {
+  width: 100%;
+  margin-top: 12px;
+}
+.tools dialog button,
+.tools select {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+}
+.tools select {
+  font: inherit;
+  padding: 8px;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+@media (max-width: 650px) {
+  .tools .button span {
+    display: none;
+  }
+  .tools {
+    gap: 4px;
+  }
+}

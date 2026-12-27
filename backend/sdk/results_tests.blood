@@ -1,0 +1,52 @@
+namespace ci
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Matrix { names: Vec<str>, full: bool }
+
+test "manual input is a bounded typed record independent of ordered answers" {
+    let defaults = Matrix { names:["default"],full:true }
+    let plan = Plan { stages:[] }
+    provide { Supplied("") } {
+        let value = manual(mut plan,defaults)?
+        assert value.full && value.names == ["default"] && plan.parameters.is_empty()
+    }
+    let raw = r#"{"names":["test"],"full":false}"#
+    provide { Supplied(raw.clone()) } {
+        let value = manual(mut plan,defaults)?
+        assert !value.full && value.names == ["test"] && plan.parameters == raw
+        assert (try manual(mut plan,defaults)) is .Err(ReadError.InvalidInput)
+    }
+    for bad in ["{}", "false", r#"{"names":[],"full":3}"#,r#"{"names":[],"full":true,"full":false}"#,
+        r#"{"full":true,"names":[]}"#,r#"{"names":[],"full":false,"extra":2}"#] {
+        let fresh = Plan { stages:[] }
+        provide { Supplied(bad.clone()) } {
+            assert (try manual(mut fresh,defaults)) is .Err(ReadError.InvalidInput)
+        }
+        assert fresh.parameters.is_empty()
+    }
+}
+
+test "typed JSON awaits one producer and keeps the raw observation order" {
+    let job = Task { id: "list", label: "List", script: "true" }
+    let output = json_output<Matrix>(job)
+    assert inputs([output.clone()]) == ["list"]
+    let plan = Plan { stages: [] }
+    provide { Playback([]) } {
+        assert (try read_json(mut plan, output)) is .Err(ReadError.Pending)
+    }
+    assert plan.waiting == .Some("list") && plan.reads.is_empty()
+    let next = Plan { stages: [] }
+    provide { Playback([Answer { job: "list", stdout: r#"{"names":["a","b"],"full":true}"# }]) } {
+        let matrix = read_json(mut next, output)?
+        assert matrix.full && matrix.names == ["a", "b"]
+        assert (try value(mut next, stdout(job))) is .Err(ReadError.Diverged)
+    }
+    assert next.reads == ["list"] && next.waiting.is_none()
+    for data in ["", "false", "{}", r#"{"names":[],"full":3}"#, r#"{"names":[],"full":true,"other":1}"#] {
+        let invalid = Plan { stages: [] }
+        provide { Playback([Answer { job: "list", stdout: data.clone() }]) } {
+            assert (try read_json(mut invalid, output)) is .Err(ReadError.InvalidOutput)
+        }
+    }
+}

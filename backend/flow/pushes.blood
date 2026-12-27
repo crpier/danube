@@ -1,0 +1,88 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum PullAction { Opened, Reopened, Synchronize, ReadyForReview }
+
+/// An authenticated description of a ref update. GitHub's reported
+/// before/after values alone cannot establish a tag object or a signer.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum TagAction { Created, Updated, Deleted }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TagNotice { pub reference: str, pub action: TagAction }
+
+/// One App delivery can concern several reviewed activations. Each
+/// retains the binding and size of the original atomic intake.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppIntake { pub app: i64, pub binding: str, pub count: u64 }
+
+/// A webhook is a hint to verify a branch or PR head. Only the later
+/// delivery decision can admit work. No sender identity grants authority.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Push {
+    pub event: SourceEvent, pub payload: str, pub before: str, pub received: str,
+    pub created: bool, pub forced: bool,
+    @std.Json(omit_empty) pub generation: str = "",
+    @std.Json(omit_empty) pub pull_action: Option<PullAction> = .None,
+    @std.Json(omit_empty) pub tag: Option<TagNotice> = .None,
+    @std.Json(omit_empty) pub hook: Option<AppIntake> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PushQuery {
+    pub registration: str, pub activation: str,
+    @std.Json(omit_empty) pub after: str = "",
+    @std.Json(omit_empty) pub delivery: str = "",
+}
+
+pub fn push_id(value: str) -> bool {
+    github_delivery(std.text.strip_prefix(value,"github-") ?? return false)
+}
+
+pub fn valid_push_query(q: PushQuery) -> bool {
+    token(q.registration) && digest(q.activation) &&
+        (q.after.is_empty() || (q.delivery.is_empty() && push_id(q.after))) &&
+        (q.delivery.is_empty() || push_id(q.delivery))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Pushes { pub pending: Vec<Push> }
+
+pub fn github_delivery(id: str) -> bool {
+    if id.len() != 36 { return false }
+    let fields = std.text.split(id,"-")
+    if fields.len() != 5 || fields[0].len() != 8 || fields[1].len() != 4 ||
+        fields[2].len() != 4 || fields[3].len() != 4 || fields[4].len() != 12 { return false }
+    for field in fields { if !std.enc.is_lower_hex(field) { return false } }
+    true
+}
+
+pub fn valid_push(p: Push) -> bool {
+    if p.hook is .Some(h) && (h.app <= 0 || !digest(h.binding) || h.count < 1 || h.count > 16) { return false }
+    if p.event.branches.is_some() || p.event.upstream.is_some() || p.event.external.is_some() || p.event.tip.is_some() { return false }
+    let time = std.time.parse_rfc3339(p.received) ?? return false
+    let zero = std.text.repeat("0",40)
+    if p.tag is .Some(tag) {
+        if !tag_reference(tag.reference) || p.pull_action.is_some() || !p.event.merge_group.is_empty() ||
+            p.created != (tag.action == .Created) || (p.event.subject == zero) != (tag.action == .Deleted) {
+            return false
+        }
+    }
+    if !p.event.merge_group.is_empty() && p.pull_action.is_some() { return false }
+    if !p.event.merge_group.is_empty() || p.pull_action.is_some() {
+        if !p.before.is_empty() || p.created || p.forced { return false }
+    } else if p.before.len() != 40 || !std.enc.is_lower_hex(p.before) || p.created != (p.before == zero) {
+        return false
+    }
+    push_id(p.event.id.delivery) && valid_event(p.event) && p.event.subject.len() == 40 &&
+        (p.tag.is_some() || github_sha(p.event.subject)) &&
+        digest(p.payload) && (p.generation.is_empty() || digest(p.generation)) &&
+        time.ns > 0 && std.time.format_rfc3339(time) == p.received
+}

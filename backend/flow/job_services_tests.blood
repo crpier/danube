@@ -1,0 +1,133 @@
+namespace flow
+
+test "a team-managed service binds only its own direct read rules and cannot return to operator management" {
+    let roster = scoped_directory()
+    roster.observed = "2026-12-23T00:00:00Z"
+    roster.members[0].key = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let site = InstallationId { id:std.text.repeat("e",64) }
+    let prior = RosterRecord { installation:.Some(site.clone()),installed:roster.observed.clone(),roster:roster.clone(),
+        number:1,previous:"",reset:false }
+    let service = JobService { organization:OrganizationId { name:"north" },owner:TeamId { name:"qa" },
+        client:"reader",expires:"2026-12-24T00:00:00Z",management:.Some(.Team) }
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let who = Member { id:"bot",key,kind:.Service,active:true,job_service:.Some(service.clone()) }
+    roster.members.push(who.clone())
+    let rule = ObserverRule { id:"job",subject:.Member { id:"bot" },resource:.Run { run:"first" },
+        job:"test",client:"reader",seconds:60,organization:.Some(service.organization.clone()) }
+    let other = rule.clone()
+    other.id = "team"
+    other.subject = .Team { id:"qa" }
+    roster.observers = [other.clone(),rule.clone()]
+    let person = PersonId { name:"ada" }
+    let revision = std.text.repeat("f",64)
+    let .Some(q) = service_request(site,"",revision,roster,"bot",person) else { assert false; return }
+    assert q.rules == [rule.clone()] && service_predecessor(prior,q)
+    prior.roster.check_organizations[0].members[0].teams = []
+    assert !service_predecessor(prior,q)
+    let altered = q.clone()
+    altered.rules[0].logs = true
+    assert valid_service_request(altered) && service_packet(q) != service_packet(altered)
+    altered.rules.push(rule.clone())
+    assert !valid_service_request(altered)
+    altered.rules = [other]
+    assert !valid_service_request(altered)
+    altered.rules = [rule]
+    altered.rules[0].retry = .Some(RetryGrant { attempt:"one",decision:2 })
+    assert !valid_service_request(altered)
+    let disabled = who.clone()
+    disabled.active = false
+    assert service_successor(who,disabled,true)
+    service.management = .None
+    disabled.job_service = .Some(service)
+    assert !service_successor(who,disabled,false)
+}
+
+test "a full service rotation moves only the seven older keys in prior member order" {
+    let prefix = "AAAAC3NzaC1lZDI1NTE5AAAAI${std.text.repeat("A",42)}"
+    let service = JobService { organization:OrganizationId { name:"north" },owner:TeamId { name:"qa" },
+        client:"reader",expires:"2026-12-24T00:00:00Z" }
+    for i in 0..7 { service.retired.push("$prefix$i") }
+    let first = Member { id:"bot",key:"${prefix}7",kind:.Service,active:true,job_service:.Some(service.clone()) }
+    let prior = RosterRecord { installed:"2026-12-22T00:00:00Z",number:8,previous:std.text.repeat("f",64),
+        reset:false,roster:Roster { observed:"2026-12-22T00:00:00Z",members:[first.clone()] } }
+    let next = first.clone()
+    next.key = "${prefix}8"
+    assert !service_successor(first,next,true)
+    let current = service.clone()
+    current.retired = [first.key.clone()]
+    next.job_service = .Some(current)
+    assert service_successor(first,next,true) && service_successor(first,next,false)
+    let roster = Roster { observed:"2026-12-23T00:00:00Z",members:[next] }
+    let reserved = service_archive(prior,roster)
+    assert reserved == service.retired && valid_credentials(roster,[],reserved)
+    assert !valid_credentials(roster,[reserved[0].clone()],reserved)
+    roster.members[0].key = reserved[2].clone()
+    assert !valid_credentials(roster,[],reserved)
+    assert service_archive(prior,prior.roster).is_empty()
+}
+
+test "a job service needs a staffed owner team, explicit client grant and bounded credential" {
+    let roster = scoped_directory()
+    let service = JobService { organization:OrganizationId { name:"north" },owner:TeamId { name:"qa" },
+        client:"reader",expires:"2026-12-24T00:00:00Z" }
+    let who = Member { id:"bot",key:"key",kind:.Service,active:true,job_service:.Some(service.clone()) }
+    roster.members.push(who.clone())
+    let expiry = std.time.parse_rfc3339(service.expires)?
+    assert valid_job_service(roster,who,expiry.ns-1,true)
+    assert valid_job_service(roster,who,expiry.ns-2_592_000_000_000_000,true)
+    assert !valid_job_service(roster,who,expiry.ns-2_592_000_000_000_001,true)
+    assert !valid_job_service(roster,who,expiry.ns,true)
+    assert observer_lifetime(who,expiry.ns) && !observer_lifetime(who,expiry.ns+1)
+    let rule = ObserverRule { id:"job",subject:.Member { id:"bot" },resource:.Run { run:"first" },
+        job:"test",client:"reader",seconds:60,organization:.Some(service.organization.clone()) }
+    roster.observers = [rule.clone()]
+    let request = Observation { run:"first",job:"test",client:"reader",seconds:30,organization:rule.organization.clone() }
+    let target = ObserverTarget.Registered { registration:"verify" }
+    assert valid_observers(roster)
+    assert observer_decision(roster,"bot",request,target,"").state == .Allowed
+    assert observer_decision(roster,"ada",request,target,"").state == .NoBinding
+    rule.subject = .Team { id:"qa" }
+    assert !service_recipient(rule,who)
+    rule.subject = .Member { id:"bot" }
+    rule.client = "other"
+    assert !service_recipient(rule,who)
+    roster.observers[0].organization = .None
+    assert !valid_observers(roster)
+    roster.check_organizations[0].members[0].teams = []
+    assert !valid_job_service(roster,who,expiry.ns-1,true)
+    who.active = false
+    assert valid_job_service(roster,who,expiry.ns,true)
+    who.builder = .Some(.LocalGit)
+    assert !valid_job_service(roster,who,expiry.ns,true)
+}
+
+test "job service key rotation cannot extend an old key or reuse a retired identity" {
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let fresh = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let service = JobService { organization:OrganizationId { name:"north" },owner:TeamId { name:"qa" },
+        client:"reader",expires:"2026-12-24T00:00:00Z" }
+    let first = Member { id:"bot",key:key.clone(),kind:.Service,active:true,job_service:.Some(service.clone()) }
+    let next = first.clone()
+    assert service_successor(first,next,false) && !service_successor(first,next,true)
+    next.active = false
+    assert service_successor(first,next,true) && !service_successor(next,first,false)
+    next.active = true
+    service.expires = "2026-12-25T00:00:00Z"
+    next.job_service = .Some(service.clone())
+    assert !service_successor(first,next,false)
+    next.key = fresh
+    assert !service_successor(first,next,false)
+    service.retired = [key.clone()]
+    next.job_service = .Some(service.clone())
+    assert service_successor(first,next,true) && !service_successor(next,first,false)
+    let roster = Roster { observed:"",members:[next.clone()] }
+    assert valid_credentials(roster,[],[])
+    assert !valid_credentials(roster,[key.clone()],[]) && !valid_credentials(roster,[next.key.clone()],[])
+    roster.members.push(Member { id:"another",kind:.Person,key,active:true })
+    assert !valid_credentials(roster,[],[])
+    service.owner.name = "other"
+    next.job_service = .Some(service)
+    assert !service_successor(first,next,false)
+    next.job_service = .None
+    assert !service_successor(first,next,false)
+}

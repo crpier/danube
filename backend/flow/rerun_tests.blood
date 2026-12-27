@@ -1,0 +1,32 @@
+namespace flow
+
+test "selective rerun invalidates the chosen producer and its consumers, preserving an eligible sibling" {
+    let old = example()
+    let image = std.text.repeat("d", 64)
+    for s in 0..old.stages.len() {
+        for j in 0..old.stages[s].jobs.len() {
+            let job = old.stages[s].jobs[j].clone()
+            job.recipe = image.clone()
+            job.reuse = .Some(.Verified)
+            job.phase = .Finished { attempt: "attempt-${job.id}", outcome: .Succeeded }
+            job.container = std.text.repeat(if s == 1 { "a" } else if j == 0 { "b" } else { "c" }, 64)
+            job.report = .Some(Report { image: image.clone(), code: 0, stdout: job.id.clone(), stderr: "" })
+            old.stages[s].jobs[j] = job
+        }
+    }
+    assert valid(old, 10)
+    let .Some(next) = rerun("original", old, "api", false) else { assert false; return }
+    assert valid(next, 1) && !admissible(next)
+    assert next.stages[0].jobs[0].phase == .Queued
+    assert next.stages[0].jobs[1].phase == .Reused { attempt: "attempt-web" }
+    assert next.stages[1].jobs[0].phase == .Waiting
+    assert rerun("original", old, "missing", true).is_none()
+    assert rerun("child", next, "web", false).is_none()
+    let .Some(test_only) = rerun("original", old, "verify", true) else { assert false; return }
+    assert runnable(test_only) && test_only.stages[1].jobs[0].phase == .Queued
+    assert advance(test_only, 1, .Assign { job: "api", revision: 1 }, "forged").is_none()
+    let .Some(full) = rerun("original", old, "", true) else { assert false; return }
+    assert full.stages[0].jobs[1].phase == .Queued
+    next.stages[0].jobs[1].reuse = .None
+    assert !valid(next, 1)
+}

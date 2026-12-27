@@ -1,0 +1,56 @@
+namespace controller
+
+@derive(std.Json)
+priv struct RuntimeReplacement {
+    registration: str, activation: str, paused: bool, evaluator: Option<snapshots.Evaluator>,
+}
+
+@derive(std.Json)
+priv struct RuntimeCheck {
+    primary: snapshots.Evaluator, registrations: u64, blocked: u64 = 0,
+    replacements: Vec<RuntimeReplacement> = [],
+}
+
+/// Only current pointers can start work. Historical activations may have
+/// many more evaluator versions than the two supported for active replay.
+priv fn runtime_check(history: Activations, primary: snapshots.Evaluator) -> RuntimeCheck fails { BackupError } {
+    let result = RuntimeCheck { primary:primary.clone(),registrations:history.heads.len() }
+    for id in history.heads {
+        let info = history.records.get(id) ?? fail refuse("Missing published activation")
+        let .Some(period) = info.period else { fail refuse("Missing registration period") }
+        if info.evaluator == .Some(primary.clone()) { continue }
+        let paused = period % 2 == 1
+        if !paused { result.blocked += 1 }
+        result.replacements.push(RuntimeReplacement { registration:info.name.clone(),activation:id.clone(),
+            paused,evaluator:info.evaluator.clone() })
+    }
+    result.replacements.sort_by(|a: RuntimeReplacement,b: RuntimeReplacement| -> std.Ordering {
+        a.registration.cmp(b.registration)
+    })
+    result
+}
+
+test "runtime changes count only published validators and separate paused replacements" {
+    let primary = snapshots.Evaluator { executable:std.text.repeat("a",64),wasmtime:std.text.repeat("b",64) }
+    let old = primary.clone()
+    old.executable = std.text.repeat("c",64)
+    let history = Activations { records:std.Map.new(),heads:["z","a","b"] }
+    let info = ActivationInfo { name:"last",cron:"",worker:"",image:"",period:.Some(5),evaluator:.Some(old.clone()) }
+    history.records.insert_str_view("z",info.clone())
+    info.period = .Some(4)
+    info.name = "first"
+    info.evaluator = .None
+    history.records.insert_str_view("a",info.clone())
+    info.name = "ready"
+    info.evaluator = .Some(primary.clone())
+    history.records.insert_str_view("b",info.clone())
+    info.period = .None
+    info.evaluator = .Some(old)
+    history.records.insert_str_view("previous",info)
+    let result = runtime_check(history,primary)?
+    assert result.registrations == 3 && result.blocked == 1 && result.replacements.len() == 2
+    assert result.replacements[0].registration == "first" && result.replacements[0].evaluator.is_none()
+    assert result.replacements[1].paused && result.replacements[1].activation == "z"
+    history.heads.push("previous")
+    assert (try runtime_check(history,primary)).is_err()
+}

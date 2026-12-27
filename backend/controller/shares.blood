@@ -1,0 +1,210 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct ShareRow { revision: i64, roster: str }
+
+/// Older transitions have no historical roster pointer. Mark the precise
+/// boundary, including when an in-flight run spans the upgrade.
+priv fn share_tables(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let last = tx.scalar<i64>(sql"SELECT COALESCE(max(rowid),0) FROM transitions")?
+    let _ = tx.exec(sql"CREATE TABLE share_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1), legacy_through INTEGER NOT NULL CHECK(legacy_through>=0))")?
+    let _ = tx.exec(sql"INSERT INTO share_policy VALUES(1,$last)")?
+    let _ = tx.exec(sql"CREATE TABLE share_grants (run TEXT NOT NULL, revision INTEGER NOT NULL, roster TEXT NOT NULL CHECK(length(roster)=64), PRIMARY KEY(run,revision), FOREIGN KEY(run,revision) REFERENCES transitions(run,revision))")?
+}
+
+priv fn share_boundary(tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    let last = tx.scalar<i64>(sql"SELECT legacy_through FROM share_policy WHERE singleton=1")?
+    if last < 0 || (last > 0 && tx.scalar<i64>(sql"SELECT count(*) FROM transitions WHERE rowid=$last")? != 1) {
+        fail sql.Error.Decode
+    }
+    last
+}
+
+priv fn share_authorized(graph: flow.Graph, permit: Option<SharePermit>, now: str) -> bool {
+    if graph.checkout.is_none() || graph.imports.is_empty() { return permit.is_none() }
+    let .Some(grant) = permit else { return false }
+    let at = instant(now) ?? return false
+    valid_permit(grant,at) && flow.branch_validator(graph).is_some()
+}
+
+priv fn valid_permit(grant: SharePermit, at: i64) -> bool {
+    grant.checked > 0 && grant.checked <= at && at < grant.deadline && flow.digest(grant.roster)
+}
+
+priv fn record_share(tx: sql.Tx, decision: Decision, permit: Option<SharePermit>) needs { sql.Db } fails { sql.Error } {
+    let .Some(grant) = permit else { return }
+    let .Accepted { receipt, .. } = decision else { fail sql.Error.Internal }
+    let id = receipt.run
+    let revision = receipt.revision
+    let roster = grant.roster
+    if tx.exec(sql"INSERT INTO share_grants(run,revision,roster) VALUES($id,$revision,$roster)")? != 1 {
+        fail sql.Error.Decode
+    }
+}
+
+/// The immutable command stream supplies the action, time and attempt.
+/// The only extra fact is the roster that was live when the writer acted.
+priv fn share_timeline(tx: sql.Tx, run: Run, rows: [Recorded]) -> flow.ShareHistory needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let result = flow.ShareHistory { run: id.clone() }
+    let records = tx.query_as<ShareRow>(sql"SELECT revision,roster FROM share_grants WHERE run=$id ORDER BY revision LIMIT 65")?
+    if run.graph.checkout.is_none() || run.graph.imports.is_empty() {
+        if !records.is_empty() { fail sql.Error.Decode }
+        return result
+    }
+    let .Some(consumer) = flow.branch_validator(run.graph) else { fail sql.Error.Decode }
+    for input in run.graph.imports {
+        let .Some(origin) = load(tx,input.run)? else { fail sql.Error.Decode }
+        let .Some(producer) = flow.branch_validator(origin.graph) else { fail sql.Error.Decode }
+        result.grants.push(flow.ArtifactShare { producer, consumer: consumer.clone(), input: input.clone() })
+    }
+    let boundary = share_boundary(tx)?
+    let cursor = 0u64
+    for row in rows {
+        let action = match decode_record(row)? {
+            .Submit { .. } => flow.ShareAction.Admit,
+            .Assign { .. } => flow.ShareAction.Assign,
+            .Bind { .. } => flow.ShareAction.Bind,
+            _ => continue,
+        }
+        let legacy = row.sequence <= boundary
+        let event = flow.ShareDecision { revision: row.revision, action, at: row.recorded.clone(),
+            attempt: row.attempt.clone(), legacy }
+        if !legacy {
+            if cursor >= records.len() || records[cursor].revision != row.revision ||
+                !flow.digest(records[cursor].roster) { fail sql.Error.Decode }
+            event.roster = .Some(records[cursor].roster.clone())
+            cursor += 1
+        }
+        result.decisions.push(event)
+    }
+    if cursor != records.len() { fail sql.Error.Decode }
+    result
+}
+
+priv fn share_roster(revision: str) -> flow.RosterRecord needs { std.sys.Fs } fails { BackupError } {
+    let raw = object(revision)?.into_str() ?? fail refuse("Invalid share roster")
+    std.json.decode<flow.RosterRecord>(raw) ?? fail refuse("Invalid share roster")
+}
+
+priv fn verified_approval(record: flow.RosterRecord, grant: flow.ArtifactShare) -> Option<flow.ShareRequest> needs { AttemptVerifier } {
+    let .Some(pair) = grant.approval else { return .None }
+    let .Some(q) = flow.approved_request(record,grant) else { return .None }
+    if !AttemptVerifier.accepts(HostProof { purpose:.ArtifactShare,key:q.exporter.key.clone(),
+        packet:flow.share_packet(q,.Export),signature:pair.exporter.signature.clone() }) ||
+        !AttemptVerifier.accepts(HostProof { purpose:.ArtifactShare,key:q.importer.key.clone(),
+        packet:flow.share_packet(q,.Import),signature:pair.importer.signature.clone() }) { return .None }
+    .Some(q)
+}
+
+priv fn verified_grants(record: flow.RosterRecord) -> bool needs { AttemptVerifier } {
+    for grant in record.roster.shares {
+        if grant.approval.is_some() && verified_approval(record,grant).is_none() { return false }
+    }
+    true
+}
+
+/// The roster chain is newest first. Even a formerly valid grant cannot
+/// be applied after its successor was installed.
+priv fn share_at(roster: [str], through: u64, revision: str, at: str, grants: [flow.ArtifactShare])
+    -> (u64,Option<flow.OrganizationId>) needs { std.sys.Fs } fails { BackupError } {
+    let index = through
+    while index > 0 && roster[index-1] != revision { index -= 1 }
+    if index == 0 { fail refuse("Unknown or out-of-order artifact share authorization") }
+    let record = share_roster(revision)?
+    if !flow.authorized_shares(record,at,grants) { fail refuse("Unverified historical artifact share") }
+    if index > 1 {
+        let successor = share_roster(roster[index-2])?
+        let end = std.time.parse_rfc3339(successor.installed) ?? fail refuse("Invalid roster time")
+        let instant = std.time.parse_rfc3339(at) ?? fail refuse("Invalid share time")
+        if instant.ns > end.ns { fail refuse("Superseded artifact share authorization") }
+    }
+    (index,flow.share_owner(record,grants[0].consumer))
+}
+
+priv fn verify_shares(mut history: flow.ShareHistory, roster: [str]) needs { std.sys.Fs } fails { BackupError } {
+    let previous = roster.len()
+    for i in 0..history.decisions.len() {
+        let event = history.decisions[i]
+        if event.legacy { continue }
+        let .Some(revision) = event.roster else { fail refuse("Missing artifact share authorization") }
+        let (index,owner) = share_at(roster,previous,revision,event.at,history.grants)?
+        previous = index
+        history.decisions[i].organization = owner
+    }
+}
+
+/// A separate delivery can follow admission at any revision. Check every
+/// requested input against its own observation of the directory, even if
+/// the delivery itself identifies only one of those inputs.
+priv fn verify_import_decision(history: flow.ShareHistory, roster: [str], decision: flow.ImportDecision)
+    needs { std.sys.Fs } fails { BackupError } {
+    if history.decisions.is_empty() || history.decisions[0].legacy { fail refuse("Missing import admission") }
+    let .Some(first) = history.decisions[0].roster else { fail refuse("Missing admission roster") }
+    let through = roster.len()
+    while through > 0 && roster[through-1] != first { through -= 1 }
+    let _ = share_at(roster,through,decision.roster,decision.decided,history.grants)?
+}
+
+/// Called once per audited run. Use the indexed delivery IDs for at most
+/// eight grants. Other commits of this activation may own these receipts.
+priv fn audit_run_shares(mut history: flow.ShareHistory, roster: [str])
+    needs { sql.Db, std.sys.Fs } fails { BackupError, sql.Error } {
+    verify_shares(mut history,roster)?
+    if history.grants.is_empty() { return }
+    let evidence = sql.tx { mut tx: sql.Tx =>
+        let decisions: Vec<flow.ImportDecision> = []
+        for grant in history.grants {
+            let id = flow.DeliveryId { registration:grant.consumer.registration.clone(),
+                delivery:flow.import_delivery(grant.consumer.activation,grant.input.run,grant.input.job) }
+            let .Some(saved) = lookup_delivery(tx,id)? else { continue }
+            if saved.run != .Some(history.run.clone()) { continue }
+            if saved.event.import_decision is .Some(d) && !decisions.contains(d) { decisions.push(d.clone()) }
+        }
+        decisions
+    }?
+    for d in evidence { verify_import_decision(history,roster,d)? }
+}
+
+/// A genuine receipt signature alone cannot establish that the
+/// representative was admitted to the signing team. Verify the
+/// immutable chain even when the current directory is suspended.
+priv fn verified_transfers(mut history: flow.ShareHistory, delivery: Option<flow.ImportDecision> = .None) -> bool
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let roster = try { verified_roster()? } catch {
+        BackupError { .. } => return false,
+        err => fail err,
+    }
+    verify_shares(mut history,roster) ?? return false
+    if delivery is .Some(d) { verify_import_decision(history,roster,d) ?? return false }
+    true
+}
+
+priv fn share_history(id: str) -> flow.Reply needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let .Some(run) = read_run(id)? else { return .Missing }
+    let history = sql.tx { mut tx: sql.Tx =>
+        replay_run(tx,run,false)?.shares
+    }?
+    if !history.decisions.is_empty() {
+        if !verified_transfers(mut history)? { return .Conflict }
+        let checked = ""
+        for event in history.decisions {
+            let .Some(revision) = event.roster else { continue }
+            if checked == revision { continue }
+            let record = share_roster(revision) ?? return .Conflict
+            if record.share_policy.is_some() {
+                for request in history.grants {
+                    let .Some(grant) = flow.shared_grant(record.roster,request.producer,request.consumer,request.input)
+                        else { return .Conflict }
+                    if grant.approval.is_none() { continue }
+                    // verified_roster checked both signatures for this revision.
+                    let .Some(q) = flow.approved_request(record,grant) else { return .Conflict }
+                    history.approvals.push(flow.ShareAttestation { roster:revision.clone(),alias:request.input.alias.clone(),
+                        exporter:flow.share_representative(q.exporter),importer:flow.share_representative(q.importer) })
+                }
+            }
+            checked = revision.clone()
+        }
+    }
+    .Shares(history)
+}

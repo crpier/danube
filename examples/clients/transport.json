@@ -1,0 +1,56 @@
+{
+  "protocol": "web-1",
+  "scope": "scope-7",
+  "path": "/api/v1/orgs/o1/runs/r184",
+  "after": "op17",
+  "stream": ": heartbeat\r\n\r\nretry: 500\r\nid: op18\r\nevent: run.changed\r\ndata: {\"type\":\"run.changed\",\"baseRevision\":17,\"revision\":18,\"cursor\":\"op18\",\r\ndata: \"upsert\":[{\"kind\":\"job\",\"id\":\"jw\",\"label\":\"build[web]\",\"state\":\"queued\",\"attempts\":[\"aw1\"],\"reservedAttemptNumber\":2,\"decisionRevision\":4,\"allowedActions\":[\"read_logs\",\"read_tests\"]}]}\r\n\r\nevent: view.current\ndata: {\"type\":\"view.current\",\"cursor\":\"op18\",\"confirmedAt\":\"2026-12-20T14:32:11Z\"}\n\n: résumé ✓\r\rdata: {\"type\":\"view.reset\",\"reason\":\"resnapshot\"}",
+  "page": {
+    "events": [
+      {
+        "type": "run.changed",
+        "baseRevision": 17,
+        "revision": 18,
+        "cursor": "op18",
+        "upsert": [
+          {
+            "kind": "job",
+            "id": "jw",
+            "label": "build[web]",
+            "state": "queued",
+            "attempts": ["aw1"],
+            "reservedAttemptNumber": 2,
+            "decisionRevision": 4,
+            "allowedActions": ["read_logs", "read_tests"]
+          }
+        ]
+      }
+    ],
+    "next": "op18",
+    "hasMore": false,
+    "current": { "type": "view.current", "cursor": "op18", "confirmedAt": "2026-12-20T14:32:11Z" }
+  },
+  "command": {
+    "path": "/api/v1/orgs/o1/jobs/jw/retry",
+    "key": "k-retry",
+    "body": { "context": "ctx-op", "expectedDecisionRevision": 3 },
+    "status": 202,
+    "result": {
+      "commandId": "cmd7",
+      "result": "retry_queued",
+      "jobId": "jw",
+      "decisionRevision": 4,
+      "reservedAttemptNumber": 2
+    }
+  },
+  "invalidJSON": [
+    "{\"revision\":1,\"revision\":2}",
+    "{\"outer\":[{\"id\":\"a\",\"\\u0069d\":\"b\"}]}",
+    "{\"data\":1} {}"
+  ],
+  "invalidFrames": [
+    "id: op19\nevent: run.changed\ndata: {\"type\":\"run.changed\",\"baseRevision\":17,\"revision\":18,\"cursor\":\"op18\",\"upsert\":[]}\n\n",
+    "id: op18\nevent: view.current\ndata: {\"type\":\"view.current\",\"cursor\":\"op18\",\"confirmedAt\":\"2026-12-20T14:32:11Z\"}\n\n",
+    "event: activity.changed\ndata: {\"type\":\"view.reset\",\"reason\":\"reauthorize\"}\n\n",
+    "data: {\"type\":\"view.current\",\"type\":\"view.reset\",\"reason\":\"reauthorize\"}\n\n"
+  ]
+}

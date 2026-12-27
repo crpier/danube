@@ -1,0 +1,164 @@
+namespace controller
+
+/// Local grants can cross worker routes. The consumer's signed workspace
+/// identifies the bytes it saw, but only the producer's history can attest
+/// where they came from. Registered consumers use upstreams_current.
+/// Guests additionally enforce the narrower probe_origin policy.
+priv fn local_inputs(graph: flow.Graph) -> bool {
+    (graph.checkout.is_none() && !graph.imports.is_empty()) || reuses_parent(graph)
+}
+
+priv fn reuses_parent(graph: flow.Graph) -> bool {
+    if graph.parent.is_empty() { return false }
+    for stage in graph.stages {
+        for job in stage.jobs { if job.phase is .Reused { .. } { return true } }
+    }
+    false
+}
+
+@derive(Eq)
+priv struct ImportOrigin {
+    id: str, number: i64, source: str, graph_digest: str, initial: Option<flow.Graph>, proofs: Vec<HostProof>,
+}
+
+@derive(Eq)
+priv struct CheckedImports {
+    entries: Vec<flow.Import>, origins: Vec<ImportOrigin>,
+    reuse: Option<CheckedReuse> = .None,
+}
+
+@derive(Eq)
+priv struct CheckedReuse { parent: ImportOrigin, artifacts: Vec<ReusedProduct> }
+
+@derive(Eq)
+priv struct ReusedProduct { file: flow.Artifact, members: Vec<str> }
+
+priv fn direct_origin(tx: sql.Tx, run: Run) -> Option<ImportOrigin> needs { sql.Db } fails { sql.Error } {
+    let history = replay_run(tx,run,false)?
+    let initial: Option<flow.Graph> = match history.admission {
+        .Submit { graph, .. } => if flow.needs_snapshot(graph) { .Some(graph.clone()) } else { .None },
+        .Rerun { .. } => .Some(first_pass(run) ?? return .None),
+        _ => return .None,
+    }
+    .Some(ImportOrigin { id:run.id.clone(),number:run.number,source:run.source.clone(),initial,
+        graph_digest:sha(std.json.encode(run.graph)),proofs:history.proofs })
+}
+
+priv fn check_origin(origin: ImportOrigin) -> bool needs { std.sys.Fs, AttemptVerifier } {
+    if origin.initial is .Some(graph) {
+        let snap = verify_template(origin.source) ?? return false
+        if !snapshots.matches_submission(snap,graph) ||
+            (graph.checkout.is_some() && !registered_source(origin.source,graph)) { return false }
+    }
+    (try verify_attempts(origin.proofs)).is_ok()
+}
+
+/// Replay each distinct direct producer once. Never walk the full upstream
+/// graph or require live custody of inputs consumed by a finished producer.
+priv fn import_evidence(tx: sql.Tx, graph: flow.Graph) -> Option<CheckedImports>
+    needs { sql.Db } fails { sql.Error } {
+    if !verified_imports(tx,graph,0)? { return .None }
+    let evidence = CheckedImports { entries:graph.imports.clone(), origins:[] }
+    if graph.guest is .Some(route) {
+        if !flow.guest_graph(graph) { return .None }
+        let .Some(origin) = probe_origin(tx,graph.imports[0],route.linked_source,.Live)? else { return .None }
+        evidence.origins.push(origin)
+        return .Some(evidence)
+    }
+    for entry in graph.imports {
+        let seen = for origin in evidence.origins { if origin.id == entry.run { break true } } else { false }
+        if seen { continue }
+        let .Some(run) = load(tx,entry.run)? else { return .None }
+        let .Some(origin) = direct_origin(tx,run)? else { return .None }
+        evidence.origins.push(origin)
+    }
+    .Some(evidence)
+}
+
+priv fn check_producers(checked: CheckedImports) -> bool needs { std.sys.Fs, AttemptVerifier } {
+    if checked.entries.is_empty() { return checked.origins.is_empty() }
+    if (try folder("objects")).is_err() { return false }
+    for origin in checked.origins { if !check_origin(origin) { return false } }
+    true
+}
+
+priv fn check_origins(checked: CheckedImports) -> bool needs { std.sys.Fs, AttemptVerifier } {
+    if !check_producers(checked) { return false }
+    for entry in checked.entries { if !valid_product(entry.artifact,entry.members) { return false } }
+    if checked.reuse is .Some(reuse) {
+        // The child has the same source by construction. retained_issue
+        // checks its first pass and signatures separately from the parent.
+        if (try verify_attempts(reuse.parent.proofs)).is_err() { return false }
+        for item in reuse.artifacts { if !valid_product(item.file,item.members) { return false } }
+    }
+    true
+}
+
+/// Rerun admission already verifies the parent. Later transfers and
+/// launch decisions must independently recover its proof again. A parent
+/// may have failed overall; each reused job must have executed and passed.
+priv fn dispatch_inputs(tx: sql.Tx, graph: flow.Graph) -> Option<CheckedImports>
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(checked) = import_evidence(tx,graph)? else { return .None }
+    if !reuses_parent(graph) { return .Some(checked) }
+    let .Some(run) = load(tx,graph.parent)? else { fail sql.Error.Decode }
+    let .Some(parent) = direct_origin(tx,run)? else { return .None }
+    let .Some(first) = parent.initial else { return .None }
+    if !keeps_admission(first,graph) || flow.conclusion(run.graph).is_none() { return .None }
+    let artifacts: Vec<ReusedProduct> = []
+    for stage in graph.stages {
+        for job in stage.jobs {
+            let .Reused { attempt } = job.phase else { continue }
+            let .Some(old) = flow.producer(run.graph,job.id,run.graph.stages.len()) else { return .None }
+            let .Finished { attempt: original, outcome: .Succeeded } = old.phase else { return .None }
+            let .Some(report) = old.report else { return .None }
+            if attempt != original || job.report != old.report || old.reuse.is_none() || job.recipe != old.recipe ||
+                job.stdout != old.stdout || job.artifact != old.artifact || job.artifact_files != old.artifact_files {
+                return .None
+            }
+            if report.artifact is .Some(file) {
+                artifacts.push(ReusedProduct { file:file.clone(), members:old.artifact_files.clone() })
+            }
+        }
+    }
+    checked.reuse = .Some(CheckedReuse { parent:parent.clone(),artifacts })
+    .Some(checked)
+}
+
+priv fn retained_inputs(graph: flow.Graph) -> Option<CheckedImports> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        if !available_inputs(tx,graph)? { return Option.None }
+        dispatch_inputs(tx,graph)?
+    }?
+}
+
+priv fn imports_request(cmd: flow.Command, graph: flow.Graph, fresh: str, verified: Option<HostProof>)
+    -> Decision needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier, ControllerTimings } fails { sql.Error } {
+    let prior = sql.tx { mut tx: sql.Tx => prior_decision(tx,flow.request_key(cmd),std.json.encode(cmd))? }?
+    if prior is .Some(decision) { return decision.clone() }
+    let evidence = sql.tx { mut tx: sql.Tx => dispatch_inputs(tx,graph)? }?
+    let .Some(checked) = evidence else { return .Conflict }
+    if graph.guest is .Some(route) {
+        let .Submit { source, .. } = cmd else { return .Conflict }
+        if guest_materials(source,graph,checked) != .Available { return replay_or_refuse(cmd)? }
+        if flow.guest_validation(route.linked_source) is .Some(v) {
+            let guard = guest_validation_guard(v) ?? return replay_or_refuse(cmd)?
+            defer std.sys.Fs.close_quiet(move guard)
+            return timed_commit(cmd,fresh,verified,.Imports(checked.clone()))?
+        }
+    } else if !check_origins(checked) { return replay_or_refuse(cmd)? }
+    if graph.shard is .Some(shard) { return shard_request(cmd,graph,shard,fresh,verified,checked)? }
+    timed_commit(cmd,fresh,verified,.Imports(checked.clone()))?
+}
+
+priv fn imports_confirmed(tx: sql.Tx, graph: flow.Graph, decision: CheckedDecision)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    if !local_inputs(graph) { return !(decision is .Imports(_)) && !(decision is .Shard(_)) }
+    let .Some(expected) = dispatch_inputs(tx,graph)? else { return false }
+    let matches = match decision {
+        .Imports(checked) => graph.shard.is_none() && checked == expected,
+        .Shard(proof) => graph.shard.is_some() && proof.inputs == expected,
+        _ => false,
+    }
+    matches && available_inputs(tx,graph)?
+}

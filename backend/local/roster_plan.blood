@@ -1,0 +1,96 @@
+namespace local
+
+@derive(std.Json)
+priv struct ReviewImpact {
+    target: str, revision: str, expires: str, rejected: bool,
+    before: flow.ReviewMembership, after: flow.ReviewMembership,
+}
+
+@derive(std.Json)
+priv struct RosterImpact {
+    expected: str, previous: str, generation: str, resume: bool,
+    observed: str, proposed: str,
+    removed: flow.RosterDelta, added: flow.RosterDelta, reviews: Vec<ReviewImpact>,
+    @std.Json(omit_empty) invitation: Option<flow.LoginInvitation> = .None,
+    @std.Json(omit_empty) retired_logins: Vec<str> = [],
+    @std.Json(omit_empty) retired_services: Vec<str> = [],
+    @std.Json(omit_empty) recovery: Option<flow.RecoveryRequest> = .None,
+}
+
+@derive(std.Json)
+priv struct RosterPlan { digest: str, impact: RosterImpact }
+
+/// Replay the original ballots and every intervening membership change
+/// before intersecting with the proposed directory. For unpinned reviews
+/// consult retained producer identities, without fetching Git or registry data.
+priv fn projected_review(target: str, revision: str, current: flow.Roster, record: flow.RosterRecord, now: i64)
+    -> ReviewImpact needs { Channel, std.sys.Fs, flow.ReviewWitness } fails { Problem } {
+    let review = prior_review(objects(false)?,revision,target,now)?
+    if review.policy.roster.is_empty() { fail problem("Review has no opening roster") }
+    let candidate = read_candidate(review.evidence.candidate)?
+    let state = try { flow.replay_review(review,candidate,.None)? } catch { e => fail problem(e.message) }
+    let (policy,tally,continuous) = try {
+        flow.membership(state.roster,record.previous,state.last,now,state.policy,state.tally)?
+    } catch { e => fail problem(e.message) }
+    let active = continuous && !record.reset
+    let before = flow.review_membership(policy,tally,current,active && owns_review(policy,current,candidate)?)
+        ?? fail problem("Invalid current review roster")
+    let (restricted,kept) = flow.restrict_review(policy,tally,record.roster)
+    let after = flow.review_membership(restricted,kept,record.roster,active && flow.roster_allows(restricted,record.roster) &&
+        owns_review(restricted,record.roster,candidate)?)
+        ?? fail problem("Invalid proposed review roster")
+    ReviewImpact { target:target.clone(),revision:revision.clone(),expires:review.expires.clone(),
+        rejected:tally.rejected,before,after }
+}
+
+/// Caller owns the exclusive roster lock. Every change to a review head
+/// also needs that lock in shared mode. Never take a target lock here:
+/// ordinary review commands acquire the target before the roster.
+priv fn roster_reviews(current: flow.Roster, record: flow.RosterRecord) -> Vec<ReviewImpact>
+    needs { Channel, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let dir = "${Channel.storage()?}/reviews"
+    if !(std.sys.Fs.exists(dir) ?? fail problem("Cannot inspect review directory")) { return [] }
+    private_dir(dir,false)?
+    let entries = std.sys.Fs.list(dir) ?? fail problem("Cannot list review targets")
+    if entries.len() > 64 { fail problem("Roster preview supports at most 64 review targets") }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !flow.token(entry.name) { fail problem("Invalid review target") }
+        names.push(entry.name.clone())
+    }
+    names.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let now = review_time(record.installed)?
+    let scratch = verification_dir()?
+    defer { std.sys.Fs.remove_tree(scratch) ?? () }
+    let result: Vec<ReviewImpact> = []
+    provide { LocalReview(scratch.clone()) } {
+        for target in names {
+            let head = std.json.decode<ReviewHead>(read_file("$dir/$target",512)?) ?? fail problem("Invalid review pointer")
+            if !flow.digest(head.revision) { fail problem("Invalid review revision") }
+            if head.closed { continue }
+            result.push(projected_review(target,head.revision,current,record,now)?)
+        }
+    }
+    result
+}
+
+priv fn roster_plan(expected: str, generation: str, record: flow.RosterRecord) -> RosterPlan
+    needs { Channel, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let retired = 0u64
+    let services = 0u64
+    let current = if record.previous.is_empty() { flow.Roster { observed:"",members:[] } } else {
+        let prior = read_roster(record.previous)?
+        retired = prior.retired_logins.len()
+        services = prior.retired_services.len()
+        prior.roster
+    }
+    let impact = RosterImpact { expected:expected.clone(),previous:record.previous.clone(),generation:generation.clone(),
+        resume:record.reset,observed:record.roster.observed.clone(),proposed:hash(std.json.encode(record.roster)),
+        removed:flow.roster_delta(current,record.roster), added:flow.roster_delta(record.roster,current),
+        reviews:roster_reviews(current,record)? }
+    if record.enrollment is .Some(proof) { impact.invitation = .Some(proof.invitation.clone()) }
+    for i in retired..record.retired_logins.len() { impact.retired_logins.push(record.retired_logins[i].clone()) }
+    for i in services..record.retired_services.len() { impact.retired_services.push(record.retired_services[i].clone()) }
+    if record.unlock is .Some(proof) { impact.recovery = .Some(proof.request.clone()) }
+    RosterPlan { digest:hash("danube-roster-plan-v1:${std.json.encode(impact)}"),impact }
+}

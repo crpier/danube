@@ -1,0 +1,153 @@
+namespace snapshots
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum GitFormat { Sha1, Sha256 }
+
+/// The operator reviews a transport address and an object format. Neither
+/// one can be supplied by a delivery, a pipeline, or the mirror's config.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GitRemote {
+    pub url: str, pub format: GitFormat,
+    @std.Json(omit_empty) pub basic_pin: str = "",
+}
+
+/// Only one SHA-256 SPKI digest. Git also accepts filenames and lists
+/// here; neither is an independent pin on the reviewed server key.
+pub fn git_pin(pin: str) -> bool {
+    if pin.len() != 52 { return false }
+    let data = std.text.strip_prefix(pin,"sha256//") ?? return false
+    let bytes = std.enc.base64_decode_vec(data,.Standard) ?? return false
+    bytes.len() == 32 && std.enc.base64_str(bytes,.Standard) == data
+}
+
+/// A restore fences old reads even if a credential file is copied back.
+/// A renewal or replacement binds a new file to its own activation ID.
+pub fn private_git_generation(reg: Registration) -> Option<str> {
+    let .Some(remote) = reg.remote else { return .None }
+    if remote.basic_pin.is_empty() { return .None }
+    if reg.renewal is .Some(r) { return .Some(r.generation.clone()) }
+    .Some(reg.approval_generation.clone())
+}
+
+pub fn git_width(format: GitFormat) -> u64 {
+    match format { .Sha1 => 40, .Sha256 => 64 }
+}
+
+/// These transports bind exactly one local or mirrored direct branch.
+pub fn delivery_format(reg: Registration) -> Option<GitFormat> {
+    if reg.remote is .Some(remote) { return .Some(remote.format) }
+    if reg.connection is .Some(c) {
+        return if c.initial.len() == 40 { .Some(.Sha1) } else { .Some(.Sha256) }
+    }
+    .None
+}
+
+/// Tracking also covers one GitHub branch or a pinned PR. Queues
+/// require a separately authenticated group. Tags never follow moves.
+pub fn tracking_format(reg: Registration) -> Option<GitFormat> {
+    if reg.tag.is_some() { return .None }
+    if reg.github is .Some(repo) && repo.queue_base.is_empty() { return .Some(.Sha1) }
+    delivery_format(reg)
+}
+
+pub fn connected_branch(reg: Registration) -> str {
+    if reg.connection is .Some(c) { c.branch.clone() } else { "" }
+}
+
+/// A displaced event can be recorded without ever admitting a run.
+/// Check its subject independently of any retained checkout.
+pub fn direct_delivery(format: GitFormat, event: flow.SourceEvent) -> bool {
+    event.merge_group.is_empty() && event.subject.len() == git_width(format) &&
+        std.enc.is_lower_hex(event.subject) && event.subject != std.text.repeat("0",event.subject.len())
+}
+
+/// Use a narrow, unambiguous HTTPS spelling. No userinfo, escapes, IP
+/// literals, query strings, fragments, dot segments or remote helpers.
+pub fn git_url(url: str) -> bool {
+    if url.len() > 425 { return false }
+    let tail = std.text.strip_prefix(url,"https://") ?? return false
+    let pair = std.text.split_once(tail,"/") ?? return false
+    if !flow.branch(pair.after) { return false }
+    let address = std.text.split(pair.before,":")
+    if address.len() == 2 {
+        let port = std.num.parse_u64(address[1]) ?? return false
+        if port < 1 || port > 65535 || port == 443 || "$port" != address[1] { return false }
+    } else if address.len() != 1 { return false }
+    if address[0].len() > 253 { return false }
+    let labels = std.text.split(address[0],".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' { return false }
+        }
+    }
+    let last = labels[labels.len()-1]
+    for i in 0..last.len() { if !std.text.is_ascii_lower(last.byte(i)) { return false } }
+    true
+}
+
+pub fn remote_ref(reg: Registration) -> Option<str> {
+    let .Some(remote) = reg.remote else { return .None }
+    if reg.github.is_some() || !git_url(remote.url) || !flow.digest(reg.provider) || !flow.digest(reg.validator) ||
+        (!remote.basic_pin.is_empty() && !git_pin(remote.basic_pin)) {
+        return .None
+    }
+    if reg.tag is .Some(tag) {
+        if !reg.branch.is_empty() || !flow.valid_git_tag(tag) || tag.object.len() != git_width(remote.format) { return .None }
+        return .Some(tag.reference.clone())
+    }
+    if !flow.branch(reg.branch) { return .None }
+    .Some("refs/heads/${reg.branch}")
+}
+
+test "remote Git URLs are exact credential-free HTTPS paths" {
+    assert git_url("https://git.example.test:8443/team/subgroup/Project.git")
+    assert git_url("https://github.com/example/project.git")
+    for bad in ["http://git.example/a","file:///tmp/a","ext::git","https://host/project","https://a.b/",
+        "https://a.b/a/../b","https://a.b/a%20b","https://a.b//a","https://a.b/a?query","https://a.b/a#b",
+        "https://user:pass@a.b/r","https://a.b:0443/r","https://a.b:443/r","https://a.b:0/r","https://a.b:65536/r",
+        "https://a.b:80:80/r","https://A.b/r","https://a..b/r","https://a.b./r","https://127.0.0.1/r",
+        "https://[::1]/a","https://a.b/a\n","https://a.b/a\\b","https://a.b/a\0b"] {
+        assert !git_url(bad)
+    }
+}
+
+test "a Git remote binds a single source, immutable mirror scope and validator" {
+    let remote = GitRemote { url:"https://git.example.test/team/repo.git",format:.Sha256 }
+    let digest = std.text.repeat("a",64)
+    let reg = Registration { name:"verify",repository:"/mirror",branch:"main",definition:std.text.repeat("b",40),
+        snapshot:digest.clone(),fixed:[],previous:"",provider:digest.clone(),validator:digest.clone(),remote:.Some(remote.clone()) }
+    assert registration("verify",std.json.encode(reg)).is_some()
+    assert remote_ref(reg) == .Some("refs/heads/main")
+    let .Some(first) = git_reference(reg,"") else { assert false; return }
+    assert first.starts_with("refs/danube/git/") && git_reference(reg,"group").is_none()
+    let pin = "sha256//${std.text.repeat("A",43)}="
+    for bad in ["$pin;$pin","$pin\n","/tmp/key","sha256//${std.text.repeat("A",42)}B="] {
+        assert !git_pin(bad)
+        remote.basic_pin = bad.clone()
+        reg.remote = .Some(remote.clone())
+        assert registration("verify",std.json.encode(reg)).is_none()
+    }
+    remote.basic_pin = pin
+    reg.remote = .Some(remote.clone())
+    assert private_git_generation(reg) == .Some("") && registration("verify",std.json.encode(reg)).is_some()
+    assert git_reference(reg,"") != .Some(first.clone())
+    remote.basic_pin = ""
+    remote.url = "https://git.example.test/team/other.git"
+    reg.remote = .Some(remote)
+    assert git_reference(reg,"") != .Some(first)
+    reg.github = .Some(GitHubRepository { id:42,name:"team/other" })
+    assert registration("verify",std.json.encode(reg)).is_none()
+    reg.github = .None
+    reg.tag = .Some(flow.GitTag { reference:"refs/tags/v1",commit:digest.clone(),object:digest.clone() })
+    assert registration("verify",std.json.encode(reg)).is_none()
+    reg.branch = ""
+    assert registration("verify",std.json.encode(reg)).is_some()
+    assert remote_ref(reg) == .Some("refs/tags/v1")
+    reg.validator = ""
+    assert registration("verify",std.json.encode(reg)).is_none()
+}

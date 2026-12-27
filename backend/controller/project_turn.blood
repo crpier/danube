@@ -1,0 +1,81 @@
+namespace controller
+
+priv fn has_queued_job(graph: flow.Graph) -> bool {
+    for stage in graph.stages {
+        for job in stage.jobs { if job.phase == .Queued { return true } }
+    }
+    false
+}
+
+/// Keep only continuously queued jobs. Replay sees every intermediate
+/// assignment, retry, expansion and dependency completion, even across a
+/// restart. The writer sequence gives all workers the same time order.
+priv fn queued_since(graph: flow.Graph, prior: [flow.ReadyJob], sequence: i64) -> Vec<flow.ReadyJob> {
+    let next: Vec<flow.ReadyJob> = []
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase != .Queued { continue }
+            let first = for item in prior {
+                if item.job == job.id { break item.sequence }
+            } else { sequence }
+            next.push(flow.ReadyJob { job:job.id.clone(),sequence:first })
+        }
+    }
+    next
+}
+
+priv fn project_jobs(tx: sql.Tx, run: Run) -> Vec<flow.ReadyJob> needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let jobs = if run.revision == 1 {
+        let sequence = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1")?
+        queued_since(run.graph,[],sequence)
+    } else {
+        replay_projection(tx,run,false,.Queue)?.ready
+    }
+    jobs.sort_by(|a: flow.ReadyJob,b: flow.ReadyJob| -> std.Ordering { flow.ready_order(a,b) })
+    jobs
+}
+
+priv fn interval_end(fleet: flow.Fleet, i: u64, pin: str, through: i64) -> i64 {
+    for j in i+1..fleet.history.len() {
+        let later = fleet.history[j]
+        if later.after_transition >= through { break }
+        if later.change is .Withdraw { pin:withdrawn, .. } && withdrawn == pin { return later.after_transition }
+    }
+    through
+}
+
+/// Read the most recent reservation in each approval interval. A pin
+/// can move to another pool after withdrawal. The current placement
+/// alone therefore cannot identify which assignment advanced this pool.
+priv fn project_turn(tx: sql.Tx, fleet: flow.Fleet, pool: flow.Pool, through: i64)
+    -> flow.ProjectTurn needs { sql.Db } fails { sql.Error } {
+    let generation = fleet.generation
+    let turn = flow.ProjectTurn { pool:pool.name.clone(),project:pool.project.clone() }
+    for i in 0..fleet.history.len() {
+        let event = fleet.history[i]
+        if event.after_transition >= through { break }
+        let .Allow { target, .. } = event.change else { continue }
+        let .Some(scope) = target.pool else { continue }
+        if scope.name != pool.name { continue }
+        let pin = target.pin
+        let first = event.after_transition
+        let last = interval_end(fleet,i,pin,through)
+        if last <= turn.sequence || first >= last { continue }
+        let seq = tx.scalar<i64>(sql"SELECT COALESCE(max(reserved),0) FROM reservations WHERE generation=$generation AND pin=$pin AND reserved>$first AND reserved<=$last")?
+        if seq > turn.sequence {
+            turn.previous = scope.project.clone()
+            turn.sequence = seq
+        }
+    }
+    if !flow.valid_turn(turn) { fail sql.Error.Decode }
+    turn
+}
+
+priv fn matches_turn(tx: sql.Tx, fleet: flow.Fleet, graph: flow.Graph, turn: flow.ProjectTurn, sequence: i64)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(target) = flow.placement_at(fleet,graph,sequence) else { return false }
+    let .Some(pool) = target.pool else { return false }
+    if pool.project.is_empty() || pool.name != turn.pool || pool.project != turn.project { return false }
+    project_turn(tx,fleet,pool,sequence-1)? == turn
+}

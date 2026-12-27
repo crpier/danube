@@ -1,0 +1,64 @@
+namespace flow
+
+/// Absolute UTC boundaries for one reviewed publication. The start is
+/// inclusive, the end exclusive. A freeze takes precedence over the window.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Interval { pub start: str, pub end: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WriteWindow {
+    pub allowed: Interval,
+    @std.Json(omit_empty) pub freezes: Vec<Interval> = [],
+}
+
+priv fn bounds(period: Interval) -> Option<(i64, i64)> {
+    if !period.start.ends_with("Z") || !period.end.ends_with("Z") { return .None }
+    let start = std.time.parse_rfc3339(period.start) ?? return .None
+    let end = std.time.parse_rfc3339(period.end) ?? return .None
+    if start.ns < 0 || start.ns >= end.ns { return .None }
+    .Some((start.ns, end.ns))
+}
+
+pub fn valid_window(window: WriteWindow) -> bool {
+    let .Some((start, end)) = bounds(window.allowed) else { return false }
+    if window.freezes.len() > 16 || end - start > 86_400_000_000_000 { return false }
+    for freeze in window.freezes { if bounds(freeze).is_none() { return false } }
+    true
+}
+
+/// Allow time for the configured HTTP timeout before the next boundary.
+/// Subtract timestamps only in increasing order to avoid overflow.
+pub fn permits_write(window: WriteWindow, now: i64, timeout_ns: i64) -> bool {
+    if !valid_window(window) || timeout_ns < 0 { return false }
+    let .Some((start, end)) = bounds(window.allowed) else { return false }
+    if now < start || now >= end || end - now <= timeout_ns { return false }
+    for freeze in window.freezes {
+        let .Some((from, until)) = bounds(freeze) else { return false }
+        if now < until && (now >= from || from - now <= timeout_ns) { return false }
+    }
+    true
+}
+
+test "write timeout fits the entire UTC interval and cannot cross a freeze" {
+    let window = WriteWindow {
+        allowed: Interval { start: "2026-01-01T10:00:00Z", end: "2026-01-01T11:00:00Z" },
+        freezes: [Interval { start: "2026-01-01T10:10:00Z", end: "2026-01-01T10:20:00Z" }],
+    }
+    let start = std.time.parse_rfc3339(window.allowed.start)?.ns
+    let second = 1_000_000_000i64
+    assert !permits_write(window, start - 1, 5 * second)
+    assert permits_write(window, start, 5 * second)
+    assert !permits_write(window, start + 595 * second, 5 * second)
+    assert !permits_write(window, start + 600 * second, 0)
+    assert permits_write(window, start + 1200 * second, 5 * second)
+    assert !permits_write(window, start + 3595 * second, 5 * second)
+    assert !permits_write(window, start + 3600 * second, 0)
+    window.allowed.end = "2026-01-01T10:00:00Z"
+    assert !valid_window(window)
+    window.allowed.end = "2026-01-03T11:00:00Z"
+    assert !valid_window(window)
+    window.allowed.end = "2026-01-01T11:00:00+00:00"
+    assert !valid_window(window)
+}

@@ -1,0 +1,63 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Purpose { Retry, Failure }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Cause {
+    pub job: str, pub attempt: str,
+    @std.Json(omit_empty) pub decision: Option<i64> = .None,
+    @std.Json(omit_empty) pub deadline: str = "",
+    @std.Json(omit_empty) pub rejection: Option<ReplayFailure> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InboxItem {
+    pub run: str, pub purpose: Purpose, pub revision: i64, pub unread: bool, pub causes: Vec<Cause>,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InboxRequest { pub before: i64 = 0, pub all: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InboxPage { pub items: Vec<InboxItem>, pub before: Option<i64> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Acknowledge { pub run: str, pub purpose: Purpose, pub revision: i64 }
+
+pub fn valid_acknowledgment(q: Acknowledge) -> bool {
+    token(q.run) && q.revision >= 1 && q.revision <= 64
+}
+
+/// A rejected pass references its successful input attempt. A blocked descendant, an interrupted
+/// preparation and a diagnostic-only test failure need no separate message.
+pub fn causes(graph: Graph, purpose: Purpose) -> Vec<Cause> {
+    let result: Vec<Cause> = []
+    if purpose == .Failure && rejection(graph) is .Some(fault) {
+        if producer(graph, fault.after, graph.stages.len()) is .Some(job) &&
+            job.phase is .Finished { attempt, .. } {
+            result.push(Cause { job: job.id.clone(), attempt: attempt.clone(), rejection: .Some(fault.reason) })
+        }
+    }
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if purpose == .Retry {
+                if job.phase == .AwaitingRetry && job.failure is .Some(first) {
+                    result.push(Cause { job: job.id.clone(), attempt: first.attempt.clone(),
+                        decision: .Some(first.decision), deadline: first.deadline.clone() })
+                }
+            } else if job.phase == .Exhausted && job.failure is .Some(first) {
+                result.push(Cause { job: job.id.clone(), attempt: first.attempt.clone() })
+            } else if job.phase is .Finished { outcome: .Failed, attempt } {
+                result.push(Cause { job: job.id.clone(), attempt: attempt.clone() })
+            }
+        }
+    }
+    result
+}

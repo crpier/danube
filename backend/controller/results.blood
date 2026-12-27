@@ -1,0 +1,210 @@
+namespace controller
+
+/// Never infer a worker observation or a signature for a pre-upgrade report.
+priv fn report_policy(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let last = tx.scalar<i64>(sql"SELECT COALESCE(max(rowid),0) FROM transitions")?
+    let _ = tx.exec(sql"CREATE TABLE report_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1), legacy_through INTEGER NOT NULL CHECK(legacy_through>=0))")?
+    let _ = tx.exec(sql"INSERT INTO report_policy VALUES(1,$last)")?
+}
+
+priv fn report_boundary(tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    let last = tx.scalar<i64>(sql"SELECT legacy_through FROM report_policy WHERE singleton=1")?
+    if last < 0 || (last > 0 && tx.scalar<i64>(sql"SELECT count(*) FROM transitions WHERE rowid=$last")? != 1) {
+        fail sql.Error.Decode
+    }
+    last
+}
+
+/// An older linked journal cannot prove which test inventory was assigned.
+/// A withdrawal does not change the key required for an outstanding attempt.
+priv fn require_link_drain(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let fleet = current_fleet(tx)?
+    for event in fleet.history {
+        if event.change is .Allow { target, .. } && !target.signature.is_empty() {
+            let pin = target.pin
+            if tx.scalar<i64>(sql"SELECT count(*) FROM reservations WHERE pin=$pin AND released=0")? != 0 {
+                fail sql.Error.Usage
+            }
+        }
+    }
+}
+
+priv fn signed_command(cmd: flow.Command) -> bool {
+    match cmd {
+        .Bind { proof, .. } => proof.is_some(),
+        .Report { result, .. } => !result.signature.is_empty(),
+        _ => false,
+    }
+}
+
+/// Missing or malformed evidence on a signed route must never be treated
+/// like a route for which the controller expects no signature.
+@derive(Eq)
+priv enum AttemptEvidence { Invalid, Unsigned, Signed(HostProof) }
+
+/// Reconstruct the signer, job and launch from controller history. The
+/// driver supplies neither the recipe digest nor the launch timestamp.
+priv fn attempt_proof(tx: sql.Tx, fleet: flow.Fleet, current: Run, cmd: flow.Command)
+    -> AttemptEvidence needs { sql.Db } fails { sql.Error } {
+    let unsigned: AttemptEvidence = if signed_command(cmd) { .Invalid } else { .Unsigned }
+    if cmd is .Report { result, .. } && result.bulk_logs.is_some() {
+        if snapshots.test_image(current.graph.image) || current.graph.guest.is_some() ||
+            (!current.graph.worker.is_empty() && (fleet.generation.is_empty() || result.execution.is_none() ||
+                result.signature.is_empty())) { return .Invalid }
+    }
+    let reboot = cmd is .Retire { reboot:.Some(_), .. }
+    if fleet.generation.is_empty() { return if reboot { .Invalid } else { unsigned } }
+    let run = current.id
+    let .Some(attempt) = transition_attempt(cmd,"") else { fail sql.Error.Decode }
+    let rows = tx.query_as<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$run AND attempt=$attempt ORDER BY revision LIMIT 2")?
+    if rows.is_empty() || run != target_run(cmd) { fail sql.Error.Decode }
+    let .Assign { job: assigned, .. } = decode_record(rows[0])? else { fail sql.Error.Decode }
+    let generation = fleet.generation
+    let pin = current.graph.worker
+    let reserved = tx.scalar<i64>(sql"SELECT reserved FROM reservations WHERE generation=$generation AND run=$run AND pin=$pin AND attempt=$attempt")?
+    if reserved != rows[0].sequence { fail sql.Error.Decode }
+    let .Some(target) = flow.placement_at(fleet,current.graph,reserved) else { fail sql.Error.Decode }
+    if reboot {
+        // Only a restricted, operator-managed enrollment. Never substitute
+        // this observation for a signed worker or guest retirement.
+        if !flow.digest(target.enrollment) || !target.signature.is_empty() || target.guest.is_some() ||
+            !target.launch_key.is_empty() || rows.len() != 2 { return .Invalid }
+        let .Bind { container, proof:.None, .. } = decode_record(rows[1])? else { return .Invalid }
+        if !(cmd is .Retire { container:id, .. } && id == container) { return .Invalid }
+        return .Unsigned
+    }
+    if target.signature.is_empty() { return unsigned }
+    if !signed_command(cmd) { return .Invalid }
+    let .Some(key) = flow.worker_key(fleet,target) else { fail sql.Error.Decode }
+    let .Some(task) = flow.producer(current.graph,assigned,current.graph.stages.len()) else { fail sql.Error.Decode }
+    if cmd is .Bind { container, proof, .. } {
+        let .Some(p) = proof else { return .Invalid }
+        let inputs = p.inputs.clone()
+        if !flow.linked_inputs(target.link_budget,inputs) || !flow.matches_preparation(current.graph,task,inputs) { return .Invalid }
+        let scope_id = flow.prepared_scope(assigned,task.recipe,task.testing,current.graph.shard,inputs)
+        let request = p.request.clone()
+        let signature = p.signature.clone()
+        let packet = flow.preparation_packet(flow.Preparation { pin: pin.clone(), run: run.clone(),
+            attempt: attempt.clone(), source: current.source.clone(), image: current.graph.image.clone(),
+            container: container.clone(), scope: scope_id, request })
+        let sources: Option<SourceCheck> = .None
+        if flow.workspace_of(inputs) is .Some(w) && (w != flow.Workspace {}) {
+            if !flow.needs_snapshot(current.graph) { return .Invalid }
+            sources = .Some(SourceCheck { source: current.source.clone(), checkout: current.graph.checkout.clone(), trial:current.graph.trial.clone(),
+                worker: pin.clone(), image: current.graph.image.clone(), observed: w.clone() })
+        }
+        return .Signed(HostProof { purpose: .Preparation, key, packet, signature, sources,
+            launch_key: target.launch_key.clone(), link_budget: target.link_budget })
+    }
+    let .Report { job, result, .. } = cmd else { fail sql.Error.Decode }
+    if rows.len() != 2 { fail sql.Error.Decode }
+    let .Bind { container, proof, .. } = decode_record(rows[1])? else { fail sql.Error.Decode }
+    if assigned != job || container != task.container || rows[1].revision > current.revision { fail sql.Error.Decode }
+    let launch = flow.Launch { run: run.clone(), attempt: attempt.clone(), container: container.clone(),
+        revision: rows[1].revision, issued: rows[1].recorded.clone() }
+    let packet = flow.result_packet(current.graph.worker,current.source,job,launch,result)
+    let execution: Option<ExecutionProof> = .None
+    if !target.launch_key.is_empty() {
+        if !flow.linked_output(target.link_budget,result) { return .Invalid }
+        let .Some(p) = proof else { fail sql.Error.Decode }
+        let .Some(observed) = result.execution else { return .Invalid }
+        let prepared = flow.preparation_packet(flow.Preparation { pin: pin.clone(), run: run.clone(),
+            attempt: attempt.clone(), source: current.source.clone(), image: current.graph.image.clone(),
+            container: container.clone(), scope: flow.prepared_scope(assigned,task.recipe,task.testing,current.graph.shard,p.inputs),
+            request: p.request.clone() })
+        execution = execution_proof(observed,launch,prepared)
+        if execution.is_none() { return .Invalid }
+    } else if result.execution.is_some() { return .Invalid }
+    .Signed(HostProof { purpose: .WorkerResult, key, packet, signature: result.signature.clone(),
+        launch_key: target.launch_key.clone(), execution })
+}
+
+priv fn attempt_request(cmd: flow.Command, fresh: str)
+    -> Decision needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, PassVerifier, AttemptVerifier, GitReader, ControllerTimings } fails { sql.Error } {
+    let key = flow.request_key(cmd)
+    let run = target_run(cmd)
+    // Historical replay also works after withdrawal, expiry or physical pruning.
+    if sql.scalar<i64>("SELECT count(*) FROM transitions WHERE request_key=?", [sql.text(key)])? != 0 {
+        return timed_commit(cmd,fresh,.None,.None)?
+    }
+    let .Some(current) = read_run(run)? else { return .Missing }
+    if cmd is .Report { job, attempt, result, .. } {
+        let .Some(task) = flow.producer(current.graph,job,current.graph.stages.len()) else { return .Conflict }
+        let .Running { attempt: active } = task.phase else { return .Conflict }
+        if active != attempt || task.container.is_empty() { return .Conflict }
+        if !checked_diagnostic(run,job,attempt,result) { return .Conflict }
+        let withheld = current.graph.cancelled && !result.signature.is_empty()
+        if result.artifact is .Some(file) && !withheld && !valid_product(file,task.artifact_files) { return .Conflict }
+    } else if cmd is .Bind { attempt, container, .. } &&
+        flow.bind(current.graph,current.revision,attempt,container).is_none() { return .Conflict }
+    let verified: Option<HostProof> = .None
+    if signed_command(cmd) {
+        let evidence = sql.tx { mut tx: sql.Tx =>
+            attempt_proof(tx,policy_for_run(tx,current.number)?,current,cmd)?
+        }?
+        let .Signed(proof) = evidence else { return .Conflict }
+        if !AttemptVerifier.accepts(proof) { return .Conflict }
+        if cmd is .Bind { .. } && !signatures.launch_ready(proof.launch_key) { return .Conflict }
+        verified = .Some(proof.clone())
+    }
+    // The writer repeats the reconstruction after the verifier has exited.
+    if cmd is .Bind { .. } && retained_issue(current.source,current.graph).is_some() { return .Conflict }
+    let decision = if cmd is .Bind { .. } && flow.branch_validator(current.graph).is_some() {
+        validation_commit(cmd,current.graph,fresh,verified)?
+    } else if cmd is .Bind { .. } && local_inputs(current.graph) {
+        imports_request(cmd,current.graph,fresh,verified)?
+    } else { timed_commit(cmd,fresh,verified,.None)? }
+    // Only the fresh committed revision can leave the controller signed.
+    // A signer outage after commit cannot turn a replay into a new start.
+    if cmd is .Bind { run, attempt, container, .. } && verified is .Some(proof) &&
+        decision is .Accepted { receipt, payload, recorded, .. } {
+        let launch = flow.Launch { run: run.clone(), attempt: attempt.clone(), container: container.clone(),
+            revision: receipt.revision, issued: recorded.clone() }
+        let packet = flow.launch_packet(launch,proof.packet)
+        let signature = signatures.sign(".",.Launch,packet) ?? fail sql.Error.Internal
+        return .Accepted { receipt: receipt.clone(), payload: payload.clone(), recorded: recorded.clone(), launch_signature: signature }
+    }
+    decision
+}
+
+priv fn check_attempt(proof: HostProof) -> bool needs { std.sys.Random, std.sys.Fs, std.sys.Process } {
+    if proof.retry.is_some() || proof.stop.is_some() { return false }
+    if !verify_host(proof.purpose,proof.key,proof.packet,proof.signature) { return false }
+    if proof.execution is .Some(e) && !verify_host(e.purpose,proof.launch_key,e.packet,e.signature) { return false }
+    if proof.sources is .Some(check) { return check_sources(check) }
+    true
+}
+
+/// Recovery checks each run after releasing the SQL reader. The database
+/// tests can exercise reconstruction without filesystem or process access.
+priv service AttemptVerifier {
+    fn accepts(proof: HostProof) -> bool;
+}
+
+priv layer HostVerifier: AttemptVerifier needs { std.sys.Random, std.sys.Fs, std.sys.Process } {
+    fn accepts(proof: HostProof) -> bool {
+        if proof.stop is .Some(evidence) {
+            provide { SignatureVerifier } {
+                return proof.purpose == .BrowserStop && verified_stop(evidence,proof.signature)
+            }
+        }
+        if proof.retry is .Some(evidence) {
+            provide { SignatureVerifier } {
+                return verified_retry(evidence,proof.purpose,proof.signature)
+            }
+        }
+        check_attempt(proof)
+    }
+}
+
+/// Retry verification checks an independently signed login and directory
+/// rules. These inner checks accept ordinary signatures only.
+priv layer SignatureVerifier: AttemptVerifier needs { std.sys.Random, std.sys.Fs, std.sys.Process } {
+    fn accepts(proof: HostProof) -> bool { check_attempt(proof) }
+}
+
+priv fn verify_attempts(proofs: [HostProof]) needs { AttemptVerifier } fails { sql.Error } {
+    for proof in proofs {
+        if !AttemptVerifier.accepts(proof) { fail sql.Error.Decode }
+    }
+}

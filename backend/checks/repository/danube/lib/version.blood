@@ -1,0 +1,15 @@
+namespace helpers
+
+pub fn version(id: str) -> ci.Task {
+    ci.Task {
+        id: id.clone(), label: "Read version", input: "version",
+        script: r#"printf 'v1:%s' "$1""#,
+    }
+}
+
+test "callers choose distinct stable identities" {
+    let a = version("api")
+    let b = version("web")
+    assert a.id != b.id && a.script == b.script
+    assert a.input == "version"
+}

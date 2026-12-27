@@ -1,0 +1,260 @@
+namespace controller
+
+/// One row per direct producer. A reused job consults the original row.
+/// Expiry never modifies a report or the command receipt that created it.
+@derive(sql.Row)
+priv struct CustodyRow {
+    run: str, job: str, attempt: str, digest: str, history: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Disposition { Hold, Release, Expire }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChangeOfCustody {
+    action: Disposition, reason: str, recorded: str,
+    @std.Json(omit_empty) until: str = "",
+    @std.Json(omit_empty) elapsed: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct Custody {
+    run: str, job: str, attempt: str, artifact: flow.Artifact,
+    revision: u64 = 0, expired: bool = false, holds: Vec<str> = [],
+    @std.Json(omit_empty) deadlines: Vec<flow.HoldDeadline> = [],
+    @std.Json(omit_empty) elapsed: Option<u64> = .None,
+    history: Vec<ChangeOfCustody> = [],
+}
+
+priv fn custody_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE custody (run TEXT NOT NULL REFERENCES runs(id), job TEXT NOT NULL, attempt TEXT UNIQUE NOT NULL, digest TEXT NOT NULL, history TEXT NOT NULL, PRIMARY KEY(run,job))")?
+    let _ = tx.exec(sql"CREATE INDEX custody_digest ON custody(digest)")?
+}
+
+priv fn catalog(tx: sql.Tx, id: str, job: flow.Job) needs { sql.Db } fails { sql.Error } {
+    let .Finished { outcome: .Succeeded, attempt } = job.phase else { return }
+    let .Some(report) = job.report else { return }
+    let .Some(file) = report.artifact else { return }
+    let name = job.id
+    let digest = file.digest
+    let _ = tx.exec(sql"INSERT INTO custody(run,job,attempt,digest,history) VALUES ($id,$name,$attempt,$digest,'[]')")?
+    // Older migrations reconstruct the catalog before seeding all heads.
+    if tx.scalar<str>(sql"SELECT format FROM installation WHERE singleton=1")? == flow.STATE_FORMAT {
+        create_custody_head(tx,CustodyRow { run:id.clone(),job:name.clone(),attempt:attempt.clone(),
+            digest:digest.clone(),history:"[]" })?
+    }
+}
+
+priv fn apply_change(mut record: Custody, change: ChangeOfCustody) -> bool {
+    let at = std.time.parse_rfc3339(change.recorded) ?? return false
+    if record.expired || !flow.token(change.reason) || record.revision >= 1024 ||
+        (change.action != .Hold && !change.until.is_empty()) ||
+        (change.action != .Expire && change.elapsed.is_some()) { return false }
+    let held = for name in record.holds { if name == change.reason { break true } } else { false }
+    match change.action {
+        .Hold => {
+            // Reserve enough revisions to release every hold and expire.
+            if held || record.holds.len() >= 16 || record.revision + record.holds.len() + 3 > 1024 { return false }
+            if !change.until.is_empty() {
+                let end = flow.hold_time(change.until)
+                if at.ns < 0 || end <= at.ns || end-at.ns > 31_536_000_000_000_000 { return false }
+                record.deadlines.push(flow.HoldDeadline { reason:change.reason.clone(),until:change.until.clone() })
+            }
+            record.holds.push(change.reason.clone())
+        },
+        .Release => {
+            if !held { return false }
+            let remaining: Vec<str> = []
+            for name in record.holds { if name != change.reason { remaining.push(name.clone()) } }
+            record.holds = remaining
+            let deadlines: Vec<flow.HoldDeadline> = []
+            for d in record.deadlines { if d.reason != change.reason { deadlines.push(d.clone()) } }
+            record.deadlines = deadlines
+        },
+        .Expire => {
+            // The one irreversible decision closes all elapsed holds or
+            // none. Replaying a receipt must use its recorded writer time.
+            if !flow.expiry_revision(record.revision,change.elapsed) ||
+                (change.elapsed ?? 0) != record.holds.len() || record.holds.len() != record.deadlines.len() { return false }
+            for d in record.deadlines { if flow.hold_time(d.until) > at.ns { return false } }
+            record.elapsed = change.elapsed
+            record.holds = []
+            record.deadlines = []
+            record.expired = true
+        },
+    }
+    record.revision += 1
+    record.history.push(change.clone())
+    true
+}
+
+priv fn replay_custody(row: CustodyRow, attempt: str, file: flow.Artifact) -> Custody fails { sql.Error } {
+    if row.attempt != attempt || row.digest != file.digest { fail sql.Error.Decode }
+    if row.history.len() > 262144 || !flow.token(row.run) || !flow.token(row.job) ||
+        !flow.token(row.attempt) || !flow.digest(row.digest) { fail sql.Error.Decode }
+    let events = std.json.decode<Vec<ChangeOfCustody>>(row.history) ?? fail sql.Error.Decode
+    if std.json.encode(events) != row.history { fail sql.Error.Decode }
+    let record = Custody { run:row.run.clone(),job:row.job.clone(),attempt:attempt.clone(),artifact:file.clone() }
+    for event in events { if !apply_change(mut record,event) { fail sql.Error.Decode } }
+    record
+}
+
+priv fn custody_row(tx: sql.Tx, id: str, name: str) -> CustodyRow needs { sql.Db } fails { sql.Error } {
+    tx.query_one<CustodyRow>(sql"SELECT run,job,attempt,digest,history FROM custody WHERE run=$id AND job=$name")?
+}
+
+priv fn custody(tx: sql.Tx, id: str, name: str, attempt: str, file: flow.Artifact)
+    -> Custody needs { sql.Db } fails { sql.Error } {
+    let row = custody_row(tx,id,name)?
+    let record = replay_custody(row,attempt,file)?
+    let version = tx.scalar<str>(sql"SELECT format FROM installation WHERE singleton=1")?
+    if version == flow.STATE_FORMAT {
+        let checksum = tx.scalar<str>(sql"SELECT checksum FROM custody_heads WHERE attempt=$attempt")?
+        if checksum != custody_checksum(row) { fail sql.Error.Decode }
+    } else if !flow.supported_predecessor(version) { fail sql.Error.Usage }
+    record
+}
+
+priv fn disposition(tx: sql.Tx, id: str, graph: flow.Graph, job: flow.Job)
+    -> Custody needs { sql.Db } fails { sql.Error } {
+    let .Some(report) = job.report else { fail sql.Error.Decode }
+    let .Some(file) = report.artifact else { fail sql.Error.Decode }
+    match job.phase {
+        .Finished { outcome: .Succeeded, attempt } => custody(tx, id, job.id, attempt, file)?,
+        .Reused { attempt } => custody(tx, graph.parent, job.id, attempt, file)?,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn expired_jobs(run: Run) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let names: Vec<str> = []
+        for stage in run.graph.stages {
+            for job in stage.jobs {
+                if job.report is .Some(report) && report.artifact.is_some() &&
+                    disposition(tx, run.id, run.graph, job)?.expired { names.push(job.id.clone()) }
+            }
+        }
+        names
+    }?
+}
+
+/// A single advisory read covers at most 32 runs. Reuse the fleet and
+/// per-pin observations within that page only. A grant, reservation or
+/// admission must never take its authority from these observations.
+priv struct WorkPage {
+    fleet: flow.Fleet, restored: Option<flow.Recovery>,
+    budgets: Vec<ObservedBudget> = [], guests: Vec<ObservedGuest> = [],
+    sources: Vec<ObservedSource> = [],
+    protections: Option<Vec<flow.WaitingJob>> = .None,
+}
+
+priv struct ObservedBudget { pin: str, budget: flow.Budget }
+priv struct ObservedGuest { source: str, graph: flow.Graph, state: InputState }
+
+priv fn work_page() -> WorkPage needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let (fleet,restored) = fleet_state(tx)?
+        WorkPage { fleet,restored }
+    }?
+}
+
+priv fn page_budget(mut page: WorkPage, pin: str) -> flow.Budget
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    for row in page.budgets { if row.pin == pin { return row.budget.clone() } }
+    let b = live_budget(pin)?
+    page.budgets.push(ObservedBudget { pin:pin.clone(),budget:b.clone() })
+    b
+}
+
+priv fn page_inputs(mut page: WorkPage, work: flow.Work) -> InputState
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    // Only identical, otherwise ready, original guest submissions share
+    // input checks. Each run still has its own queue and placement checks.
+    if work.graph.guest.is_none() || work.revision != 1 || flow.queue_state(work) != .Ready {
+        return input_state(work)?
+    }
+    for row in page.guests {
+        if row.source == work.source && row.graph == work.graph { return row.state }
+    }
+    let state = input_state(work)?
+    page.guests.push(ObservedGuest { source:work.source.clone(),graph:work.graph.clone(),state })
+    state
+}
+
+priv fn work_view(run: Run) -> flow.Work needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    // Operator export starts here on both transports. Bind the stored
+    // receipt to the original assignment and signed observer records
+    // even after withdrawal or restore. Live grants are not evidence.
+    if run.graph.guest is .Some(route) && flow.wheel_service(route.service) &&
+        flow.conclusion(run.graph) == .Some(.Succeeded) {
+        verify_wheel(run,route)?
+    }
+    let page = work_page()?
+    page_work(mut page,run)?
+}
+
+priv fn page_work(mut page: WorkPage, run: Run) -> flow.Work
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let work = base_work(mut page,run)?
+    if work.ready_jobs.is_empty() || work.graph.cancelled { return work }
+    let .Some(b) = work.budget else { return work }
+    let .Some(p) = b.pool else { return work }
+    if p.protect_after.is_none() && p.fleet_project.is_none() { return work }
+    if page.protections.is_none() {
+        let holds = live_protections(mut page)?
+        page.protections = .Some(holds)
+    }
+    if page.protections is .Some(holds) {
+        work.protected_for = protection_for(work,holds.view_of())
+    }
+    work
+}
+
+priv fn base_work(mut page: WorkPage, run: Run) -> flow.Work
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let archived = archived_run(page.restored,run.number)?
+    let capacity: Option<flow.Budget> = .None
+    if !page.fleet.generation.is_empty() && archived.is_none() && !run.graph.worker.is_empty() {
+        capacity = .Some(page_budget(mut page,run.graph.worker)?)
+    }
+    let inactive = capacity is .Some(b) && !flow.active_for(b,run.graph)
+    let allowed = sql.tx { mut tx: sql.Tx => placement_allowed(tx,page.fleet,run)? }?
+    let work = flow.Work { id: run.id.clone(), source: run.source.clone(), revision: run.revision,
+        graph: run.graph.clone(), expired: expired_jobs(run)?, archived, budget: capacity, queue_deadline:queue_limit(run)?,
+        withdrawn: inactive || !allowed, imports_blocked: false }
+    if run.revision == 1 && flow.queue_state(work) == .GuestBlocked && work.budget is .Some(b) && b.guest is .Some(g) {
+        work.guest_issue = g.issue
+    }
+    match page_inputs(mut page,work)? {
+        .Available => (),
+        .ImportsBlocked => { work.imports_blocked = true },
+        .SnapshotBlocked => { work.guest_issue = .Some(.Snapshot) },
+    }
+    work.source_issue = page_source(mut page,work)
+    if !work.withdrawn && !work.imports_blocked && work.source_issue.is_none() &&
+        work.budget is .Some(b) && b.turn.is_some() && has_queued_job(work.graph) {
+        work.ready_jobs = sql.tx { mut tx: sql.Tx => project_jobs(tx,run)? }?
+        if flow.queue_state(work) == .PoolLimit {
+            work.waiting = waiting_job(page.fleet,work)?
+        }
+    }
+    work
+}
+
+/// Historical reads use verified_imports even after expiry. Only fresh
+/// consumers and new linked reuse must still have a live reference.
+priv fn available_inputs(tx: sql.Tx, graph: flow.Graph) -> bool needs { sql.Db } fails { sql.Error } {
+    for entry in graph.imports {
+        if custody(tx, entry.run, entry.job, entry.attempt, entry.artifact)?.expired { return false }
+    }
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase is .Reused { .. } && !job.artifact.is_empty() &&
+                disposition(tx, "", graph, job)?.expired { return false }
+        }
+    }
+    true
+}

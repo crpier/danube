@@ -1,0 +1,121 @@
+namespace controller
+
+priv fn diagnose_run(id: str) -> flow.Reply needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let .Some((run,proofs)) = diagnostic_history(id)? else { return .Missing }
+    let archived = archived_run(recovery()?,run.number)?.is_some()
+    let view = flow.run_diagnosis(run.id,run.revision,run.graph,archived)
+    for proof in proofs {
+        let .Some(stop) = proof.stop else { continue }
+        let q = stop.statement
+        let organization = q.login.organization ?? fail sql.Error.Decode
+        if view.browser_stop.is_some() || !run.graph.cancelled || q.run != run.id { fail sql.Error.Decode }
+        view.browser_stop = .Some(flow.StopDiagnosis { organization:organization.clone(),person:q.login.person.clone(),
+            revision:q.revision+1,recorded:stop.recorded.clone(),digest:flow.stop_digest(q) })
+    }
+    if !flow.matches_run_diagnosis(id,view) { fail sql.Error.Decode }
+    .RunDiagnosis(view)
+}
+
+/// Retain the same failure codes and case references as the browser.
+/// Do not copy worker text or test strings into a decision record.
+priv fn report_diagnosis(scope: Diagnostic, report: flow.Report, failed: bool, logs: bool, tests: bool)
+    -> flow.AttemptDiagnosis needs { std.sys.Fs } {
+    let view = flow.AttemptDiagnosis { attempt:scope.attempt.clone(),exit_code:.Some(report.code),memory:report.memory }
+    if report.service is .Some(service) {
+        view.service = .Some(service.state)
+        view.exit_code = service.command_exit
+    }
+    if tests && report.tests is .Some(t) {
+        view.coverage = .Some(t.coverage)
+        view.role = .Some(t.policy.role)
+        for i in 0..t.cases.len() {
+            if t.cases[i].result == .Failed { view.failed_cases.push("case-${scope.attempt}-$i") }
+        }
+    }
+    if failed {
+        let reason = reason_for(report)
+        view.reason = .Some(reason.code)
+        if logs { view.log_record = reason.log_record ?? "" }
+    }
+    if !logs { return view }
+    let stdout = diagnostic_text(scope,.Stdout,report.stdout,report.stdout_log)
+    let stderr = diagnostic_text(scope,.Stderr,report.stderr,report.stderr_log)
+    let lines = flow.LogCounts { stdout:.None,stderr:.None }
+    if stdout is .Some(text) { lines.stdout = .Some(std.text.lines(text).len()) }
+    if stderr is .Some(text) { lines.stderr = .Some(std.text.lines(text).len()) }
+    else { view.log_record = "" }
+    if report.service is .Some(s) { lines.service = .Some(std.text.lines(s.log).len()) }
+    view.lines = .Some(lines)
+    view
+}
+
+/// Never follow a reused attempt into a different run. The scoped
+/// projection contains only previous and completed current attempts.
+priv fn completed_attempts(id: str, job: flow.Job, guest: bool, logs: bool, tests: bool)
+    -> Vec<flow.AttemptDiagnosis> needs { std.sys.Fs } {
+    let rows: Vec<flow.AttemptDiagnosis> = []
+    if job.failure is .Some(first) {
+        let scope = Diagnostic { run:id.clone(),job:job.id.clone(),attempt:first.attempt.clone() }
+        rows.push(report_diagnosis(scope,first.report,true,logs,tests))
+    }
+    if job.phase is .Finished { attempt,outcome } {
+        let scope = Diagnostic { run:id.clone(),job:job.id.clone(),attempt:attempt.clone() }
+        if job.report is .Some(report) {
+            rows.push(report_diagnosis(scope,report,outcome == .Failed,logs,tests))
+        } else {
+            let row = flow.AttemptDiagnosis { attempt:attempt.clone() }
+            if outcome == .Failed && guest { row.reason = .Some(.GuestLost) }
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+priv fn observed_diagnosis(scope: flow.Observation, graph: flow.Graph, job: flow.Job)
+    -> Option<flow.ObservedDiagnosis> needs { std.sys.Fs } {
+    if scope.diagnosis != .Some(true) || scope.job != job.id || scope.retry.is_some() { return .None }
+    let status = flow.observe(scope,graph) ?? return .None
+    let attempts = completed_attempts(scope.run,job,graph.guest.is_some(),scope.logs,scope.tests)
+    let view = flow.ObservedDiagnosis { status,attempts }
+    if !flow.matches_observed_diagnosis(scope,view) { return .None }
+    .Some(view)
+}
+
+/// This is the operator's manual decision only. Placement, cleanup and
+/// delegated retries have independent requirements at their own handoffs.
+priv fn manual_actions(run: Run, job: flow.Job, now: str) -> Vec<flow.Choice> needs { sql.Db } fails { sql.Error } {
+    let actions: Vec<flow.Choice> = []
+    let .Some(first) = job.failure else { return actions }
+    if job.phase != .AwaitingRetry || run.graph.guest.is_some() || first.attempt.len() > 80 { return actions }
+    for choice in [flow.Choice.Retry,flow.Choice.Finish] {
+        if choice == .Retry && run.graph.shard.is_some() { continue }
+        let verb = if choice == .Retry { "retry" } else { "finish" }
+        let key = "$verb-${first.attempt}"
+        if flow.decide(run.graph,run.revision,job.id,first.attempt,first.decision,choice,now).is_none() { continue }
+        if sql.scalar<i64>("SELECT count(*) FROM transitions WHERE request_key=?",[sql.text(key)])? == 0 {
+            actions.push(choice)
+        }
+    }
+    actions
+}
+
+priv fn diagnose_job(id: str, name: str) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let .Some(run) = diagnostic_run(id)? else { return .Missing }
+    let .Some(job) = flow.producer(run.graph,name,run.graph.stages.len()) else { return .Missing }
+    let status = flow.observe_job(id,name,run.graph) ?? fail sql.Error.Decode
+    let view = flow.JobDiagnosis { status,revision:run.revision,archived:archived_run(recovery()?,run.number)?.is_some() }
+    if job.interrupted is .Some(lost) {
+        view.attempts.push(flow.AttemptDiagnosis { attempt:lost.attempt.clone(),reason:.Some(.InterruptedPreparation) })
+    }
+    for row in completed_attempts(id,job,run.graph.guest.is_some(),true,true) { view.attempts.push(row.clone()) }
+    if job.failure is .Some(first) {
+        view.window = .Some(flow.DecisionWindow { attempt:first.attempt.clone(),decision:first.decision,
+            deadline:first.deadline.clone(),choice:first.choice })
+    }
+    if !view.archived && view.window.is_some() {
+        view.actions = manual_actions(run,job,std.time.format_rfc3339(std.sys.Clock.wall()))?
+    }
+    if !flow.matches_diagnosis(id,name,view) { fail sql.Error.Decode }
+    .Diagnosis(view)
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=Danube Git branch watcher for %i
+After=danube-controller.service
+BindsTo=danube-controller.service
+PartOf=danube-controller.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/danube/git/%i
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_STATE=%h/.local/state/danube DANUBE_PORT=auto
+EnvironmentFile=%h/.config/danube/git-%i.env
+UnsetEnvironment=DANUBE_NATIVE_DIR DANUBE_WORKER_DIR DANUBE_LINK_DIR DANUBE_ENROLLMENT DANUBE_PIPELINE
+ExecStart=%h/.local/opt/danube/danube poll %i --watch ${DANUBE_GIT_ACTIVATION}
+Restart=on-failure
+RestartSec=60s
+StandardOutput=null
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,38 @@
+namespace snapshots
+
+/// Reconstruct the client upload order from the original decisions.
+/// The first occurrence of a blob fixes its position. The manifest is
+/// always last, even if a component was present at the destination.
+pub fn publication_inventory(record: flow.Publication, review: flow.Review, value: flow.Candidate,
+    statements: [str], suite: str, image: Option<ScratchContent>) -> Option<Vec<str>> {
+    if !flow.valid_publication(record) || record.target != review.policy.target ||
+        record.organization != review.policy.organization ||
+        record.revision != hash(std.json.encode(review)) || record.candidate != review.evidence.candidate ||
+        record.candidate != flow.candidate_id(value) || review.policy.test_registry != .Some(record.registry.clone()) {
+        return .None
+    }
+    let names: Vec<str> = []
+    if review.policy.scratch is .Some(proof) {
+        let .Some(content) = image else { return .None }
+        if proof.image.manifest != "sha256:${record.manifest}" || hash(content.manifest) != record.manifest ||
+            proof.image.index != "sha256:${hash(content.index)}" { return .None }
+        names.push(std.enc.hex_32(std.crypto.sha256(content.layer.view_of())))
+        names.push(hash(content.config))
+    } else {
+        let .Some(raw) = flow.data_manifest(review,value,statements,suite) else { return .None }
+        if image.is_some() || hash(raw) != record.manifest { return .None }
+        names.push(record.revision.clone())
+        names.push(record.candidate.clone())
+        for entry in value.components {
+            if !names.contains(entry.artifact.digest) { names.push(entry.artifact.digest.clone()) }
+        }
+        for proof in review.policy.attestations {
+            if !names.contains(proof.digest) { names.push(proof.digest.clone()) }
+        }
+        if review.policy.acceptance is .Some(rule) && !names.contains(rule.revision) {
+            names.push(rule.revision.clone())
+        }
+    }
+    names.push(record.manifest.clone())
+    .Some(names)
+}

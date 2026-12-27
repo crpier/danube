@@ -1,0 +1,59 @@
+namespace controller
+
+/// Check intents may be opened after a run finishes. Compare in intent
+/// order, independently of admission order and the current mirror tip.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReportHistory { checksum: str = "", phases: Vec<flow.CheckPhase> = [] }
+
+priv fn valid_report_history(history: ReportHistory, runs: u64) -> bool {
+    if history.phases.is_empty() { return history.checksum.is_empty() }
+    if history.phases.len() > runs || !flow.digest(history.checksum) { return false }
+    for phase in history.phases { if phase == .Unsent { return false } }
+    true
+}
+
+priv fn follows_report(previous: flow.CheckPhase, current: flow.CheckPhase) -> bool {
+    match previous {
+        .Unsent => false,
+        .Pending => current != .Unsent,
+        .Unknown => current == .Unknown || current == .Confirmed,
+        .Confirmed => current == .Confirmed,
+    }
+}
+
+/// Reconstruct only fields that the supported transitions can change.
+/// A previously confirmed check must retain the exact provider ID.
+priv fn report_prefix(tx: sql.Tx, prior: Option<ReportHistory>) -> Option<ReportHistory>
+    needs { sql.Db } fails { sql.Error } {
+    let before = prior ?? ReportHistory {}
+    let history = ReportHistory {}
+    let prefix = ""
+    let rows = tx.query_as<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks ORDER BY rowid LIMIT 4097")?
+    if rows.len() > 4096 { fail sql.Error.Usage }
+    if rows.len() < before.phases.len() { return .None }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let receipt = checked_report(row)?
+        history.phases.push(receipt.phase)
+        history.checksum = sha("danube-report-history-v1:${history.checksum}:${row.sequence}:${row.checksum}")
+        if i < before.phases.len() {
+            let phase = before.phases[i]
+            if !follows_report(phase,receipt.phase) { return .None }
+            receipt.phase = phase
+            if phase != .Confirmed { receipt.provider_id = 0 }
+            let checksum = sha(std.json.encode(receipt))
+            prefix = sha("danube-report-history-v1:$prefix:${row.sequence}:$checksum")
+        }
+    }
+    if prefix != before.checksum { return .None }
+    .Some(history)
+}
+
+test "a pinned GitHub check cannot regain create authority or lose confirmation" {
+    assert follows_report(.Pending,.Unknown) && follows_report(.Pending,.Confirmed)
+    assert follows_report(.Unknown,.Confirmed) && follows_report(.Confirmed,.Confirmed)
+    assert !follows_report(.Unknown,.Pending) && !follows_report(.Confirmed,.Unknown)
+    assert !follows_report(.Confirmed,.Pending) && !follows_report(.Pending,.Unsent)
+    assert !valid_report_history(ReportHistory { phases:[.Unsent],checksum:sha("report") },1)
+}

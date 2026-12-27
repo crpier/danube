@@ -1,0 +1,103 @@
+namespace flow
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ApprovedReader { pub person: PersonId, pub period: u64, pub login: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReaderRequest {
+    pub installation: InstallationId, pub generation: str, pub roster: str, pub observed: str,
+    pub rule: CheckReader, pub owner: TeamSigner, pub recipients: Vec<ApprovedReader>,
+}
+
+priv fn reader_team(roster: Roster, org: OrganizationId, registration: str) -> Option<TeamId> {
+    for entry in roster.check_organizations {
+        if entry.id != org || !entry.registrations.contains(registration) { continue }
+        for owner in entry.reader_owners {
+            if owner.registration == registration { return .Some(owner.team.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn reader_packet(q: ReaderRequest) -> str { "danube-check-reader-v1\n${std.json.encode(q)}\n" }
+
+pub fn valid_reader_request(q: ReaderRequest) -> bool {
+    let .Some(org) = q.rule.organization else { return false }
+    if !token(org.name) || !digest(q.installation.id) || !digest(q.roster) ||
+        (!q.generation.is_empty() && !digest(q.generation)) || !valid_reader_scope(q.rule) ||
+        q.rule.approval.is_some() || !valid_owner(q.owner) ||
+        roster_deadline(Roster { observed:q.observed.clone(),members:[] }).is_none() ||
+        q.recipients.is_empty() || q.recipients.len() > 64 { return false }
+    let last = ""
+    for recipient in q.recipients {
+        if !token(recipient.person.name) || recipient.person.name.cmp(last) != .Greater ||
+            recipient.person == q.owner.person || recipient.period < 1 || recipient.period > 1024 ||
+            !digest(recipient.login) { return false }
+        if q.rule.subject is .Member { id } && recipient.person.name != id { return false }
+        last = recipient.person.name.clone()
+    }
+    reader_packet(q).len() <= 16384
+}
+
+priv fn login_pin(key: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-reader-key-v1:$key")))
+}
+
+/// Include the entire team projection. An unenrolled member must not
+/// acquire access simply by accepting a later invitation.
+pub fn reader_request(site: InstallationId, generation: str, previous: str, roster: Roster,
+    reader: CheckReader, person: PersonId) -> Option<ReaderRequest> {
+    let .Some(org) = reader.organization else { return .None }
+    let .Some(team) = reader_team(roster,org,reader.validator.registration) else { return .None }
+    let .Some(owner) = team_signer(roster,org,team,person) else { return .None }
+    let recipients: Vec<ApprovedReader> = []
+    for who in roster.members {
+        let .Some(period) = check_relationship(roster,reader,who) else { continue }
+        let .Some(login) = enrolled_login(who) else { return .None }
+        recipients.push(ApprovedReader { person:login.person.clone(),period,login:login_pin(login.key) })
+    }
+    recipients.sort_by(|a: ApprovedReader, b: ApprovedReader| -> std.Ordering { a.person.name.cmp(b.person.name) })
+    let rule = reader.clone()
+    rule.approval = .None
+    let q = ReaderRequest { installation:site.clone(),generation:generation.clone(),roster:previous.clone(),
+        observed:roster.observed.clone(),rule,owner,recipients }
+    if !valid_reader_request(q) { return .None }
+    .Some(q)
+}
+
+/// Granting authority and admitted people must already exist. A single
+/// roster edit cannot promote the signer and exercise that new authority.
+pub fn reader_predecessor(prior: RosterRecord, q: ReaderRequest) -> bool {
+    let .Some(org) = q.rule.organization else { return false }
+    if prior.installation != .Some(q.installation.clone()) || prior.generation != q.generation ||
+        reader_team(prior.roster,org,q.rule.validator.registration) != .Some(q.owner.team.clone()) ||
+        team_signer(prior.roster,org,q.owner.team,q.owner.person) != .Some(q.owner.clone()) { return false }
+    for recipient in q.recipients {
+        let .Some(who) = member(prior.roster,recipient.person.name) else { return false }
+        let .Some(login) = enrolled_login(who) else { return false }
+        let subject = ObserverSubject.Member { id:who.id.clone() }
+        if organization_period(prior.roster,org,subject,who) != .Some(recipient.period) ||
+            login_pin(login.key) != recipient.login { return false }
+    }
+    true
+}
+
+pub fn approved_reader(record: RosterRecord, reader: CheckReader) -> Option<ReaderRequest> {
+    let .Some(site) = record.installation else { return .None }
+    let .Some(proof) = reader.approval else { return .None }
+    if !current_approval(record,proof) { return .None }
+    reader_request(site,record.generation,proof.roster,record.roster,reader,proof.person)
+}
+
+priv fn valid_reader_approvals(record: RosterRecord) -> bool {
+    for reader in record.roster.check_readers {
+        if reader.approval.is_some() {
+            if approved_reader(record,reader).is_none() { return false }
+        } else if reader.organization is .Some(org) && reader_team(record.roster,org,reader.validator.registration).is_some() {
+            return false
+        }
+    }
+    true
+}

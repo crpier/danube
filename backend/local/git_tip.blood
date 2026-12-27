@@ -1,0 +1,100 @@
+namespace local
+
+/// Release the registration lock during remote observation. A pause
+/// followed by a resume also voids a read made in the earlier period.
+priv fn observation_period(name: str, path: str, activation: str) -> u64
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let reader = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let current = pointer(path)?
+    if current.activation != activation { fail problem("Stale activation") }
+    flow.reading_period(current,activation) ?? fail problem("Cannot observe a paused registration")
+}
+
+@derive(std.Json)
+priv struct TipObservation { observed_at: str, coverage: flow.CheckCoverage }
+
+priv fn tip_coverage(reg: snapshots.Registration, active: str, commit: str) -> flow.CheckCoverage
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let q = flow.ValidationSubject { registration:reg.name.clone(),activation:active.clone(),commit:commit.clone() }
+    let coverage = if before_first_submission()? {
+        let v = flow.ValidationVerdict { subject:q.clone(),definition:reg.definition.clone(),state:.Missing }
+        let missing = flow.CheckCoverage { verdict:v,archived:false }
+        if reg.tag is .Some(tag) { missing.tag = .Some(flow.TagCoverage { approved:tag.clone() }) }
+        missing
+    } else {
+        let .Coverage(value) = Channel.call(.Coverage(q.clone()))? else { fail problem("Cannot verify current check") }
+        value
+    }
+    let pin: Option<flow.GitTag> = match coverage.tag { .Some(t) => .Some(t.approved.clone()), .None => .None }
+    if !flow.valid_coverage(q,coverage,reg.github.is_some()) || coverage.verdict.definition != reg.definition || pin != reg.tag ||
+        (coverage.latest is .Some(record) && record.push.pull_action.is_some() != snapshots.pull_request(reg).is_some()) {
+        fail problem("Unexpected check coverage")
+    }
+    coverage
+}
+
+priv fn print_tip(at: str, coverage: flow.CheckCoverage) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    let report = TipObservation { observed_at:at.clone(),coverage:coverage.clone() }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot write check coverage")
+    if coverage.archived { return 3 }
+    match coverage.verdict.state { .Succeeded => 0, .Failed | .Cancelled => 1, .Pending | .Missing => 3 }
+}
+
+priv fn git_tip(name: str, path: str, active: str, watch: bool) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    if !flow.digest(active) { fail problem("Expected the activation digest") }
+    let period = observation_period(name,path,active)?
+    let reg = registered(name,active)?
+    let object = if reg.connection.is_some() {
+        if watch { fail problem("Use --track for a connected branch watcher") }
+        let _ = activated_snapshot(reg)?
+        let (id,entry) = inspect_entry(reg)?
+        if !entry.interrupted.is_empty() {
+            fail problem("Connected pipeline interrupted at ${entry.interrupted}; inspect registration $name --entry")
+        }
+        id
+    } else {
+        if reg.remote.is_none() { fail problem("Expected a connected branch or reviewed --git-url registration") }
+        if watch && (reg.tag.is_some() || repository()? != reg.repository) {
+            fail problem("Watch a Git branch from its registered mirror")
+        }
+        RemoteGit.advertised(reg)?
+    }
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let reader = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move reader)
+    if flow.reading_period(pointer(path)?,active) != .Some(period) {
+        fail problem("Registration changed during Git observation")
+    }
+    let commit = match reg.tag {
+        .Some(pin) => {
+            if object != pin.object { fail problem("Git tag changed; review a replacement activation") }
+            pin.commit.clone()
+        },
+        .None => object.clone(),
+    }
+    let coverage = tip_coverage(reg,active,commit)?
+    if !watch { return print_tip(at,coverage)? }
+    // Verdict identity is permanent across restart. A failed, cancelled
+    // or archived check is still an existing decision for this commit.
+    if coverage.verdict.state != .Missing { return 0 }
+    poll(name,path,.Fetch { activation:active.clone(),expected:commit })?
+}
+
+priv fn watch_git(args: [str]) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { Problem } {
+    let usage = "Usage: danube poll NAME (--watch ACTIVATION | --track ACTIVATION[:SIGNED_SUCCESSOR|:team:POLICY]) --interval SECONDS (5 to 3600)"
+    let seconds = if args.len() == 4 { 60u64 } else {
+        if args.len() != 6 || args[4] != "--interval" { fail problem(usage) }
+        let n = std.num.parse_u64(args[5]) ?? fail problem(usage)
+        if "$n" != args[5] || n < 5 || n > 3600 { fail problem(usage) }
+        n
+    }
+    loop {
+        let code = registration(args[0..4])?
+        if code != 0 { return code }
+        std.sys.Clock.sleep(std.time.millis(seconds.to_i64()*1000))
+    }
+}

@@ -1,0 +1,29 @@
+namespace pipeline
+
+/// Run the same package tests locally or as a reviewed branch check.
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let build = ci.Task {
+        id: "build", label: "Build distributions", runtime: .Some(.Python313Uv),
+        files: ["name.txt", "pyproject.toml", "src/river/__init__.py", "src/river/py.typed"],
+        artifact: "distributions",
+        artifact_files: ["river-0.1.0-py3-none-any.whl", "river-0.1.0.tar.gz"],
+        script: r#"python -B -c 'from pathlib import Path; print("NAME =", repr(Path("name.txt").read_text().strip()))' > src/river/generated.py
+            HOME=/tmp UV_CONCURRENT_BUILDS=1 uv build --offline --no-python-downloads --no-cache --out-dir "$DANUBE_ARTIFACT""#,
+    }
+    let suite = ci.Task {
+        id: "suite", label: "Check installed wheel", runtime: .Some(.Python313Uv),
+        files: ["tests/greeting.py", "tests/fixture.txt"],
+        mounts: [ci.materialize_files(ci.file_set(build), "dist")],
+        testing: ci.inventory(.Json, ["greeting"]), retry: ci.manual_retry(300),
+        script: r#"test ! -e src
+            tar -tzf dist/river-0.1.0.tar.gz | grep -qx 'river-0.1.0/src/river/generated.py'
+            if PYTHONPATH=dist/river-0.1.0-py3-none-any.whl python -B tests/greeting.py; then
+                echo '[{"name":"greeting","result":"passed"}]' > "$DANUBE_REPORT"
+            else
+                echo '[{"name":"greeting","result":"failed"}]' > "$DANUBE_REPORT"
+                exit 1
+            fi"#,
+    }
+    plan.stages.push(ci.Stage { label: "Package", tasks: [build] })
+    plan.stages.push(ci.Stage { label: "Verify", tasks: [suite] })
+}

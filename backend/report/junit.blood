@@ -1,0 +1,137 @@
+namespace report
+
+/// The scanner checks lexical structure. This reader also requires one
+/// tree, matched tags, unambiguous verdicts and consistent suite counts.
+priv struct Frame {
+    tag: str, first: u64, token: xml.Token, verdict: str = "",
+}
+
+priv fn attr(t: xml.Token, buf: [u8], key: str) -> str {
+    if t.attr_qualified(buf, key) is .Some(a) { return a.value(buf) }
+    ""
+}
+
+priv fn count(t: xml.Token, buf: [u8], key: str, n: u64) -> bool {
+    if t.attr_qualified(buf, key) is .Some(a) { return a.value(buf) == "$n" }
+    true
+}
+
+priv fn close(frame: Frame, buf: [u8], rows: Vec<flow.Case>, errors: [bool]) -> bool {
+    if frame.tag != "testsuite" && frame.tag != "testsuites" { return true }
+    let failed = 0u64
+    let errored = 0u64
+    let skipped = 0u64
+    for i in frame.first..rows.len() {
+        if errors[i] { errored += 1 }
+        else if rows[i].result == .Failed { failed += 1 }
+        else if rows[i].result == .Skipped { skipped += 1 }
+    }
+    count(frame.token, buf, "tests", rows.len() - frame.first) &&
+        count(frame.token, buf, "failures", failed) && count(frame.token, buf, "errors", errored) &&
+        count(frame.token, buf, "skipped", skipped)
+}
+
+priv fn permitted(parent: str, tag: str) -> bool {
+    if parent.is_empty() { return tag == "testsuites" || tag == "testsuite" }
+    if parent == "testsuites" { return tag == "testsuite" }
+    if parent == "properties" { return tag == "property" }
+    if parent != "testcase" && parent != "testsuite" { return false }
+    if tag == "system-out" || tag == "system-err" || tag == "properties" { return true }
+    if parent == "testsuite" { return tag == "testcase" || tag == "testsuite" }
+    tag == "failure" || tag == "error" || tag == "skipped"
+}
+
+priv fn junit(text: str) -> Option<Vec<flow.Case>> {
+    let s = xml.Scanner.with_options(xml.Options { max_attributes: 32, max_token_bytes: 16384 })
+    s.push(text)
+    s.finish()
+    let rows: Vec<flow.Case> = []
+    let errors: Vec<bool> = []
+    let stack: Vec<Frame> = []
+    let root = false
+    loop {
+        let step = s.next() ?? return .None
+        let t = match step {
+            .Token { token } => token,
+            .Eof => break,
+            .NeedMore => return .None,
+        }
+        let buf = s.buffer()
+        let n = stack.len()
+        let parent = if n == 0 { "" } else { stack[n - 1].tag.clone() }
+        let tag = std.bytes.to_str(t.qualified(buf)) ?? return .None
+        match t.kind {
+            .Comment => continue,
+            .Pi => {
+                if t.start != 0 || tag != "xml" { return .None }
+                continue
+            },
+            .Declaration => return .None,
+            .Text | .Cdata => {
+                if n == 0 || parent == "testsuites" || parent == "testsuite" || parent == "testcase" || parent == "properties" {
+                    let body = std.bytes.to_str(t.content(buf)) ?? return .None
+                    if !std.text.trim(body).is_empty() || (n == 0 && t.kind == .Cdata) { return .None }
+                }
+                continue
+            },
+            .EndTag => {
+                let frame = stack.pop() ?? return .None
+                if tag != frame.tag || !close(frame, buf, rows, errors) { return .None }
+                continue
+            },
+            .StartTag | .EmptyTag => (),
+        }
+        if n >= 8 || !permitted(parent, tag) || (n == 0 && root) { return .None }
+        root = true
+        let frame = Frame { tag: tag.clone(), first: rows.len(), token: t }
+        if tag == "testcase" {
+            if rows.len() >= 32 { return .None }
+            let name = attr(t, buf, "name")
+            if std.text.trim(name).is_empty() { return .None }
+            let class = attr(t, buf, "classname")
+            let file = attr(t, buf, "file")
+            let line: Option<u64> = .None
+            if t.attr_qualified(buf, "line") is .Some(a) {
+                let num = std.num.parse_u64(a.value(buf)) ?? return .None
+                line = .Some(num)
+            }
+            rows.push(flow.Case {
+                name: if class.is_empty() { name.clone() } else { "$class.$name" }, result: .Passed, file, line,
+            })
+            errors.push(false)
+        } else if tag == "failure" || tag == "error" || tag == "skipped" {
+            if !stack[n - 1].verdict.is_empty() { return .None }
+            stack[n - 1].verdict = tag.clone()
+            let i = rows.len() - 1
+            rows[i].result = if tag == "skipped" { .Skipped } else { .Failed }
+            errors[i] = tag == "error"
+            let message = attr(t, buf, "message")
+            for line in std.text.lines(message) {
+                let part = std.text.trim(line)
+                if !part.is_empty() {
+                    if part.len() <= 512 { rows[i].message = part.clone() }
+                    break
+                }
+            }
+        }
+        if t.kind == .StartTag { stack.push(frame) }
+        else if !close(frame, buf, rows, errors) { return .None }
+    }
+    if !stack.is_empty() || !flow.valid_cases(rows) { return .None }
+    .Some(rows)
+}
+
+test "JUnit counts concrete cases and never resolves declarations" {
+    let .Some(rows) = junit(r#"<?xml version="1.0"?><testsuites tests="3"><testsuite failures="1">
+        <testcase name="first"/><testcase name="second"><failure message="a &amp; b"/></testcase>
+        <testcase name="third"><skipped/></testcase></testsuite></testsuites>"#) else { assert false; return }
+    assert rows.len() == 3 && rows[1].message == "a & b" && rows[2].result == .Skipped
+    for bad in [
+        "<testsuite/>", "<testsuite><testcase name='ok'/></testsuites>", "<testsuite><testcase name='ok'/>",
+        "<testsuite><testcase name='a'/></testsuite><testsuite/>",
+        "<!DOCTYPE x><testsuite><testcase name='ok'/></testsuite>",
+        "<testsuite failures='1'><testcase name='ok'/></testsuite>",
+        "<testsuite><testcase name='ok'><failure/><skipped/></testcase></testsuite>",
+        "<testsuite><testcase name='ok' file='../x'/></testsuite>",
+    ] { assert junit(bad).is_none() }
+}

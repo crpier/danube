@@ -1,0 +1,109 @@
+namespace local
+
+priv fn hook_target(port: str, origin: str, spki: str) -> HookTarget fails { Problem } {
+    if origin.is_empty() && spki.is_empty() {
+        let n = flow.check_port(port) ?? 0i64
+        if n < 1024 { fail problem("Set DANUBE_NOTIFY_PORT for loopback or DANUBE_NOTIFY_ORIGIN and DANUBE_NOTIFY_SPKI for HTTPS") }
+        return .Loopback(n)
+    }
+    if !port.is_empty() || !flow.check_origin(origin) {
+        fail problem("Expected a canonical HTTPS notification origin without DANUBE_NOTIFY_PORT")
+    }
+    if !valid_spki(spki) { fail problem("Expected DANUBE_NOTIFY_SPKI as a base64 SHA-256 public key pin") }
+    .Https { origin:origin.clone(),spki:spki.clone() }
+}
+
+priv fn valid_spki(spki: str) -> bool {
+    if spki.len() != 44 { return false }
+    let bytes = std.enc.base64_decode_vec(spki,.Standard) ?? return false
+    bytes.len() == 32 && std.enc.base64_str(bytes,.Standard) == spki
+}
+
+@derive(std.Json)
+priv struct HookPlan {
+    previous: str, origin: str, spki: str, destination: str, digest: str = "",
+    @std.Json(omit_empty) from: str = "",
+    @std.Json(omit_empty) to: str = "",
+    @std.Json(omit_empty) purpose: Option<flow.Purpose> = .None,
+    @std.Json(omit_empty) scope: Option<flow.NoticeScope> = .None,
+    @std.Json(omit_empty) credential: Option<flow.NoticeCredential> = .None,
+}
+
+priv fn hook_plan(h: Hook, previous: str, purpose: Option<flow.Purpose> = .None,
+    scope: Option<flow.NoticeScope> = .None) -> HookPlan fails { Problem } {
+    if !flow.token(previous) { fail problem("Invalid notification revision") }
+    if !permitted_hook(h,purpose,scope) { fail problem("Notification credential does not permit this route") }
+    let plan = match h.target {
+        .Loopback(port) => {
+            if purpose.is_none() { fail problem("Expected a pinned remote notification configuration") }
+            HookPlan { previous:previous.clone(),origin:"http://127.0.0.1:$port",spki:"",destination:h.destination.clone() }
+        },
+        .Https { origin,spki } => HookPlan { previous:previous.clone(),origin:origin.clone(),spki:spki.clone(),destination:h.destination.clone() },
+        .Mail(mail) => HookPlan { previous:previous.clone(),origin:mail.relay.clone(),spki:mail.spki.clone(),
+            destination:h.destination.clone(),from:mail.sender.clone(),to:mail.recipient.clone() },
+    }
+    plan.purpose = purpose
+    plan.scope = scope.clone()
+    plan.credential = hook_credential(h)
+    plan.digest = hash("danube-notify-preview-v1:${std.json.encode(plan)}")
+    plan
+}
+
+/// curl's header_json preserves duplicate field values as an array.
+/// The same receipt verifier processes both transports.
+@derive(std.Json)
+priv struct HookHeaders {
+    @std.Json(rename:"danube-receipt") proof: Vec<str>,
+    @std.Json(rename:"retry-after") delays: Vec<str> = [],
+}
+
+priv fn https_reply(raw: str) -> Option<HookReply> {
+    if raw.len() > 8192 { return .None }
+    let pair = std.text.split_once(raw,"\n") ?? return .None
+    let status = std.num.parse_i64(pair.before) ?? return .None
+    if pair.before != "$status" { return .None }
+    let headers = std.json.decode<HookHeaders>(pair.after) ?? return .None
+    .Some(HookReply { status,proof:headers.proof,delays:headers.delays })
+}
+
+/// Send one request. Keep event contents and signatures out of argv.
+/// Require system trust, hostname verification and the reviewed SPKI.
+priv fn https_hook(url: str, spki: str, request: HookRequest) -> Option<HookReply>
+    needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","LC_ALL=C"])
+    cmd.timeout_ns = 5_000_000_000
+    cmd.args = ["-q","--silent","--proto","=https","--tlsv1.2","--http1.1","--noproxy","*",
+        "--pinnedpubkey","sha256//$spki","--max-time","3","--max-filesize","4096","--max-redirs","0",
+        "--retry","0","--output","/dev/null","--write-out","%{response_code}\n%{header_json}",
+        "--header","Cache-Control: no-store","--config","-"]
+    let input = "url = \"$url\"\nheader = \"Danube-Nonce: ${request.nonce}\"\nheader = \"Danube-Signature: ${request.signature}\"\n"
+    defer std.text.zeroize(mut input)
+    if !request.body.is_empty() {
+        input.push("header = \"Content-Type: application/json\"\ndata-binary = ${std.json.encode(request.body)}\n")
+    }
+    let raw = send_input(cmd,input) ?? return .None
+    https_reply(raw)
+}
+
+priv fn send_input(cmd: std.sys.Command, input: str) -> Option<str> needs { std.sys.Process } {
+    let child = std.sys.spawn_stdin(cmd) ?? return .None
+    if (try child.write_all(input)).is_err() { child.abort(); return .None }
+    let out = child.close() ?? return .None
+    if out.timed_out || !(out.status is .Code { code:0 }) { return .None }
+    .Some(out.stdout.clone())
+}
+
+test "notification transport pins require one HTTPS origin and one canonical SPKI digest" {
+    let origin = "https://hooks.example.test:8443"
+    let pin = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("test")),.Standard)
+    assert (try hook_target("",origin,pin)).is_ok()
+    assert (try hook_target("9091","","")).is_ok()
+    assert (try hook_target("9091",origin,pin)).is_err()
+    assert (try hook_target("",origin,"")).is_err()
+    assert (try hook_target("","",pin)).is_err()
+    assert (try hook_target("","$origin/path",pin)).is_err()
+    assert (try hook_target("",origin,"sha256//$pin")).is_err()
+    assert (try hook_target("",origin,std.text.repeat("A",44))).is_err()
+}

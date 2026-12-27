@@ -1,0 +1,143 @@
+namespace controller
+
+test "a receipt survives advancing the graph, and cannot be repurposed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        verify()?
+        let start = flow.Command.Start { key: "first", source: "abc" }
+        let .Accepted { receipt, .. } = commit(start, "r1", "now")? else { assert false; return }
+        let assign = flow.Command.Assign { key: "second", run: "r1", job: "api", revision: 1 }
+        assert commit(assign, "a1", "now")? is .Accepted { .. }
+        let .Replayed(again) = commit(start, "r2", "later")? else { assert false; return }
+        assert again == receipt
+        assert commit(.Start { key: "first", source: "xyz" }, "r2", "later")? is .Conflict
+        let .Some(current) = read_run("r1")? else { assert false; return }
+        assert current.revision == 2
+        assert events("r1", 1)?.len() == 1
+        assert events("r1", 2)?.is_empty()
+        assert events("r2", 0)?.is_empty()
+    }
+}
+
+test "failure writing transition rolls back the graph update" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let _ = commit(.Start { key: "first", source: "abc" }, "r1", "now")?
+        sql.exec_script("CREATE UNIQUE INDEX one_per_run ON transitions(run)")?
+        let assign = flow.Command.Assign { key: "second", run: "r1", job: "api", revision: 1 }
+        assert (try commit(assign, "a1", "now")).is_err()
+        let .Some(current) = read_run("r1")? else { assert false; return }
+        assert current.revision == 1
+        assert current.graph == flow.example()
+        assert events("r1", 0)?.len() == 1
+    }
+}
+
+test "startup refuses an active graph with a missing transition" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let _ = commit(.Start { key: "first", source: "abc" }, "r1", "now")?
+        let _ = commit(.Assign { key: "second", run: "r1", job: "api", revision: 1 }, "a1", "now")?
+        verify()?
+        sql.exec_script("DELETE FROM transitions WHERE revision = 1")?
+        assert (try verify()) is .Err(sql.Error.Decode)
+    }
+}
+
+test "only a valid report can finish a submitted job; duplicate reports recover their receipt and output" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let digest = std.text.repeat("a", 64)
+        let graph = flow.example()
+        graph.stages[0].jobs[0].recipe = digest.clone()
+        graph.stages[0].jobs[1].recipe = digest.clone()
+        graph.stages[1].jobs[0].recipe = digest.clone()
+        let submit = flow.Command.Submit { key: "push", source: digest.clone(), graph }
+        assert commit(submit, "r", "now")? is .Accepted { .. }
+        assert commit(.Assign { key: "claim", run: "r", job: "api", revision: 1 }, "a", "now")? is .Accepted { .. }
+        assert logs("a")?.is_none()
+        assert commit(.Complete { key: "manual", run: "r", job: "api", attempt: "a", outcome: .Succeeded }, "", "now")? is .Conflict
+        let result = flow.Report { image: digest.clone(), code: 0, stdout: "value\n", stderr: "", memory: .Some(.NoKill) }
+        let complete = flow.Command.Report { key: "result", run: "r", job: "api", attempt: "a", result: result.clone() }
+        assert commit(complete, "", "now")? is .Conflict
+        assert commit(.Bind { key: "start-a", run: "r", attempt: "a", container: digest.clone() }, "", "now")? is .Accepted { .. }
+        let .Accepted { receipt, .. } = commit(complete, "", "now")? else { assert false; return }
+        let .Replayed(again) = commit(complete, "", "later")? else { assert false; return }
+        assert again == receipt && receipt.revision == 4
+        result.stdout = "changed"
+        assert commit(.Report { key: "result", run: "r", job: "api", attempt: "a", result }, "", "now")? is .Conflict
+        let .Some(record) = logs("a")? else { assert false; return }
+        assert record.run == "r" && record.job == "api" && record.stdout == "value\n"
+        assert logs("other")?.is_none()
+        let view = recent(0)?
+        assert view.revision == 5 && view.runs.len() == 1 && recent(view.revision)?.runs.is_empty()
+    }
+}
+
+test "a mandatory artifact is committed once with the report or the consumer stays waiting" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let digest = std.text.repeat("a", 64)
+        let graph = flow.Graph { stages: [
+            flow.Stage { label: "Pack", jobs: [
+                flow.Job { id: "pack", label: "Pack", dependencies: [], phase: .Queued, recipe: digest.clone(), artifact: "payload" },
+            ] },
+            flow.Stage { label: "Verify", jobs: [
+                flow.Job { id: "verify", label: "Verify", dependencies: ["pack"], phase: .Waiting, recipe: digest.clone() },
+            ] },
+        ] }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", "now")?
+        let _ = commit(.Assign { key: "claim", run: "r", job: "pack", revision: 1 }, "a", "now")?
+        let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", "now")?
+        let report = flow.Report { image: digest.clone(), code: 0, stdout: "", stderr: "", memory: .Some(.NoKill) }
+        assert commit(.Report { key: "done", run: "r", job: "pack", attempt: "a", result: report.clone() }, "", "now")? is .Conflict
+        let .Some(open) = read_run("r")? else { assert false; return }
+        assert open.revision == 3 && open.graph.stages[1].jobs[0].phase == .Waiting
+        report.artifact = .Some(flow.Artifact { digest: digest.clone(), bytes: flow.ARTIFACT_LIMIT+1 })
+        assert !flow.valid_report(report)
+        report.artifact = .Some(flow.Artifact { digest: digest.clone(), bytes: 32768 })
+        report.code = 1
+        assert !flow.valid_report(report)
+        report.code = 0
+        let command = flow.Command.Report { key: "done", run: "r", job: "pack", attempt: "a", result: report.clone() }
+        assert commit(command, "", "now")? is .Accepted { .. }
+        assert commit(command, "", "later")? is .Replayed(_)
+        report.artifact = .Some(flow.Artifact { digest: digest.clone(), bytes: 2 })
+        assert commit(.Report { key: "done", run: "r", job: "pack", attempt: "a", result: report }, "", "later")? is .Conflict
+        let .Some(done) = read_run("r")? else { assert false; return }
+        assert done.revision == 4 && done.graph.stages[1].jobs[0].phase == .Queued
+    }
+}
+
+test "expansion fences source and revision, deduplicates and preserves committed observations" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let source = std.text.repeat("a", 64)
+        let recipe = std.text.repeat("b", 64)
+        let graph = flow.Graph { stages: [flow.Stage { label: "First", jobs: [
+            flow.Job { id: "x", label: "Read", dependencies: [], phase: .Queued, recipe: recipe.clone() },
+        ] }] }
+        let .Some(start) = flow.initial(graph, .Some("x")) else { assert false; return }
+        assert commit(.Submit { key: "push", source: source.clone(), graph: start }, "r", "now")? is .Accepted { .. }
+        assert commit(.Assign { key: "assign", run: "r", job: "x", revision: 1 }, "a", "now")? is .Accepted { .. }
+        assert commit(.Bind { key: "start-a", run: "r", attempt: "a", container: recipe.clone() }, "", "now")? is .Accepted { .. }
+        let result = flow.Report { image: recipe.clone(), code: 0, stdout: "hello", stderr: "" }
+        assert commit(.Report { key: "report", run: "r", job: "x", attempt: "a", result: result.clone() }, "", "now")? is .Conflict
+        result.memory = .Some(.NoKill)
+        assert commit(.Report { key: "report", run: "r", job: "x", attempt: "a", result }, "", "now")? is .Accepted { .. }
+        let runs = active_runs(0)?
+        assert runs.len() == 1 && runs[0].revision == 4
+        let .Some(proof) = flow.evidence(runs[0].graph, "x") else { assert false; return }
+        let batch = flow.Expansion { proposal: graph.clone(), reads: ["x"], evidence: proof, waiting: .None }
+        assert commit(.Expand { key: "pass", run: "r", source: recipe.clone(), revision: 4, batch: batch.clone() }, "", "now")? is .Conflict
+        assert commit(.Expand { key: "pass", run: "r", source: source.clone(), revision: 2, batch: batch.clone() }, "", "now")? is .Conflict
+        assert events("r", 4)?.is_empty()
+        let cmd = flow.Command.Expand { key: "pass", run: "r", source: source.clone(), revision: 4, batch }
+        let .Accepted { receipt, .. } = commit(cmd, "", "now")? else { assert false; return }
+        assert receipt.revision == 5 && receipt.attempt.is_none()
+        verify()?
+        assert active_runs(0)?.is_empty()
+        let .Replayed(again) = commit(cmd, "", "later")? else { assert false; return }
+        assert again == receipt && events("r", 4)?.len() == 1
+    }
+}

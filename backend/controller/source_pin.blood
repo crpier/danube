@@ -1,0 +1,141 @@
+namespace controller
+
+/// Each journal has its own budget. A fresh decision must fit the
+/// offline audit and independent history formats before it admits work.
+priv const SOURCE_DECISIONS: i64 = flow.SOURCE_DECISIONS
+
+/// Each content-addressed head binds a registration name and every
+/// predecessor. A legitimate replacement keeps the old head reachable.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SourceHistory {
+    activations: Vec<str> = [], periods: Vec<str> = [],
+    pushes: JournalHead, deliveries: JournalHead, occurrences: JournalHead,
+    @std.Json(omit_empty) connections: Vec<str> = [],
+    @std.Json(omit_empty) previews: Option<JournalHead> = .None,
+    @std.Json(omit_empty) suspensions: Vec<str> = [],
+}
+
+priv fn empty_sources() -> SourceHistory {
+    let head = JournalHead { seq:0,checksum:"" }
+    SourceHistory { pushes:head.clone(),deliveries:head.clone(),occurrences:head }
+}
+
+priv fn valid_source_history(s: SourceHistory) -> bool {
+    if s.connections.len() > snapshots.MAX_CONNECTIONS { return false }
+    if s.previews is .Some(p) && (s.connections.is_empty() || !valid_journal(p) || p.seq < 1 ||
+        p.seq > snapshots.MAX_PREVIEWS.to_i64()*2) { return false }
+    if !sorted_digests(s.connections) || !sorted_digests(s.suspensions) || s.suspensions.len() > 8192 ||
+        (!s.suspensions.is_empty() && (s.connections.is_empty() || s.activations.is_empty())) { return false }
+    if s.activations.len() > 8192 || s.periods.len() != s.activations.len() ||
+        !valid_journal(s.pushes) || s.pushes.seq > 4096 ||
+        !valid_journal(s.deliveries) || s.deliveries.seq > SOURCE_DECISIONS ||
+        !valid_journal(s.occurrences) || s.occurrences.seq > SOURCE_DECISIONS { return false }
+    for i in 0..s.activations.len() {
+        if !flow.digest(s.activations[i]) || (i > 0 && s.activations[i-1].cmp(s.activations[i]) != .Less) { return false }
+        if flow.parse_period(s.periods[i]).is_none() { return false }
+    }
+    !s.activations.is_empty() || (s.pushes.seq == 0 && s.deliveries.seq == 0 && s.occurrences.seq == 0)
+}
+
+@derive(Copy)
+priv enum SourceJournal { Pushes, Deliveries, Occurrences }
+
+@derive(sql.Row, std.Json)
+priv struct SourceLine { sequence: i64, body: str, observed: str, run: Option<str> }
+
+/// audit already verified each normalized body against its index columns,
+/// activation and any linked run. The delivery decision lives outside its
+/// event, so include the observed ref and optional run explicitly. Intake
+/// and routing grow independently: a previously pending push may now have
+/// a receipt, without changing its original position or content.
+priv fn source_prefix(tx: sql.Tx, journal: SourceJournal, prior: JournalHead) -> Option<JournalHead>
+    needs { sql.Db } fails { sql.Error } {
+    let domain = match journal {
+        .Pushes => "danube-push-v1",
+        .Deliveries => "danube-delivery-v1",
+        .Occurrences => "danube-occurrence-v1",
+    }
+    let limit = if journal is .Pushes { 4096i64 } else { SOURCE_DECISIONS }
+    let head = JournalHead { seq:0,checksum:"" }
+    let after = 0i64
+    loop {
+        let rows = match journal {
+            .Pushes => tx.query_as<SourceLine>(sql"SELECT seq AS sequence,record AS body,'' AS observed,NULL AS run FROM github_pushes WHERE seq>$after ORDER BY seq LIMIT 32")?,
+            .Deliveries => tx.query_as<SourceLine>(sql"SELECT rowid AS sequence,event AS body,observed,run FROM deliveries WHERE rowid>$after ORDER BY rowid LIMIT 32")?,
+            .Occurrences => tx.query_as<SourceLine>(sql"SELECT rowid AS sequence,record AS body,'' AS observed,run FROM occurrences WHERE rowid>$after ORDER BY rowid LIMIT 32")?,
+        }
+        for row in rows {
+            if row.sequence <= after || head.seq >= limit { fail sql.Error.Decode }
+            after = row.sequence
+            head.seq += 1
+            head.checksum = sha("$domain:${head.checksum}:${std.json.encode(row)}")
+            if head.seq == prior.seq && head.checksum != prior.checksum { return .None }
+        }
+        if rows.len() < 32 { break }
+    }
+    let count = match journal {
+        .Pushes => tx.scalar<i64>(sql"SELECT count(*) FROM github_pushes")?,
+        .Deliveries => tx.scalar<i64>(sql"SELECT count(*) FROM deliveries")?,
+        .Occurrences => tx.scalar<i64>(sql"SELECT count(*) FROM occurrences")?,
+    }
+    if head.seq != count { fail sql.Error.Decode }
+    if head.seq < prior.seq { return .None }
+    .Some(head)
+}
+
+priv fn sorted_digests(ids: [str]) -> bool {
+    for i in 0..ids.len() {
+        if !flow.digest(ids[i]) || (i > 0 && ids[i-1].cmp(ids[i]) != .Less) { return false }
+    }
+    true
+}
+
+priv fn retains_digests(ids: [str], prior: [str]) -> bool {
+    let index = 0u64
+    for id in ids {
+        if index < prior.len() && id == prior[index] { index += 1 }
+    }
+    index == prior.len()
+}
+
+priv fn source_history(history: Activations, previous: Option<SourceHistory>) -> SourceHistory
+    needs { sql.Db } fails { BackupError, sql.Error } {
+    let prior = previous ?? empty_sources()
+    // Dormant connections have no registration or run to expose removal.
+    // Any newly connected project can sort before an earlier record.
+    let connections = history.connections.clone()
+    connections.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    if !retains_digests(connections,prior.connections) { fail refuse("History divergence: repository connection missing") }
+    let suspensions = history.suspensions.clone()
+    suspensions.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    if !retains_digests(suspensions,prior.suspensions) { fail refuse("History divergence: entry suspension missing") }
+    if prior.previews is .Some(p) && (p.seq < 1 || p.seq.to_u64() > history.previews.len() ||
+        history.previews[p.seq.to_u64()-1] != p.checksum) { fail refuse("History divergence: preview journal") }
+    for i in 0..prior.activations.len() {
+        let info = history.records.get(prior.activations[i]) ?? fail refuse("History divergence: registration activation missing")
+        let before = flow.parse_period(prior.periods[i]) ?? fail refuse("Invalid registration period")
+        if info.period is .Some(now) && now < before { fail refuse("History divergence: registration pause or resume missing") }
+    }
+    let current = sql.tx { mut tx: sql.Tx =>
+        let pushes = source_prefix(tx,.Pushes,prior.pushes)? ?? return Option.None
+        let deliveries = source_prefix(tx,.Deliveries,prior.deliveries)? ?? return Option.None
+        let occurrences = source_prefix(tx,.Occurrences,prior.occurrences)? ?? return Option.None
+        Option.Some(SourceHistory { pushes,deliveries,occurrences })
+    }?
+    let result = current ?? fail refuse("History divergence: source intake, routing or schedule decisions")
+    result.connections = connections
+    result.suspensions = suspensions
+    if !history.previews.is_empty() {
+        let n = history.previews.len()
+        result.previews = .Some(JournalHead { seq:n.to_i64(),checksum:history.previews[n-1].clone() })
+    }
+    result.activations = history.heads.clone()
+    result.activations.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    for id in result.activations {
+        let info = history.records.get(id) ?? fail refuse("Missing registration")
+        let period = info.period ?? fail refuse("Missing registration period")
+        result.periods.push("$period")
+    }
+    result
+}

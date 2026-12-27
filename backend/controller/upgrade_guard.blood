@@ -1,0 +1,268 @@
+namespace controller
+
+/// The operator budgets a maintenance interval and free bytes. Neither
+/// number is a prediction about migration or a reservation of disk space.
+priv struct UpgradeOptions {
+    preview: bool, runtime: bool = false, minimum: u64 = 0, window: i64 = 0,
+    archive: str = "", source: ArchiveRead = ArchiveRead {}, max_age: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct UpgradeGuard {
+    checked: str, available_bytes: u64, minimum_bytes: u64, window_seconds: i64,
+    preflight_ms: u64,
+    @std.Json(omit_empty) backup: Option<BackupInspection> = .None,
+    @std.Json(omit_empty) max_age_seconds: Option<i64> = .None,
+    @std.Json(omit_empty) receipt: str = "",
+    @std.Json(omit_empty) witness_head: str = "",
+    @std.Json(omit_empty) history: str = "",
+}
+
+priv fn upgrade_seconds(raw: str) -> Option<i64> {
+    let value = std.num.parse_i64(raw) ?? return .None
+    if "$value" != raw || !flow.within_recovery_limit(0,value) { return .None }
+    .Some(value)
+}
+
+priv fn upgrade_options(args: [str]) -> Option<UpgradeOptions> {
+    if args.is_empty() || args[0] != "upgrade" { return .None }
+    let runtime = args.len() > 1 && args[1] == "--check-runtime"
+    let plan = runtime || (args.len() > 1 && args[1] == "--plan")
+    let options = UpgradeOptions { preview:plan,runtime }
+    let i = if plan { 2u64 } else { 1u64 }
+    if args.len() == i { return .Some(options) }
+    let pinned = runtime && args.len() == i+11
+    if (!pinned && args.len() != i+4 && args.len() != i+9) || args[i] != "--min-free" || args[i+2] != "--window" {
+        return .None
+    }
+    options.minimum = std.num.parse_u64(args[i+1]) ?? return .None
+    if options.minimum == 0 || "${options.minimum}" != args[i+1] { return .None }
+    options.window = upgrade_seconds(args[i+3]) ?? return .None
+    if args.len() > i+4 {
+        let end = args.len()-2
+        if args[i+4] != "--backup" || !args[i+5].starts_with("/") || args[end] != "--max-age" { return .None }
+        options.archive = args[i+5].clone()
+        if pinned {
+            options.source = history_source(args[i+6..end]) ?? return .None
+            if !receipt_source(options.source) { return .None }
+        } else {
+            if !flow.digest(args[i+6]) { return .None }
+            options.source.manifest = args[i+6].clone()
+        }
+        options.max_age = upgrade_seconds(args[end+1]) ?? return .None
+    }
+    .Some(options)
+}
+
+priv fn free_bytes(raw: str) -> Option<u64> {
+    let pair = std.text.split_once(std.text.trim(raw)," ") ?? return .None
+    let available = std.num.parse_u64(pair.before) ?? return .None
+    let block = std.num.parse_u64(pair.after) ?? return .None
+    if block == 0 || available > 18446744073709551615u64/block { return .None }
+    .Some(available*block)
+}
+
+priv fn require_space(minimum: u64) -> u64 needs { std.sys.Process } fails { BackupError } {
+    let cmd = std.sys.command("/usr/bin/stat")
+    cmd.args = ["-f","-c","%a %S","."]
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.timeout_ns = 2_000_000_000
+    let output = std.sys.run_bytes(cmd,128) ?? fail refuse("Cannot measure state filesystem")
+    if output.timed_out || output.truncated || !(output.status is .Code { code:0 }) {
+        fail refuse("Cannot measure state filesystem")
+    }
+    let raw = std.bytes.to_str(output.stdout) ?? fail refuse("Invalid filesystem statistics")
+    let available = free_bytes(raw) ?? fail refuse("Invalid filesystem statistics")
+    if available < minimum { fail refuse("Insufficient state filesystem space: $available bytes available, $minimum required") }
+    available
+}
+
+priv struct MatchedBackup { inspection: BackupInspection, database: str }
+
+/// Check the archive and stopped installation before opening SQLite. Older
+/// controllers keep their WAL after a successful full checkpoint. Check
+/// the database again after SQLite incorporates any committed frames.
+priv fn match_backup(options: UpgradeOptions, manifest: str, now: i64) -> MatchedBackup
+    needs { std.sys.Fs } fails { BackupError } {
+    for path in ["danube.db-wal","danube.db-journal"] {
+        match try std.sys.Fs.lstat(path) {
+            .Err(e) => { if !(e.kind is .NotFound) { fail refuse("Cannot inspect database journal") } },
+            .Ok(entry) => {
+                if !(entry.kind is .File) { fail refuse("Unsafe database journal") }
+                if path == "danube.db-journal" { fail refuse("Unexpected rollback journal in WAL installation") }
+            },
+        }
+    }
+    let saved = open_archive(options.archive,manifest,now,options.max_age)?
+    let expected: std.Set<str> = std.Set.new()
+    let total = 0u64
+    for i in 0..saved.parts.len() {
+        let part = saved.parts[i]
+        let data = read_part(options.archive,i,part)?
+        total += data.view_of().len()
+        let _ = expected.insert_str_view(std.json.encode(part))
+    }
+    let sink = BackupSink {}
+    let current = backup_inventory(mut sink,now)?
+    if current.parts.len() != saved.parts.len() { fail refuse("Backup inventory differs from current state") }
+    for part in current.parts {
+        if !expected.contains(std.json.encode(part)) { fail refuse("Backup differs from current state: ${part.name}") }
+    }
+    let inspection = BackupInspection { manifest:manifest.clone(),capture:saved.capture,parts:saved.parts.len(),bytes:total,age_seconds:0 }
+    MatchedBackup { inspection,database:saved.parts[0].digest.clone() }
+}
+
+priv fn checkpoint_backup(expected: str)
+    needs { std.sys.Fs, sql.sqlite.Sqlite } fails { BackupError, sql.Error } {
+    let checkpoint = sql.sqlite.Sqlite.wal_checkpoint_mode(.Full)?
+    if !complete_checkpoint(checkpoint) {
+        fail refuse("Incomplete upgrade checkpoint")
+    }
+    let data = bounded(DATABASE,.Database)?
+    if sha(data.view_of()) != expected {
+        fail refuse("Backup differs from current state after WAL checkpoint")
+    }
+}
+
+priv fn check_window(plan: UpgradePlan, now: i64, seconds: i64) fails { BackupError } {
+    if now <= 0 || seconds <= 0 || seconds > (9223372036854775807i64-now)/1000000000 { fail refuse("Invalid maintenance interval") }
+    let end = now+seconds*1000000000
+    if plan.assigned != 0 || plan.bound != 0 || plan.reservations != 0 {
+        fail refuse("Drain attempts and worker reservations before guarded upgrade")
+    }
+    if plan.first_queue is .Some(q) {
+        if (instant(q.deadline) ?? 0) <= end { fail refuse("Queue deadline within maintenance window") }
+    }
+    if plan.first_retry is .Some(r) {
+        if (instant(r.deadline) ?? 0) <= end { fail refuse("Retry deadline within maintenance window") }
+    }
+    if plan.acceptance is .Some(a) {
+        let .Some(s) = a.first else { fail refuse("Missing acceptance expiry") }
+        if (instant(s.expires) ?? 0) <= end { fail refuse("Acceptance expiry within maintenance window") }
+    }
+    for window in plan.sender_windows {
+        let purpose = label_for(window.purpose)
+        let issued = flow.hold_time(window.issued)
+        if !window.generation_matches || issued <= 0 || issued > now || flow.hold_time(window.until) <= end {
+            fail refuse("Sealed $purpose sender credential cannot cover maintenance window")
+        }
+    }
+}
+
+/// A continuing backup can extend the pinned history. A runtime guard
+/// requires the exact stopped state recorded at capture.
+priv fn check_runtime_capture(trusted: BackupEvidence)
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Random, AttemptVerifier }
+    fails { sql.Error, BackupError } {
+    if trusted.pin.is_none() { fail refuse("Missing backup receipt history") }
+    verify_worker_proofs(true)?
+    let (activations,_) = audit(.Offline)?
+    let _ = candidate_holds("", "")?
+    let current = history_pin(trusted.pin,activations)?
+    if capture_digest(move current,!has_suite_pins(trusted))? != trusted.history {
+        fail refuse("Backup receipt differs from current history")
+    }
+}
+
+priv fn guard_upgrade(plan: UpgradePlan, options: UpgradeOptions, backup: Option<MatchedBackup>,
+    trusted: BackupEvidence, started: i64, tick: u64)
+    -> UpgradeGuard needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process,
+        std.sys.Random, AttemptVerifier } fails { sql.Error, BackupError } {
+    if sql.scalar<i64>("SELECT count(*) FROM guest_probes WHERE held=1",[])? != 0 {
+        fail refuse("Reconcile pending guest probe before guarded upgrade")
+    }
+    for entry in listing("locks")? {
+        if entry.name.starts_with("current-") || entry.name.starts_with("cleanup-") {
+            fail refuse("Reconcile pending Casket cleanup before guarded upgrade")
+        }
+    }
+    if backup is .Some(saved) { checkpoint_backup(saved.database)? }
+    if receipt_source(options.source) {
+        if !options.runtime || backup.is_none() { fail refuse("Expected runtime backup") }
+        check_runtime_capture(trusted)?
+    }
+    let available = require_space(options.minimum)?
+    let now = std.sys.Clock.wall().ns
+    if now < started { fail refuse("Clock moved backwards during upgrade preflight") }
+    check_window(plan,now,options.window)?
+    let result = UpgradeGuard { checked:utc(now),available_bytes:available,minimum_bytes:options.minimum,
+        window_seconds:options.window,preflight_ms:(std.sys.Clock.now()-tick)/1000000 }
+    if !options.archive.is_empty() {
+        let .Some(saved) = backup else { fail refuse("Missing backup inspection") }
+        let age = flow.recovery_age(saved.inspection.capture,now) ?? fail refuse("Invalid backup clock")
+        if !flow.within_recovery_limit(age,options.max_age-options.window) {
+            fail refuse("Backup too old for maintenance window")
+        }
+        let verified = saved.inspection.clone()
+        verified.age_seconds = age/1000000000
+        result.backup = .Some(verified)
+        result.max_age_seconds = .Some(options.max_age)
+        if receipt_source(options.source) {
+            result.history = trusted.history.clone()
+            result.witness_head = trusted.witness_head.clone()
+            if result.witness_head.is_empty() { result.receipt = options.source.digest.clone() }
+        }
+    }
+    result
+}
+
+test "only same-schema runtime checks accept a pinned backup receipt and require age and budgets" {
+    let id = std.text.repeat("c",64)
+    let args: Vec<str> = ["upgrade","--check-runtime","--min-free","1","--window","30","--backup","/archive",
+        "--witness-head","/ledger",id.clone(),"--max-age","600"]
+    assert upgrade_options(args.view_of()) is .Some(UpgradeOptions { source:ArchiveRead { head:"/ledger",.. },max_age:600,.. })
+    assert upgrade_options(args.view_of()[0..11]).is_none()
+    args[8] = "--history"
+    assert upgrade_options(args.view_of()).is_none()
+    args[8] = "--receipt"
+    assert upgrade_options(args.view_of()) is .Some(UpgradeOptions { source:ArchiveRead { receipt:"/ledger",.. },.. })
+    args[1] = "--plan"
+    assert upgrade_options(args.view_of()).is_none()
+}
+
+test "upgrade guard accepts only complete operator budgets and bounded disk measurements" {
+    let .Some(check) = upgrade_options(["upgrade","--check-runtime"]) else { assert false; return }
+    assert check.preview && check.runtime
+    assert upgrade_options(["upgrade","--check-runtime","--plan"]).is_none()
+    assert upgrade_options(["upgrade","--plan","--check-runtime"]).is_none()
+    assert upgrade_options(["upgrade","--plan","--min-free","1","--window","30"]).is_some()
+    assert upgrade_options(["upgrade","--window","30"]).is_none()
+    assert upgrade_options(["upgrade","--min-free","0","--window","30"]).is_none()
+    assert upgrade_options(["upgrade","--min-free","1","--window","01"]).is_none()
+    assert upgrade_options(["upgrade","--min-free","1","--window","30","--backup"]).is_none()
+    assert free_bytes("1024 4096\n") == .Some(4194304)
+    assert free_bytes("0 4096") == .Some(0)
+    assert free_bytes("18446744073709551615 2").is_none()
+    assert free_bytes("1 0").is_none() && free_bytes("1 2 3").is_none()
+}
+
+test "upgrade guard requires time beyond the entire interval and no attempt or cleanup reservations" {
+    let plan = UpgradePlan { from:flow.LOGIN_PREDECESSOR,to:flow.STATE_FORMAT,active:1,reservations:0 }
+    let now = instant("2026-01-01T00:00:00Z")?
+    plan.first_queue = .Some(QueueWait { run:"q",deadline:"2026-01-01T00:01:00Z" })
+    assert (try check_window(plan,now,59)).is_ok()
+    assert (try check_window(plan,now,60)).is_err()
+    assert (try check_window(plan,now,9223372036)).is_err()
+    plan.assigned = 1
+    assert (try check_window(plan,now,1)).is_err()
+    plan.assigned = 0
+    plan.bound = 1
+    assert (try check_window(plan,now,1)).is_err()
+    plan.bound = 0
+    plan.reservations = 1
+    assert (try check_window(plan,now,1)).is_err()
+}
+
+test "both sender credentials must cover the entire outage even with an empty outbox" {
+    let plan = UpgradePlan { from:flow.STATE_FORMAT,to:flow.STATE_FORMAT,active:0,reservations:0 }
+    let start = "2026-01-01T00:00:00Z"
+    let now = instant(start)?
+    plan.sender_windows.push(SenderWindow { purpose:.Failure,issued:start.clone(),until:"2026-01-01T00:01:00Z",generation_matches:true })
+    plan.sender_windows.push(SenderWindow { purpose:.Retry,issued:start.clone(),until:"2026-01-01T00:00:30Z",generation_matches:true })
+    assert (try check_window(plan,now,29)).is_ok()
+    assert (try check_window(plan,now,30)).is_err()
+    assert (try check_window(plan,now-1,1)).is_err()
+    assert (try check_window(plan,now+30_000_000_000,1)).is_err()
+    plan.sender_windows[0].generation_matches = false
+    assert (try check_window(plan,now,1)).is_err()
+}

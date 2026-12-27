@@ -1,0 +1,22 @@
+[Unit]
+Description=Danube GitHub push watcher for %i
+After=danube-controller.service
+BindsTo=danube-controller.service
+PartOf=danube-controller.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/danube/github/%i
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_STATE=%h/.local/state/danube DANUBE_PORT=auto
+EnvironmentFile=%h/.config/danube/github-%i.env
+UnsetEnvironment=DANUBE_NATIVE_DIR DANUBE_WORKER_DIR DANUBE_LINK_DIR DANUBE_ENROLLMENT DANUBE_PIPELINE
+ExecStart=%h/.local/opt/danube/danube pushes %i ${DANUBE_GITHUB_ACTIVATION} --watch
+Restart=on-failure
+RestartSec=60s
+StandardOutput=null
+
+[Install]
+WantedBy=default.target

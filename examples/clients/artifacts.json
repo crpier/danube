@@ -1,0 +1,56 @@
+{
+  "kind": "design-example",
+  "case": "Store and Docs · receipts, release review and cross-project use",
+  "description": "All IDs, image descriptors, trust assessments, times and policy results are fictional. Only the current routes.json payload is included. No signatures or credentials.",
+  "builders": {
+    "standard": {"id": "https://ci.example/builders/standard", "signer": "standard@ci.example", "level": "Build L2"},
+    "hardened": {"id": "https://ci.example/builders/hardened", "signer": "hardened@ci.example", "level": "Build L3"}
+  },
+  "receipts": {
+    "web-v2": {
+      "runId": "r184", "jobId": "jw",
+      "name": "store/web", "type": "OCI image", "run": 184, "job": "build[web]", "attempt": 2, "attemptId": "aw2",
+      "slot": "image", "accepted": "14:35:00", "builder": "hardened", "size": "32.8 MiB",
+      "digest": "sha256:2633889bf7189c8f2d9394e51d4a457a38519bb6f953fe27269935010c2e89e1",
+      "check": "Checkout passed", "coverage": "Attempt 2 · Checkout returned HTTP 200 on the accepted web image."
+    },
+    "api-v1": {
+      "runId": "r184", "jobId": "ja",
+      "name": "store/api", "type": "OCI image", "run": 184, "job": "build[api]", "attempt": 1, "attemptId": "aa1",
+      "slot": "image", "accepted": "14:31:50", "builder": "hardened", "size": "48.2 MiB",
+      "digest": "sha256:d756b81c249ecd65f35346c86e843fb173f6e7f9847380921438e50acf1b8cfb",
+      "check": "API integration passed", "coverage": "The health and checkout endpoints passed against this image on Linux x86-64."
+    },
+    "routes-30": {
+      "runId": "guide30", "jobId": "docs",
+      "name": "routes.json", "type": "JSON file", "run": 30, "job": "build-docs", "attempt": 1, "attemptId": "ad30",
+      "slot": "routes", "accepted": "14:16:32", "builder": "standard", "size": "62 B",
+      "digest": "sha256:a6dcf9cc7c618f806a612b375fa156e04c1652f7e095e32ec89a8fef7620e439",
+      "check": "Route validation passed", "coverage": "Schema and internal links checked against this file. The preview environment has a separate cleanup reservation."
+    },
+    "api-preview": {
+      "runId": "round", "jobId": "ja",
+      "name": "store/api", "type": "OCI image", "run": 182, "job": "build[api]", "attempt": 1, "attemptId": "aa182",
+      "slot": "image", "accepted": "13:46:16", "builder": "standard", "size": "48.2 MiB",
+      "digest": "sha256:d756b81c249ecd65f35346c86e843fb173f6e7f9847380921438e50acf1b8cfb",
+      "check": "Branch tests passed", "coverage": "API tests passed on fix/tax. Only the validation workflow can use this preview."
+    },
+    "routes-28": {
+      "runId": "guide28", "jobId": "docs",
+      "name": "routes.json", "type": "JSON file", "run": 28, "job": "build-docs", "attempt": 1, "attemptId": "ad28",
+      "slot": "routes", "accepted": "13:06:29", "builder": "standard", "size": "49 B",
+      "digest": "sha256:7aa9a72852e69c3d3a464baeb14ee367da741b70bf40aaec38d040b6a81392d0",
+      "check": "Route validation passed", "coverage": "The recorded result applies only to the earlier file. Newer routes require their own checks."
+    }
+  },
+  "sample": {"receipt": "routes-30", "payload": "{\"project\":\"Docs\",\"routes\":[\"/\",\"/guide/setup\",\"/reference\"]}\n"},
+  "pastImport": {"receipt": "routes-28", "consumerRun": 182, "job": "check-links", "time": "13:45:08", "expiredAt": "14:06:29"},
+  "importCases": {
+    "granted": {"label": "Both grants active", "decision": "Import allowed", "detail": "Store can request this exact receipt for its link check. Previewing creates no transfer."},
+    "revoked": {"label": "Export revoked", "decision": "Export denied", "detail": "Docs revoked export to Store. A cached copy cannot satisfy a new request."},
+    "consumer": {"label": "Import missing", "decision": "Import denied", "detail": "Store has no grant to consume this output. Docs export alone is insufficient."},
+    "expired": {"label": "Checks expired", "decision": "Fresh checks required", "detail": "Repeat route validation on the retained file. There is no need to rebuild it."},
+    "restricted": {"label": "Metadata only", "decision": "Read access limited", "detail": "This viewer can inspect metadata only. File download and import are unavailable."},
+    "quarantine": {"label": "Digest mismatch", "decision": "Location quarantined", "detail": "The stored file no longer matches the receipt. Block reads and imports until a verified copy of the same content is available."}
+  }
+}

@@ -1,0 +1,102 @@
+namespace local
+
+@derive(std.Json)
+priv struct RecordedIntake {
+    received: str, archived: bool, subject: str, outcome: flow.PushOutcome,
+    @std.Json(omit_empty) merge_group: str = "",
+    @std.Json(omit_empty) tag: Option<flow.TagNotice> = .None,
+}
+
+@derive(std.Json)
+priv struct ComparedDelivery { attempt: githubapp.DeliveryAttempt, intake: Option<RecordedIntake> }
+
+@derive(std.Json)
+priv struct DeliveryComparison {
+    registration: str, activation: str, observed_at: str, items: Vec<ComparedDelivery> = [],
+    @std.Json(omit_empty) next: str = "",
+    @std.Json(omit_empty) scan: Option<ScanPosition> = .None,
+}
+
+/// A GUID match covers the provider event, not an individual transport
+/// attempt. The listing cannot tell which branch, tag, PR or group was sent.
+priv fn compare_intake(attempt: githubapp.DeliveryAttempt, page: flow.PushHistory)
+    -> Option<RecordedIntake> fails { Problem } {
+    for item in page.items {
+        let push = item.push
+        if push.event.id.delivery != attempt.delivery { continue }
+        if (attempt.event == "merge_group") != !push.event.merge_group.is_empty() ||
+            (attempt.event == "pull_request") != push.pull_action.is_some() ||
+            push.pull_action != githubapp.pull_action(attempt.action ?? "") ||
+            item.outcome is .Paused || item.outcome is .Replaced {
+            fail problem("GitHub delivery differs from local intake")
+        }
+        return .Some(RecordedIntake { received:push.received.clone(),archived:push.generation != page.generation,
+            subject:push.event.subject.clone(),merge_group:push.event.merge_group.clone(),tag:push.tag.clone(),
+            outcome:item.outcome.clone() })
+    }
+    .None
+}
+
+/// The installation lookup and delivery listing use the App's identity.
+/// Serialize only those network reads, across all of its registrations.
+priv fn fetch_delivery_page(repo: snapshots.GitHubRepository, key: str, cursor: str) -> githubapp.DeliveryPage
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let .Some(c) = repo.connection else { fail problem("Expected a GitHub App registration") }
+    let owner = exclusive("github-deliveries-${c.app}")?
+    defer std.sys.Fs.close_quiet(move owner)
+    let state = Channel.storage()?
+    try { githubapp.deliveries(state,repo,key,cursor)? } catch { err => fail problem(err.message) }
+}
+
+/// App-wide metadata requires a separate explicit operator action. Never
+/// invoke it from fetch, delivery processing, check reporting or a watcher.
+priv fn inspect_deliveries(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube pushes NAME ACTIVATION --app-deliveries --key /private/key.pem [--cursor NEXT]"
+    if (args.len() != 6 && args.len() != 8) || !flow.digest(args[2]) || args[4] != "--key" ||
+        !args[5].starts_with("/") || (args.len() == 8 && (args[6] != "--cursor" || !githubapp.valid_delivery_cursor(args[7]))) {
+        fail problem(usage)
+    }
+    let cursor = if args.len() == 8 { args[7].clone() } else { "" }
+    let name = args[1]
+    let active = args[2]
+    let period = observation_period(name,path,active)?
+    let reg = registered(name,active)?
+    let .Some(repo) = reg.github else { fail problem("Expected a GitHub App registration") }
+    let page = fetch_delivery_page(repo,args[5],cursor)?
+    let observed = std.time.format_rfc3339(std.sys.Clock.wall())
+    let guard = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let report = compare_page(name,active,path,period,page,observed)?
+    print_comparison(report)?
+}
+
+/// Caller holds the registration reader through comparison and any save.
+priv fn compare_page(name: str, active: str, path: str, period: u64, page: githubapp.DeliveryPage, observed: str)
+    -> DeliveryComparison needs { Channel, std.sys.Fs } fails { Problem } {
+    if flow.reading_period(pointer(path)?,active) != .Some(period) {
+        fail problem("Registration changed during GitHub observation")
+    }
+    let report = DeliveryComparison { registration:name.clone(),activation:active.clone(),
+        observed_at:observed.clone(),next:page.next.clone() }
+    let q = flow.PushHistoryQuery { registration:name.clone(),activation:active.clone() }
+    for attempt in page.attempts {
+        if !q.deliveries.contains(attempt.delivery) { q.deliveries.push(attempt.delivery.clone()) }
+    }
+    let history = if q.deliveries.is_empty() || before_first_submission()? {
+        flow.PushHistory { items:[] }
+    } else {
+        let .PushHistory(items) = Channel.call(.PushHistory(q.clone()))? else { fail problem("Cannot verify intake history") }
+        if !flow.valid_push_history(q,items) { fail problem("Unexpected intake history") }
+        items
+    }
+    for attempt in page.attempts {
+        report.items.push(ComparedDelivery { attempt:attempt.clone(),intake:compare_intake(attempt,history)? })
+    }
+    report
+}
+
+priv fn print_comparison(report: DeliveryComparison) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot write GitHub delivery comparison")
+    0
+}

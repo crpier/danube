@@ -1,0 +1,541 @@
+namespace local
+
+/// The observer runs outside the disposable scope. Keep its intent and
+/// observations on the host. A restart can only close the recorded domain.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuestJournal {
+    id: flow.ProbeId, boot: str = "", attempt: str = "",
+    @std.Json(omit_empty) result: Option<flow.GuestObservation> = .None,
+    @std.Json(omit_empty) result_signature: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuestRecord { journal: GuestJournal, checksum: str }
+
+priv fn host_boot() -> str needs { std.sys.Fs } fails { Problem } {
+    let boot = std.text.trim(kernel_text("/proc/sys/kernel/random/boot_id")?)
+    if !flow.probe_uuid(boot) { fail problem("Cannot identify the host boot") }
+    boot
+}
+
+priv fn journal_valid(j: GuestJournal) -> bool {
+    if j.result_signature.len() > 1024 || (!j.result_signature.is_empty() && j.result.is_none()) ||
+        j.id.scope.is_none() || !flow.valid_probe_request(.Reserve { id:j.id.clone() }) ||
+        (!j.boot.is_empty() && !flow.probe_uuid(j.boot)) ||
+        (!j.attempt.is_empty() && (j.boot.is_empty() || !flow.probe_uuid(j.attempt))) { return false }
+    if j.result is .Some(r) {
+        if j.attempt.is_empty() || !valid_probe(r) || r.domain != j.id.domain || r.boot != j.boot ||
+            !flow.guest_output(j.id,j.attempt,r.product,r.digest) { return false }
+        let .Some(u) = r.usage else { return false }
+        return flow.valid_usage(u)
+    }
+    true
+}
+
+priv fn record_guest(dir: str, j: GuestJournal) needs { std.sys.Fs } fails { Problem } {
+    if !journal_valid(j) { fail problem("Invalid guest observation") }
+    let record = GuestRecord { journal:j.clone(),checksum:hash(std.json.encode(j)) }
+    let raw = std.json.encode(record)
+    if raw.len() > 4096 { fail problem("Oversized guest journal") }
+    std.sys.Fs.write_durable("$dir/probe-${j.id.domain}.json",raw,.Stable)
+        ?? fail problem("Cannot persist guest observation")
+}
+
+priv fn read_guest(dir: str, domain: str) -> GuestJournal needs { std.sys.Fs } fails { Problem } {
+    if !flow.probe_uuid(domain) { fail problem("Expected guest domain UUID") }
+    let raw = read_file("$dir/probe-$domain.json",4096)?
+    let r = std.json.decode<GuestRecord>(raw) ?? fail problem("Invalid guest journal")
+    if std.json.encode(r) != raw || hash(std.json.encode(r.journal)) != r.checksum ||
+        r.journal.id.domain != domain || !journal_valid(r.journal) { fail problem("Invalid guest journal") }
+    r.journal
+}
+
+priv fn inspect_guest(domain: str) -> Option<flow.ProbeOffer> needs { Channel } fails { Problem } {
+    match Channel.call(.Probe(.Inspect { domain:domain.clone() }))? {
+        .Missing => .None,
+        .Probe(r) => {
+            if !flow.valid_offer(r.offer) || !r.payload.is_empty() || r.fresh ||
+                (!domain.is_empty() && r.offer.id.domain != domain) { fail problem("Invalid guest receipt") }
+            .Some(r.offer.clone())
+        },
+        _ => fail problem("Cannot inspect guest"),
+    }
+}
+
+/// Check the unit and the actual cgroup. An absent unit alone does not
+/// prove that all of its processes and private mounts have disappeared.
+priv fn scope_present(domain: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let unit = "danube-probe-$domain.scope"
+    let group = "${guest_slice()?}/$unit"
+    let status = system_tool("systemctl",["--user","show","--property=LoadState,ActiveState,ControlGroup",unit])?
+    if !(status.status is .Code { code:0 }) { fail problem("Cannot inspect guest scope") }
+    let present = std.sys.Fs.exists("/sys/fs/cgroup$group") ?? fail problem("Cannot inspect guest cgroup")
+    let loaded = false
+    let active = false
+    let expected = false
+    let missing = false
+    let inactive = false
+    let empty = false
+    let count = 0u64
+    for line in std.text.lines(status.stdout) {
+        count += 1
+        if line == "LoadState=loaded" { loaded = true }
+        else if line == "ActiveState=active" { active = true }
+        else if line == "ControlGroup=$group" { expected = true }
+        else if line == "LoadState=not-found" { missing = true }
+        else if line == "ActiveState=inactive" { inactive = true }
+        else if line == "ControlGroup=" { empty = true }
+    }
+    if count == 3 && loaded && active && expected && present { return true }
+    if count == 3 && !present && missing && inactive && empty { return false }
+    fail problem("Uncertain guest scope state")
+}
+
+priv fn await_disposal(domain: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let deadline = std.sys.Clock.now()+3_000_000_000
+    loop {
+        if (try scope_present(domain)) is .Ok(false) { return }
+        if std.sys.Clock.now() >= deadline { fail problem("Guest scope still active or unverified: $domain") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The controller may already have committed retirement if the process
+/// died before saving the local release. A historical recovery must never
+/// clear a different reservation, including one on another controller.
+priv fn release_guest_slot(dir: str, closed: flow.ProbeOffer) needs { std.sys.Fs } fails { Problem } {
+    if closed.retired.is_empty() || !flow.valid_offer(closed) { fail problem("Missing guest retirement") }
+    let guard = guest_gate_lock(dir)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let state = guest_state(dir)?
+    if state.held != closed.id.domain { return }
+    state.held = ""
+    save_guest(dir,state)?
+}
+
+/// Only a result signed before the journal write can cross a restart.
+/// Never sign a result from a recovered journal. The original controller
+/// deadline still applies.
+priv fn deliver_guest_result(dir: str, j: GuestJournal, o: flow.ProbeOffer) -> flow.ProbeOffer
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if j.result_signature.is_empty() { return o.clone() }
+    let .Some(result) = j.result else { fail problem("Missing signed guest result") }
+    let .Some(u) = result.usage else { fail problem("Missing usage observation") }
+    let signer = signatures.Signer { id:"observer",key:o.observer.clone() }
+    let signed = o.clone()
+    signed.product = result.product.clone()
+    let packet = flow.guest_result(signed,result.digest,u)
+    if !verify_guest_packet(dir,.GuestResult,signer,packet,j.result_signature)? {
+        fail problem("Invalid guest result signature")
+    }
+    if !o.accepted.is_empty() { return o.clone() }
+    let request = flow.Probe.Result { id:j.id.clone(),boot:j.boot.clone(),attempt:j.attempt.clone(),
+        digest:result.digest.clone(),usage:result.usage,signature:j.result_signature.clone(),product:result.product.clone() }
+    let reply = Channel.call(.Probe(request.clone()))?
+    if reply is .Conflict {
+        // A late observation cannot become a report. Allow disposal only
+        // after confirming that the original result window has closed.
+        if flow.guest_result_expired(o,std.sys.Clock.wall().ns) { return o.clone() }
+    }
+    let .Probe(r) = reply else { fail problem("Controller refused guest result") }
+    if !r.payload.is_empty() || r.offer.accepted.is_empty() ||
+        flow.change_offer(o,request,r.offer.accepted,o.policy,"") != .Some(r.offer.clone()) {
+        fail problem("Invalid guest result receipt")
+    }
+    r.offer.clone()
+}
+
+priv fn retire_guest(dir: str, domain: str) -> flow.ProbeOffer
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let j = read_guest(dir,domain)?
+    let .Some(s) = j.id.scope else { fail problem("Missing scoped reservation") }
+    let .Some(o) = inspect_guest(domain)? else { fail problem("Missing guest reservation") }
+    // A reply may be lost between Ready and the host's attempt write.
+    // Result is always recorded on the host before being sent.
+    if j.id != o.id || (!o.boot.is_empty() && j.boot != o.boot) ||
+        (!j.attempt.is_empty() && j.attempt != o.attempt) ||
+        (!o.accepted.is_empty() && !(j.result is .Some(r) && r.digest == o.digest && r.usage == o.usage && r.product == o.product)) {
+        fail problem("Guest journal differs from controller")
+    }
+    if !o.retired.is_empty() { release_guest_slot(dir,o)?; return o }
+    if s.host_boot != host_boot()? { fail problem("Cannot verify guest scope across host restart") }
+    await_disposal(domain)?
+    let observed = deliver_guest_result(dir,j,o)?
+    if signatures.public_key("$dir/observer.pub") != .Some(s.observer.clone()) { fail problem("Observer key changed") }
+    loop {
+        let packet = flow.guest_retirement(observed)
+        let signature = signatures.sign(dir,.GuestRetirement,packet) ?? fail problem("Cannot sign guest cleanup")
+        let reply = Channel.call(.Probe(.Retire { id:j.id.clone(),attempt:o.attempt.clone(),signature }))?
+        if reply is .Probe(r) {
+            if r.offer.retired.is_empty() || !flow.valid_offer(r.offer) ||
+                flow.guest_retirement(r.offer) != packet { fail problem("Invalid guest retirement") }
+            release_guest_slot(dir,r.offer)?
+            return r.offer.clone()
+        }
+        // A queue deadline or operator cancellation can race disposal.
+        // Sign once more only for that exact, one-way change.
+        if reply is .Conflict && observed.cancelled.is_empty() && o.attempt.is_empty() &&
+            inspect_guest(domain)? is .Some(current) && !current.cancelled.is_empty() {
+            observed.cancelled = current.cancelled.clone()
+            if observed == current { continue }
+        }
+        fail problem("Controller refused guest cleanup")
+    }
+}
+
+priv fn guest_frame(mut child: std.sys.IoChild, deadline: u64, limit: u64) -> str
+    needs { std.sys.Clock } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail problem("Guest response deadline elapsed") }
+        let start = bytes.len()
+        let n = child.read_stdout_within(mut bytes,deadline-now) ?? fail problem("Interrupted guest observer")
+        if n == 0 { fail problem("Guest scope disconnected") }
+        if complete_line(bytes,start,limit)? { return line_text(move bytes)? }
+    }
+}
+
+/// An enable following a drain grants no authority to a boot that was
+/// already under way. Keep this lock only through the controller decision.
+priv fn authorize_probe(dir: str, id: flow.ProbeId, reservation: Option<flow.ProbeOffer>, boot: str) -> flow.ProbeReceipt
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let .Some(s) = id.scope else { fail problem("Missing scoped reservation") }
+    let guard = guest_gate_lock(dir)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let state = guest_state(dir)?
+    let .Some(i) = state.installed else { fail problem("Missing guest installation") }
+    let .Some(g) = state.gate else { fail problem("Missing guest policy revision") }
+    if !flow.preparing_allowed(id,std.sys.Clock.wall().ns) || (id.batch.is_some() && !guest_batch(dir)?.contains(id)) {
+        fail problem("Guest queue or batch expired or changed before handoff")
+    }
+    if g.draining || state.revoked || s.revision != .Some(g.revision) ||
+        (if reservation.is_none() { !state.held.is_empty() } else { state.held != id.domain }) ||
+        !flow.guest_permits(i.bundle,id) || !flow.guest_live(i.bundle,std.sys.Clock.wall().ns) ||
+        signatures.public_key("$dir/observer.pub") != .Some(s.observer.clone()) {
+        fail problem("Guest policy changed before handoff")
+    }
+    let q = flow.Probe.Reserve { id:id.clone() }
+    if reservation is .Some(o) {
+        if o.id != id || !flow.probe_uuid(boot) { fail problem("Unexpected guest reservation") }
+        let signature = signatures.sign(dir,.GuestReady,flow.guest_readiness(o,boot))
+            ?? fail problem("Cannot sign guest readiness")
+        q = .Ready { id:id.clone(),boot:boot.clone(),signature }
+    }
+    let .Probe(r) = Channel.call(.Probe(q))? else { fail problem("Controller refused guest offer") }
+    if reservation.is_none() {
+        if !r.fresh || !flow.valid_offer(r.offer) || r.offer.id != id || !r.offer.assigned.is_empty() ||
+            !r.offer.retired.is_empty() || !r.offer.cancelled.is_empty() || !r.payload.is_empty() {
+            fail problem("Expected a fresh guest reservation")
+        }
+        state.held = id.domain.clone()
+        save_guest(dir,state)?
+    }
+    r
+}
+
+priv fn scoped_exchange(mut child: std.sys.IoChild, dir: str, mut j: GuestJournal, start: flow.ScopedBoot, tick: u64) -> flow.ProbeOffer
+    needs { Channel, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let deadline = tick+8_000_000_000
+    if guest_frame(mut child,deadline,32)? != "danube-guest-scope-v1" || !scope_present(j.id.domain)? {
+        fail problem("Guest scope did not start")
+    }
+    child.write_all("${std.json.encode(start)}\n") ?? fail problem("Cannot authorize guest preparation")
+    j.boot = guest_frame(mut child,deadline,36)?
+    if !flow.probe_uuid(j.boot) || !scope_present(j.id.domain)? || std.sys.Clock.now() >= deadline {
+        fail problem("Guest not ready for handoff")
+    }
+    record_guest(dir,j)?
+    let r = authorize_probe(dir,j.id,.Some(start.offer.clone()),j.boot)?
+    let o = r.offer
+    let expected = flow.change_offer(start.offer,.Ready { id:j.id.clone(),boot:j.boot.clone() },o.assigned,o.policy,o.attempt)
+    if !r.fresh || expected != .Some(o.clone()) || o.attempt.is_empty() ||
+        j.id.input.is_some() != !r.payload.is_empty() { fail problem("Lost fresh guest assignment") }
+    j.attempt = o.attempt.clone()
+    record_guest(dir,j)?
+    if std.sys.Clock.now() >= deadline { fail problem("Guest handoff expired") }
+    child.write_all("${std.json.encode(r)}\n") ?? fail problem("Guest assignment interrupted")
+    child.close_stdin()
+    let until = tick+flow.GUEST_RESULT_NS.to_u64()
+    if flow.wheel_service(j.id.service) {
+        let frame = guest_frame(mut child,until,45056)?
+        let output = std.json.decode<flow.GuestOutput>(frame) ?? fail problem("Missing guest output")
+        if std.json.encode(output) != frame { fail problem("Noncanonical guest output") }
+        let .Some(file) = output.observation.product else { fail problem("Missing wheel receipt") }
+        j.result = .Some(output.observation.clone())
+        if !journal_valid(j) { fail problem("Unexpected guest result") }
+        let bytes = flow.guest_product(output.data,file) ?? fail problem("Invalid wheel transfer")
+        if j.id.work.is_some() {
+            let maintenance = hold_state(Channel.storage()?)?
+            defer std.sys.Fs.close_quiet(move maintenance)
+            publish(artifacts(true)?,file.digest,bytes.view_of())?
+        }
+        o.product = .Some(file.clone())
+        return o.clone()
+    }
+    let raw = guest_frame(mut child,until,1024)?
+    let result = std.json.decode<flow.GuestObservation>(raw) ?? fail problem("Missing guest result")
+    if std.json.encode(result) != raw { fail problem("Noncanonical guest result") }
+    j.result = .Some(result)
+    if !journal_valid(j) { fail problem("Unexpected guest result") }
+    o.clone()
+}
+
+priv fn run_scoped(cmd: std.sys.Command, dir: str, mut j: GuestJournal, start: flow.ScopedBoot, tick: u64)
+    needs { Channel, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? fail problem("Cannot start guest scope")
+    let checked = try scoped_exchange(mut child,dir,mut j,start,tick)
+    let assigned = match checked {
+        .Err(reason) => { child.abort(); fail reason },
+        .Ok(o) => o.clone(),
+    }
+    let out = child.close() ?? fail problem("Guest scope exit unknown")
+    if out.timed_out || !(out.status is .Code { code:0 }) || !out.stdout.is_empty() || !out.stderr.is_empty() {
+        fail problem("Guest scope failed or returned trailing data")
+    }
+    let .Some(result) = j.result else { fail problem("Missing guest result") }
+    let .Some(u) = result.usage else { fail problem("Missing usage observation") }
+    let packet = flow.guest_result(assigned,result.digest,u)
+    j.result_signature = signatures.sign(dir,.GuestResult,packet) ?? fail problem("Cannot sign guest result")
+    // A changed private key must not leave an unrecoverable journal.
+    let signer = signatures.Signer { id:"observer",key:assigned.observer.clone() }
+    if !verify_guest_packet(dir,.GuestResult,signer,packet,j.result_signature)? {
+        fail problem("Observer signed the guest result with a different key")
+    }
+    record_guest(dir,j)?
+}
+
+priv fn probe_service(flag: str) -> Option<flow.GuestService> {
+    match flag {
+        "--sqlite" => .Some(.Sqlite), "--wheel" => .Some(.Wheel), "--wheel-files" => .Some(.WheelFiles),
+        _ => .None,
+    }
+}
+
+priv fn manual_grant(args: [str]) -> Option<flow.ProbeId> needs { std.sys.Fs } fails { Problem } {
+    if args.len() != 6 { return .None }
+    let raw = read_file(args[5],2048)?
+    let grant = std.json.decode<flow.ProbeId>(raw) ?? fail problem("Invalid guest grant")
+    if args[4] == "--job" && grant.work.is_none() { fail problem("Expected a guest job grant") }
+    if args[4] == "--scratch" && grant.scratch.is_none() { fail problem("Expected a scratch grant") }
+    if grant.input.is_none() || grant.batch.is_some() || grant.work.is_some() != (args[4] == "--job") ||
+        (grant.work.is_none() && (grant.scratch.is_some() != (args[4] == "--scratch") ||
+            grant.service != probe_service(args[4]))) || flow.probe_packet(grant) != raw {
+        fail problem("Unexpected guest grant")
+    }
+    .Some(grant)
+}
+
+priv fn guest_context(dir: str, serial: str, grant: Option<flow.ProbeId>) -> (str,flow.GuestBundle,flow.ProbeId,str)
+    needs { Channel, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let state = guest_state(dir)?
+    let .Some(i) = state.installed else { fail problem("Missing guest installation") }
+    if serial != "${state.serial}" || state.revoked || !flow.guest_live(i.bundle,std.sys.Clock.wall().ns) {
+        fail problem("Expected a current approved guest serial")
+    }
+    let .Some(g) = state.gate else { fail problem("Missing guest policy revision") }
+    if g.draining { fail problem("Guest worker draining") }
+    if !state.held.is_empty() { fail problem("Recover held guest ${state.held} before preparation") }
+    let path = "$dir/${i.directory}"
+    private_dir(path,false)?
+    guest_signature(dir,state.key,i.bundle,i.signature)?
+    guest_parts(path,i.bundle,.None)?
+    let observer = signatures.public_key("$dir/observer.pub") ?? fail problem("Missing observer public key")
+    if observer == state.key || !signatures.observer_ready(dir,observer) { fail problem("Expected a separate guest observer key") }
+    let .Fleet(f) = Channel.call(.Workers(.Show))? else { fail problem("Missing controller fleet") }
+    let scope = flow.ProbeScope { host_boot:host_boot()?,observer,revision:.Some(g.revision) }
+    let id = if grant is .Some(p) {
+        if p.generation != f.generation || p.profile != flow.guest_profile(i.bundle) || p.scope != .Some(scope) {
+            fail problem("Unexpected guest grant")
+        }
+        p.clone()
+    } else {
+        let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate guest domain")
+        flow.ProbeId { domain:uuid.text(),generation:f.generation.clone(),profile:flow.guest_profile(i.bundle),scope:.Some(scope) }
+    }
+    if !flow.valid_probe_request(.Reserve { id:id.clone() }) { fail problem("Invalid guest scope or fleet generation") }
+    if !flow.guest_permits(i.bundle,id) { fail problem("Guest grant differs from signed program") }
+    (path,i.bundle.clone(),id,state.key.clone())
+}
+
+/// Produce a candidate packet only. No journal, new authority, reservation
+/// or transfer until the operator installs the exact grant on both sides.
+priv fn propose_probe(args: [str]) -> u8
+    needs { Channel, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let branch = args.len() == 13 && flow.wheel_service(probe_service(args[4])) &&
+        args[8] == "--from-link" && flow.digest(args[9]) && args[10] == "--validation" &&
+        flow.token(args[11]) && flow.digest(args[12])
+    let linked = branch || ((args.len() == 10 && probe_service(args[4]).is_some()) ||
+        (args.len() == 11 && args[4] == "--scratch")) &&
+        args[args.len()-2] == "--from-link" && flow.digest(args[args.len()-1])
+    let count = if branch { 8u64 } else if linked { args.len()-2 } else { args.len() }
+    if !((count == 8 && (args[4] == "--input" || probe_service(args[4]).is_some())) || (count == 9 && args[4] == "--scratch" &&
+        ci.file_path(args[8]) && !args[8].contains("/"))) || !flow.token(args[5]) || !flow.token(args[6]) ||
+        !flow.digest(args[7]) {
+        fail problem("Usage: danube guest propose DIR SERIAL --input RUN JOB SHA256 | (--wheel | --wheel-files) RUN JOB SHA256 [--from-link PIN [--validation NAME ACTIVATION]] | --sqlite RUN JOB SHA256 [--from-link PIN] | --scratch RUN JOB SHA256 DIRECTORY [--from-link PIN]")
+    }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let work = read_work(args[5])?
+    let source: Option<flow.LinkedSource> = .None
+    if linked {
+        let fleet = worker_policy(.Show)?
+        let pin = args[count+1]
+        let validation: Option<flow.GuestValidation> = if branch {
+            let validator = flow.BranchValidator { registration:args[11].clone(),activation:args[12].clone() }
+            let head = pointer("${Channel.storage()?}/registrations/${validator.registration}")?
+            let resumes = flow.reading_period(head,validator.activation) ?? fail problem("Expected the current active registration")
+            let reg = registered(validator.registration,validator.activation)?
+            let .Some(c) = reg.connection else { fail problem("Expected a connected repository") }
+            let task = flow.producer(work.graph,args[6],work.graph.stages.len()) ?? fail problem("Missing validation job")
+            .Some(flow.GuestValidation { project:c.project.clone(),validator,resumes,job:args[6].clone(),recipe:task.recipe.clone() })
+        } else { .None }
+        source = flow.linked_source_at(fleet,pin,fleet.revision,validation)
+        if source.is_none() || work.graph.worker != pin { fail problem("Expected a signed linked producer on the approved pin") }
+    }
+    let .Some(entry) = flow.guest_input(work.graph,work.id,work.source,args[6],source) else {
+        fail problem("Expected a successful retained direct local build or an explicitly approved linked producer")
+    }
+    if work.archived.is_some() || entry.artifact.digest != args[7] || entry.artifact.bytes == 0 {
+        fail problem("Expected a current nonempty artifact matching the digest")
+    }
+    let data = product(work,entry.job,entry.slot)?
+    private_dir(args[2],false)?
+    let guard = guest_gate_lock(args[2])?
+    defer std.sys.Fs.close_quiet(move guard)
+    let (_,bundle,id,publisher) = guest_context(args[2],args[3],.None)?
+    id.input = .Some(entry.clone())
+    id.linked_source = source
+    id.service = probe_service(args[4])
+    if args[4] == "--scratch" {
+        let packed = check_scratch("./${args[8]}",entry,data.view_of())?
+        id.scratch = .Some(flow.Scratch { manifest:packed.manifest.clone(),index:packed.index.clone() })
+        if bundle.program is .Some(p) { id.line = p.line.clone() }
+    }
+    if !flow.valid_probe_request(.Reserve { id:id.clone() }) || !flow.guest_permits(bundle,id) {
+        fail problem("Artifact or image differs from the signed guest profile")
+    }
+    confirm_guest_preview(id,publisher)?
+    std.sys.Stdio.write_out(flow.probe_packet(id)) ?? fail problem("Cannot write guest proposal")
+    0
+}
+
+priv fn confirm_guest_preview(id: flow.ProbeId, publisher: str) needs { Channel } fails { Problem } {
+    let request = flow.GuestPreview { id:id.clone(),publisher:publisher.clone() }
+    let .GuestPreview(confirmed) = Channel.call(.GuestPreview(request))? else {
+        fail problem("Cannot verify guest profile or producer evidence; inspect the original approval, custody and retirement")
+    }
+    if confirmed != id { fail problem("Unexpected controller guest preview") }
+}
+
+priv fn start_guest(dir: str, serial: str, grant: Option<flow.ProbeId>) -> flow.ProbeOffer
+    needs { Channel, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let (path,bundle,id,_) = guest_context(dir,serial,grant)?
+    let domain = id.domain.clone()
+    if (std.sys.Fs.exists("$dir/probe-$domain.json") ?? true) || inspect_guest(domain)?.is_some() ||
+        scope_present(domain)? { fail problem("Guest domain already used") }
+    let cmd = guest_launcher(path,domain)?
+    let j = GuestJournal { id:id.clone() }
+    record_guest(dir,j)?
+    let tick = std.sys.Clock.now()
+    let r = authorize_probe(dir,id,.None,"")?
+    std.sys.Stdio.eprintln("Guest reserved: $domain")
+    let start = flow.ScopedBoot { offer:r.offer.clone(),bundle,deadline_ns:tick+8_000_000_000 }
+    let checked = try run_scoped(cmd,dir,mut j,start,tick)
+    let closed = retire_guest(dir,domain)?
+    if checked is .Err(reason) { fail reason }
+    if closed.accepted.is_empty() { fail problem("Guest result window expired") }
+    closed
+}
+
+priv fn guest_target(pin: str) -> flow.Placement needs { Channel } fails { Problem } {
+    approved_guest(worker_policy(.Show)?,pin)?
+}
+
+priv fn approved_guest(f: flow.Fleet, pin: str) -> flow.Placement fails { Problem } {
+    for t in f.allowed {
+        if t.pin == pin && t.guest is .Some(route) {
+            if route.linked_source is .Some(link) && flow.linked_source_at(f,link.pin,f.revision,link.validation) != route.linked_source {
+                fail problem("Linked producer approval withdrawn; qualify a new guest route")
+            }
+            return t.clone()
+        }
+    }
+    fail problem("No approved guest route for this pin")
+}
+
+priv fn guest_probe_command(args: [str]) -> u8
+    needs { Channel, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube guest probe DIR SERIAL [--input GRANT | --sqlite GRANT | --wheel GRANT | --wheel-files GRANT | --scratch GRANT | --job GRANT] | inspect [DOMAIN] | cancel DOMAIN | recover DIR DOMAIN | allow DOMAIN GENERATION REVISION [--preparations COUNT SECONDS | --fleet-preparations COUNT SECONDS [--project-preparations NAME COUNT SECONDS]] | grant RUN | batch SECONDS (RUN ... | --ready PIN MAX) | supervise DIR SERIAL"
+    if args[1] == "propose" { return propose_probe(args)? }
+    if args[1] == "allow" {
+        if (args.len() != 5 && args.len() != 8 && args.len() != 12) ||
+            !flow.probe_uuid(args[2]) || !flow.digest(args[3]) { fail problem(usage) }
+        let revision = std.num.parse_u64(args[4]) ?? fail problem(usage)
+        if args[4] != "$revision" || revision >= 128 { fail problem(usage) }
+        let preparations: Option<flow.PreparationLimit> = .None
+        let project: Option<flow.PreparationLimit> = .None
+        if args.len() >= 8 {
+            let count = std.num.parse_u64(args[6]) ?? fail problem(usage)
+            let seconds = std.num.parse_u64(args[7]) ?? fail problem(usage)
+            let limit = flow.PreparationLimit { count,seconds }
+            if args[5] == "--fleet-preparations" { limit.scope = .Some(.Fleet) }
+            else if args[5] != "--preparations" { fail problem(usage) }
+            if args[6] != "$count" || args[7] != "$seconds" { fail problem(usage) }
+            preparations = .Some(limit)
+        }
+        if args.len() == 12 {
+            let count = std.num.parse_u64(args[10]) ?? fail problem(usage)
+            let seconds = std.num.parse_u64(args[11]) ?? fail problem(usage)
+            if args[8] != "--project-preparations" || args[10] != "$count" || args[11] != "$seconds" { fail problem(usage) }
+            project = .Some(flow.PreparationLimit { count,seconds,project:args[9].clone() })
+        }
+        if !flow.valid_preparation_policy(preparations,project) { fail problem(usage) }
+        let .Some(o) = inspect_guest(args[2])? else { fail problem("Missing guest qualification") }
+        if project is .Some(limit) && flow.guest_validation(o.id.linked_source) is .Some(v) && limit.project != v.project {
+            fail problem("Guest preparation project must match the connected repository: ${v.project}")
+        }
+        let .Some(target) = flow.qualified_guest(o,preparations,project) else { fail problem("Expected a retired scoped scratch, wheel or SQLite qualification") }
+        let _ = worker_policy(.Allow { generation:args[3].clone(),revision,target:target.clone() })?
+        std.sys.Stdio.write_out("${std.json.encode(target)}\n") ?? fail problem("Cannot report guest approval")
+        return 0
+    }
+    if args[1] == "batch" { return propose_batch(args)? }
+    if args[1] == "grant" {
+        if args.len() != 3 || !flow.probe_uuid(args[2]) { fail problem(usage) }
+        let (_,id) = propose_guest(args[2])?
+        std.sys.Stdio.write_out(flow.probe_packet(id)) ?? fail problem("Cannot write guest job grant")
+        return 0
+    }
+    if args[1] == "cancel" {
+        if args.len() != 3 || !flow.probe_uuid(args[2]) { fail problem(usage) }
+        let .Some(o) = inspect_guest(args[2])? else { fail problem("Missing guest offer") }
+        if !o.attempt.is_empty() || !o.retired.is_empty() { fail problem("Guest no longer preparing") }
+        let .Probe(r) = Channel.call(.Probe(.Cancel { id:o.id.clone() }))? else { fail problem("Guest no longer preparing") }
+        if !flow.valid_offer(r.offer) || r.offer.id != o.id || r.offer.cancelled.is_empty() {
+            fail problem("Invalid guest cancellation")
+        }
+        std.sys.Stdio.write_out("${std.json.encode(r.offer)}\n") ?? fail problem("Cannot report guest cancellation")
+        return 0
+    }
+    if args[1] == "inspect" {
+        if args.len() > 3 || (args.len() == 3 && !flow.probe_uuid(args[2])) { fail problem(usage) }
+        let o = inspect_guest(if args.len() == 3 { args[2].clone() } else { "" })?
+        std.sys.Stdio.write_out("${std.json.encode(o)}\n") ?? fail problem("Cannot report guest state")
+        return 0
+    }
+    if (args.len() != 4 && !(args.len() == 6 && args[1] == "probe" &&
+        (args[4] == "--input" || probe_service(args[4]).is_some() || args[4] == "--scratch" || args[4] == "--job") && args[5].starts_with("/"))) ||
+        !args[2].starts_with("/") { fail problem(usage) }
+    let dir = args[2]
+    private_dir(dir,false)?
+    let lock = std.sys.Fs.open(dir,.ReadNonBlockNoFollow) ?? fail problem("Missing guest directory")
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking) ?? fail problem("Guest policy busy")
+    if args[1] == "supervise" { return supervise_guests(dir,args[3])? }
+    let o = if args[1] == "recover" { retire_guest(dir,args[3])? } else { start_guest(dir,args[3],manual_grant(args)?)? }
+    std.sys.Stdio.write_out("${std.json.encode(o)}\n") ?? fail problem("Cannot report guest retirement")
+    0
+}

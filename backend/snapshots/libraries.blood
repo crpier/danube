@@ -1,0 +1,59 @@
+namespace snapshots
+
+/// The publisher signs the exact output of `danube library-pin`. It
+/// never selects a checkout, trust file, compiler flag or capability.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LibraryPin { pub name: str, pub commit: str, pub digest: str }
+
+pub fn library_packet(pin: LibraryPin) -> str { "${std.json.encode(pin)}\n" }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LibraryPublisher { pub key: str, pub signature: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Library {
+    pub name: str, pub digest: str, pub pinned: bool,
+    @std.Json(omit_empty) pub commit: str = "",
+    @std.Json(omit_empty) pub publisher: Option<LibraryPublisher> = .None,
+}
+
+pub fn valid_libraries(libraries: [Library]) -> bool {
+    if libraries.len() > 8 { return false }
+    for i in 0..libraries.len() {
+        let lib = libraries[i]
+        if !flow.token(lib.name) || !flow.digest(lib.digest) { return false }
+        for j in 0..i { if libraries[j].name == lib.name { return false } }
+        if lib.commit.is_empty() {
+            if lib.publisher.is_some() { return false }
+        } else if !lib.pinned || (lib.commit.len() != 40 && lib.commit.len() != 64) ||
+            !std.enc.is_lower_hex(lib.commit) { return false }
+        if lib.publisher is .Some(p) && (!flow.reviewer_key(p.key) || p.signature.len() > 1024 ||
+            !p.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") ||
+            !p.signature.ends_with("-----END SSH SIGNATURE-----\n")) { return false }
+    }
+    true
+}
+
+test "a shared helper pin fixes the name, complete Git ID and file digest" {
+    let id = std.text.repeat("b",40)
+    let hash = std.text.repeat("a",64)
+    let pin = LibraryPin { name:"version",commit:id.clone(),digest:hash.clone() }
+    assert library_packet(pin) == "{\"name\":\"version\",\"commit\":\"$id\",\"digest\":\"$hash\"}\n"
+    let lib = Library { name:"version",digest:hash.clone(),pinned:true,commit:id }
+    assert valid_libraries([lib.clone()])
+    assert !valid_libraries([lib.clone(),lib.clone()])
+    lib.pinned = false
+    assert !valid_libraries([lib.clone()])
+    lib.pinned = true
+    lib.commit = "HEAD"
+    assert !valid_libraries([lib.clone()])
+    lib.commit = hash
+    assert valid_libraries([lib.clone()])
+    lib.commit = ""
+    assert valid_libraries([lib.clone()])
+    lib.publisher = .Some(LibraryPublisher { key:"invalid",signature:"invalid" })
+    assert !valid_libraries([lib])
+}

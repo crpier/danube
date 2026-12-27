@@ -1,0 +1,46 @@
+namespace flow
+
+/// Private driver journal for preparation, uncertain launch and retirement.
+/// The driver owns the run lock throughout. The controller reads the same
+/// format during live inventory, without taking over any worker operation.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Intent {
+    pub run: str, pub attempt: str, pub source: str, pub engine: str, pub request: str,
+    pub container: str = "", pub retiring: bool = false,
+    /// Old journals and any ambiguous start default to non-replaceable.
+    pub before_start: bool = false,
+}
+
+pub fn collecting_intent(raw: str, run: str, source: str, job: Job, worker: str = "") -> bool {
+    let .Running { attempt } = job.phase else { return false }
+    let journal = std.json.decode<Intent>(raw) ?? return false
+    !journal.before_start && !journal.retiring && digest(job.container) &&
+        journal.run == run && journal.source == source && journal.attempt == attempt &&
+        journal.container == job.container && digest(journal.engine) && digest(journal.request) &&
+        (worker.is_empty() || journal.engine == worker) &&
+        std.json.encode(journal) == raw
+}
+
+test "a waiting collector requires the exact bound cleanup journal" {
+    let id = std.text.repeat("c",64)
+    let entry = Intent { run:"run",attempt:"a",source:"snapshot",container:id.clone(),engine:id.clone(),request:id.clone() }
+    let raw = std.json.encode(entry)
+    let job = Job { id:"build",label:"Build",dependencies:[],phase:.Running { attempt:"a" },container:id.clone() }
+    assert collecting_intent(raw,"run","snapshot",job)
+    assert collecting_intent(raw,"run","snapshot",job,id)
+    assert !collecting_intent(raw,"run","snapshot",job,std.text.repeat("d",64))
+    assert !collecting_intent(raw,"other","snapshot",job)
+    assert !collecting_intent(raw,"run","different",job)
+    job.phase = .Running { attempt:"b" }
+    assert !collecting_intent(raw,"run","snapshot",job)
+    job.phase = .Running { attempt:"a" }
+    job.container = std.text.repeat("d",64)
+    assert !collecting_intent(raw,"run","snapshot",job)
+    job.container = id
+    entry.before_start = true
+    assert !collecting_intent(std.json.encode(entry),"run","snapshot",job)
+    entry.before_start = false
+    entry.retiring = true
+    assert !collecting_intent(std.json.encode(entry),"run","snapshot",job)
+}

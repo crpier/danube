@@ -1,0 +1,273 @@
+namespace flow
+
+priv fn rollout_fixture() -> Rollout {
+    let before = std.text.repeat("a",64)
+    let next = std.text.repeat("b",64)
+    let s = TestService { port:5001,cluster:"east",container:"front",configuration:std.text.repeat("c",64),
+        previous:before.clone(),previous_manifest:"sha256:$before",desired:2 }
+    let transfer = Transfer { roster:before.clone(),at:"2026-12-01T00:00:00Z",missing:[] }
+    let p = Publication { target:"web",revision:std.text.repeat("d",64),candidate:std.text.repeat("e",64),
+        registry:TestRegistry { port:5000,repository:"web" },manifest:next.clone(),verified_once:true,transfer:.Some(transfer) }
+    let task = ServingTask { id:"one",revision:before.clone(),manifest:s.previous_manifest.clone(),healthy:true,serving:true }
+    let view = ServiceView { cluster:s.cluster.clone(),service:p.target.clone(),container:s.container.clone(),
+        configuration:s.configuration.clone(),revision:before.clone(),desired:2,deployments:1,
+        traffic_revision:before.clone(),tasks:[task.clone(),task] }
+    view.tasks[1].id = "two"
+    let decision = RolloutDecision { publication:p.clone(),service:s.clone(),baseline:view.clone(),issued:"2026-12-01T00:00:01Z" }
+    view.revision = next.clone()
+    view.traffic_revision = next.clone()
+    for i in 0..2 {
+        view.tasks[i].revision = next.clone()
+        view.tasks[i].manifest = "sha256:$next"
+    }
+    let deployment = Deployment { request:service_update(s,p),deployment:next,state:.Succeeded,current:view }
+    Rollout { decision,receipt:.Some(RolloutReceipt { observed:"2026-12-01T00:00:02Z",deployment }) }
+}
+
+test "a deployment needs the exact operation, configuration, traffic and distinct healthy tasks" {
+    let r = rollout_fixture()
+    assert valid_rollout(r)
+    let .Some(receipt) = r.receipt else { assert false; return }
+    let s = r.decision.service
+    let p = r.decision.publication
+    for i in 0..14 {
+        let d = receipt.deployment.clone()
+        match i {
+            0 => d.state = .Pending,
+            1 => d.request.operation = p.candidate.clone(),
+            2 => d.current.desired = 0,
+            3 => d.current.tasks = [],
+            4 => d.current.tasks[0].healthy = false,
+            5 => d.current.tasks[1].serving = false,
+            6 => d.current.tasks[1].manifest = "",
+            7 => d.current.tasks[0].id = "two",
+            8 => d.current.deployments = 2,
+            9 => d.current.traffic_revision = s.previous.clone(),
+            10 => d.current.configuration = s.previous.clone(),
+            11 => d.current.tasks[0].revision = s.previous.clone(),
+            12 => d.current.service = "other",
+            _ => d.request.image = "web:latest",
+        }
+        assert !resolved(s,p,d)
+    }
+    let d = receipt.deployment.clone()
+    d.state = .RolledBack
+    assert !resolved(s,p,d)
+    d.current = r.decision.baseline.clone()
+    assert resolved(s,p,d)
+    d.state = .Succeeded
+    assert !resolved(s,p,d)
+}
+
+test "a fresh service sample distinguishes drift from malformed or unrelated observations" {
+    let r = rollout_fixture()
+    let s = r.decision.service
+    let view = r.decision.baseline.clone()
+    view.tasks[0].id = "replacement"
+    assert serving(s,"web",view,s.previous,s.previous_manifest)
+    view.tasks[0].healthy = false
+    assert service_sample(s,"web",view) && !serving(s,"web",view,s.previous,s.previous_manifest)
+    view.tasks[0].id = "two"
+    assert !service_sample(s,"web",view)
+    view.tasks = []
+    assert service_sample(s,"web",view) && !serving(s,"web",view,s.previous,s.previous_manifest)
+    assert !service_sample(s,"other",view)
+    view.traffic_revision = "latest"
+    assert !service_sample(s,"web",view)
+}
+
+test "rollout evidence survives round trips and binds baseline, publication and clock" {
+    let r = rollout_fixture()
+    assert rollout_record(rollout_text(r)) == .Some(r.clone())
+    let .Some(done) = r.receipt else { assert false; return }
+    done.observed = "2026-12-01T00:00:00Z"
+    r.receipt = .Some(done)
+    assert rollout_record(rollout_text(r)).is_none()
+    r.receipt = .None
+    assert rollout_record(rollout_text(r)) == .Some(r.clone())
+    for i in 0..7 {
+        let bad = r.clone()
+        match i {
+            0 => bad.decision.baseline.tasks[0].manifest = "",
+            1 => bad.decision.issued = "2026-11-30T23:59:59Z",
+            2 => bad.decision.service.port = 5000,
+            3 => bad.decision.service.desired = 0,
+            4 => bad.decision.service.cluster = "../east",
+            5 => bad.decision.publication.verified_once = false,
+            _ => bad.decision.publication.transfer = .None,
+        }
+        assert !valid_rollout(bad)
+    }
+}
+
+test "a replacement ballot must follow the exact verified service result and ownership" {
+    let r = rollout_fixture()
+    let .Some(outcome) = service_outcome(r) else { assert false; return }
+    let opened = std.time.parse_rfc3339(outcome.observed)?.ns
+    let s = r.decision.service.clone()
+    s.previous = outcome.revision.clone()
+    s.previous_manifest = outcome.manifest.clone()
+    s.after = .Some(outcome.clone())
+    assert follows_rollout(s,"web",.None,opened,r)
+    assert !follows_rollout(s,"web",.None,opened-1,r)
+    assert !follows_rollout(s,"web",.Some(OrganizationId { name:"other" }),opened,r)
+    assert !follows_rollout(s,"other",.None,opened,r)
+    for i in 0..11 {
+        let changed = s.clone()
+        let after = outcome.clone()
+        match i {
+            0 => changed.port += 1,
+            1 => changed.container = "sidecar",
+            2 => changed.cluster = "west",
+            3 => changed.configuration = outcome.revision.clone(),
+            4 => changed.desired = 1,
+            5 => after.state = .RolledBack,
+            6 => after.state = .Pending,
+            7 => after.operation = outcome.receipt.clone(),
+            8 => after.receipt = outcome.operation.clone(),
+            9 => after.revision = outcome.receipt.clone(),
+            _ => after.manifest = "sha256:${outcome.operation}",
+        }
+        changed.after = .Some(after)
+        assert !follows_rollout(changed,"web",.None,opened,r)
+    }
+    r.receipt = .None
+    assert service_outcome(r).is_none() && !follows_rollout(s,"web",.None,opened,r)
+}
+
+test "a permanent no-effect fence requires a signed operation with no deployment and the original healthy service" {
+    let r = rollout_fixture()
+    let .Some(done) = r.receipt else { assert false; return }
+    let d = done.deployment
+    d.state = .Fenced
+    d.current = r.decision.baseline.clone()
+    let s = r.decision.service
+    let p = r.decision.publication
+    let deployment = d.deployment.clone()
+    d.deployment = ""
+    assert !resolved(s,p,d)
+    s.observer = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    assert resolved(s,p,d)
+    d.deployment = deployment
+    assert !resolved(s,p,d)
+    d.deployment = ""
+    d.current.tasks[0].healthy = false
+    assert !resolved(s,p,d)
+}
+
+test "a service dependency binds another successful deployment and a complete joint baseline" {
+    let prior = rollout_fixture()
+    let .Some(done) = prior.receipt.clone() else { assert false; return }
+    let proof = ServiceProof { nonce:std.text.repeat("a",64),signature:"-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n" }
+    prior.decision.service.observer = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    prior.decision.preflight = .Some(proof.clone())
+    proof.nonce = std.text.repeat("b",64)
+    done.operation = .Some(proof.clone())
+    proof.nonce = std.text.repeat("c",64)
+    done.current = .Some(proof)
+    prior.receipt = .Some(done.clone())
+    let .Some(outcome) = service_outcome(prior) else { assert false; return }
+    let opened = std.time.parse_rfc3339(outcome.observed)?.ns
+    let s = prior.decision.service.clone()
+    let dep = ServiceDependency { service:"web",container:s.container.clone(),configuration:s.configuration.clone(),
+        desired:2,outcome:outcome.clone() }
+    s.dependency = .Some(dep.clone())
+    let policy = ReviewPolicy { target:"frontend",requester:"dev",lifetime:60,test_source:"",test_job:"suite",
+        reviewers:[],slots:[],test_service:.Some(s.clone()),prerequisite:.Some(prior.decision.publication.clone()) }
+    assert dependency_matches(policy,opened,prior)
+    assert !dependency_matches(policy,opened-1,prior)
+    for i in 0..15 {
+        let changed = policy.clone()
+        let service = s.clone()
+        let pin = dep.clone()
+        match i {
+            0 => changed.target = "web",
+            1 => changed.prerequisite = .None,
+            2 => changed.organization = .Some(OrganizationId { name:"other" }),
+            3 => service.port += 1,
+            4 => service.cluster = "west",
+            5 => service.observer = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            6 => pin.outcome.state = .RolledBack,
+            7 => pin.outcome.state = .Fenced,
+            8 => pin.outcome.receipt = outcome.operation.clone(),
+            9 => pin.service = "other",
+            10 => pin.outcome.operation = outcome.receipt.clone(),
+            11 => pin.container = "other",
+            12 => pin.desired = 1,
+            13 => pin.configuration = outcome.revision.clone(),
+            _ => service.desired = 9,
+        }
+        service.dependency = .Some(pin)
+        changed.test_service = .Some(service)
+        assert !dependency_matches(changed,opened,prior)
+    }
+    let next = prior.clone()
+    next.receipt = .None
+    next.decision.service = s.clone()
+    next.decision.publication.target = "frontend"
+    next.decision.publication.revision = std.text.repeat("f",64)
+    next.decision.baseline.service = "frontend"
+    next.decision.issued = outcome.observed.clone()
+    assert !valid_rollout(next)
+    let view = done.deployment.current.clone()
+    view.tasks[0].id = "replacement"
+    next.decision.dependency = .Some(view.clone())
+    assert valid_rollout(next)
+    assert service_update(s,next.decision.publication).dependency == s.dependency
+    let pair = std.json.decode<ServicePair>(baseline_text(next.decision))?
+    assert pair.dependency == view && pair.service == next.decision.baseline
+    let result = done.deployment
+    let publication = next.decision.publication
+    result.request = service_update(s,publication)
+    result.current.service = "frontend"
+    assert !resolved(s,publication,result)
+    result.dependency = .Some(view.clone())
+    assert resolved(s,publication,result)
+    result.state = .RolledBack
+    result.current = next.decision.baseline.clone()
+    assert resolved(s,publication,result)
+    result.dependency = .None
+    assert !resolved(s,publication,result)
+    result.state = .Fenced
+    result.deployment = ""
+    assert resolved(s,publication,result)
+    result.dependency = .Some(view.clone())
+    assert !resolved(s,publication,result)
+    view.tasks[1].healthy = false
+    next.decision.dependency = .Some(view)
+    assert !valid_rollout(next)
+    next.decision.service.dependency = .None
+    assert !valid_rollout(next)
+}
+
+test "signed service history requires three distinct challenges and preserves the observer across ballots" {
+    let r = rollout_fixture()
+    let .Some(done) = r.receipt.clone() else { assert false; return }
+    let proof = ServiceProof { nonce:std.text.repeat("a",64),signature:"-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n" }
+    r.decision.preflight = .Some(proof.clone())
+    assert !valid_rollout(r)
+    r.decision.service.observer = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    assert !valid_rollout(r)
+    r.receipt = .None
+    assert valid_rollout(r)
+    proof.nonce = std.text.repeat("b",64)
+    done.operation = .Some(proof.clone())
+    done.current = .Some(proof.clone())
+    r.receipt = .Some(done.clone())
+    assert !valid_rollout(r)
+    proof.nonce = std.text.repeat("c",64)
+    done.current = .Some(proof)
+    r.receipt = .Some(done)
+    assert valid_rollout(r)
+    let .Some(outcome) = service_outcome(r) else { assert false; return }
+    let next = r.decision.service.clone()
+    next.previous = outcome.revision.clone()
+    next.previous_manifest = outcome.manifest.clone()
+    let opened = std.time.parse_rfc3339(outcome.observed)?.ns
+    next.after = .Some(outcome)
+    assert follows_rollout(next,"web",.None,opened,r)
+    next.observer = ""
+    assert !follows_rollout(next,"web",.None,opened,r)
+    next.observer = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert !follows_rollout(next,"web",.None,opened,r)
+}

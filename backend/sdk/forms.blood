@@ -1,0 +1,213 @@
+namespace ci
+
+/// Author-owned input type. The description bridge calls only the pure
+/// function returning this value. The ordinary bridge calls run instead.
+pub struct Definition<T> {
+    pub defaults: T, pub fields: Vec<Parameter>,
+    pub triggers: Option<Triggers> = .None,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoInput {}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Daily { pub hour: u64, pub minute: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum Weekday { Mon, Tue, Wed, Thu, Fri, Sat, Sun }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Weekly { pub days: Vec<Weekday>, pub hour: u64, pub minute: u64 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hours { pub days: Vec<Weekday>, pub hours: Vec<u64>, pub minute: u64 }
+
+/// An exact branch request may add one UTC calendar on selected days.
+/// Only a separate approval of the connection and activation installs it.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Triggers {
+    pub branch: str,
+    @std.Json(omit_empty) pub daily: Option<Daily> = .None,
+    @std.Json(omit_empty) pub paths: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub weekly: Option<Weekly> = .None,
+    @std.Json(omit_empty) pub at_hours: Option<Hours> = .None,
+}
+
+pub fn on_push(branch: str) -> Option<Triggers> {
+    .Some(Triggers { branch:branch.clone() })
+}
+
+/// Connected tracking compares every declared branch input at consecutive
+/// observed tips. The first tip of each active period always requests a run.
+pub fn on_changes(branch: str, move paths: Vec<str>) -> Option<Triggers> {
+    .Some(Triggers { branch:branch.clone(),paths:.Some(paths) })
+}
+
+pub fn daily(branch: str, hour: u64, minute: u64) -> Option<Triggers> {
+    .Some(Triggers { branch:branch.clone(),daily:.Some(Daily { hour,minute }) })
+}
+
+pub fn weekly(branch: str, move days: Vec<Weekday>, hour: u64, minute: u64) -> Option<Triggers> {
+    .Some(Triggers { branch:branch.clone(),weekly:.Some(Weekly { days,hour,minute }) })
+}
+
+/// One minute within each selected UTC hour. Keep one occurrence cursor
+/// and one overlap policy across all hours.
+pub fn at_hours(branch: str, move days: Vec<Weekday>, move hours: Vec<u64>, minute: u64) -> Option<Triggers> {
+    .Some(Triggers { branch:branch.clone(),at_hours:.Some(Hours { days,hours,minute }) })
+}
+
+priv fn valid_days(days: [Weekday]) -> bool {
+    if days.len == 0 || days.len > 7 { return false }
+    for i in 0..days.len {
+        for j in 0..i { if days[i] == days[j] { return false } }
+    }
+    true
+}
+
+pub fn valid_triggers(request: Triggers) -> bool {
+    if request.daily is .Some(at) && (at.hour >= 24 || at.minute >= 60) { return false }
+    if request.weekly is .Some(at) {
+        if request.daily.is_some() || at.hour >= 24 || at.minute >= 60 || !valid_days(at.days) { return false }
+    }
+    if request.at_hours is .Some(at) {
+        if request.daily.is_some() || request.weekly.is_some() || at.minute >= 60 ||
+            !valid_days(at.days) || at.hours.len() < 2 || at.hours.len() > 24 { return false }
+        for i in 0..at.hours.len() {
+            if at.hours[i] >= 24 { return false }
+            for j in 0..i { if at.hours[i] == at.hours[j] { return false } }
+        }
+    }
+    if request.paths is .Some(paths) && !flow.distinct_paths(paths) { return false }
+    flow.branch(request.branch)
+}
+
+test "change filters require a finite list of disjoint literal paths" {
+    let form = Form { defaults:"{}",fields:[],triggers:on_changes("main",["src","src2","meta/version"]) }
+    assert valid_form(form)
+    form.triggers = on_changes("main",[])
+    assert !valid_form(form)
+    form.triggers = on_changes("main",["a","a"])
+    assert !valid_form(form)
+    form.triggers = on_changes("main",["a/b","a"])
+    assert !valid_form(form)
+    form.triggers = on_changes("main",["../src"])
+    assert !valid_form(form)
+    form.triggers = on_changes("main",["src/*"])
+    assert !valid_form(form)
+    form.triggers = on_changes("main",["a","b","c","d","e","f","g","h","i"])
+    assert !valid_form(form)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag:"kind", rename_all:"snake_case", deny_unknown_fields)
+pub enum Control {
+    Integer { minimum: u64, maximum: u64 },
+    Choice { options: Vec<str> },
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Parameter { pub name: str, pub help: str, pub control: Control }
+
+pub fn integer(name: str, help: str, minimum: u64, maximum: u64) -> Parameter {
+    Parameter { name:name.clone(),help:help.clone(),control:.Integer { minimum,maximum } }
+}
+
+pub fn one_of(name: str, help: str, move options: Vec<str>) -> Parameter {
+    Parameter { name:name.clone(),help:help.clone(),control:.Choice { options } }
+}
+
+/// The host never links the author's type. All controls describe a flat,
+/// ordered object with canonical unsigned integers or literal token strings.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Form {
+    pub defaults: str, pub fields: Vec<Parameter>,
+    @std.Json(omit_empty) pub triggers: Option<Triggers> = .None,
+}
+
+priv fn symbol(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { continue }
+        if i == 0 || (b != '_' && b != '-' && (b < '0' || b > '9')) { return false }
+    }
+    true
+}
+
+/// Neither permitted scalar can contain a delimiter or an escape. Match
+/// the complete field names and values, including order and punctuation.
+priv fn record(fields: [Parameter], raw: str) -> bool {
+    if !bounded_parameters(raw) { return false }
+    let text = std.text.strip_prefix(raw,"{") ?? return false
+    let entries = std.text.split(std.text.strip_suffix(text,"}") ?? return false,",")
+    if entries.len() != fields.len { return false }
+    for i in 0..fields.len {
+        let value = std.text.strip_prefix(entries[i],"\"${fields[i].name}\":") ?? return false
+        match fields[i].control {
+            .Integer { minimum, maximum } => {
+                let n = std.num.parse_u64(value) ?? return false
+                if n < minimum || n > maximum || "$n" != value { return false }
+            },
+            .Choice { options } => {
+                let found = for option in options { if value == "\"$option\"" { break true } } else { false }
+                if !found { return false }
+            },
+        }
+    }
+    true
+}
+
+pub fn valid_form(form: Form, parameters: str = "") -> bool {
+    if form.triggers is .Some(request) && !valid_triggers(request) { return false }
+    if form.fields.is_empty() {
+        return form.triggers.is_some() && form.defaults == "{}" && parameters.is_empty()
+    }
+    if form.fields.len() > 8 { return false }
+    for i in 0..form.fields.len() {
+        let field = form.fields[i]
+        if !symbol(field.name) || field.help.is_empty() || field.help.len() > 128 { return false }
+        for j in 0..i { if form.fields[j].name == field.name { return false } }
+        for j in 0..field.help.len() {
+            let b = field.help.byte(j)
+            if b < 32 || b == 127 { return false }
+        }
+        match field.control {
+            .Integer { minimum, maximum } => {
+                if minimum > maximum || maximum > 9007199254740991 { return false }
+            },
+            .Choice { options } => {
+                if options.is_empty() || options.len() > 8 { return false }
+                for j in 0..options.len() {
+                    if !symbol(options[j]) { return false }
+                    for k in 0..j { if options[k] == options[j] { return false } }
+                }
+            },
+        }
+    }
+    record(form.fields,form.defaults) && (parameters.is_empty() || record(form.fields,parameters))
+}
+
+pub fn describe<T: std.Json>(definition: Definition<T>) -> Form {
+    Form { defaults:std.json.encode(definition.defaults),fields:definition.fields.clone(),triggers:definition.triggers.clone() }
+}
+
+/// Check the declared bounds and the author's concrete type before
+/// returning a value to the pipeline. Persist the form even on defaults.
+pub fn read_form<T: std.Json + std.Clone>(mut plan: Plan, definition: Definition<T>) -> T
+    needs { Manual } fails { ReadError } {
+    let form = describe(definition)
+    if plan.form.is_some() { fail ReadError.InvalidInput }
+    let input = manual(mut plan,definition.defaults)?
+    if !valid_form(form,plan.parameters) { fail ReadError.InvalidInput }
+    plan.form = .Some(form)
+    input
+}

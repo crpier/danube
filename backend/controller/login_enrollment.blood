@@ -1,0 +1,85 @@
+namespace controller
+
+priv fn verified_authorization(offer: flow.LoginInvitation, signature: str) -> bool needs { AttemptVerifier } {
+    AttemptVerifier.accepts(HostProof {
+        purpose:.LoginAuthorization,key:offer.member_key.clone(),
+        packet:flow.login_authorization_packet(offer),signature:signature.clone(),
+    })
+}
+
+priv fn verified_enrollment(proof: flow.LoginEnrollment) -> bool needs { AttemptVerifier } {
+    if !proof.invitation.member_key.is_empty() && !verified_authorization(proof.invitation,proof.authorization) { return false }
+    AttemptVerifier.accepts(HostProof {
+        purpose:.LoginEnrollment,key:proof.invitation.key.clone(),
+        packet:flow.enrollment_packet(proof.invitation),signature:proof.signature.clone(),
+    })
+}
+
+priv fn login_roster(id: str) -> Option<flow.RosterRecord> needs { std.sys.Fs } {
+    let raw = (object(id) ?? return .None).into_str() ?? return .None
+    let record = std.json.decode<flow.RosterRecord>(raw) ?? return .None
+    if !flow.valid_roster(record) || std.json.encode(record) != raw { return .None }
+    .Some(record)
+}
+
+/// Verify every path for the registration so diagnostic lookups cannot
+/// switch to an unchecked rule after a basic login. Offline inventory
+/// calls this with an empty filter to include unused grants as well.
+priv fn verified_readers(record: flow.RosterRecord, name: str) -> bool needs { AttemptVerifier } {
+    for reader in record.roster.check_readers {
+        if !name.is_empty() && reader.validator.registration != name { continue }
+        let .Some(proof) = reader.approval else { continue }
+        let .Some(q) = flow.approved_reader(record,reader) else { return false }
+        if !AttemptVerifier.accepts(HostProof { purpose:.CheckReader,key:q.owner.key.clone(),
+            packet:flow.reader_packet(q),signature:proof.signature.clone() }) { return false }
+    }
+    true
+}
+
+priv fn verified_login_rules(record: flow.RosterRecord, request: flow.CheckLogin) -> bool needs { AttemptVerifier } {
+    if !request.follow.is_empty() {
+        for v in request.follow { if !verified_readers(record,v.registration) { return false } }
+        if request.directory.is_none() { return true }
+    }
+    if request.directory.is_some() {
+        let validators = flow.listed_validators(record.roster,request)
+        let last = ""
+        for validator in validators {
+            if last == validator.registration { continue }
+            // A followed registration already had all of its grants checked.
+            if !request.follow.contains(validator) && !verified_readers(record,validator.registration) { return false }
+            last = validator.registration.clone()
+        }
+        return !validators.is_empty()
+    }
+    let .Some(subject) = request.check else { return false }
+    if !verified_readers(record,subject.registration) { return false }
+    for q in request.watch {
+        if !verified_readers(record,q.registration) { return false }
+    }
+    true
+}
+
+/// After a valid challenge signature verify the key addition in this
+/// generation, then continue to setup: reader ownership and retired key
+/// reservations can predate the current login. Reads need no traversal.
+priv fn verified_login_key(revision: str, login: flow.OpenSshLogin, request: flow.CheckLogin) -> bool needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let record = login_roster(revision) ?? return false
+    if !flow.login_installation(request,record.installation) || !verified_login_rules(record,request) { return false }
+    let restored = recovery() ?? return false
+    let generation = match restored { .Some(r) => r.generation.clone(), .None => "" }
+    let found = false
+    while !record.previous.is_empty() {
+        if !found && (record.installation.is_none() || record.generation != generation) { return false }
+        let prior = login_roster(record.previous) ?? return false
+        if !flow.roster_successor(prior,record) { return false }
+        if record.enrollment is .Some(proof) {
+            if proof.invitation.person == login.person && proof.invitation.key == login.key {
+                if found || !verified_enrollment(proof) { return false }
+                found = true
+            }
+        }
+        record = prior
+    }
+    found
+}

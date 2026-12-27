@@ -1,0 +1,117 @@
+namespace flow
+
+pub const TRANSFER_PROFILE: str = "danube-loopback-transfer-v1"
+pub const UPLOAD_TIMEOUT_MS: i64 = 5000
+
+/// The first N entries of missing have durable issue decisions. An issue
+/// decision does not prove that the request left the machine or succeeded.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Transfer {
+    pub roster: str, pub at: str, pub missing: Vec<str>, pub issued: Vec<str> = [],
+}
+
+priv fn transfer_time(raw: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(raw) ?? return .None
+    if t.ns <= 0 || std.time.format_rfc3339(t) != raw { return .None }
+    .Some(t.ns)
+}
+
+/// Last possible write decision, or the preflight decision when no
+/// upload was issued. Legacy publications have no known lower bound.
+pub fn last_issue(record: Publication) -> i64 {
+    let .Some(t) = record.transfer else { return 0 }
+    let text = if t.issued.is_empty() { t.at.clone() } else { t.issued[t.issued.len()-1].clone() }
+    transfer_time(text) ?? 9223372036854775807
+}
+
+pub fn valid_transfer(t: Transfer, manifest: str) -> bool {
+    if !digest(t.roster) || t.missing.len() > 20 || t.issued.len() > t.missing.len() { return false }
+    let .Some(last) = transfer_time(t.at) else { return false }
+    for i in 0..t.missing.len() {
+        let id = t.missing[i]
+        if !digest(id) || (id == manifest) != (i+1 == t.missing.len()) { return false }
+        for j in 0..i { if t.missing[j] == id { return false } }
+    }
+    for raw in t.issued {
+        let .Some(at) = transfer_time(raw) else { return false }
+        if at < last { return false }
+        last = at
+    }
+    true
+}
+
+/// Preflight can omit blobs that were present. The remainder must be
+/// an ordered subsequence of the exact reviewed inventory, manifest last.
+pub fn transfer_matches(t: Transfer, names: [str]) -> bool {
+    if names.is_empty() || names.len() > 20 || !valid_transfer(t,names[names.len()-1]) { return false }
+    let i = 0u64
+    for name in names {
+        if i < t.missing.len() && t.missing[i] == name { i += 1 }
+    }
+    i == t.missing.len()
+}
+
+pub fn issued_transfer(t: Transfer, id: str, at: str) -> Option<Transfer> {
+    let i = t.issued.len()
+    if i >= t.missing.len() || t.missing[i] != id { return .None }
+    let next = t.clone()
+    next.issued.push(at.clone())
+    if !valid_transfer(next,t.missing[t.missing.len()-1]) { return .None }
+    .Some(next)
+}
+
+/// Authority at handoff may have narrowed since the last signed ballot.
+/// The caller checks the roster against its historical installation interval.
+pub fn check_handoff(review: Review, state: Reviewed, t: Transfer, names: [str])
+    needs { ReviewWitness } fails { ReviewError } {
+    if !transfer_matches(t,names) || review.transfer_profile != TRANSFER_PROFILE {
+        fail invalid_review("Unexpected publication inventory")
+    }
+    check_write_authority(review,state,t.roster,t.at,t.issued)?
+}
+
+priv fn check_write_authority(review: Review, state: Reviewed, roster: str, at_text: str, issued: [str])
+    needs { ReviewWitness } fails { ReviewError } {
+    let start = review_instant(at_text)?
+    if start < state.last { fail invalid_review("Publication predates approval") }
+    let (policy,tally,continuous) = membership(state.roster,roster,state.last,start,state.policy,state.tally)?
+    if !continuous || tally.rejected || tally.seats.len() != policy.slots.len() {
+        fail invalid_review("Publication after membership withdrawal")
+    }
+    let record = ReviewWitness.directory(roster) ?? fail invalid_review("Missing publication roster")
+    let limit = membership_deadline(record.roster,policy.roster_max_age ?? 86400) ?? fail invalid_review("Invalid roster time")
+    let expires = review_instant(review.expires)?
+    let end = if expires < limit { expires } else { limit }
+    let timeout = UPLOAD_TIMEOUT_MS*1_000_000
+    for i in 0..issued.len()+1 {
+        let at = if i == 0 { start } else { review_instant(issued[i-1])? }
+        if at >= end || end-at <= timeout { fail invalid_review("Publication outside authorization deadline") }
+        if policy.window is .Some(window) && !permits_write(window,at,timeout) {
+            fail invalid_review("Publication outside signed window")
+        }
+    }
+}
+
+test "publication issues form a timestamped prefix of missing objects, ending with the manifest" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",64)
+    let c = std.text.repeat("c",64)
+    let names = [a.clone(),b.clone(),c.clone()]
+    let t = Transfer { roster:a.clone(),at:"2026-12-23T12:00:00Z",missing:[b.clone(),c.clone()] }
+    assert transfer_matches(t,names)
+    assert issued_transfer(t,a,t.at).is_none() && issued_transfer(t,c,t.at).is_none()
+    assert issued_transfer(t,b,"2026-12-23T11:59:59Z").is_none()
+    let .Some(first) = issued_transfer(t,b,t.at) else { assert false; return }
+    assert issued_transfer(first,b,t.at).is_none()
+    let .Some(last) = issued_transfer(first,c,t.at) else { assert false; return }
+    assert issued_transfer(last,c,t.at).is_none()
+    t.missing = [b.clone(),a.clone(),c.clone()]
+    assert !transfer_matches(t,names)
+    t.missing = [a.clone(),a.clone(),c.clone()]
+    assert !transfer_matches(t,names)
+    t.missing = [b.clone()]
+    assert !transfer_matches(t,names)
+    t.missing = []
+    assert transfer_matches(t,names)
+}

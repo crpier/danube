@@ -1,0 +1,625 @@
+namespace controller
+
+/// Keep the pointer stable from verification through database commit,
+/// including for HTTP requests whose original client has disappeared.
+priv fn registration_reader(name: str) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
+    if !flow.token(name) { fail refuse("Invalid registration name") }
+    source_reader("registration-$name")?
+}
+
+priv fn source_reader(key: str) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
+    folder("locks")?
+    let handle = statefiles.lock_file("locks/$key",false)
+        ?? fail refuse("Missing registration lock")
+    if (try std.sys.Fs.lock(handle, .SharedNonBlocking)) is .Err(io) {
+        std.sys.Fs.close_quiet(move handle)
+        fail BackupError { message:"Registration change in progress",busy:io.kind is .WouldBlock }
+    }
+    move handle
+}
+
+priv fn registration_head(name: str) -> flow.RegistrationHead needs { std.sys.Fs } fails { BackupError } {
+    if !flow.token(name) { fail refuse("Invalid registration name") }
+    folder("registrations")?
+    let bytes = bounded("registrations/$name", .Registration)?
+    let raw = bytes.into_str() ?? fail refuse("Invalid registration encoding")
+    let head = std.json.decode<flow.RegistrationHead>(raw) ?? fail refuse("Invalid registration pointer")
+    if !flow.valid_head(head) { fail refuse("Invalid registration pointer") }
+    head
+}
+
+/// A restore omits transient per-registration locks. Sample a published
+/// pointer under source-policy, then release it before walking immutable
+/// history or checking signatures. These reads confer no live authority.
+priv fn published_head(name: str) -> flow.RegistrationHead needs { std.sys.Fs } fails { BackupError } {
+    if !prepare_access_locks() { fail refuse("Cannot prepare source locks") }
+    let reader = source_reader("source-policy")?
+    defer std.sys.Fs.close_quiet(move reader)
+    registration_head(name)?
+}
+
+/// The source-policy lock serializes this observation with pointer changes.
+priv fn active_period(name: str, expected: str) -> Option<u64> needs { std.sys.Fs } {
+    let head = registration_head(name) ?? return .None
+    flow.reading_period(head,expected)
+}
+
+priv fn repository_connection(project: str) -> snapshots.RepositoryConnection needs { std.sys.Fs } fails { BackupError } {
+    if !flow.token(project) { fail refuse("Invalid repository connection name") }
+    folder("connections")?
+    let raw = bounded("connections/$project",.Connection)?.into_str() ?? fail refuse("Invalid connection encoding")
+    let record = snapshots.connected_repository(project,raw) ?? fail refuse("Invalid repository connection")
+    record.connection
+}
+
+priv fn activation_record(name: str, raw: str) -> snapshots.Registration needs { std.sys.Fs } fails { BackupError } {
+    let reg = snapshots.registration(name,raw) ?? fail refuse("Invalid activation record")
+    if reg.connection is .Some(c) && repository_connection(c.project)? != c {
+        fail refuse("Registration connection changed")
+    }
+    if !reg.previous.is_empty() && reg.connection.is_some() {
+        let text = object(reg.previous)?.into_str() ?? fail refuse("Invalid connection predecessor")
+        let older = snapshots.registration(name,text) ?? fail refuse("Invalid connection predecessor")
+        if older.connection != reg.connection || older.pipeline != reg.pipeline {
+            fail refuse("Connected pipeline changed")
+        }
+        if reg.from_trial.is_some() {
+            let before = captured_inputs(older.snapshot)?
+            let after = captured_inputs(reg.snapshot)?
+            if snapshots.activated_validator(older,before).is_none() ||
+                !snapshots.trial_replacement(older,before,reg,after) {
+                fail refuse("Trial replacement changed registration policy")
+            }
+        }
+        if reg.restoration is .Some(s) && (s.interrupted == older.definition || s.tip == older.definition) {
+            fail refuse("Invalid connected entry restoration")
+        }
+    }
+    if reg.renewal is .Some(decision) {
+        let bytes = object(reg.previous)?
+        let text = bytes.into_str() ?? fail refuse("Invalid renewal predecessor")
+        let prior = snapshots.registration(name,text) ?? fail refuse("Invalid renewal predecessor")
+        let expected = snapshots.renew(prior,decision) ?? fail refuse("Invalid validator renewal")
+        if std.json.encode(expected) != raw { fail refuse("Validator changed during renewal") }
+    }
+    reg
+}
+
+/// A later restore keeps prior generation records. A generation borrowed
+/// from an independent restore of the same archive is never in this history.
+priv fn bound_generation(generation: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let .Some(row) = tx.query_opt<FleetRow>(sql"SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet WHERE generation=$generation")?
+            else { return false }
+        !decode_fleet(row)?.recovery.is_empty()
+    }?
+}
+
+/// Later membership changes cannot rewrite a published review. Require
+/// its exact directory revision to remain in the installation's history.
+priv fn verify_trial_team(reg: snapshots.Registration, who: flow.TrialReviewer)
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    let invalid = "Invalid activation trial reviewer"
+    let team = reg.trial_review_team ?? fail refuse(invalid)
+    let chain = audit_roster(recovery() ?? fail refuse(invalid))?
+    if !chain.contains(who.roster) { fail refuse("Missing activation trial review roster") }
+    let record = share_roster(who.roster)?
+    if record.generation != reg.connection_generation ||
+        flow.trial_reviewer(record,reg.name,team,who.signer.person) != reg.trial_reviewer { fail refuse(invalid) }
+    let root = directory_root()?
+    provide { ControllerRecovery } {
+        if !flow.recovery_history(root,who.roster,record) { fail refuse(invalid) }
+    }
+}
+
+priv fn verify_activation_generation(reg: snapshots.Registration) needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError } {
+    if reg.from_tag_creation.is_some() { verify_tag_creation(reg)? }
+    if reg.from_product is .Some(update) { verify_product_update(reg,update)? }
+    // Replay the selected trial even on live reads. A materialized success
+    // cannot stand in for the commands and proofs the reviewer approved.
+    if reg.from_trial is .Some(link) {
+        if reg.trial_reviewer is .Some(who) { verify_trial_team(reg,who)? }
+        if snapshots.requires_trial_review(reg) {
+            let key = snapshots.trial_signing_key(reg) ?? fail refuse("Invalid activation trial reviewer")
+            let packet = snapshots.trial_review_packet(reg,captured_inputs(reg.snapshot)?) ?? fail refuse("Invalid activation trial review")
+            if !AttemptVerifier.accepts(HostProof { purpose:.TrialReview,key,
+                packet,signature:reg.trial_review.clone() }) { fail refuse("Invalid activation trial signature") }
+        }
+        let .Some(run) = diagnostic_run(link.run) ?? fail refuse("Invalid activation trial") else {
+            fail refuse("Missing activation trial")
+        }
+        if run.source != link.source || run.revision != link.revision || run.graph.trial != .Some(link.trial.clone()) ||
+            flow.conclusion(run.graph) != .Some(.Succeeded) { fail refuse("Activation trial differs from approval") }
+    }
+    if !reg.approval_generation.is_empty() && !(bound_generation(reg.approval_generation) ?? false) {
+        fail refuse("Missing recovery generation for activation approval")
+    }
+    if !reg.connection_generation.is_empty() && !(bound_generation(reg.connection_generation) ?? false) {
+        fail refuse("Missing recovery generation for connected activation")
+    }
+    if reg.renewal is .Some(decision) && !(bound_generation(decision.generation) ?? false) {
+        fail refuse("Missing recovery generation for validator renewal")
+    }
+}
+
+priv fn current_registration(name: str, expected: str) -> (flow.RegistrationHead, snapshots.Registration)
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { BackupError } {
+    let head = registration_head(name)?
+    if head.activation != expected { fail refuse("Stale activation") }
+    folder("objects")?
+    let data = object(expected)?
+    let text = data.into_str() ?? fail refuse("Invalid activation encoding")
+    let reg = activation_record(name,text)?
+    verify_activation_generation(reg)?
+    if !flow.digest(reg.validator) { fail refuse("Missing validator identity") }
+    (head, reg)
+}
+
+/// Start with a published head sampled under a registration or policy
+/// reader. An object staged before an interrupted pointer update cannot
+/// explain a committed delivery.
+priv fn historical_activation(name: str, activation: str, head: flow.RegistrationHead) -> (snapshots.Registration,Option<u64>)
+    needs { std.sys.Fs } fails { BackupError } {
+    folder("objects")?
+    let id = head.activation.clone()
+    let period = flow.registration_period(head)
+    if period.is_none() { fail refuse("Invalid registration period") }
+    let repository = ""
+    let connection: Option<snapshots.RepositoryConnection> = .None
+    for _ in 0..snapshots.MAX_ACTIVATIONS {
+        let raw = object(id)?.into_str() ?? fail refuse("Invalid activation encoding")
+        let reg = activation_record(name,raw)?
+        if repository.is_empty() { repository = reg.repository.clone(); connection = reg.connection.clone() }
+        if reg.repository != repository || reg.connection != connection { fail refuse("Registration repository changed") }
+        if id == activation { return (reg,period) }
+        if reg.previous.is_empty() { break }
+        period = snapshots.previous_period(reg)
+        id = reg.previous.clone()
+    }
+    fail refuse("Unknown historical activation")
+}
+
+priv fn historical_validator(name: str, activation: str, head: flow.RegistrationHead)
+    -> (snapshots.Registration,snapshots.Snapshot,Option<u64>)
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { BackupError } {
+    let (reg,period) = historical_activation(name,activation,head)?
+    verify_activation_generation(reg)?
+    let template = verify_template(reg.snapshot)?
+    if snapshots.activated_validator(reg,template).is_none() { fail refuse("Invalid activated template") }
+    (reg,template,period)
+}
+
+priv fn matches_validator(reg: snapshots.Registration, graph: flow.Graph) -> bool {
+    let .Some(c) = graph.checkout else { return false }
+    snapshots.matches_checkout(reg,c) && flow.validator_digest(graph) == reg.validator
+}
+
+priv struct ValidationEvidence { run: Run, proofs: Vec<HostProof>, timing: Option<flow.RunTiming> }
+
+/// One in-memory comparison per selected branch. No graph, report,
+/// verdict or authorization decision survives in the index.
+priv struct BranchReplay { enabled: bool = false, digest: str = "", receipt: Option<BranchReceipt> = .None }
+
+/// A moving branch may propose a run id from its incremental search.
+/// Prove both stored coordinates and the unique first command key from
+/// the same rows used for replay, including on an unchanged digest.
+priv fn admission_rows(tx: sql.Tx, run: Run, expected: Option<BranchReceipt>) -> Vec<Recorded>
+    needs { sql.Db } fails { sql.Error } {
+    let rows = journal_rows(tx,run)?
+    if expected is .Some(row) {
+        if row.id != run.id || row.number != run.number || row.sequence != rows[0].sequence ||
+            rows[0].request_key != flow.check_key(flow.validation_event(row.subject)) { fail sql.Error.Decode }
+    }
+    rows
+}
+
+priv fn stamp_text(mut data: std.bytes.Bytes, text: str) {
+    data.push_u64_le(text.len())
+    data.push_str(text)
+}
+
+/// Compare every ordered command and the independently decoded graph.
+/// The first record binds started; journal_rows verifies every revision.
+/// An activation fixes the full registration, including the validator.
+priv fn branch_stamp(run: Run, rows: [Recorded], validator: str) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("danube-direct-replay-v2:")
+    stamp_text(mut data,run.id)
+    data.push_u64_le(run.number.to_u64())
+    stamp_text(mut data,run.source)
+    stamp_text(mut data,validator)
+    // Include the unmodified command text without JSON-escaping it again.
+    data.push_u64_le(rows.len())
+    for row in rows {
+        data.push_u64_le(row.sequence.to_u64())
+        data.push_u64_le(row.revision.to_u64())
+        stamp_text(mut data,row.request_key)
+        stamp_text(mut data,row.command)
+        if row.attempt is .Some(id) { data.push_byte(1); stamp_text(mut data,id) }
+        else { data.push_byte(0) }
+        stamp_text(mut data,row.recorded)
+    }
+    data.push_str(std.json.encode(run.graph))
+    sha(data.view_of())
+}
+
+priv fn validation_history(tx: sql.Tx, move run: Run, reg: snapshots.Registration, event: flow.SourceEvent,
+    projection: Projection, mut memo: BranchReplay) -> ValidationEvidence needs { sql.Db } fails { sql.Error } {
+    if !flow.matches_event(event,run.graph) { fail sql.Error.Decode }
+    let rows = admission_rows(tx,run,memo.receipt)?
+    let policy = policy_for_run(tx,run.number)?
+    let legacy = report_boundary(tx)?
+    let stamp = ""
+    if memo.enabled && projection is .History && run.number > 0 && rows[0].sequence > legacy &&
+        policy == (flow.Fleet { generation:"" }) && flow.permits_graph(policy,run.graph) &&
+        run.graph.worker.is_empty() && run.graph.guest.is_none() && run.graph.imports.is_empty() &&
+        flow.branch_validator(run.graph).is_some() && ordinary_branch(reg) {
+        let .Some(c) = run.graph.checkout else { fail sql.Error.Decode }
+        if !snapshots.matches_checkout(reg,c) { fail sql.Error.Decode }
+        stamp = branch_stamp(run,rows,reg.validator)
+        if stamp == memo.digest {
+            // These tables are outside the digest. A new row in either
+            // must invalidate even an otherwise identical direct history.
+            reservation_count(tx,run.id,0)?
+            let _ = share_timeline(tx,run,rows)?
+            return ValidationEvidence { run,proofs:[],timing:.None }
+        }
+    }
+    let history = replay_records(tx,run,rows,policy,legacy,false,projection)?
+    let .Submit { graph, .. } = history.admission else { fail sql.Error.Decode }
+    if !matches_validator(reg,graph) || !flow.matches_event(event,graph) { fail sql.Error.Decode }
+    memo.digest = if history.independent && history.proofs.is_empty() { stamp } else { "" }
+    ValidationEvidence { run,proofs:history.proofs,timing:history.timing }
+}
+
+/// Optional projections belong to the same verified journal as the
+/// verdict. Consume them only on a successful, non-archived verdict.
+priv struct ValidationRead {
+    timings: bool = false, run: Option<Run> = .None, timing: Option<flow.RunTiming> = .None,
+    branch_only: bool = false, modules: Vec<str> = [], materials: Option<BranchMaterials> = .None,
+}
+
+/// Look up only the original admission for this validation context. A
+/// matching subject on an optional trial or a schedule is insufficient.
+priv fn original_verdict(q: flow.ValidationSubject) -> flow.Reply
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { sql.Error } {
+    let reader = registration_reader(q.registration) ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move reader)
+    published_original(q)?
+}
+
+/// Caller holds either the registration lock or source-policy. A proposal
+/// owns the former during compilation; publishing a pointer requires both.
+priv fn published_original(q: flow.ValidationSubject) -> flow.Reply
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { sql.Error } {
+    let memo = BranchReplay {}
+    let run = ValidationRead {}
+    read_original(q,mut memo,mut run)?
+}
+
+priv fn read_original(q: flow.ValidationSubject, mut memo: BranchReplay, mut loaded: ValidationRead) -> flow.Reply
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { sql.Error } {
+    let event = flow.validation_event(q)
+    if !flow.valid_event(event) { return .Conflict }
+    let (head, reg) = current_registration(q.registration, q.activation) ?? return .Conflict
+    if head.paused || (loaded.branch_only && !ordinary_branch(reg)) { return .Conflict }
+    let projection = if loaded.timings { Projection.Timing } else { Projection.History }
+    let evidence: Option<ValidationEvidence> = sql.tx { mut tx: sql.Tx =>
+        let id = if memo.receipt is .Some(row) {
+            if !loaded.branch_only || q != row.subject { fail sql.Error.Decode }
+            row.id.clone()
+        } else {
+            let key = flow.check_key(event)
+            tx.scalar_opt<str>(sql"SELECT run FROM transitions WHERE request_key=$key AND revision=1")? ?? return .None
+        }
+        let .Some(run) = load_projection(tx,id)? else { fail sql.Error.Decode }
+        .Some(validation_history(tx,move run,reg,event,projection,mut memo)?)
+    }?
+    let result = flow.ValidationVerdict { subject: q.clone(), definition: reg.definition.clone(), state: .Missing }
+    let .Some(checked) = move evidence else { return .Verdict(result) }
+    let ValidationEvidence { run,proofs,timing } = move checked
+    // Keep the registration stable, but release the SQL reader before
+    // checking retained bytes and invoking the external signature verifier.
+    if !verdict_source(run,q.activation,reg,mut loaded) { return .Conflict }
+    if (try verify_attempts(proofs)).is_err() { return .Conflict }
+    result.run = .Some(run.id.clone())
+    result.revision = run.revision
+    result.source = run.source.clone()
+    result.state = match flow.conclusion(run.graph) {
+        .None => .Pending,
+        .Some(.Succeeded) => .Succeeded,
+        .Some(.Cancelled) => .Cancelled,
+        .Some(.Failed) => .Failed,
+    }
+    loaded.run = .Some(run)
+    loaded.timing = timing
+    .Verdict(result)
+}
+
+/// Callers hold shared source-policy and roster locks through their
+/// decision. A validator cannot authorize its own access to the producer.
+priv struct SharePermit { roster: str, checked: i64, deadline: i64 }
+
+@derive(Copy)
+priv enum SourceUse { Current, Read, ArchiveRead }
+priv enum SourceEvidence { Current(SharePermit), Observed }
+
+priv fn upstreams_current(graph: flow.Graph) -> Option<SharePermit>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let .Some(.Current(permit)) = check_shared_sources(graph,.Current)? else { return .None }
+    .Some(permit)
+}
+
+/// A restored consumer can still show its original result after the
+/// shares are confirmed again. No fresh admission can use that exception.
+priv fn check_shared_sources(graph: flow.Graph, purpose: SourceUse) -> Option<SourceEvidence>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let .Some(consumer) = flow.branch_validator(graph) else { return .None }
+    let now = std.sys.Clock.wall().ns
+    let .Active { roster, deadline, revision } = access_directory(now) ?? return .None else { return .None }
+    // The head alone cannot establish that an unsigned grant is allowed:
+    // both team assignments could have been removed together. Validate
+    // continuity under the same roster lock as the transfer decision.
+    let restored = recovery()?
+    let chain = audit_roster(restored) ?? return .None
+    if chain.is_empty() || chain[0] != revision { return .None }
+    let record = share_roster(revision) ?? return .None
+    let generation = match restored { .Some(r) => r.generation.clone(), .None => "" }
+    for entry in graph.imports {
+        let .Some(prior) = read_run(entry.run)? else { return .None }
+        if !(purpose is .ArchiveRead) && archived_run(restored,prior.number)?.is_some() { return .None }
+        let .Some(producer) = flow.branch_validator(prior.graph) else { return .None }
+        let .Some(grant) = flow.shared_grant(roster,producer,consumer,entry) else { return .None }
+        if grant.approval.is_some() && (record.generation != generation || verified_approval(record,grant).is_none()) { return .None }
+        let origin = flow.Work { id: prior.id.clone(), revision: prior.revision, source: prior.source.clone(),
+            graph: prior.graph.clone(), expired: expired_jobs(prior)? }
+        let .Some(pin) = flow.upstream_source(consumer.registration,entry,origin) else { return .None }
+        let reply = match purpose {
+            .Current => original_verdict(pin.validation.subject)?,
+            .Read | .ArchiveRead => published_original(pin.validation.subject)?,
+        }
+        let .Verdict(result) = reply else { return .None }
+        if result != pin.validation || !valid_product(entry.artifact,entry.members) { return .None }
+    }
+    let checked = std.sys.Clock.wall().ns
+    if checked < now || checked >= deadline { return .None }
+    match purpose {
+        .Read | .ArchiveRead => .Some(.Observed),
+        .Current => .Some(.Current(SharePermit { roster: revision.clone(), checked, deadline })),
+    }
+}
+
+priv fn verdict(q: flow.ValidationSubject) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let reader = registration_reader(q.registration) ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move reader)
+    published_verdict(q)?
+}
+
+/// Session reads already hold source-policy through response construction.
+/// Other callers hold the registration lock for this subject.
+priv fn published_verdict(q: flow.ValidationSubject) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let memo = BranchReplay {}
+    read_verdict(q,mut memo)?
+}
+
+priv fn read_verdict(q: flow.ValidationSubject, mut memo: BranchReplay) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let loaded = ValidationRead {}
+    project_verdict(q,mut memo,mut loaded)?
+}
+
+priv fn project_verdict(q: flow.ValidationSubject, mut memo: BranchReplay, mut loaded: ValidationRead) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let result = read_original(q,mut memo,mut loaded)?
+    if result is .Verdict(v) && v.run is .Some(id) {
+        let .Some(run) = loaded.run else { fail sql.Error.Decode }
+        if run.id != id { fail sql.Error.Decode }
+        let archived = archived_run(recovery()?,run.number)?
+        if !run.graph.imports.is_empty() {
+            let guard = source_reader("source-policy") ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move guard)
+            let grants = source_reader("roster") ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move grants)
+            let purpose = if archived.is_some() { SourceUse.ArchiveRead } else { SourceUse.Read }
+            if run.revision != v.revision || run.source != v.source ||
+                check_shared_sources(run.graph,purpose)?.is_none() { return .Conflict }
+        }
+        if archived is .Some(generation) {
+            let record = flow.ArchivedVerdict { archived:generation.clone(),verdict:v.clone() }
+            if !flow.valid_archived_verdict(q,record) { fail sql.Error.Decode }
+            return .ArchivedVerdict(record)
+        }
+    }
+    result
+}
+
+@derive(Copy, Eq)
+priv enum InputState { Available, ImportsBlocked, SnapshotBlocked }
+
+/// An unbound assignment can still transfer its inputs after a lost
+/// preparation reply, including while a sibling is running.
+priv fn pending_transfer(graph: flow.Graph) -> bool {
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase is .Running { .. } && job.container.is_empty() { return true }
+        }
+    }
+    false
+}
+
+/// A supervisor can fill a newly free slot while a sibling is running.
+/// Keep the sibling first in the queue, but tell the driver if the next
+/// workspace would depend on missing evidence.
+priv fn pending_assignment(work: flow.Work) -> bool {
+    if pending_transfer(work.graph) { return true }
+    if !work.graph.supervised || work.graph.cancelled { return false }
+    let state = flow.queue_state(work)
+    let waiting = state == .PoolLimit && work.budget is .Some(b) && b.pool is .Some(p) &&
+        p.protect_after.is_some() && flow.worker_slots(b,work.graph) > 0
+    if !waiting && state != .Ready && (state != .Bound || work.graph.guest.is_some()) { return false }
+    for stage in work.graph.stages {
+        for job in stage.jobs { if job.phase == .Queued { return true } }
+    }
+    false
+}
+
+/// Read-only hint for the driver. Reporting and cleanup remain possible
+/// while either side has stopped accepting new work.
+priv fn input_state(work: flow.Work) -> InputState needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let graph = work.graph
+    if flow.conclusion(graph).is_some() { return .Available }
+    if local_inputs(graph) {
+        if !pending_assignment(work) { return .Available }
+        let evidence = retained_inputs(graph)?
+        let .Some(checked) = evidence else { return .ImportsBlocked }
+        if graph.guest.is_some() { return guest_materials(work.source,graph,checked) }
+        return if check_origins(checked) { .Available } else { .ImportsBlocked }
+    }
+    if graph.imports.is_empty() { return .Available }
+    let .Some(v) = flow.branch_validator(graph) else { return .ImportsBlocked }
+    let guard = source_reader("source-policy") ?? return .ImportsBlocked
+    defer std.sys.Fs.close_quiet(move guard)
+    let grants = source_reader("roster") ?? return .ImportsBlocked
+    defer std.sys.Fs.close_quiet(move grants)
+    let (head, _) = current_registration(v.registration,v.activation) ?? return .ImportsBlocked
+    if head.paused || upstreams_current(graph)?.is_none() { .ImportsBlocked } else { .Available }
+}
+
+/// Keep all live registration and roster readers until the writer has
+/// checked the time. A slow upstream verification may exhaust either window.
+priv fn validation_write(cmd: flow.Command, fresh: str, verified: Option<HostProof>,
+    binding: Option<snapshots.Registration>, permit: Option<SharePermit>)
+    -> Decision needs { sql.Db, std.sys.Clock, ControllerTimings } fails { sql.Error } {
+    provide { LiveTime } { write_decision(cmd,fresh,binding,permit,verified,.None)? }
+}
+
+priv fn validation_commit(cmd: flow.Command, graph: flow.Graph, fresh: str, verified: Option<HostProof>)
+    -> Decision needs { sql.Db, std.sys.Fs, std.sys.Clock, PassVerifier, AttemptVerifier, GitReader, ControllerTimings } fails { sql.Error } {
+    let .Some(c) = graph.checkout else { return .Conflict }
+    let reader = registration_reader(c.registration) ?? return validation_write(cmd,fresh,verified,.None,.None)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let (head, reg) = current_registration(c.registration,c.activation) ?? return validation_write(cmd,fresh,verified,.None,.None)?
+    if head.paused { return validation_write(cmd,fresh,verified,.None,.None)? }
+    if cmd is .Submit { source, .. } && !confirm_git(reg,source,graph) { return replay_or_refuse(cmd)? }
+    if !graph.imports.is_empty() {
+        let guard = source_reader("source-policy") ?? return replay_or_refuse(cmd)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let grants = source_reader("roster") ?? return replay_or_refuse(cmd)?
+        defer std.sys.Fs.close_quiet(move grants)
+        let .Some(permit) = upstreams_current(graph)? else { return replay_or_refuse(cmd)? }
+        return validation_write(cmd,fresh,verified,.Some(reg),.Some(permit.clone()))?
+    }
+    validation_write(cmd,fresh,verified,.Some(reg),.None)?
+}
+
+/// Poll commands can recover an existing receipt even after replacement.
+/// Only new branch checks enter the transaction with an active validator.
+priv fn commit_request(cmd: flow.Command, fresh: str)
+    -> Decision needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, PassVerifier, AttemptVerifier, GitReader, ControllerTimings } fails { sql.Error } {
+    if cmd is .Expand { .. } || cmd is .Reject { .. } { return pass_request(cmd,fresh)? }
+    if cmd is .Report { .. } || cmd is .Bind { .. } { return attempt_request(cmd,fresh)? }
+    if cmd is .Submit { graph, key, source } && (flow.needs_snapshot(graph) || local_inputs(graph)) {
+        if graph.checkout is .Some(c) && !c.intended.is_empty() { return .Conflict }
+        let prior = sql.tx { mut tx: sql.Tx => prior_decision(tx,key,std.json.encode(cmd))? }?
+        if prior is .Some(decision) { return decision.clone() }
+        let .Some(c) = graph.checkout else {
+            if graph.trial.is_some() {
+                if !confirm_trial(source,graph) { return replay_or_refuse(cmd)? }
+            } else if flow.needs_snapshot(graph) && !local_admission(source,graph) { return replay_or_refuse(cmd)? }
+            if graph.guest.is_some() {
+                let .Some(capacity) = live_budget(graph.worker)?.guest else { return replay_or_refuse(cmd)? }
+                if capacity.issue.is_some() { return replay_or_refuse(cmd)? }
+            }
+            if local_inputs(graph) { return imports_request(cmd,graph,fresh,.None)? }
+            return timed_commit(cmd,fresh,.None,.None)?
+        }
+        if !c.merge_group.is_empty() { return .Conflict }
+        return validation_commit(cmd,graph,fresh,.None)?
+    }
+    if cmd is .Rerun { .. } { return rerun_request(cmd,fresh)? }
+    if cmd is .Decide { qa:.Some(_),run, .. } {
+        let .Some(current) = read_run(run)? else { return .Missing }
+        if current.graph.shard.is_none() { return .Conflict }
+        return imports_request(cmd,current.graph,fresh,.None)?
+    }
+    // Missing or paused registrations supply no live binding. Keep going
+    // through the receipt lookup so earlier decisions remain recoverable.
+    if cmd is .Assign { job, .. } {
+        if read_run(target_run(cmd))? is .Some(run) {
+            if !run.graph.worker.is_empty() && flow.branch_validator(run.graph).is_some() &&
+                protected_conflict(run,job)? { return replay_or_refuse(cmd)? }
+            if retained_issue(run.source,run.graph).is_some() { return replay_or_refuse(cmd)? }
+            if local_inputs(run.graph) { return imports_request(cmd,run.graph,fresh,.None)? }
+            if flow.branch_validator(run.graph).is_some() { return validation_commit(cmd,run.graph,fresh,.None)? }
+        }
+    }
+    timed_commit(cmd,fresh,.None,.None)?
+}
+
+priv fn delivery_request(route: flow.Routing, fresh: str)
+    -> flow.Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, PassVerifier, AttemptVerifier, GitReader } fails { sql.Error } {
+    if !flow.valid_routing(route) { return .Conflict }
+    let event = route.event
+    // Replayed transport IDs are historical decisions, even if an old
+    // activation has since been paused or its repository is unavailable.
+    let replay = sql.tx { mut tx: sql.Tx => replay_delivery(tx,route)? }?
+    if !(replay is .Missing) { return replay }
+    let reader = registration_reader(event.id.registration) ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move reader)
+    let (head, reg) = current_registration(event.id.registration, event.activation) ?? return .Conflict
+    if head.paused || reg.tag.is_some() { return .Conflict }
+    if snapshots.delivery_format(reg) is .Some(format) && !snapshots.direct_delivery(format,event) { return .Conflict }
+    if !flow.subscription_matches(event,snapshots.connected_branch(reg)) { return .Conflict }
+    if event.tip is .Some(t) && (snapshots.tracking_format(reg).is_none() ||
+        (reg.github.is_some() && !flow.github_sha(event.subject)) ||
+        flow.reading_period(head,event.activation) != .Some(t.resumes) ||
+        (reg.connection.is_some() && reg.connection_generation != t.generation)) { return .Conflict }
+    if event.tip is .Some(t) {
+        if !flow.matches_tip_paths(t,reg.tracked_paths) { return .Conflict }
+        if t.paths is .Some(paths) {
+            if flow.path_filtered(event) {
+                let template = verify_template(reg.snapshot) ?? return .Conflict
+                if snapshots.activated_validator(reg,template).is_none() { return .Conflict }
+            }
+            if !GitReader.observed_paths(reg,event.subject,paths) { return .Conflict }
+        }
+    }
+    if event.external is .Some(proof) {
+        let q = proof.request
+        if reg.connection.is_none() || flow.reading_period(head,q.activation) != .Some(q.resumes) || reg.connection_generation != q.generation ||
+            !flow.check_window(q,std.sys.Clock.wall().ns) || !verify_check_request(reg.event_key,proof) { return .Conflict }
+    }
+    if event.upstream.is_some() && (reg.github.is_some() || reg.remote.is_some()) {
+        return .Conflict
+    }
+    if flow.branch_filtered(event) {
+        let .Some(c) = reg.connection else { return .Conflict }
+        let .Some(b) = event.branches else { return .Conflict }
+        let snap = verify_template(reg.snapshot) ?? return .Conflict
+        if snapshots.activated_validator(reg,snap).is_none() || !GitReader.filtered(c,b.pushed,event.subject) {
+            return .Conflict
+        }
+        return provide { LiveTime } { route_with(route,fresh,.None)? }
+    }
+    let queue = !snapshots.queue_base(reg).is_empty()
+    if queue {
+        let signed = sql.tx { mut tx: sql.Tx => authorized_delivery(tx,event,true)? }?
+        if !signed { return .Conflict }
+    }
+    if route.admission is .Some(.Submit { graph, source, .. }) {
+        if !confirm_git(reg,source,graph) { return .Conflict }
+        if !graph.imports.is_empty() {
+            let guard = source_reader("source-policy") ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move guard)
+            let grants = source_reader("roster") ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move grants)
+            let .Some(permit) = upstreams_current(graph)? else { return .Conflict }
+            return provide { LiveTime } {
+                route_checked(route,fresh,.Some(permit.clone()),queue,event.external,reg.github.is_some(),head.resumes ?? 0)?
+            }
+        }
+    } else if !GitReader.confirms(reg,event.merge_group,route.observed,.None) { return .Conflict }
+    provide { LiveTime } { route_checked(route,fresh,.None,queue,event.external,reg.github.is_some())? }
+}

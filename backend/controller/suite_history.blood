@@ -1,0 +1,58 @@
+namespace controller
+
+/// Reconstruct the exact admission even for a rejected or interrupted
+/// shard that never produced a CandidateEvidence receipt.
+priv fn suite_run(record: flow.SuiteRecord, template: snapshots.Snapshot, ordinal: u64) -> Option<Run>
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let (disposition,id) = flow.suite_slot(record,ordinal)
+    if id.is_empty() || ordinal == 0 || ordinal > record.suite.count { return .None }
+    let shard = flow.shard_at(record,ordinal-1)
+    let snap = template.clone()
+    snap.shard = .Some(shard.clone())
+    let .Some(first) = snapshots.submission(snap,.Retained) else { return .None }
+    let expected = sha(std.json.encode(snap))
+    let _ = object(expected,snapshots.SNAPSHOT_BYTES) ?? return .None
+    let checked = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,id)? else { return Option.None }
+        let replay = replay_run(tx,run,false)?
+        let .Submit { key,source,graph } = replay.admission else { return Option.None }
+        if key != flow.shard_key(shard) || run.source != expected || source != expected || graph != first {
+            return Option.None
+        }
+        Option.Some((run,replay.proofs))
+    }?
+    let .Some((run,proofs)) = checked else { return .None }
+    verify_attempts(proofs)?
+    if disposition == .Accepted {
+        let work = flow.Work { id:run.id.clone(),source:run.source.clone(),graph:run.graph.clone(),revision:run.revision }
+        if flow.shard_evidence(record,ordinal-1,work) != .Some(record.results[ordinal-1].clone()) { return .None }
+    } else if disposition == .Rejected && flow.conclusion(run.graph).is_none() { return .None }
+    .Some(run.clone())
+}
+
+priv fn suite_tests(q: flow.SuiteQuery) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let bytes = object(q.revision) ?? return .Conflict
+    let raw = bytes.into_str() ?? return .Conflict
+    let record = std.json.decode<flow.SuiteRecord>(raw) ?? return .Conflict
+    if record.suite.target != q.target || !flow.valid_suite(record) || std.json.encode(record) != raw {
+        return .Conflict
+    }
+    let template = suite_materials(record) ?? return .Conflict
+    let job = template.plan.stages[0].tasks[0].id
+    let .Some(page) = flow.suite_page(q,record,job) else { return .Conflict }
+    let end = page.next ?? (page.count+1)
+    let floor = recovery_floor(recovery()?)?
+    for ordinal in q.first..end {
+        let (disposition,id) = flow.suite_slot(record,ordinal)
+        let row = flow.ShardTests { ordinal,disposition }
+        if !id.is_empty() {
+            let .Some(run) = suite_run(record,template,ordinal)? else { return .Conflict }
+            row.archived = run.number <= floor
+            row.outcome = flow.conclusion(run.graph)
+            row.history = .Some(test_row(run,run.graph.stages[0].jobs[0])?)
+        }
+        page.items.push(row)
+    }
+    .SuiteTests(page)
+}

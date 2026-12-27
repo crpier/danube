@@ -1,0 +1,144 @@
+namespace flow
+
+/// Operator-only inventory. Capacity remains charged for all three phases,
+/// even if an approval disappears or the owning run has concluded.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HolderPhase { Assigned, Bound, Cleanup }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoolHolder {
+    pub run: str, pub attempt: str, pub pin: str, pub validation: BranchValidator,
+    pub units: u64, pub withdrawn: bool, pub phase: HolderPhase,
+    @std.Json(omit_empty) pub project: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoolStatus {
+    pub generation: str, pub revision: u64, pub name: str,
+    pub limit: u64, pub reserved: u64, pub remaining: u64, pub holders: Vec<PoolHolder>,
+    @std.Json(omit_empty) pub per_registration: Option<u64> = .None,
+    @std.Json(omit_empty) pub registrations: Vec<RegistrationUsage> = [],
+    @std.Json(omit_empty) pub per_project: Option<u64> = .None,
+    @std.Json(omit_empty) pub projects: Vec<ProjectUsage> = [],
+    @std.Json(omit_empty) pub protect_after: Option<u64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProjectUsage { pub project: str, pub reserved: u64 }
+
+/// One project can span multiple registrations and physical workers.
+/// The project comes only from the approval in force at assignment.
+pub fn charge_project(mut rows: Vec<ProjectUsage>, project: str, units: u64, cap: u64) -> bool {
+    if !pool_name(project) || units == 0 || units > cap || cap > 128 { return false }
+    for i in 0..rows.len() {
+        if rows[i].project != project { continue }
+        if rows[i].reserved > cap-units { return false }
+        rows[i].reserved += units
+        return true
+    }
+    if rows.len() >= 128 { return false }
+    rows.push(ProjectUsage { project:project.clone(),reserved:units })
+    true
+}
+
+/// Sparse totals in order of first outstanding assignment. A registration
+/// keeps its charge across activation changes, even on a different worker.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RegistrationUsage { pub registration: str, pub reserved: u64 }
+
+pub fn charge_registration(mut rows: Vec<RegistrationUsage>, name: str, units: u64, cap: u64) -> bool {
+    if !token(name) || units == 0 || units > cap || cap > 128 { return false }
+    for i in 0..rows.len() {
+        if rows[i].registration != name { continue }
+        if rows[i].reserved > cap-units { return false }
+        rows[i].reserved += units
+        return true
+    }
+    if rows.len() >= 128 { return false }
+    rows.push(RegistrationUsage { registration:name.clone(),reserved:units })
+    true
+}
+
+pub fn pool_name(name: str) -> bool { token(name) && name.len() <= 32 }
+
+pub fn holder_phase(graph: Graph, attempt: str) -> Option<HolderPhase> {
+    if retired_container(graph,attempt).is_some() { return .Some(.Cleanup) }
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase is .Running { attempt:id } && id == attempt {
+                if job.container.is_empty() { return .Some(.Assigned) }
+                return .Some(.Bound)
+            }
+        }
+    }
+    .None
+}
+
+pub fn valid_pool_status(status: PoolStatus) -> bool {
+    if !digest(status.generation) || status.revision == 0 || status.revision > 128 ||
+        !pool_name(status.name) || status.limit == 0 || status.limit > 128 ||
+        status.reserved > status.limit || status.remaining != status.limit-status.reserved ||
+        status.holders.len() > status.reserved { return false }
+    let seen: std.Set<str> = std.Set.new()
+    let rows: Vec<RegistrationUsage> = []
+    let projects: Vec<ProjectUsage> = []
+    if status.per_registration is .Some(cap) && (cap == 0 || cap >= status.limit) { return false }
+    if status.per_project is .Some(cap) && (cap == 0 || cap >= status.limit ||
+        (status.per_registration ?? 0u64) > cap) { return false }
+    if status.protect_after is .Some(n) && (status.per_project.is_none() || !valid_queue_seconds(n)) { return false }
+    let total = 0u64
+    for h in status.holders {
+        if !token(h.run) || !token(h.attempt) || !digest(h.pin) || !token(h.validation.registration) ||
+            !digest(h.validation.activation) || h.units == 0 || h.units > status.limit ||
+            !seen.insert_str_view(h.attempt) { return false }
+        if status.per_registration is .Some(cap) &&
+            !charge_registration(mut rows,h.validation.registration,h.units,cap) { return false }
+        if status.per_project is .Some(cap) {
+            if !charge_project(mut projects,h.project,h.units,cap) { return false }
+            for other in status.holders {
+                if h.validation.registration == other.validation.registration && h.project != other.project { return false }
+            }
+        } else if !h.project.is_empty() { return false }
+        total += h.units
+    }
+    total == status.reserved && rows == status.registrations && projects == status.projects
+}
+
+test "pool status counts the exact attempt once through retirement" {
+    let id = std.text.repeat("b",64)
+    let graph = Graph { stages:[Stage { label:"Check", jobs:[
+        Job { id:"build",label:"Build",dependencies:[],phase:.Running { attempt:"one" } },
+    ] }] }
+    assert holder_phase(graph,"other").is_none()
+    assert holder_phase(graph,"one") == .Some(.Assigned)
+    graph.stages[0].jobs[0].container = id.clone()
+    assert holder_phase(graph,"one") == .Some(.Bound)
+    graph.stages[0].jobs[0].phase = .Finished { attempt:"one",outcome:.Succeeded }
+    assert holder_phase(graph,"one") == .Some(.Cleanup)
+    let h = PoolHolder { run:"run",attempt:"one",pin:id.clone(),phase:.Cleanup,withdrawn:true,
+        units:2, validation:BranchValidator { registration:"check",activation:id.clone() } }
+    let status = PoolStatus { generation:id,revision:2,name:"shared",limit:5,reserved:2,remaining:3,holders:[h.clone()] }
+    assert valid_pool_status(status)
+    status.remaining = 1
+    assert !valid_pool_status(status)
+    status.reserved = 4
+    assert !valid_pool_status(status)
+    status.holders.push(h)
+    assert !valid_pool_status(status)
+    status.holders[1].attempt = "two"
+    assert valid_pool_status(status)
+    status.per_registration = .Some(3)
+    assert !valid_pool_status(status)
+    status.holders[1].validation.registration = "other"
+    assert charge_registration(mut status.registrations,"check",2,3)
+    assert !valid_pool_status(status)
+    assert charge_registration(mut status.registrations,"other",2,3)
+    assert valid_pool_status(status)
+    status.holders[1].validation.registration = "check"
+    assert !valid_pool_status(status)
+}

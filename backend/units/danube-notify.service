@@ -1,0 +1,19 @@
+[Unit]
+Description=Danube development notification sender
+After=danube-controller.service
+BindsTo=danube-controller.service
+PartOf=danube-controller.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/opt/danube
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_STATE=%h/.local/state/danube DANUBE_PORT=auto
+EnvironmentFile=%h/.config/danube/notify.env
+UnsetEnvironment=DANUBE_NATIVE_DIR DANUBE_WORKER_DIR DANUBE_LINK_DIR DANUBE_ENROLLMENT
+ExecStart=%h/.local/opt/danube/danube notify send --watch ${DANUBE_NOTIFY_REVISION}
+
+[Install]
+WantedBy=default.target

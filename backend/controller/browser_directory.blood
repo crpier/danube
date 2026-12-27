@@ -1,0 +1,108 @@
+namespace controller
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DirectoryRequest { organization: flow.OrganizationId }
+
+@derive(Eq,std.Json)
+priv struct DirectorySnapshot {
+    organization: flow.OrganizationId, registrations: Vec<flow.BranchValidator>,
+}
+
+/// Shared for one tick under the policy locks. Never store a user's
+/// membership or an authorization decision in this cache.
+priv struct CheckedValidator {
+    validator: flow.BranchValidator, period: Option<u64>, verified: Option<bool> = .None,
+}
+
+/// One published pointer cannot change while this refresh holds the
+/// source-policy lock. Keep the actual period: a pause and resume can
+/// invalidate a watch even when the validator is still listed.
+priv fn validator_position(mut cache: Vec<CheckedValidator>, v: flow.BranchValidator)
+    -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..cache.len() {
+        if cache[i].validator == v { return .Some(i) }
+    }
+    let head = registration_head(v.registration) ?? return .None
+    if !flow.digest(head.activation) { return .None }
+    cache.push(CheckedValidator { validator:v.clone(),period:flow.reading_period(head,v.activation) })
+    .Some(cache.len()-1)
+}
+
+priv fn current_period(mut cache: Vec<CheckedValidator>, v: flow.BranchValidator, period: u64)
+    -> bool needs { std.sys.Fs } {
+    let i = validator_position(mut cache,v) ?? return false
+    cache[i].period == .Some(period)
+}
+
+/// Directory grants apply only to the named activation. A paused or
+/// replaced validator disappears. A broken pointer cannot confirm a view.
+priv fn directory_snapshot(mut cache: Vec<CheckedValidator>, roster: flow.Roster, login: flow.CheckLogin,
+    previous: Option<DirectorySnapshot>, confirm: bool) -> Option<DirectorySnapshot>
+    needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let org = login.organization ?? return .None
+    let allowed = flow.listed_validators(roster,login)
+    if allowed.is_empty() { return .None }
+    let result = DirectorySnapshot { organization:org.clone(),registrations:[] }
+    let positions: Vec<u64> = []
+    for v in allowed {
+        let index = validator_position(mut cache,v) ?? return .None
+        if cache[index].period.is_none() { continue }
+        result.registrations.push(v.clone())
+        positions.push(index)
+    }
+    if confirm || previous != .Some(result.clone()) {
+        for i in positions {
+            if cache[i].verified.is_none() {
+                let valid = published_validator(cache[i].validator)
+                cache[i].verified = .Some(valid)
+            }
+            if cache[i].verified != .Some(true) { return .None }
+        }
+    }
+    .Some(result)
+}
+
+priv fn directory_frame(value: DirectorySnapshot) -> http.SseFrame {
+    http.SseFrame { event:"directory.snapshot",data:std.json.encode(value) }
+}
+
+priv fn directory_confirmation(value: DirectorySnapshot, at: i64) -> http.SseFrame {
+    let digest = sha(std.bytes.of_str("danube-browser-directory-snapshot-v1:${std.json.encode(value)}"))
+    let view = CurrentView { cursor:"directory.$digest",confirmed_at:utc(at) }
+    http.SseFrame { event:"view.current",data:std.json.encode(view) }
+}
+
+priv fn read_directory(state: std.sync.Mutex<CheckSessions>, reader: SignedCheck, roster: flow.Roster, revision: str,
+    browser: BrowserCheck, req: http.Request) -> http.Response needs { std.sys.Fs, sql.Db, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let query = req.json<DirectoryRequest>() ?? return http.Response.status(400)
+    if reader.login.organization != .Some(query.organization.clone()) { return http.Response.status(403) }
+    let cache: Vec<CheckedValidator> = []
+    let snapshot = directory_snapshot(mut cache,roster,reader.login,.None,true) ?? return http.Response.status(409)
+    if browser.watch is .Some(conn) {
+        return start_check_watch(state,conn,reader,revision,.Directory(snapshot))
+    }
+    let at = std.sys.Clock.wall().ns
+    if !within_check(reader.window,revision,std.sys.Clock.now(),at) ||
+        !record_check_read(state,reader.scope,at) { return http.Response.status(401) }
+    http.Response.json(200,snapshot).with_header("Danube-Scope",reader.scope)
+}
+
+priv fn refresh_directory(state: std.sync.Mutex<CheckSessions>, mut cache: Vec<CheckedValidator>, reader: SignedCheck, roster: flow.Roster, watch: CheckWatch,
+    previous: DirectorySnapshot, revision: str, tick: u64, resumed: bool) -> Option<CheckWatch>
+    needs { std.sys.Fs, sql.Db, std.sys.Clock, http.SseHub, AttemptVerifier } {
+    let due = confirmation_due(watch.tick,tick)
+    let snapshot = directory_snapshot(mut cache,roster,reader.login,.Some(previous.clone()),due || resumed) ?? return .None
+    let at = std.sys.Clock.wall().ns
+    if tick < watch.tick || at < watch.confirmed || !within_check(reader.window,revision,std.sys.Clock.now(),at) {
+        return .None
+    }
+    if snapshot != previous {
+        if !http.SseHub.push_to(watch.conn,directory_frame(snapshot)) || !record_check_read(state,watch.scope,at) { return .None }
+    }
+    if due {
+        if at <= watch.confirmed || !http.SseHub.push_to(watch.conn,directory_confirmation(snapshot,at)) { return .None }
+    }
+    let updated = BrowserView.Directory(snapshot)
+    .Some(refreshed_watch(watch,move updated,due,at,tick))
+}

@@ -1,0 +1,18 @@
+namespace flow
+
+/// Private connection file for this instance only. Never include these
+/// values in snapshots, receipts, run history or process arguments.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Connection { pub port: i64, pub worker: str, pub viewer: str }
+
+pub const CONNECTION: str = ".connection.json"
+
+/// A compare-and-swap precondition, never accepted as a credential.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RotateViewer { pub expected: str }
+
+pub fn viewer_id(secret: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-local-viewer-v1:$secret")))
+}

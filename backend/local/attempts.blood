@@ -1,0 +1,277 @@
+namespace local
+
+/// Private to the enrolled host. A driver journal, container label or
+/// recovered controller receipt alone cannot authorize repeating a start.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum WorkerPhase { Preparing, Prepared, StartIssued, Discarding, Discarded, Removing, Retired, Closed }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkerAttempt {
+    worker: str, engine: str, image: str, bound: Binding, request: str,
+    exporting: bool, testing: bool, service: str, phase: WorkerPhase, start_issued: bool,
+    @std.Json(omit_empty) launch: Option<flow.Launch> = .None,
+    @std.Json(omit_empty) launch_signature: str = "",
+    @std.Json(omit_empty) collection: str = "",
+    @std.Json(omit_empty) scope: str = "",
+    @std.Json(omit_empty) launch_boot: str = "",
+    @std.Json(omit_empty) reboot: Option<flow.WorkerReboot> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AttemptFile { record: WorkerAttempt, digest: str }
+
+priv fn worker_path(dir: str, attempt: str) -> str fails { Problem } {
+    if !flow.token(attempt) { fail problem("Invalid worker attempt") }
+    "$dir/attempt-$attempt.json"
+}
+
+priv fn write_attempt(dir: str, record: WorkerAttempt) needs { std.sys.Fs } fails { Problem } {
+    let path = worker_path(dir,record.bound.attempt)?
+    let file = AttemptFile { record: record.clone(), digest: hash(std.json.encode(record)) }
+    std.sys.Fs.write_durable(path,std.json.encode(file),.Stable) ?? fail problem("Cannot persist worker attempt")
+}
+
+priv fn read_attempt(dir: str, current: Enrollment, attempt: str) -> Option<WorkerAttempt>
+    needs { std.sys.Fs } fails { Problem } {
+    let path = worker_path(dir,attempt)?
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot inspect worker attempt")) { return .None }
+    let raw = read_file(path,4096)?
+    let file = std.json.decode<AttemptFile>(raw) ?? fail problem("Invalid worker attempt file")
+    let r = file.record
+    let b = r.bound
+    if !r.launch_boot.is_empty() && (!flow.probe_uuid(r.launch_boot) || !r.start_issued ||
+        r.launch.is_none() || !current.launch_key.is_empty()) { fail problem("Invalid worker launch boot") }
+    if r.reboot is .Some(reboot) && (!flow.valid_reboot(reboot) || reboot.launched != r.launch_boot) {
+        fail problem("Invalid worker reboot confirmation")
+    }
+    if r.launch is .Some(lease) {
+        let issued = std.time.parse_rfc3339(lease.issued) ?? fail problem("Invalid worker launch time")
+        if !r.start_issued || !flow.launch_live(lease,b.run,b.attempt,b.container,issued.ns) {
+            fail problem("Invalid worker launch identity")
+        }
+    }
+    if raw != std.json.encode(file) || hash(std.json.encode(r)) != file.digest ||
+        (!r.launch_signature.is_empty() != (r.start_issued && !current.launch_key.is_empty())) ||
+        (!r.launch_signature.is_empty() && (r.launch.is_none() || r.launch_signature.len() > 1024 ||
+            !r.launch_signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") ||
+            !r.launch_signature.ends_with("-----END SSH SIGNATURE-----\n"))) ||
+        r.worker != current.id || r.engine != current.engine || r.image != current.image ||
+        !flow.token(b.run) || b.attempt != attempt || !flow.digest(b.source) ||
+        (!flow.digest(r.request) && !(r.phase == .Closed && r.request.is_empty() && b.container.is_empty())) ||
+        (!r.service.is_empty() && !flow.token(r.service)) || (!r.collection.is_empty() && !flow.digest(r.collection)) ||
+        (!r.scope.is_empty() && !flow.digest(r.scope)) ||
+        (r.phase == .StartIssued && !r.start_issued) ||
+        (r.start_issued && r.phase != .StartIssued && r.phase != .Removing && r.phase != .Retired) ||
+        (if r.phase == .Preparing { !b.container.is_empty() }
+            else if r.phase == .Closed && b.container.is_empty() { false } else { !flow.digest(b.container) }) {
+        fail problem("Worker attempt identity or checksum mismatch")
+    }
+    .Some(r.clone())
+}
+
+priv fn same_attempt(r: WorkerAttempt, b: Binding) -> bool {
+    r.bound.run == b.run && r.bound.attempt == b.attempt && r.bound.source == b.source &&
+        r.bound.container == b.container
+}
+
+priv fn bound_attempt(dir: str, current: Enrollment, b: Binding) -> WorkerAttempt
+    needs { std.sys.Fs } fails { Problem } {
+    let .Some(r) = read_attempt(dir,current,b.attempt)? else { fail problem("Missing worker attempt") }
+    if !valid_binding(b) || !same_attempt(r,b) { fail problem("Worker binding changed") }
+    if r.phase != .Retired && r.phase != .Discarded && !current.held.contains(b.attempt) {
+        fail problem("Missing worker reservation")
+    }
+    r
+}
+
+/// The first durable write precedes create. Recovery can adopt only the
+/// original, never-started preparation. Once its ID is known it cannot
+/// disappear and be replaced by another container bearing the same name.
+priv fn worker_prepare(dir: str, root: str, current: Enrollment, run: str, a: Assignment, products: [str]) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let budget = enrolled_budget(current.budget)
+    if !valid_workspace(run,a,budget) || !valid_test_runtime(current.image,a,budget) { fail problem("Invalid worker assignment") }
+    let limit = if current.budget == .Some(.BulkBuild) { TRANSFER_BLOCK } else { flow.linked_artifact_limit(current.budget) }
+    let delivered = transferred_products(a,products,limit) ?? fail problem("Missing or invalid build products")
+    let measured: Vec<VerifiedMount> = if a.task is .Some(task) { buffered_mounts(a,task,delivered)? } else { [] }
+    prepare_delivered(dir,root,current,run,a,.Delivered(delivered),measured)?
+}
+
+priv fn recover_preparation(dir: str, root: str, current: Enrollment, prior: WorkerAttempt) -> Answer
+    needs { std.sys.Fs } fails { Problem } {
+    if prior.phase != .Prepared || !current.held.contains(prior.bound.attempt) { fail problem("Missing worker reservation") }
+    let .Located { container,state } = locate(root,prior.bound,prior.request,current.id,current.image)?
+        else { fail problem("Missing worker preparation") }
+    if state != "created" || container != prior.bound.container { fail problem("Uncertain worker preparation") }
+    clear_attempt_inputs(dir,current,prior.bound)?
+    .Prepared(container.clone())
+}
+
+priv fn prepare_delivered(dir: str, root: str, current: Enrollment, run: str, a: Assignment,
+    move source: ProductSource, measured: [VerifiedMount]) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let budget = enrolled_budget(current.budget)
+    let scope_id = if a.task is .Some(task) { checked_recipe(a,task,current.image,measured)? } else { "" }
+    let bound = Binding { run: run.clone(), source: a.source.clone(), attempt: a.attempt.clone(), container: "" }
+    let digest = request_digest(a)
+    let prior = read_attempt(dir,current,a.attempt)?
+    let held = current.held.contains(a.attempt)
+    if held && prior.is_none() { fail problem("Missing held worker attempt") }
+    if prior is .Some(r) {
+        if !a.recover || r.request != digest || r.bound.run != run || r.bound.source != a.source {
+            fail problem("Worker assignment mismatch")
+        }
+        if r.phase == .Prepared { return recover_preparation(dir,root,current,r)? }
+        if r.phase != .Preparing && r.phase != .Discarded { fail problem("Worker attempt already consumed") }
+    }
+    // On first receipt the worker never adopts a pre-existing container,
+    // even if the driver lost its own prior state and requested recovery.
+    let pending = held && prior is .Some(WorkerAttempt { phase: .Preparing, .. })
+    if !held && available_slots(dir,root,current)? == 0 { fail problem("Worker capacity exhausted") }
+    if !pending && !(locate(root,bound,digest,current.id,current.image)? is .Absent) {
+        fail problem("Worker preparation without matching journal")
+    }
+    let record = WorkerAttempt { worker: current.id.clone(), engine: current.engine.clone(), image: current.image.clone(),
+        bound, request: digest, phase: .Preparing, start_issued: false, exporting: a.exporting, testing: a.testing.is_some(),
+        collection: collection_digest(a.job,a.testing), scope: scope_id,
+        service: match a.service { .Some(spec) => spec.name.clone(), .None => "" } }
+    write_attempt(dir,record)?
+    hold_attempt(dir,current,a.attempt,true)?
+    let prepared = a.clone()
+    prepared.recover = pending
+    let id = prepare_container(root,run,prepared,current.id,current.image,current.slots,!current.launch_key.is_empty(),
+        budget,source)?
+    record.bound.container = id.clone()
+    record.phase = .Prepared
+    write_attempt(dir,record)?
+    clear_attempt_inputs(dir,current,record.bound)?
+    .Prepared(id)
+}
+
+/// Location also reconciles the gap after a successful Casket mutation
+/// but before the corresponding durable worker receipt. An unbound
+/// cleanup with no container must also discard a blocked upload, even
+/// when no complete workspace ever reached the attempt journal.
+priv fn worker_locate(dir: str, root: str, current: Enrollment, b: Binding, request: str) -> Answer
+    needs { std.sys.Fs } fails { Problem } {
+    let found = locate(root,b,request,current.id,current.image)?
+    let .Some(prior) = read_attempt(dir,current,b.attempt)? else {
+        if found is .Absent && b.container.is_empty() && !current.held.contains(b.attempt) {
+            clear_attempt_inputs(dir,current,b)?
+            return .Absent
+        }
+        fail problem("Missing worker attempt")
+    }
+    let r = prior.clone()
+    if r.bound.run != b.run || r.bound.source != b.source || (!request.is_empty() && r.request != request) ||
+        (!b.container.is_empty() && r.bound.container != b.container) { fail problem("Worker inventory mismatch") }
+    if r.reboot is .Some(reboot) {
+        if !same_attempt(r,b) { fail problem("Missing reboot binding") }
+        let removed = r.phase == .Retired
+        if removed {
+            if !(found is .Absent) || reboot_dir("$root/reboot-${b.container}")? {
+                fail problem("Incomplete reboot retirement")
+            }
+            hold_attempt(dir,current,b.attempt,false)?
+        }
+        if !removed && (!current.held.contains(b.attempt) ||
+            (r.phase == .StartIssued && !(found is .Located { state:"running", .. }))) {
+            fail problem("Missing reboot inventory")
+        }
+        return .Rebooted { evidence:reboot.clone(),removed }
+    }
+    if found is .Absent {
+        match r.phase {
+            .Discarding => { r.phase = .Discarded; write_attempt(dir,r)? },
+            .Removing => { r.phase = .Retired; write_attempt(dir,r)? },
+            .Discarded | .Retired | .Preparing | .Closed => (),
+            _ => fail problem("Worker container missing without removal intent"),
+        }
+        clear_attempt_inputs(dir,current,b)?
+        hold_attempt(dir,current,b.attempt,false)?
+    } else if found is .Located { container,state } {
+        if !current.held.contains(b.attempt) { fail problem("Missing worker reservation") }
+        if r.phase == .Preparing && state == "created" && request == r.request {
+            r.bound.container = container.clone()
+            r.phase = .Prepared
+            write_attempt(dir,r)?
+        }
+        if r.bound.container != container || r.phase == .Retired || r.phase == .Discarded ||
+            (r.phase == .Prepared && state != "created") { fail problem("Worker inventory mismatch") }
+    }
+    found
+}
+
+priv fn may_remove(phase: WorkerPhase, prepared: bool, discard: bool) -> bool {
+    if discard { return prepared && (phase == .Prepared || phase == .Discarding) }
+    phase == .Removing || phase == .StartIssued || (prepared && phase == .Prepared)
+}
+
+priv fn worker_remove(dir: str, root: str, current: Enrollment, b: Binding, prepared: bool, discard: bool) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let r = bound_attempt(dir,current,b)?
+    if r.reboot.is_some() { fail problem("Expected confirmed reboot cleanup") }
+    if !may_remove(r.phase,prepared,discard) { fail problem("Worker removal conflicts with attempt") }
+    let expected = if prepared { "created" } else { "exited" }
+    if inspect_container(root,b,current.id,current.image)? != expected { fail problem("Container state changed before cleanup") }
+    clear_attempt_inputs(dir,current,b)?
+    r.phase = if discard { WorkerPhase.Discarding } else { WorkerPhase.Removing }
+    write_attempt(dir,r)?
+    remove_native(root,b.container,expected)?
+    if !(worker_locate(dir,root,current,b,r.request)? is .Absent) { fail problem("Worker cleanup not confirmed") }
+    .Ok
+}
+
+priv fn check_collection(dir: str, current: Enrollment, op: Operation, policy: Option<str>) needs { std.sys.Fs } fails { Problem } {
+    match op {
+        .Collect { bound, exporting, testing } | .CollectService { bound, exporting, testing, .. } => {
+            let r = bound_attempt(dir,current,bound)?
+            let name = match op { .CollectService { service, .. } => service.clone(), _ => "" }
+            if r.phase != .StartIssued { fail problem("Worker has no matching start; refusing to repeat work") }
+            if policy is .Some(expected) && (r.launch.is_none() || r.collection != expected) {
+                fail problem("Worker collection policy changed")
+            }
+            if exporting != r.exporting || testing != r.testing || name != r.service {
+                fail problem("Worker collection differs from assignment")
+            }
+        },
+        _ => fail problem("Expected a worker collection"),
+    }
+}
+
+/// The enrollment lock covers every change to an attempt. A concurrent
+/// collector checks the same binding both before and after the long wait.
+priv fn worker_mutation(dir: str, root: str, current: Enrollment, op: Operation) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    match op {
+        .Prepare { run, assignment, products } => return worker_prepare(dir,root,current,run,assignment,products)?,
+        .Locate { bound, request } => return worker_locate(dir,root,current,bound,request)?,
+        .Remove { bound, prepared } => return worker_remove(dir,root,current,bound,prepared,false)?,
+        .RemoveRebooted { bound,request,evidence } => return remove_rebooted(dir,root,current,bound,request,evidence)?,
+        .Discard(bound) => return worker_remove(dir,root,current,bound,true,true)?,
+        .CloseUnbound { bound,request } => return cancel_unbound(dir,root,current,bound,request)?,
+        .ConfirmUnstarted { bound,request } => {
+            let r = bound_attempt(dir,current,bound)?
+            if r.phase != .Retired || r.start_issued || r.request != request {
+                fail problem("Worker cannot confirm an unstarted retirement")
+            }
+            return .Ok
+        },
+        .Stop(b) => {
+            if bound_attempt(dir,current,b)?.phase != .StartIssued { fail problem("Worker attempt not started") }
+        },
+        .List { .. } => (),
+        _ => fail problem("Unexpected worker operation"),
+    }
+    perform(root,op,current.id,current.image,current.slots)?
+}
+
+test "only unbound preparations can be discarded for later preparation recovery" {
+    assert may_remove(.Prepared,true,true) && may_remove(.Discarding,true,true)
+    assert may_remove(.Prepared,true,false) && may_remove(.StartIssued,false,false)
+    assert !may_remove(.Prepared,false,false) && !may_remove(.StartIssued,true,true)
+    assert !may_remove(.Removing,true,true) && !may_remove(.Retired,false,false)
+}

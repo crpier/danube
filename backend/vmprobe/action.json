@@ -1,0 +1,16 @@
+{
+  "roots": [
+    { "name": "bin", "kind": "read", "source": "/bin", "at": "/bin" },
+    { "name": "lib", "kind": "read", "source": "/lib", "at": "/lib" },
+    { "name": "loader", "kind": "read", "source": "/lib64", "at": "/lib64" },
+    { "name": "usr", "kind": "read", "source": "/usr", "at": "/usr" },
+    { "name": "input", "kind": "read", "source": "/seed/input", "at": "/input" },
+    { "name": "check", "kind": "read", "source": "/check", "at": "/check" },
+    { "name": "tmp", "kind": "empty", "at": "/tmp" },
+    { "name": "out", "kind": "output", "at": "/out" }
+  ],
+  "cwd": { "root": "tmp" },
+  "argv": [{ "root": "bin", "suffix": "sh" }, { "text": "-eu" }, { "root": "check" }],
+  "env": [{ "name": "PATH", "value": { "text": "/bin:/usr/bin" } }],
+  "network": "host"
+}

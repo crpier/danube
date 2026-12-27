@@ -1,0 +1,137 @@
+namespace flow
+
+pub const SQLITE_OUTPUT: str = "sqlite verified\n"
+
+pub fn sqlite_digest(nonce: str, payload_digest: str) -> str {
+    guest_hash("danube-probe-sqlite-v1:$nonce:$payload_digest:$SQLITE_OUTPUT")
+}
+
+/// One successful, retired qualification on this host boot. Changing
+/// the image, policy revision or observer requires a new approval.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestRoute {
+    pub qualification: str, pub profile: str, pub scope: ProbeScope,
+    @std.Json(omit_empty) pub preparations: Option<PreparationLimit> = .None,
+    @std.Json(omit_empty) pub program: Option<GuestProgram> = .None,
+    @std.Json(omit_empty) pub service: Option<GuestService> = .None,
+    @std.Json(omit_empty) pub linked_source: Option<LinkedSource> = .None,
+    @std.Json(omit_empty) pub project_preparations: Option<PreparationLimit> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestJob {
+    pub run: str, pub source: str, pub job: str, pub recipe: str,
+    @std.Json(omit_empty) pub queue_deadline: str = "",
+}
+
+priv fn guest_hash(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+pub fn guest_placement(route: GuestRoute) -> Option<Placement> {
+    if route.linked_source is .Some(link) && !valid_linked_source(link) { return .None }
+    if guest_validation(route.linked_source) is .Some(v) {
+        if !wheel_service(route.service) ||
+            (route.project_preparations is .Some(limit) && limit.project != v.project) { return .None }
+    }
+    if route.service.is_some() && route.program.is_some() { return .None }
+    if route.program is .Some(p) {
+        if !valid_program(p) || p.builder.is_some() != route.linked_source.is_some() { return .None }
+        if p.builder is .Some(b) && route.linked_source != .Some(builder_source(b)) { return .None }
+    } else if route.linked_source.is_some() && route.service.is_none() { return .None }
+    if !valid_preparation_policy(route.preparations,route.project_preparations) { return .None }
+    let s = route.scope
+    let .Some(n) = s.revision else { return .None }
+    if n == 0 || n > 9007199254740991 || !probe_uuid(s.host_boot) || !reviewer_key(s.observer) ||
+        !probe_uuid(route.qualification) || !digest(route.profile) { return .None }
+    .Some(Placement { pin:guest_hash("danube-guest-worker-v1:${std.json.encode(route)}"),
+        image:route.profile.clone(),slots:1,enrollment:guest_hash("guest-observer:${s.observer}"),
+        daemon:guest_hash("danube-single-guest-slot-v1"),guest:.Some(route.clone()) })
+}
+
+pub fn qualified_guest(o: ProbeOffer, preparations: Option<PreparationLimit>, project: Option<PreparationLimit>) -> Option<Placement> {
+    let .Some(scope) = o.id.scope else { return .None }
+    if !valid_offer(o) || o.accepted.is_empty() || o.retired.is_empty() ||
+        (o.id.scratch.is_none() && o.id.service.is_none()) || o.id.work.is_some() { return .None }
+    guest_placement(GuestRoute { qualification:o.id.domain.clone(),profile:o.id.profile.clone(),scope:scope.clone(),
+        preparations:preparations.clone(),project_preparations:project.clone(),
+        program:probe_program(o.id),service:o.id.service,linked_source:o.id.linked_source.clone() })
+}
+
+/// This constraint must hold throughout the run, including cancellation
+/// and offline reconstruction. No reruns, candidate or release evidence.
+pub fn guest_graph(g: Graph) -> bool {
+    let .Some(route) = g.guest else { return false }
+    let .Some(t) = guest_placement(route) else { return false }
+    if t.pin != g.worker || t.image != g.image { return false }
+    if !g.supervised || g.retained || !g.parent.is_empty() || g.checkout.is_some() ||
+        !g.passes.is_empty() || g.shard.is_some() || !g.candidate.is_empty() ||
+        g.stages.len() != 1 || g.stages[0].jobs.len() != 1 || g.imports.len() != 1 { return false }
+    let j = g.stages[0].jobs[0]
+    if j.report is .Some(report) && report.native.is_some() { return false }
+    let i = g.imports[0]
+    if guest_validation(route.linked_source) is .Some(v) && i.job != v.job { return false }
+    if j.retry.is_some() || j.interrupted.is_some() || j.reuse.is_some() || j.testing.is_some() ||
+        !j.dependencies.is_empty() || !j.artifact_files.is_empty() || j.imports.len() != 1 ||
+        j.imports[0] != "probe" || i.alias != "probe" || !digest(j.recipe) { return false }
+    if wheel_service(route.service) {
+        return j.scratch.is_none() && j.service.is_empty() && j.artifact == "wheel" && guest_material(i,route.service)
+    }
+    if !j.artifact.is_empty() { return false }
+    if route.service == .Some(.Sqlite) {
+        return j.scratch.is_none() && j.service == "sqlite" && valid_guest_import(i)
+    }
+    let program = smoke_program(route.program)
+    j.service.is_empty() && j.scratch == .Some(program.image.clone()) && i.artifact == program.artifact && i.slot == "app"
+}
+
+pub struct GuestRequest {
+    pub generation: str, pub domain: str, pub run: str, pub source: str, pub queue_deadline: str,
+}
+
+pub fn guest_grant(target: Placement, request: GuestRequest, g: Graph) -> Option<ProbeId> {
+    let .Some(route) = target.guest else { return .None }
+    if !guest_graph(g) || target.pin != g.worker || target.image != g.image { return .None }
+    if route.program is .Some(p) && p.builder is .Some(b) && b.generation != request.generation { return .None }
+    let task = g.stages[0].jobs[0]
+    if g.queue_seconds.is_some() != !request.queue_deadline.is_empty() { return .None }
+    let work = GuestJob { run:request.run.clone(),source:request.source.clone(),job:task.id.clone(),
+        recipe:task.recipe.clone(),queue_deadline:request.queue_deadline.clone() }
+    .Some(ProbeId { generation:request.generation.clone(),domain:request.domain.clone(),profile:g.image.clone(),
+        scope:.Some(route.scope.clone()),input:.Some(g.imports[0].clone()),scratch:task.scratch.clone(),
+        line:match route.program { .Some(p) => p.line.clone(), .None => "" },work:.Some(work),
+        service:route.service,linked_source:route.linked_source.clone() })
+}
+
+/// This remains true after withdrawal. Generic worker commands and
+/// cleanup receipts cannot stand in for observer evidence.
+pub fn guest_pin(fleet: Fleet, pin: str) -> bool {
+    for event in fleet.history {
+        if event.change is .Allow { target, .. } && target.pin == pin && target.guest.is_some() { return true }
+    }
+    false
+}
+
+pub fn guest_container(o: ProbeOffer) -> str {
+    guest_hash("guest:${o.id.domain}:${o.boot}:${o.attempt}")
+}
+
+test "guest placements have one slot, immutable scope and no ordinary workload permission" {
+    let s = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222" }
+    let route = GuestRoute { qualification:"33333333-3333-3333-3333-333333333333",profile:std.text.repeat("b",64),scope:s }
+    assert guest_placement(route).is_none()
+    route.scope.revision = .Some(1)
+    let .Some(t) = guest_placement(route) else { assert false; return }
+    assert valid_target(t) && !guest_graph(example())
+    route.scope.revision = .Some(3)
+    let .Some(next) = guest_placement(route) else { assert false; return }
+    assert next.pin != t.pin && next.daemon == t.daemon
+    route.preparations = .Some(PreparationLimit { count:2, seconds:30 })
+    let .Some(limited) = guest_placement(route) else { assert false; return }
+    assert limited.pin != next.pin && limited.daemon == next.daemon && limited.enrollment == next.enrollment
+    t.slots = 2
+    assert !valid_target(t)
+}

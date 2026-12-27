@@ -1,0 +1,260 @@
+namespace flow
+
+/// Advisory verification of a proposed qualification. This operation
+/// cannot authorize a handoff, even if its response is replayed.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestPreview { pub id: ProbeId, pub publisher: str }
+
+pub fn valid_guest_preview(q: GuestPreview) -> bool {
+    let id = q.id
+    let .Some(s) = id.scope else { return false }
+    id.input.is_some() && id.work.is_none() && id.batch.is_none() && s.revision.is_some() &&
+        reviewer_key(q.publisher) && s.observer != q.publisher && valid_probe_request(.Reserve { id:id.clone() })
+}
+
+test "qualification previews require a scoped input and independent publisher, without a queued job" {
+    let hash = std.text.repeat("c",64)
+    let scope = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222",revision:.Some(1) }
+    let id = ProbeId { generation:hash.clone(),profile:hash.clone(),domain:"11111111-1111-1111-1111-111111111111",
+        scope:.Some(scope.clone()),input:.Some(Import { alias:"probe",run:"parent",job:"pack",source:hash.clone(),
+            attempt:"test",slot:"app",artifact:guest_fixture() }) }
+    let q = GuestPreview { id, publisher:"AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+    assert valid_guest_preview(q)
+    let other = q.id.clone()
+    assert !valid_guest_preview(GuestPreview { id:other,publisher:scope.observer.clone() })
+    q.id.service = .Some(.Sqlite)
+    assert valid_guest_preview(q)
+    q.id.work = .Some(GuestJob { run:"child",source:hash.clone(),job:"check",recipe:hash })
+    assert !valid_guest_preview(q)
+    q.id.work = .None
+    scope.revision = .None
+    q.id.scope = .Some(scope)
+    assert !valid_guest_preview(q)
+}
+
+/// A guest may consume a signed build from one explicitly named
+/// worker approval. The generation lives in the enclosing grant. Approval
+/// is the one-based fleet revision of the signed Allow, never just a pin.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LinkedSource {
+    pub pin: str, pub approval: u64,
+    @std.Json(omit_empty) pub validation: Option<GuestValidation> = .None,
+}
+
+/// One recipe on an enrolled branch. Pausing and resuming it ends this
+/// qualification even when the worker enrollment and activation survive.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestValidation {
+    pub project: str, pub validator: BranchValidator, pub resumes: u64, pub job: str, pub recipe: str,
+}
+
+pub fn guest_validation(link: Option<LinkedSource>) -> Option<GuestValidation> {
+    let .Some(l) = link else { return .None }
+    l.validation.clone()
+}
+
+priv fn valid_linked_source(link: LinkedSource) -> bool {
+    if link.validation is .Some(v) && (!token(v.project) || !token(v.validator.registration) || !digest(v.validator.activation) ||
+        v.resumes > 9007199254740991 || !token(v.job) || v.job.len() > 32 || !digest(v.recipe)) { return false }
+    digest(link.pin) && link.approval >= 2 && link.approval <= 128
+}
+
+/// A published executable pin can outlive a controller restore. Include
+/// the generation here so an identical approval number cannot rebind it.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestBuilder { pub generation: str, pub pin: str, pub approval: u64 }
+
+pub fn guest_builder(generation: str, link: LinkedSource) -> GuestBuilder {
+    GuestBuilder { generation:generation.clone(),pin:link.pin.clone(),approval:link.approval }
+}
+
+pub fn builder_source(builder: GuestBuilder) -> LinkedSource {
+    LinkedSource { pin:builder.pin.clone(),approval:builder.approval }
+}
+
+priv fn valid_builder(builder: GuestBuilder) -> bool {
+    digest(builder.generation) && valid_linked_source(builder_source(builder))
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestBuild { pub input: Import, pub builder: GuestBuilder }
+
+pub fn valid_guest_build(q: GuestBuild) -> bool {
+    valid_builder(q.builder) && valid_guest_import(q.input) && q.input.alias == "probe" &&
+        q.input.slot == "app" && q.input.artifact.bytes >= 64
+}
+
+/// The caller supplies a validated fleet. Stop at the revision captured
+/// by the offer when inspecting a historical decision.
+pub fn linked_source_at(fleet: Fleet, pin: str, through: u64, validation: Option<GuestValidation> = .None) -> Option<LinkedSource> {
+    if through > fleet.history.len() || !digest(pin) { return .None }
+    for offset in 0..through {
+        let revision = through-offset
+        let change = fleet.history[revision-1].change
+        if change is .Withdraw { pin:removed, .. } && removed == pin { return .None }
+        if change is .Allow { target, .. } && target.pin == pin {
+            if revision < 2 || target.signature.is_empty() || target.launch_key.is_empty() ||
+                target.guest.is_some() || !target.validators.is_empty() { return .None }
+            if validation is .Some(v) {
+                if target.validation != .Some(v.validator.clone()) { return .None }
+            } else if scoped(target) { return .None }
+            let link = LinkedSource { pin:pin.clone(),approval:revision,validation:validation.clone() }
+            if !valid_linked_source(link) { return .None }
+            return .Some(link)
+        }
+    }
+    .None
+}
+
+/// The controller checks placement, custody, signed observations and
+/// retirement independently before releasing the bytes.
+pub fn guest_input(g: Graph, run: str, source: str, job: str, link: Option<LinkedSource>) -> Option<Import> {
+    if !needs_snapshot(g) || !g.parent.is_empty() || g.guest.is_some() ||
+        !g.imports.is_empty() || !g.candidate.is_empty() || g.shard.is_some() { return .None }
+    let validation = guest_validation(link)
+    if g.checkout.is_some() != validation.is_some() { return .None }
+    if link is .Some(l) {
+        if !g.supervised || l.pin != g.worker || !valid_linked_source(l) { return .None }
+        let .Some(task) = producer(g,job,g.stages.len()) else { return .None }
+        if validation is .Some(v) {
+            let .Some(c) = g.checkout else { return .None }
+            if branch_validator(g) != .Some(v.validator.clone()) || c.tag.is_some() || c.pull_request.is_some() ||
+                !c.queue_base.is_empty() || v.job != job || v.recipe != task.recipe { return .None }
+        }
+        let .Some(report) = task.report else { return .None }
+        if report.execution.is_none() || report.signature.is_empty() { return .None }
+    } else if !g.worker.is_empty() { return .None }
+    let .Some(entry) = receipt_for("probe",run,source,g,job) else { return .None }
+    if !valid_guest_import(entry) && !guest_material(entry,.Some(.WheelFiles)) { return .None }
+    .Some(entry)
+}
+
+test "a linked guest source requires a service or publisher pin and changes the approved route" {
+    let s = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222",revision:.Some(1) }
+    let route = GuestRoute { qualification:"33333333-3333-3333-3333-333333333333",profile:std.text.repeat("b",64),scope:s }
+    let link = LinkedSource { pin:std.text.repeat("c",64),approval:2 }
+    route.linked_source = .Some(link.clone())
+    assert guest_placement(route).is_none()
+    route.service = .Some(.Sqlite)
+    let .Some(first) = guest_placement(route) else { assert false; return }
+    link.approval = 4
+    route.linked_source = .Some(link.clone())
+    let .Some(second) = guest_placement(route) else { assert false; return }
+    assert first.pin != second.pin
+    route.service = .Some(.Wheel)
+    let .Some(wheel) = guest_placement(route) else { assert false; return }
+    assert wheel.pin != second.pin
+    route.linked_source = .None
+    let .Some(local) = guest_placement(route) else { assert false; return }
+    assert local.pin != wheel.pin
+    link.approval = 1
+    route.linked_source = .Some(link)
+    assert guest_placement(route).is_none()
+}
+
+test "a Git wheel route pins a single approved validator, reading period and capture recipe" {
+    let b = BranchValidator { registration:"modules",activation:std.text.repeat("d",64) }
+    let v = GuestValidation { project:"library",validator:b.clone(),resumes:0,job:"capture",recipe:std.text.repeat("e",64) }
+    let generation = std.text.repeat("b",64)
+    let now = "2026-12-01T00:00:00Z"
+    let scope = ProbeScope { observer:"AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq",
+        host_boot:"22222222-2222-2222-2222-222222222222",revision:.Some(1) }
+    let enrollment = std.text.repeat("e",64)
+    let daemon = std.text.repeat("a",64)
+    let launch_key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKior"
+    let pin = linked_pin(worker_pin(enrollment,daemon,scope.observer),launch_key,.None)
+    let worker = Placement { pin:pin.clone(),image:generation.clone(),slots:1,validation:.Some(b.clone()),
+        enrollment,daemon,launch_key }
+    let invitation = WorkerInvite { generation:generation.clone(),revision:0,challenge:std.text.repeat("c",64),
+        key:scope.observer.clone(),target:worker.clone() }
+    let fleet = Fleet { generation:generation.clone() }
+    assert change_workers(mut fleet,.Invite { invitation },now,0)
+    worker.signature = "-----BEGIN SSH SIGNATURE-----\nproof\n-----END SSH SIGNATURE-----\n"
+    assert change_workers(mut fleet,.Allow { generation:generation.clone(),revision:1,target:worker },now,0)
+    assert valid_fleet(fleet)
+    assert linked_source_at(fleet,pin,2).is_none()
+    let link = linked_source_at(fleet,pin,2,.Some(v.clone()))
+    assert link == .Some(LinkedSource { pin:pin.clone(),approval:2,validation:.Some(v.clone()) })
+    let route = GuestRoute { qualification:"33333333-3333-3333-3333-333333333333",profile:generation.clone(),
+        scope,linked_source:link,service:.Some(.WheelFiles) }
+    let .Some(first) = guest_placement(route) else { assert false; return }
+    v.resumes = 1
+    route.linked_source = linked_source_at(fleet,pin,2,.Some(v.clone()))
+    let .Some(next) = guest_placement(route) else { assert false; return }
+    assert next.pin != first.pin
+    v.recipe = std.text.repeat("f",64)
+    route.linked_source = linked_source_at(fleet,pin,2,.Some(v.clone()))
+    let .Some(changed) = guest_placement(route) else { assert false; return }
+    assert changed.pin != next.pin
+    route.preparations = .Some(PreparationLimit { count:4,seconds:60,scope:.Some(.Fleet) })
+    route.project_preparations = .Some(PreparationLimit { count:2,seconds:60,project:"library" })
+    let other = route.clone()
+    other.qualification = "44444444-4444-4444-4444-444444444444"
+    other.project_preparations = .Some(PreparationLimit { count:1,seconds:60,project:"client" })
+    assert guest_placement(other).is_none()
+    other.linked_source = .None
+    assert !share_guest_slot(route,other)
+    let second = v.clone()
+    second.project = "client"
+    second.validator = BranchValidator { registration:"client",activation:std.text.repeat("c",64) }
+    other.linked_source = .Some(LinkedSource { pin:std.text.repeat("d",64),approval:5,validation:.Some(second) })
+    assert guest_placement(other).is_some() && share_guest_slot(route,other)
+    other.service = .Some(.Wheel)
+    assert !share_guest_slot(route,other)
+    route.service = .Some(.Sqlite)
+    assert guest_placement(route).is_none()
+    v.validator.registration = "other"
+    assert linked_source_at(fleet,pin,2,.Some(v.clone())).is_none()
+    v.validator = b
+    assert change_workers(mut fleet,.Withdraw { generation,revision:2,pin:pin.clone() },now,1)
+    assert linked_source_at(fleet,pin,3,.Some(v.clone())).is_none()
+    assert linked_source_at(fleet,pin,2,.Some(v.clone())).is_some()
+}
+
+test "a Git wheel input must come from the named original branch job with its exact recipe" {
+    let hash = std.text.repeat("a",64)
+    let checkout = Checkout { registration:"modules",activation:hash.clone(),branch:"main",
+        definition:std.text.repeat("b",40),subject:std.text.repeat("c",40) }
+    let report = Report { code:0,image:hash.clone(),stdout:"",stderr:"",signature:"signed",
+        execution:.Some(Execution { step:0,signature:"signed",finished:"2026-12-01T00:00:00Z",expired:false }),
+        artifact:.Some(guest_fixture()) }
+    let task = Job { id:"capture",label:"Capture",dependencies:[],recipe:hash.clone(),artifact:"module",
+        phase:.Finished { attempt:"one",outcome:.Succeeded },report:.Some(report) }
+    let graph = Graph { stages:[Stage { label:"Collect",jobs:[task] }],checkout:.Some(checkout.clone()),
+        worker:hash.clone(),supervised:true,image:hash.clone() }
+    let v = GuestValidation { project:"library",validator:BranchValidator { registration:"modules",activation:hash.clone() },
+        resumes:0,job:"capture",recipe:hash.clone() }
+    let link = LinkedSource { pin:hash.clone(),approval:2,validation:.Some(v.clone()) }
+    assert guest_input(graph,"run",hash,"capture",.Some(link.clone())).is_some()
+    for i in 0..5 {
+        let changed = v.clone()
+        match i {
+            0 => changed.validator.activation = std.text.repeat("f",64),
+            1 => changed.job = "other",
+            2 => changed.recipe = std.text.repeat("f",64),
+            3 => changed.project = "",
+            _ => changed.validator.registration = "other",
+        }
+        let bad = link.clone()
+        bad.validation = .Some(changed)
+        assert guest_input(graph,"run",hash,"capture",.Some(bad)).is_none()
+    }
+    let plain = LinkedSource { pin:hash.clone(),approval:2 }
+    assert guest_input(graph,"run",hash,"capture",.Some(plain.clone())).is_none()
+    graph.parent = "prior"
+    assert guest_input(graph,"run",hash,"capture",.Some(link.clone())).is_none()
+    graph.parent = ""
+    checkout.intended = "2026-12-01T00:00:00Z"
+    graph.checkout = .Some(checkout)
+    assert guest_input(graph,"run",hash,"capture",.Some(link.clone())).is_none()
+    graph.checkout = .None
+    assert guest_input(graph,"run",hash,"capture",.Some(link)).is_none()
+    assert guest_input(graph,"run",hash,"capture",.Some(plain)).is_some()
+}

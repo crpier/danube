@@ -1,0 +1,185 @@
+namespace local
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecoveryProposal { request: flow.RecoveryRequest, roster: flow.Roster }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecoverySignature { person: flow.PersonId, digest: str, signature: str }
+
+@derive(std.Json)
+priv struct RecoveryPreview { digest: str, proposal: RecoveryProposal }
+
+priv fn recovery_input(path: str) -> RecoveryProposal needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let proposal = std.json.decode<RecoveryProposal>(read_file(path,36864)?) ?? fail problem("Invalid recovery proposal")
+    if std.json.encode(proposal.roster).len() > 32768 ||
+        !flow.recovery_proposal(proposal.request,proposal.roster,std.sys.Clock.wall().ns) {
+        fail problem("Changed roster, invalid custodians or expired recovery request")
+    }
+    proposal
+}
+
+/// Run offline. The signer checks the entire proposed directory and
+/// confirms the installation independently of the untrusted input file.
+priv fn recovery_sign(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let preview = args.len() == 6 && args[5] == "--plan"
+    let signing = args.len() == 9 && args[5] == "--expect" && flow.digest(args[6]) &&
+        args[7] == "--key" && args[8].starts_with("/")
+    if (!preview && !signing) || !args[4].starts_with("/") {
+        fail problem("Usage: danube recovery sign INSTALLATION PERSON /proposal.json --plan|--expect DIGEST --key /private/key")
+    }
+    let proposal = recovery_input(args[4])?
+    let q = proposal.request
+    if args[2] != q.installation.id || (args[3] != q.guard.first.person.name && args[3] != q.guard.second.person.name) {
+        fail problem("Unexpected installation or recovery custodian")
+    }
+    let digest = hash(flow.recovery_packet(q))
+    if preview {
+        let plan = RecoveryPreview { digest,proposal }
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print recovery preview")
+        return 0
+    }
+    if digest != args[6] { fail problem("Recovery request differs from preview") }
+    let signature = signatures.sign_recovery(args[8],args[3],q,proposal.roster) ?? fail problem("Expected custodian key")
+    let proof = RecoverySignature { person:flow.PersonId { name:args[3].clone() },digest,signature }
+    std.sys.Stdio.write_out("${std.json.encode(proof)}\n") ?? fail problem("Cannot output recovery signature")
+    0
+}
+
+priv fn custodian(name: str, path: str) -> flow.Custodian needs { std.sys.Fs } fails { Problem } {
+    if !flow.token(name) || !path.starts_with("/") { fail problem("Expected custodian name and absolute key path") }
+    let key = signatures.public_key(path) ?? fail problem("Expected an OpenSSH Ed25519 public key")
+    flow.Custodian { person:flow.PersonId { name:name.clone() },key }
+}
+
+priv fn recovery_signature(dir: str, path: str, signer: flow.Custodian, packet: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let proof = std.json.decode<RecoverySignature>(read_file(path,2048)?) ?? fail problem("Invalid custodian response")
+    let who = signatures.Signer { id:signer.person.name.clone(),key:signer.key.clone() }
+    if proof.person != signer.person || proof.digest != hash(packet) ||
+        !signatures.verify(dir,.DirectoryRecovery,who,packet,proof.signature) {
+        fail problem("Invalid recovery signature for ${who.id}")
+    }
+    proof.signature
+}
+
+priv fn issue_recovery(args: [str], head: flow.RosterHead, path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let initial = head.revision.is_empty()
+    if (initial && (args.len() != 9 || args[2] != "new")) ||
+        (!initial && (args.len() != 5 || args[2] != head.suspension)) { fail problem("Stale recovery request") }
+    let roster = std.json.decode<flow.Roster>(read_file(args[3],32768)?) ?? fail problem("Invalid roster input")
+    let (site,guard) = if initial {
+        (new_installation()?,flow.RecoveryGuard { first:custodian(args[5],args[6])?,second:custodian(args[7],args[8])? })
+    } else {
+        let prior = read_roster(head.revision)?
+        let .Some(site) = prior.installation else { fail problem("Missing directory identity") }
+        let .Some(guard) = prior.guard else { fail problem("No recovery custodians enrolled") }
+        (site.clone(),guard.clone())
+    }
+    let now = std.sys.Clock.wall()
+    if now.ns < 0 || now.ns > 9223371736854775807 { fail problem("Invalid recovery clock") }
+    let q = flow.RecoveryRequest { installation:site,guard,previous:head.revision.clone(),
+        suspension:head.suspension.clone(),generation:head.generation.clone(),reason:args[4].clone(),
+        proposed:hash(std.json.encode(roster)),nonce:login_id()?,issued:std.time.format_rfc3339(now),
+        expires:std.time.format_rfc3339(std.time.Timestamp { ns:now.ns+300_000_000_000 }) }
+    if !flow.recovery_proposal(q,roster,now.ns) { fail problem("Expected fresh roster and independent custodians") }
+    std.sys.Fs.write_durable(path,std.json.encode(q),.Stable) ?? fail problem("Cannot issue recovery request")
+    let proposal = RecoveryProposal { request:q,roster }
+    std.sys.Stdio.write_out("${std.json.encode(proposal)}\n") ?? fail problem("Cannot print recovery proposal")
+    0
+}
+
+/// Only an incomplete first installation can enter this path. Never
+/// synthesize a pointer from a normal setup pin: a missing pointer there
+/// could have named a much later revision. Recovery grants no access.
+priv fn suspend_setup(state: str, installation: str, exists: bool) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let raw = read_file("$state/roster.required",128)?
+    let root = std.text.strip_prefix(raw,"setup:") ?? fail problem("No interrupted guarded setup")
+    if !flow.digest(root) { fail problem("Invalid interrupted setup pin") }
+    let record = read_roster(root)?
+    if record.number != 1 || record.guard.is_none() || !record.generation.is_empty() ||
+        record.installation != .Some(flow.InstallationId { id:installation.clone() }) {
+        fail problem("Unexpected interrupted setup identity")
+    }
+    let head = if exists { roster_pointer()? } else { flow.RosterHead { revision:root.clone(),suspension:"" } }
+    if head.revision != root || !head.generation.is_empty() { fail problem("Inconsistent interrupted setup pointer") }
+    let dir = verification_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    provide { LocalRecovery(dir.clone()) } {
+        if !flow.recovery_history(root,root,record) { fail problem("Invalid interrupted setup evidence") }
+    }
+    check_share_signatures(record)?
+    if head.suspension.is_empty() { head.suspension = login_id()? }
+    finish_setup(state,head)?
+    show_roster(head)?
+}
+
+/// A leftover pending file can never apply to its own successor or restore.
+priv fn recovery_command(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let issue = (args.len() == 5 || args.len() == 9) && args[1] == "request" && args[3].starts_with("/")
+    let cancel = args.len() == 3 && args[1] == "cancel" && flow.digest(args[2])
+    let suspend = args.len() == 3 && args[1] == "suspend-setup" && flow.digest(args[2])
+    let preview = args.len() == 6 && args[5] == "--plan"
+    let pinned = args.len() == 7 && args[5] == "--expect" && flow.digest(args[6])
+    let apply = (preview || pinned) && args[1] == "apply" && args[2].starts_with("/") &&
+        args[3].starts_with("/") && args[4].starts_with("/")
+    if !issue && !apply && !cancel && !suspend {
+        fail problem("Usage: danube recovery request new|SUSPENSION /roster.json REASON [PERSON /key.pub PERSON /key.pub] | cancel NONCE | suspend-setup INSTALLATION | apply /proposal.json /first.json /second.json --plan|--expect DIGEST")
+    }
+    let state = Channel.storage()?
+    private_dir(state,false)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let lock = exclusive("roster")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "$state/locks/directory-recovery"
+    let exists = std.sys.Fs.exists("$state/roster.json") ?? fail problem("Cannot inspect roster")
+    let restored = current_recovery()?
+    if suspend {
+        if restored.is_some() { fail problem("Cannot repair initial setup after restore") }
+        return suspend_setup(state,args[2],exists)?
+    }
+    if !exists && (restored.is_some() || (std.sys.Fs.exists("$state/roster.required") ?? fail problem("Cannot inspect roster requirement"))) {
+        fail problem("Initial recovery setup requires a new directory")
+    }
+    let head = if exists { roster_head()? } else { flow.RosterHead { revision:"",suspension:"" } }
+    if exists && head.suspension.is_empty() { fail problem("Directory is already active") }
+    if issue { return issue_recovery(args,head,path)? }
+    let pending = read_file(path,4096)?
+    if cancel {
+        let q = std.json.decode<flow.RecoveryRequest>(pending) ?? fail problem("No pending recovery request")
+        if q.nonce != args[2] { fail problem("Stale recovery request") }
+        std.sys.Fs.write_durable(path,"",.Stable) ?? fail problem("Cannot cancel recovery request")
+        return 0
+    }
+    let proposal = recovery_input(args[2])?
+    let q = proposal.request
+    if pending != std.json.encode(q) || head.revision != q.previous ||
+        head.suspension != q.suspension || head.generation != q.generation { fail problem("Stale recovery request") }
+    if restored is .Some(r) && !flow.recovered_observation(r,proposal.roster.observed) {
+        fail problem("Observe membership again after recovery")
+    }
+    let dir = verification_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let packet = flow.recovery_packet(q)
+    let first = recovery_signature(dir,args[3],q.guard.first,packet)?
+    let second = recovery_signature(dir,args[4],q.guard.second,packet)?
+    let record = flow.RosterRecord { installation:.Some(q.installation.clone()),guard:.Some(q.guard.clone()),
+        previous:head.revision.clone(),number:1,installed:std.time.format_rfc3339(std.sys.Clock.wall()),
+        reset:exists,generation:head.generation.clone(),share_policy:.Some(.Organization),review_scope:.Some(.Organization),
+        roster:proposal.roster.clone(),unlock:.Some(flow.RecoveryApproval { request:q.clone(),first,second }) }
+    if exists {
+        let prior = read_roster(head.revision)?
+        record.number = prior.number+1
+        record.retired_logins = prior.retired_logins.clone()
+        record.retired_services = flow.service_archive(prior,record.roster)
+        if !flow.roster_successor(prior,record) { fail problem("Invalid recovery membership change") }
+    }
+    let expected = if exists { head.suspension.clone() } else { "new" }
+    install_roster(head,record,expected,preview,if pinned { args[6].clone() } else { "" })?
+}

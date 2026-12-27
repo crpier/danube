@@ -1,0 +1,190 @@
+namespace flow
+
+/// Absent on historical roster records from before ownership checks.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SharePolicy { Organization }
+
+/// One directional grant for one exact receipt, including the alias
+/// under which this consumer activation may mount it.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ArtifactShare {
+    pub producer: BranchValidator, pub consumer: BranchValidator, pub input: Import,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    @std.Json(omit_empty) pub approval: Option<ShareApproval> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ShareAction { Admit, Assign, Bind }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShareDecision {
+    pub revision: i64, pub action: ShareAction, pub at: str,
+    @std.Json(omit_empty) pub attempt: Option<str> = .None,
+    @std.Json(omit_empty) pub roster: Option<str> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+    pub legacy: bool,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShareHistory {
+    pub run: str, pub grants: Vec<ArtifactShare> = [], pub decisions: Vec<ShareDecision> = [],
+    @std.Json(omit_empty) pub approvals: Vec<ShareAttestation> = [],
+}
+
+/// One verified pair per observation and input. Decisions reference
+/// this evidence by roster; the immutable grant supplies the alias.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShareAttestation {
+    pub roster: str, pub alias: str, pub exporter: ShareRepresentative, pub importer: ShareRepresentative,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShareRepresentative { pub person: PersonId, pub period: u64, pub team: TeamId }
+
+pub fn share_representative(signer: TeamSigner) -> ShareRepresentative {
+    ShareRepresentative { person:signer.person.clone(),period:signer.period,team:signer.team.clone() }
+}
+
+/// Historical eligibility is evaluated at the decision, independent of
+/// later revocation, source replacement, artifact expiry and restore.
+pub fn authorized_shares(record: RosterRecord, at: str, grants: [ArtifactShare]) -> bool {
+    let t = std.time.parse_rfc3339(at) ?? return false
+    let start = std.time.parse_rfc3339(record.installed) ?? return false
+    let .Some(end) = roster_deadline(record.roster) else { return false }
+    if grants.is_empty() || !valid_shares(grants) || t.ns < start.ns || t.ns >= end { return false }
+    for grant in grants {
+        // The graph supplies the receipt. Only the roster at this
+        // decision can supply the owner, who may be assigned between steps.
+        if grant.organization.is_some() || grant.approval.is_some() { return false }
+        if record.share_policy.is_none() {
+            if !record.roster.shares.contains(grant) { return false }
+        } else if !shared_input(record.roster,grant.producer,grant.consumer,grant.input) { return false }
+    }
+    true
+}
+
+pub fn share_owner(record: RosterRecord, consumer: BranchValidator) -> Option<OrganizationId> {
+    if record.share_policy.is_none() { return .None }
+    check_owner(record.roster,consumer.registration)
+}
+
+priv fn scoped_shares(record: RosterRecord) -> bool {
+    if record.share_policy.is_none() || record.installation.is_none() {
+        for org in record.roster.check_organizations {
+            if !org.share_owners.is_empty() { return false }
+        }
+    }
+    for grant in record.roster.shares {
+        if grant.organization != share_owner(record,grant.consumer) { return false }
+        if record.share_policy.is_some() &&
+            check_owner(record.roster,grant.producer.registration) != grant.organization { return false }
+        if !valid_share_approval(record,grant) { return false }
+    }
+    true
+}
+
+priv fn valid_shares(shares: [ArtifactShare]) -> bool {
+    if shares.len() > 32 { return false }
+    for i in 0..shares.len() {
+        let grant = shares[i]
+        if !valid_import(grant.input) || grant.producer.registration == grant.consumer.registration ||
+            !token(grant.producer.registration) || !digest(grant.producer.activation) ||
+            !token(grant.consumer.registration) || !digest(grant.consumer.activation) { return false }
+        for j in 0..i {
+            if shares[j].consumer == grant.consumer && shares[j].input.alias == grant.input.alias { return false }
+        }
+    }
+    true
+}
+
+/// Both validators come from controller records. The recipient cannot
+/// substitute equal content or combine partial matches across rules.
+pub fn shared_input(roster: Roster, producer: BranchValidator, consumer: BranchValidator, input: Import) -> bool {
+    shared_grant(roster,producer,consumer,input).is_some()
+}
+
+pub fn shared_grant(roster: Roster, producer: BranchValidator, consumer: BranchValidator, input: Import) -> Option<ArtifactShare> {
+    let owner = check_owner(roster,consumer.registration)
+    if check_owner(roster,producer.registration) != owner { return .None }
+    for grant in roster.shares {
+        if grant.organization == owner && grant.consumer == consumer && grant.producer == producer &&
+            grant.input == input && approval_required(roster,grant) == grant.approval.is_some() {
+            return .Some(grant.clone())
+        }
+    }
+    .None
+}
+
+test "artifact sharing requires one complete directed binding for each consumer alias" {
+    let a = BranchValidator { registration: "build", activation: std.text.repeat("a",64) }
+    let b = BranchValidator { registration: "test", activation: std.text.repeat("b",64) }
+    let input = Import { alias: "pkg", run: "one", job: "pack", attempt: "first", slot: "binary",
+        source: std.text.repeat("c",64), artifact: Artifact { digest: std.text.repeat("d",64), bytes: 42 } }
+    let share = ArtifactShare { producer: a.clone(), consumer: b.clone(), input: input.clone() }
+    let roster = Roster { observed: "", members: [] }
+    assert !shared_input(roster,a,b,input)
+    roster.shares.push(share.clone())
+    assert valid_shares(roster.shares) && shared_input(roster,a,b,input)
+    roster.observed = "2026-12-01T00:00:00Z"
+    let record = RosterRecord { installed: "2026-12-01T00:05:00Z", previous: "",
+        roster: roster.clone(), number: 1, reset: false }
+    assert authorized_shares(record,record.installed,[share.clone()])
+    assert !authorized_shares(record,"2026-12-01T00:04:59Z",[share.clone()])
+    assert !authorized_shares(record,"2026-12-02T00:00:00Z",[share.clone()])
+    assert !authorized_shares(record,record.installed,[])
+    assert !shared_input(roster,b,a,input)
+    let other = input.clone()
+    other.attempt = "second"
+    assert !shared_input(roster,a,b,other)
+    let next = b.clone()
+    next.activation = std.text.repeat("e",64)
+    roster.shares.push(ArtifactShare { producer: a.clone(), consumer: next.clone(), input: other.clone() })
+    assert valid_shares(roster.shares) && !shared_input(roster,a,next,input)
+    assert !authorized_shares(record,record.installed,roster.shares)
+    assert !shared_input(roster,a,b,other)
+    roster.shares.push(share.clone())
+    assert !valid_shares(roster.shares)
+    share.consumer = a
+    assert !valid_shares([share])
+}
+
+test "only a shared owner can authorize both ends of a registered import" {
+    let a = BranchValidator { registration:"build",activation:std.text.repeat("a",64) }
+    let b = BranchValidator { registration:"verify",activation:std.text.repeat("b",64) }
+    let input = Import { alias:"pkg",run:"one",job:"pack",attempt:"first",slot:"binary",
+        source:std.text.repeat("c",64),artifact:Artifact { digest:std.text.repeat("d",64),bytes:42 } }
+    let request = ArtifactShare { producer:a.clone(),consumer:b.clone(),input:input.clone() }
+    let north = OrganizationId { name:"north" }
+    let roster = Roster { observed:"2026-12-01T00:00:00Z",members:[],shares:[request.clone()],
+        check_organizations:[
+            CheckOrganization { id:north.clone(),registrations:["verify"],members:[] },
+            CheckOrganization { id:OrganizationId { name:"south" },registrations:["release"],members:[] },
+        ] }
+    let record = RosterRecord { installed:"2026-12-01T00:05:00Z",previous:"",roster,number:1,reset:false }
+    // Historical records remain replayable under the old exact-match
+    // rule. The same record grants no current transfer.
+    assert authorized_shares(record,record.installed,[request.clone()])
+    assert !shared_input(record.roster,a,b,input)
+    record.share_policy = .Some(.Organization)
+    assert !scoped_shares(record) && !authorized_shares(record,record.installed,[request.clone()])
+    record.roster.shares[0].organization = .Some(north.clone())
+    assert !scoped_shares(record) && !shared_input(record.roster,a,b,input)
+    let other = record.clone()
+    other.roster.check_organizations[1].registrations.push("build")
+    assert !scoped_shares(other) && !shared_input(other.roster,a,b,input)
+    assert !authorized_shares(other,other.installed,[request.clone()])
+    record.roster.check_organizations[0].registrations.push("build")
+    assert scoped_shares(record) && shared_input(record.roster,a,b,input)
+    assert authorized_shares(record,record.installed,[request.clone()])
+    assert share_owner(record,b) == .Some(north)
+    assert !authorized_shares(record,record.installed,record.roster.shares)
+    record.roster.shares[0].organization = .None
+    assert !scoped_shares(record) && !shared_input(record.roster,a,b,input)
+}

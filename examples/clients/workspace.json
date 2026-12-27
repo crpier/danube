@@ -1,0 +1,227 @@
+{
+  "kind": "client-example",
+  "version": 1,
+  "case": "An operator signs in and opens Store run 184 at op17. The last activity change is a3.",
+  "session": {
+    "installationId": "demo",
+    "generation": "g4",
+    "actorId": "operator",
+    "clientId": "browser-1",
+    "organizations": [
+      { "id": "o1", "name": "Harbor" },
+      { "id": "o2", "name": "Field Guide" }
+    ],
+    "requirements": []
+  },
+  "context": {
+    "orgId": "o1",
+    "actorId": "operator",
+    "clientId": "browser-1",
+    "context": "ctx-op",
+    "serverTime": "2026-12-20T14:32:10Z",
+    "expiresAt": "2026-12-21T14:32:10Z",
+    "features": ["runs", "artifacts"]
+  },
+  "idlePage": {
+    "events": [],
+    "next": "a3",
+    "hasMore": false,
+    "current": { "type": "view.current", "cursor": "a3", "confirmedAt": "2026-12-20T14:32:10Z" }
+  },
+  "sidebar": {
+    "revision": 1,
+    "cursor": "w1",
+    "delivery": [
+      {"orgId":"o1","approvalId":"p9","releaseId":"R17","name":"Commerce","state":"awaiting_approval","deployment":"waiting","publication":"waiting","canReview":false,"needsRecovery":false,"revision":1}
+    ],
+    "next": null,
+    "window": { "order": ["p1", "p3", "p2"], "pinned": ["p1"], "anchor": "p1" },
+    "entities": [
+      {
+        "kind": "activity",
+        "id": "total",
+        "scope": "all_accessible",
+        "pipelines": 3,
+        "activeRuns": 3,
+        "queuedJobs": 1
+      },
+      {
+        "kind": "server",
+        "id": "host",
+        "scope": "installation",
+        "health": "degraded",
+        "workersOnline": 2,
+        "workersEnrolled": 3,
+        "queuedJobs": 1
+      },
+      {
+        "kind": "pipeline",
+        "id": "p1",
+        "orgId": "o1",
+        "projectId": "store",
+        "project": "Store",
+        "name": "validate-and-promote",
+        "activeRuns": 2,
+        "queuedJobs": 0,
+        "latest": "r190",
+        "watched": {
+          "id": "r184",
+          "number": 184,
+          "state": "active",
+          "sourceCheck": "pending",
+          "attention": "retry"
+        },
+        "visibleRuns": [
+          {
+            "id": "r184",
+            "number": 184,
+            "state": "active",
+            "startedAt": "2026-12-20T14:31:00Z",
+            "ref": "refs/heads/main",
+            "reason": "awaiting_retry"
+          },
+          {
+            "id": "r190",
+            "number": 190,
+            "state": "active",
+            "startedAt": "2026-12-20T14:32:07Z",
+            "ref": "refs/heads/feature/cart",
+            "reason": "executing"
+          }
+        ]
+      },
+      {
+        "kind": "pipeline",
+        "id": "p2",
+        "orgId": "o2",
+        "projectId": "docs",
+        "project": "Docs",
+        "name": "check",
+        "activeRuns": 1,
+        "queuedJobs": 1,
+        "latest": "r31",
+        "visibleRuns": [
+          {
+            "id": "r31",
+            "number": 31,
+            "state": "active",
+            "startedAt": "2026-12-20T14:30:00Z",
+            "ref": "refs/heads/guide/setup",
+            "reason": "cleanup_pending"
+          }
+        ]
+      },
+      {
+        "kind": "pipeline",
+        "id": "p3",
+        "orgId": "o1",
+        "projectId": "store",
+        "project": "Store",
+        "name": "soak",
+        "activeRuns": 0,
+        "queuedJobs": 0,
+        "latest": null,
+        "visibleRuns": []
+      }
+    ]
+  },
+  "restrictedSession": {
+    "installationId": "demo",
+    "generation": "g4",
+    "actorId": "operator",
+    "clientId": "browser-1",
+    "organizations": [{ "id": "o1", "name": "Harbor" }],
+    "requirements": []
+  },
+  "restrictedSidebar": {
+    "revision": 1,
+    "cursor": "x1",
+    "next": null,
+    "window": { "order": ["p1"], "pinned": [], "anchor": "p1" },
+    "entities": [
+      { "kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 1, "activeRuns": 2 },
+      {
+        "kind": "pipeline",
+        "id": "p1",
+        "orgId": "o1",
+        "projectId": "store",
+        "project": "Store",
+        "name": "validate-and-promote",
+        "activeRuns": 2,
+        "latest": "r190",
+        "watched": { "id": "r184", "number": 184, "state": "active", "sourceCheck": "pending" },
+        "visibleRuns": [
+          { "id": "r184", "number": 184, "state": "active" },
+          { "id": "r190", "number": 190, "state": "active" }
+        ]
+      }
+    ]
+  },
+  "restrictedRun": {
+    "runId": "r184",
+    "number": 184,
+    "revision": 1,
+    "cursor": "x2",
+    "entities": [{ "kind": "run", "id": "r184", "state": "active", "sourceCheck": "pending" }]
+  },
+  "emptySidebar": {
+    "revision": 1,
+    "cursor": "empty1",
+    "next": null,
+    "window": { "order": [], "pinned": [], "anchor": null },
+    "entities": [
+      { "kind": "activity", "id": "total", "scope": "all_accessible", "pipelines": 0, "activeRuns": 0 }
+    ]
+  },
+  "aboutAtOp17": {
+    "projectId": "store",
+    "pipelineId": "p1",
+    "definition": "D7",
+    "trigger": "push",
+    "ref": "refs/heads/main",
+    "sourceRevision": "91bd7f2",
+    "startedAt": "2026-12-20T14:31:00Z"
+  },
+  "stagesAtOp17": [
+    { "label": "Discovery", "nodes": [{ "id": "jd", "needs": [] }] },
+    {
+      "label": "Build & test",
+      "nodes": [
+        { "id": "ja", "needs": ["jd"] },
+        { "id": "jw", "needs": ["jd"] }
+      ]
+    },
+    { "label": "Deployment", "nodes": [{ "id": "gp", "needs": ["ja", "jw"] }] }
+  ],
+  "expired": {
+    "type": "/problems/cursor-expired",
+    "title": "Refresh this view",
+    "status": 410,
+    "code": "cursor_expired",
+    "requestId": "req10"
+  },
+  "hidden": {
+    "type": "/problems/not-found",
+    "title": "Unavailable",
+    "status": 404,
+    "code": "not_found",
+    "requestId": "req11"
+  },
+  "signedOut": {
+    "type": "/problems/session-required",
+    "title": "Sign in",
+    "status": 401,
+    "code": "session_required",
+    "requestId": "req12"
+  },
+  "reset": { "type": "view.reset", "reason": "reauthorize" },
+  "problem": {
+    "type": "/problems/stale-decision",
+    "title": "The retry decision changed",
+    "status": 409,
+    "code": "stale_decision",
+    "requestId": "req9",
+    "currentDecisionRevision": 4,
+    "recovery": "refresh"
+  }
+}

@@ -1,0 +1,416 @@
+namespace controller
+
+priv fn route_delivery(route: flow.Routing, fresh: str, now: str) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    provide { RecordedTime(now.clone()) } { route_with(route,fresh,.None)? }
+}
+
+test "shared validation rechecks the roster interval at the decision time" {
+    let hash = std.text.repeat("d",64)
+    let graph = flow.example()
+    graph.supervised = true
+    graph.checkout = .Some(flow.Checkout { registration:"app",activation:hash.clone(),branch:"main",
+        definition:std.text.repeat("b",40),subject:std.text.repeat("c",40) })
+    graph.imports.push(flow.Import { alias:"probe",run:"parent",source:hash.clone(),job:"build",
+        attempt:"one",slot:"app",artifact:flow.guest_fixture() })
+    let permit = SharePermit { roster:hash,checked:instant(START_RETRY)?,deadline:instant(LIMIT_RETRY)? }
+    assert !share_authorized(graph,.Some(permit.clone()),"2026-12-22T23:59:59Z")
+    assert share_authorized(graph,.Some(permit.clone()),START_RETRY)
+    assert share_authorized(graph,.Some(permit.clone()),"2026-12-23T00:00:59.999999999Z")
+    assert !share_authorized(graph,.Some(permit.clone()),LIMIT_RETRY)
+    assert !share_authorized(graph,.None,START_RETRY)
+    let lease = flow.Lease { launch:flow.Launch { run:"run",attempt:"one",revision:3,
+        container:std.text.repeat("c",64),issued:"2026-12-23T00:00:55Z" },step:0,
+        signature:"-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n" }
+    assert flow.renewable(lease,permit.deadline-1) && valid_permit(permit,permit.deadline-1)
+    assert flow.renewable(lease,permit.deadline) && !valid_permit(permit,permit.deadline)
+}
+
+test "one delivery keeps its original decision even if the ref returns to that commit" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let sha = std.text.repeat("a", 40)
+        let other = std.text.repeat("b", 40)
+        let digest = std.text.repeat("c", 64)
+        let event = flow.SourceEvent {
+            id: flow.DeliveryId { registration: "verify", delivery: "one" },
+            subject: sha.clone(), activation: digest.clone(),
+        }
+        let stale = flow.Routing { event: event.clone(), observed: other.clone(), admission: .None }
+        let .Delivery(first) = route_delivery(stale, "r", START_RETRY)? else { assert false; return }
+        assert first.run.is_none()
+        let graph = flow.Graph {
+            supervised: true, checkout: .Some(flow.Checkout {
+                registration: "verify", activation: digest.clone(), branch: "main",
+                definition: other.clone(), subject: sha.clone(),
+            }),
+            stages: [flow.Stage { label: "Verify", jobs: [
+                flow.Job { id: "unit", label: "Unit", recipe: digest.clone(), dependencies: [], phase: .Queued },
+            ] }],
+        }
+        let cmd = flow.Command.Submit { key: flow.check_key(event), source: digest.clone(), graph }
+        assert commit(cmd, "without-binding", START_RETRY)? is .Conflict
+        assert read_run("without-binding")?.is_none()
+        let route = flow.Routing { event: event.clone(), observed: sha.clone(), admission: .Some(cmd.clone()) }
+        let .Delivery(replay) = route_delivery(route, "r", START_RETRY)? else { assert false; return }
+        assert replay == first && read_run("r")?.is_none()
+        route.event.id.delivery = "two"
+        let .Delivery(accepted) = route_delivery(route, "r", START_RETRY)? else { assert false; return }
+        assert accepted.run == .Some("r")
+        route.event.id.delivery = "three"
+        let .Delivery(redundant) = route_delivery(route, "s", START_RETRY)? else { assert false; return }
+        assert redundant.run == accepted.run && read_run("s")?.is_none()
+        let filtered = route.clone()
+        filtered.event.id.delivery = "filtered"
+        filtered.event.branches = .Some(flow.BranchMatch { pushed:"feature/new",subscribed:"main" })
+        assert !flow.valid_routing(filtered)
+        filtered.admission = .None
+        let .Delivery(skipped) = route_delivery(filtered,"unused",START_RETRY)? else { assert false; return }
+        assert skipped.run.is_none() && flow.delivery_reason(skipped) == .Some(.BranchFiltered)
+        let scoped = Activations { records:std.Map.new() }
+        let info = ActivationInfo { name:"verify",cron:"",worker:"",image:"",delivery_format:.Some(.Sha1) }
+        scoped.records.insert_str_view(digest,info.clone())
+        assert (try audit_deliveries(scoped)).is_err()
+        info.connected_branch = "main"
+        scoped.records.insert_str_view(digest,info)
+        audit_deliveries(scoped)?
+        filtered.event.branches = .Some(flow.BranchMatch { pushed:"main",subscribed:"main" })
+        filtered.admission = .Some(cmd.clone())
+        assert route_delivery(filtered,"unused",START_RETRY)? is .Conflict
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"DELETE FROM deliveries WHERE delivery='filtered'")?
+        }?
+        // A later event for the same SHA can arrive after the branch
+        // moves again. Its history must preserve the earlier run as well
+        // as the different observation, even after the registration pauses.
+        stale.event.id.delivery = "github-00000000-0000-0000-0000-000000000001"
+        let push = flow.Push { event:stale.event.clone(),payload:digest.clone(),before:other.clone(),
+            received:START_RETRY.clone(),created:false,forced:false }
+        assert receive_push(push)? is .Received
+        let pointer = flow.RegistrationHead { activation:digest.clone(),paused:true }
+        assert sql.tx { mut tx: sql.Tx => push_outcome(tx,push,"",pointer)? }? == .Paused
+        assert route_delivery(stale,"later",START_RETRY)? is .Delivery(_)
+        let outcome = sql.tx { mut tx: sql.Tx => push_outcome(tx,push,"",pointer)? }?
+        assert outcome == flow.PushOutcome.Matched { observed:other.clone(),run:"r" }
+        assert commit(cmd, "t", START_RETRY)? is .Replayed(_)
+        route.event.merge_group = "q"
+        assert !flow.valid_routing(route)
+        assert route_delivery(route, "u", START_RETRY)? is .Conflict
+        let .Delivery(original) = read_delivery(first.event.id)? else { assert false; return }
+        assert original == first
+        let history = Activations { records:std.Map.new() }
+        assert (try audit_deliveries(history)).is_err()
+        history.records.insert_str_view(digest,ActivationInfo { name:"verify",cron:"",worker:"",image:"",github:true })
+        audit_deliveries(history)?
+    }
+}
+
+test "external checks require a verified request still valid in the writer, including convergence" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let hash = std.text.repeat("c",64)
+        let tip = std.text.repeat("a",40)
+        let q = flow.ExternalRequest { registration:"verify",activation:hash.clone(),subject:tip.clone(),
+            issued:"2026-01-01T00:00:00Z",id:"one",resumes:0,generation:"" }
+        let sig = "-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n"
+        let event = flow.requested_event(q,sig)
+        let graph = flow.Graph { supervised:true,checkout:.Some(flow.Checkout {
+            registration:"verify",activation:hash.clone(),branch:"main",definition:tip.clone(),subject:tip.clone() }),
+            stages:[flow.Stage { label:"Verify",jobs:[
+                flow.Job { id:"unit",label:"Unit",recipe:hash.clone(),dependencies:[],phase:.Queued },
+            ] }] }
+        let cmd = flow.Command.Submit { key:flow.check_key(event),source:hash.clone(),graph }
+        let r = flow.Routing { event:event.clone(),observed:tip.clone(),admission:.Some(cmd) }
+        provide { RecordedTime("2026-01-01T00:05:00Z") } {
+            assert route_checked(r,"late",.None,false,event.external)? is .Conflict
+        }
+        provide { RecordedTime(q.issued.clone()) } {
+            assert route_with(r,"unsigned",.None)? is .Conflict
+            q.generation = hash.clone()
+            r.event = flow.requested_event(q,sig)
+            assert route_checked(r,"other",.None,false,r.event.external)? is .Conflict
+            r.event = event.clone()
+            assert read_delivery(event.id)? is .Missing
+            let .Delivery(d) = route_checked(r,"first",.None,false,event.external)? else { assert false; return }
+            assert d.run == .Some("first") && flow.same_delivery(d,event)
+        }
+        provide { RecordedTime("2026-01-01T00:05:00Z") } {
+            assert route_checked(r,"duplicate",.None,false,event.external)? is .Delivery(_)
+            q.id = "second"
+            q.generation = ""
+            r.event = flow.requested_event(q,sig)
+            assert route_checked(r,"late",.None,false,r.event.external)? is .Conflict
+            assert read_delivery(r.event.id)? is .Missing
+        }
+    }
+}
+
+test "tip changes compare their predecessor in the writer and replays never advance it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let hash = std.text.repeat("c",64)
+        let a = std.text.repeat("a",40)
+        let b = std.text.repeat("b",40)
+        let t = flow.TipChange { sequence:1,previous:"",generation:"",resumes:0 }
+        let event = flow.SourceEvent { id:flow.DeliveryId { registration:"verify",delivery:flow.tip_id(hash,1) },
+            activation:hash.clone(),subject:a.clone(),tip:.Some(t.clone()) }
+        let graph = flow.Graph { supervised:true,checkout:.Some(flow.Checkout {
+            registration:"verify",activation:hash.clone(),branch:"main",definition:a.clone(),subject:a.clone() }),
+            stages:[flow.Stage { label:"Verify",jobs:[
+                flow.Job { id:"unit",label:"Unit",recipe:hash.clone(),dependencies:[],phase:.Queued },
+            ] }] }
+        let cmd = flow.Command.Submit { key:flow.check_key(event),source:hash.clone(),graph }
+        let route = flow.Routing { event:event.clone(),observed:a.clone(),admission:.Some(cmd) }
+        assert route_delivery(route,"bad-time","invalid")? is .Conflict
+        let .Delivery(first) = route_delivery(route,"r",START_RETRY)? else { assert false; return }
+        assert flow.same_delivery(first,event) && first.run == .Some("r")
+        route.event.id.delivery = flow.tip_id(hash,2)
+        t.sequence = 2
+        t.previous = b
+        route.event.tip = .Some(t.clone())
+        assert route_delivery(route,"wrong",START_RETRY)? is .Conflict
+        t.previous = a
+        route.event.tip = .Some(t.clone())
+        assert route_delivery(route,"unchanged",START_RETRY)? is .Conflict
+        t.resumes = 1
+        route.event.tip = .Some(t)
+        let .Delivery(second) = route_delivery(route,"later",LIMIT_RETRY)? else { assert false; return }
+        assert second.run == first.run && flow.same_delivery(second,route.event)
+        route.event = event
+        let .Delivery(saved) = route_delivery(route,"replay",LIMIT_RETRY)? else { assert false; return }
+        assert first == saved && read_run("later")?.is_none()
+        let history = Activations { records:std.Map.new() }
+        let info = ActivationInfo { name:"verify",cron:"",worker:"",image:"",delivery_format:.Some(.Sha1),period:.Some(0) }
+        history.records.insert_str_view(hash,info.clone())
+        assert (try audit_deliveries(history)).is_err()
+        info.period = .Some(2)
+        history.records.insert_str_view(hash,info)
+        audit_deliveries(history)?
+        let key = first.event.id.delivery
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"DELETE FROM deliveries WHERE delivery=$key")?
+            assert (try tip_count(tx,"verify",hash)).is_err()
+        }?
+        assert (try audit_deliveries(history)).is_err()
+    }
+}
+
+test "a filtered path decision needs matching prior entries in the same period and never links a run" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let hash = std.text.repeat("c",64)
+        let a = std.text.repeat("a",40)
+        let b = std.text.repeat("b",40)
+        let paths = flow.PathObservation { entries:[flow.PathEntry { path:"src",mode:"040000",object:b.clone() }],changed:.None }
+        let t = flow.TipChange { sequence:1,previous:"",generation:"",resumes:0,paths:.Some(paths.clone()) }
+        let event = flow.SourceEvent { id:flow.DeliveryId { registration:"verify",delivery:flow.tip_id(hash,1) },
+            activation:hash.clone(),subject:a.clone(),tip:.Some(t.clone()) }
+        let graph = flow.Graph { supervised:true,checkout:.Some(flow.Checkout {
+            registration:"verify",activation:hash.clone(),branch:"main",definition:a.clone(),subject:a.clone() }),
+            stages:[flow.Stage { label:"Verify",jobs:[
+                flow.Job { id:"unit",label:"Unit",recipe:hash.clone(),dependencies:[],phase:.Queued },
+            ] }] }
+        let cmd = flow.Command.Submit { key:flow.check_key(event),source:hash.clone(),graph }
+        let route = flow.Routing { event:event.clone(),observed:a.clone(),admission:.Some(cmd) }
+        let .Delivery(first) = route_delivery(route,"r",START_RETRY)? else { assert false; return }
+        assert flow.same_delivery(first,event)
+        paths.changed = .Some([])
+        t.paths = .Some(paths.clone())
+        route.event.tip = .Some(t.clone())
+        route.admission = .None
+        assert !flow.valid_routing(route)
+        route.event.id.delivery = flow.tip_id(hash,2)
+        route.event.subject = b.clone()
+        route.observed = b.clone()
+        t.sequence = 2
+        t.previous = a.clone()
+        t.resumes = 1
+        route.event.tip = .Some(t.clone())
+        assert route_delivery(route,"resumed",LIMIT_RETRY)? is .Conflict
+        t.resumes = 0
+        paths.entries[0].object = a
+        t.paths = .Some(paths.clone())
+        route.event.tip = .Some(t.clone())
+        assert route_delivery(route,"changed",LIMIT_RETRY)? is .Conflict
+        paths.entries[0].object = b
+        t.paths = .Some(paths)
+        route.event.tip = .Some(t)
+        let .Delivery(d) = route_delivery(route,"filtered",LIMIT_RETRY)? else { assert false; return }
+        assert flow.same_delivery(d,route.event) && flow.delivery_reason(d) == .Some(.PathsUnchanged)
+        assert d.run.is_none() && read_run("filtered")?.is_none()
+        let .Delivery(saved) = route_delivery(route,"again",LIMIT_RETRY)? else { assert false; return }
+        assert saved == d
+        let history = Activations { records:std.Map.new() }
+        let info = ActivationInfo { name:"verify",cron:"",worker:"",image:"",delivery_format:.Some(.Sha1),
+            connected_branch:"main",tracked_paths:[flow.TrackedPath { path:"src",tree:true }] }
+        history.records.insert_str_view(hash,info.clone())
+        audit_deliveries(history)?
+        info.tracked_paths[0].tree = false
+        history.records.insert_str_view(hash,info)
+        assert (try audit_deliveries(history)).is_err()
+        let key = first.event.id.delivery
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"DELETE FROM deliveries WHERE delivery=$key")?
+        }?
+        assert (try read_delivery(d.event.id)).is_err()
+    }
+}
+
+test "a tracked GitHub tip freezes intake even when a matching push arrives later" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, RecordedTime(START_RETRY.clone()), UnsignedFixtures } {
+        bootstrap()?
+        let active = std.text.repeat("c",64)
+        let a = std.text.repeat("a",40)
+        let q = flow.ValidationSubject { registration:"verify",activation:active.clone(),commit:a.clone() }
+        let push = flow.Push { event:flow.validation_event(q),payload:sha("first"),before:std.text.repeat("0",40),
+            received:START_RETRY.clone(),created:true,forced:false }
+        let event = push.event.clone()
+        let t = flow.TipChange { sequence:1,previous:"",generation:"",resumes:0 }
+        event.id.delivery = flow.tip_id(active,1)
+        event.tip = .Some(t.clone())
+        let graph = flow.Graph { supervised:true,checkout:.Some(flow.Checkout {
+            registration:"verify",activation:active.clone(),branch:"main",definition:a.clone(),subject:a.clone() }),
+            stages:[flow.Stage { label:"Verify",jobs:[
+                flow.Job { id:"unit",label:"Unit",recipe:active.clone(),dependencies:[],phase:.Queued },
+            ] }] }
+        let cmd = flow.Command.Submit { key:flow.check_key(event),source:active.clone(),graph }
+        let route = flow.Routing { event:event.clone(),observed:a.clone(),admission:.Some(cmd) }
+        t.intake = .Some("")
+        route.event.tip = .Some(t.clone())
+        assert !flow.valid_routing(route)
+        route.event = event.clone()
+        let .Delivery(first) = route_checked(route,"one",.None,false,.None,true)? else { assert false; return }
+        assert flow.same_delivery(first,event)
+        assert first.event.tip is .Some(initial) && initial.intake == .Some("")
+        let id = "github-00000000-0000-0000-0000-000000000001"
+        push.event.id.delivery = id.clone()
+        assert receive_push(push)? is .Received
+        let .Delivery(retry) = route_checked(route,"retry",.None,false,.None,true)? else { assert false; return }
+        assert first == retry
+        push.event.subject = std.text.repeat("b",40)
+        push.event.id.delivery = "github-00000000-0000-0000-0000-000000000002"
+        push.payload = sha("second")
+        assert receive_push(push)? is .Received
+        t.intake = .None
+        t.sequence = 2
+        t.resumes = 1
+        t.previous = a
+        route.event.tip = .Some(t)
+        route.event.id.delivery = flow.tip_id(active,2)
+        let .Delivery(next) = route_checked(route,"two",.None,false,.None,true)? else { assert false; return }
+        assert next.run == first.run && flow.same_delivery(next,route.event)
+        assert next.event.tip is .Some(change) && change.intake == .Some(push.event.id.delivery.clone())
+        sql.tx { mut tx: sql.Tx =>
+            assert tip_match(tx,first.event,false)? == ""
+            assert tip_match(tx,next.event,false)? == id
+            let head = flow.RegistrationHead { activation:active.clone(),paused:false,resumes:.Some(1) }
+            assert tracked_head(tx,q,"",head,true)? == .Some(next.clone())
+            assert (try tracked_head(tx,q,"",head,false)).is_err()
+            head.resumes = .Some(2)
+            assert tracked_head(tx,q,"",head,true)?.is_none()
+        }?
+        sql.tx_write { mut tx: sql.Tx => let _ = tx.exec(sql"DELETE FROM github_pushes WHERE seq=2")? }?
+        assert (try read_delivery(next.event.id)).is_err()
+    }
+}
+
+test "displaced direct deliveries remain bound to the reviewed branch transport without a run" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let id = std.text.repeat("d",64)
+        let event = flow.SourceEvent { id:flow.DeliveryId { registration:"verify",delivery:"old" },
+            activation:id.clone(),subject:std.text.repeat("b",40) }
+        let route = flow.Routing { event,observed:std.text.repeat("a",40),admission:.None }
+        assert route_delivery(route,"unused",START_RETRY)? is .Delivery(d) && d.run.is_none()
+        let history = Activations { records:std.Map.new() }
+        let info = ActivationInfo { name:"verify",cron:"",worker:"",image:"",delivery_format:.Some(.Sha1) }
+        history.records.insert_str_view(id,info.clone())
+        audit_deliveries(history)?
+        info.delivery_format = .Some(.Sha256)
+        history.records.insert_str_view(id,info.clone())
+        assert (try audit_deliveries(history)).is_err()
+        info.delivery_format = .Some(.Sha1)
+        history.records.insert_str_view(id,info)
+        route.event.id.delivery = "group"
+        route.event.merge_group = "q"
+        assert route_delivery(route,"unused",START_RETRY)? is .Delivery(_)
+        assert (try audit_deliveries(history)).is_err()
+    }
+}
+
+test "a GitHub queue admission needs the exact signed group and its historical receipt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, RecordedTime(START_RETRY.clone()), UnsignedFixtures } {
+        bootstrap()?
+        let hash = std.text.repeat("c",64)
+        let head = std.text.repeat("a",40)
+        let base = std.text.repeat("b",40)
+        let id = flow.DeliveryId { registration:"queue",delivery:"github-00000000-0000-0000-0000-000000000001" }
+        let group = "pr-42-929f8209d40f77f4abc622a499c93a83babdbe64"
+        let event = flow.SourceEvent { id,activation:hash.clone(),subject:head.clone(),merge_group:group.clone() }
+        let checkout = flow.Checkout { registration:"queue",activation:hash.clone(),branch:"release/v1",
+            definition:base.clone(),provider:hash.clone(),subject:head.clone(),merge_group:group.clone(),queue_base:base.clone() }
+        let graph = flow.Graph { supervised:true,checkout:.Some(checkout),
+            stages:[flow.Stage { label:"Check",jobs:[
+                flow.Job { id:"unit",label:"Unit",recipe:hash.clone(),dependencies:[],phase:.Queued },
+            ] }] }
+        let cmd = flow.Command.Submit { key:flow.check_key(event),source:hash.clone(),graph }
+        let route = flow.Routing { event:event.clone(),observed:head.clone(),admission:.Some(cmd) }
+        assert flow.valid_routing(route)
+        assert route_with(route,"r",.None)? is .Conflict
+        assert route_checked(route,"r",.None,true)? is .Conflict
+        let push = flow.Push { event:event.clone(),payload:hash.clone(),before:"",created:false,forced:false,received:START_RETRY }
+        assert receive_push(push)? is .Received
+        route.event.id.delivery = "other"
+        assert route_checked(route,"s",.None,true)? is .Conflict
+        route.event = event.clone()
+        assert route_checked(route,"r",.None,true)? is .Delivery(d) && d.run == .Some("r")
+        assert route_checked(route,"s",.None,true)? is .Delivery(d) && d.run == .Some("r")
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let history = Activations { records:std.Map.new() }
+        history.records.insert_str_view(hash,ActivationInfo { name:"queue",cron:"",worker:"",image:"",github:true,queue:true })
+        audit_deliveries(history)?
+        audit_history(run)?
+        sql.tx_write { mut tx: sql.Tx =>
+            assert group_receipt(tx,run)?
+            let _ = tx.exec(sql"DELETE FROM github_pushes")?
+            assert !group_receipt(tx,run)?
+        }?
+        assert (try audit_deliveries(history)).is_err()
+        assert (try audit_history(run)).is_err()
+    }
+}
+
+test "an upgrade from dev-2 leaves manual retry decisions open" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        pending_retry()?
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"DROP TABLE access_head")?
+            let _ = tx.exec(sql"DROP TABLE custody_heads")?
+            let _ = tx.exec(sql"DROP TABLE session_end_head")?
+            let _ = tx.exec(sql"DROP TABLE session_ends")?
+            let _ = tx.exec(sql"DROP TABLE login_head")?
+            let _ = tx.exec(sql"DROP TABLE check_logins")?
+            let _ = tx.exec(sql"DROP TABLE github_checks")?
+            let _ = tx.exec(sql"DROP TABLE github_pushes")?
+            let _ = tx.exec(sql"DROP TABLE guest_probes")?
+            let _ = tx.exec(sql"DROP TABLE report_policy")?
+            let _ = tx.exec(sql"DROP TABLE share_grants")?
+            let _ = tx.exec(sql"DROP TABLE share_policy")?
+            let _ = tx.exec(sql"DROP TABLE reservations")?
+            let _ = tx.exec(sql"DROP TABLE fleet")?
+            let _ = tx.exec(sql"DROP TABLE recovery")?
+            let _ = tx.exec(sql"DROP TABLE access_events")?
+            let _ = tx.exec(sql"DROP TABLE notices")?
+            let _ = tx.exec(sql"DROP TABLE notice_route")?
+            let _ = tx.exec(sql"DROP TABLE custody")?
+            let _ = tx.exec(sql"DROP TABLE inbox")?
+            let _ = tx.exec(sql"DROP TABLE occurrences")?
+            let _ = tx.exec(sql"DROP TABLE deliveries")?
+            let _ = tx.exec(sql"UPDATE installation SET format = 'danube-dev-2'")?
+        }?
+        upgrade()?
+        verify()?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert run.revision == 4 && run.graph.stages[0].jobs[0].phase == .AwaitingRetry
+        assert commit(decision("retry", .Retry), "", START_RETRY)? is .Accepted { .. }
+    }
+}

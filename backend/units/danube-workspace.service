@@ -1,0 +1,18 @@
+[Unit]
+Description=Danube signed HTTPS workspace (loopback only)
+After=danube-controller.service
+BindsTo=danube-controller.service
+PartOf=danube-controller.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/state/danube-https
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_BACKEND=%h/.local/opt/danube
+EnvironmentFile=%h/.config/danube/workspace.env
+ExecStart=/usr/bin/bash %h/.local/opt/danube/ingress/workspace.sh
+
+[Install]
+WantedBy=default.target

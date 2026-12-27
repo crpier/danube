@@ -1,0 +1,192 @@
+namespace controller
+
+@derive(Eq)
+priv struct SourceCheck {
+    source: str, checkout: Option<flow.Checkout>, worker: str, image: str, observed: flow.Workspace,
+    admission: str = "",
+    trial: Option<flow.Trial> = .None,
+}
+
+priv fn captured_inputs(source: str) -> snapshots.Snapshot needs { std.sys.Fs } fails { BackupError } {
+    let bytes = object(source,snapshots.SNAPSHOT_BYTES)?
+    let raw = bytes.into_str() ?? fail refuse("Invalid source encoding")
+    snapshots.decode(raw) ?? fail refuse("Invalid source inventory")
+}
+
+/// Activation fixes the publisher and signature along with the compiled
+/// module. Reconstruct the signed bytes without reopening either checkout.
+priv fn library_signatures(libraries: [snapshots.Library]) -> bool needs { AttemptVerifier } {
+    for lib in libraries {
+        let .Some(p) = lib.publisher else { continue }
+        let pin = snapshots.LibraryPin { name:lib.name.clone(),commit:lib.commit.clone(),digest:lib.digest.clone() }
+        if !AttemptVerifier.accepts(HostProof {
+            purpose:.Library,key:p.key.clone(),signature:p.signature.clone(),packet:snapshots.library_packet(pin),
+        }) { return false }
+    }
+    true
+}
+
+/// Read by digest only. The activation is historical even when a later
+/// registration supersedes it. Never compile, evaluate or reopen a checkout.
+priv fn check_sources(check: SourceCheck) -> bool needs { std.sys.Fs } {
+    if (try folder("objects")).is_err() { return false }
+    let snap = captured_inputs(check.source) ?? return false
+    if !matches_bindings(check,snap) { return false }
+    (check.checkout.is_none() && check.trial.is_none()) || (try object(snap.module)).is_ok()
+}
+
+priv fn matches_materials(check: SourceCheck, snap: snapshots.Snapshot) -> bool {
+    snap.checkout == check.checkout && snap.trial == check.trial && snap.worker == check.worker &&
+        snap.image == check.image && snapshots.matches_inventory(snap,check.observed)
+}
+
+priv fn matches_capture(reg: snapshots.Registration, c: flow.Checkout, snap: snapshots.Snapshot, admission: str)
+    -> bool needs { std.sys.Fs } {
+    if !snapshots.matches_checkout(reg,c) || snap.base != c.subject { return false }
+    let template = captured_inputs(reg.snapshot) ?? return false
+    if template.module != snap.module || snapshots.capture_issue(snap,template,reg.fixed).is_some() { return false }
+    let .Some(digest) = snapshots.activated_validator(reg,template) else { return false }
+    admission.is_empty() || digest == admission
+}
+
+/// Bind the snapshot to its activation. The caller must also read and
+/// hash snap.module, either for evaluation or for retained evidence.
+priv fn matches_bindings(check: SourceCheck, snap: snapshots.Snapshot) -> bool needs { std.sys.Fs } {
+    if !matches_materials(check,snap) { return false }
+    if check.trial is .Some(t) {
+        let c = repository_connection(t.project) ?? return false
+        return snapshots.trial_matches(c,snap)
+    }
+    if check.checkout is .Some(c) {
+        let data = object(c.activation) ?? return false
+        let raw = data.into_str() ?? return false
+        let reg = activation_record(c.registration,raw) ?? return false
+        return matches_capture(reg,c,snap,check.admission)
+    }
+    true
+}
+
+/// One deterministic comparison per indexed admission. Store no file
+/// contents, permissions or verdict. The checkout includes the hash of
+/// the full registration; current_registration reopens it on every read.
+@derive(Eq)
+priv struct BranchMaterials { check: SourceCheck, template: str, module: str }
+
+/// Reuse decoding and structural checks only after hashing both complete
+/// files again. Module verification is shared only within one locked read.
+priv fn verdict_source(run: Run, activation: str, reg: snapshots.Registration, mut loaded: ValidationRead)
+    -> bool needs { std.sys.Fs } {
+    let .Some(c) = run.graph.checkout else { return false }
+    if c.activation != activation || c.registration != reg.name { return false }
+    let check = SourceCheck { source:run.source.clone(),checkout:run.graph.checkout.clone(),
+        worker:run.graph.worker.clone(),image:run.graph.image.clone(),observed:flow.Workspace {},admission:reg.validator.clone() }
+    let module = ""
+    if loaded.branch_only && loaded.materials is .Some(prior) {
+        if prior.check == check && prior.template == reg.snapshot {
+            let _ = object(run.source,snapshots.SNAPSHOT_BYTES) ?? return false
+            let _ = object(reg.snapshot,snapshots.SNAPSHOT_BYTES) ?? return false
+            module = prior.module.clone()
+        }
+    }
+    if module.is_empty() {
+        let snap = captured_inputs(run.source) ?? return false
+        if !matches_materials(check,snap) || !matches_capture(reg,c,snap,reg.validator) { return false }
+        module = snap.module.clone()
+        if loaded.branch_only {
+            loaded.materials = .Some(BranchMaterials { check,template:reg.snapshot.clone(),module:module.clone() })
+        }
+    }
+    if !loaded.modules.contains(module) {
+        let _ = object(module) ?? return false
+        loaded.modules.push(module)
+    }
+    true
+}
+
+/// A guest can boot after the checkout and builder have disappeared.
+/// Verify the retained module and derive the submission from its frozen
+/// plan. No fresh evaluation, filesystem paths or script enter the guest.
+priv fn guest_snapshot(source: str, payload: str) -> Option<flow.Graph> needs { std.sys.Fs, AttemptVerifier } {
+    let snap = verify_template(source) ?? return .None
+    if snap.guest.is_none() || snap.evaluator.is_none() || snapshots.denied_pass(snap.plan,snap).is_some() { return .None }
+    let graph = snapshots.submission(snap,.Supervised) ?? return .None
+    // At reservation and handoff, reconstruct the OCI documents using
+    // the exact bytes staged for transfer. Audit can outlive custody.
+    if !payload.is_empty() {
+        if !flow.guest_graph(graph) { return .None }
+        if graph.stages[0].jobs[0].scratch is .Some(image) {
+            let bytes = std.enc.base64_decode_vec(payload,.Standard) ?? return .None
+            if snap.images.len() != 1 || snapshots.scratch_content(image,snap.images[0].header,bytes.view_of()).is_none() { return .None }
+        } else if !snap.images.is_empty() { return .None }
+    }
+    .Some(graph)
+}
+
+priv fn audit_source(run: Run, cmd: flow.Command) -> bool needs { std.sys.Fs, AttemptVerifier } {
+    if run.graph.guest.is_some() {
+        let .Submit { source, graph, .. } = cmd else { return false }
+        return guest_snapshot(source,"") == .Some(graph.clone())
+    }
+    if run.graph.checkout.is_none() { return true }
+    // Linked reruns use the parent's original snapshot. Its initial
+    // submission is checked separately, before the child, in run order.
+    if cmd is .Rerun { .. } { return registered_source(run.source,run.graph) }
+    let .Submit { graph, .. } = cmd else { return false }
+    check_sources(SourceCheck { source: run.source.clone(), checkout: graph.checkout.clone(),
+        worker: graph.worker.clone(), image: graph.image.clone(), observed: flow.Workspace {},
+        admission: flow.validator_digest(graph) })
+}
+
+priv fn registered_source(source: str, graph: flow.Graph) -> bool needs { std.sys.Fs } {
+    graph.checkout.is_some() && check_sources(SourceCheck { source: source.clone(), checkout: graph.checkout.clone(),
+        worker: graph.worker.clone(), image: graph.image.clone(), observed: flow.Workspace {} })
+}
+
+/// Shared by offline audit and evidence reads. Close the replay transaction
+/// before opening files or checking any signature.
+priv fn verify_run_materials(run: Run, history: Reconstruction)
+    needs { std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    if flow.digest(run.source) && (flow.needs_snapshot(run.graph) ||
+        (std.sys.Fs.exists("objects/${run.source}") ?? fail refuse("Cannot inspect retained source"))) {
+        let snap = verify_template(run.source)?
+        if run.graph.trial is .Some(t) && !snapshots.trial_matches(repository_connection(t.project)?,snap) {
+            fail refuse("Retained trial differs from its connection")
+        }
+        if history.admission is .Submit { graph, .. } && flow.needs_snapshot(graph) &&
+            graph.checkout.is_none() && graph.guest.is_none() && !snapshots.matches_submission(snap,graph) {
+            fail refuse("Retained submission differs from its snapshot")
+        }
+    }
+    verify_attempts(history.proofs)?
+    if !audit_source(run,history.admission) {
+        if run.graph.guest.is_some() { fail refuse("Guest job differs from its retained snapshot") }
+        fail refuse("Git snapshot differs from its activation")
+    }
+    if !run.graph.candidate.is_empty() { let _ = object(run.graph.candidate)? }
+}
+
+/// One run per request. A linked result names the terminal parent the
+/// client must also check. No live grant is derived from this read.
+priv fn evidence_work(id: str) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let checked = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,id)? else { return Option.None }
+        let history = replay_run(tx,run,false)?
+        Option.Some((run,history))
+    }?
+    let .Some((run,history)) = checked else { return .Missing }
+    try { verify_run_materials(run,history)? } catch {
+        BackupError { .. } => return .Conflict,
+        err => fail err,
+    }
+    if !history.shares.decisions.is_empty() && !verified_transfers(mut history.shares)? { return .Conflict }
+    .Work(work_view(run)?)
+}
+
+/// No fresh write when evidence is unavailable. An earlier exact command
+/// can still recover its receipt without dispatching more work.
+priv fn replay_or_refuse(cmd: flow.Command) -> Decision needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        prior_decision(tx,flow.request_key(cmd),std.json.encode(cmd))? ?? Decision.Conflict
+    }?
+}

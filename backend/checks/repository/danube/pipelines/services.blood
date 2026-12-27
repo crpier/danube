@@ -1,0 +1,44 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let fixture = ci.Service {
+        name: "fixture",
+        setup: "test ! -e seed; cp src/message.txt seed; echo seeded",
+        command: "echo listening; while true; do nc -l -s 127.0.0.1 -p 8080 < seed; done",
+        ready: "nc -w 1 127.0.0.1 8080 </dev/null | cmp - seed",
+    }
+    let slow = ci.Task {
+        id: "client", label: "Read fixture", service: .Some(fixture.clone()), files: ["src/message.txt"],
+        testing: ci.json_tests(.Required), artifact: "response",
+        script: r#"sleep 4
+            nc -w 1 127.0.0.1 8080 </dev/null > "$DANUBE_ARTIFACT"
+            cmp "$DANUBE_ARTIFACT" src/message.txt
+            echo '[{"name":"response","result":"passed"}]' > "$DANUBE_REPORT"
+            printf verified"#,
+    }
+    let sibling = ci.Task {
+        id: "sibling", label: "Same port", service: .Some(fixture.clone()), files: ["src/message.txt"],
+        script: "sleep 0.2; nc -w 1 127.0.0.1 8080 </dev/null | cmp - seed; echo independent",
+    }
+    let bad = ci.Task {
+        id: "setup", label: "Setup failed", script: "echo unexpected",
+        service: .Some(ci.Service { name: "db", setup: "echo setup; exit 7", command: "sleep 10", ready: "true" }),
+    }
+    let wait = ci.Task {
+        id: "waiting", label: "Never ready", script: "echo unexpected", retry: ci.manual_retry(300),
+        service: .Some(ci.Service {
+            name: "api", command: "echo starting; sleep 10", ready: "echo private; exit 1", probes: 2,
+            setup: "test ! -e previous; touch previous",
+        }),
+    }
+    let exits = ci.Task {
+        id: "exits", label: "Unexpected clean exit", script: "sleep 3; echo unexpected",
+        service: .Some(ci.Service { name: "api", command: "echo started; sleep 1; exit 0", ready: "true" }),
+    }
+    plan.stages.push(ci.Stage { label: "Integration", tasks: [slow.clone(), sibling, bad, wait, exits] })
+    let consumer = ci.Task {
+        id: "check", label: "Client output only", dependencies: ci.inputs([ci.stdout(slow)]),
+        script: r#"test "$2" = verified"#,
+    }
+    plan.stages.push(ci.Stage { label: "Output", tasks: [consumer] })
+}

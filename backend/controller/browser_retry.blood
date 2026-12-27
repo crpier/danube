@@ -1,0 +1,58 @@
+namespace controller
+
+/// Verify the signed-in person and the diagnostic independently of the
+/// one-shot retry grant. The browser cookie never authorizes a decision
+/// alone. The same checks gate a repeated request for the original receipt.
+priv fn browser_retry_request(state: std.sync.Mutex<Permissions>, req: http.Request, host: str, origin: str, port: i64)
+    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier, CheckReaders, InboxFeed } fails { sql.Error } {
+    if req.route_id == WEB_RETRY {
+        if !workspace_headers(WEB_RETRY,req,host,origin) { return http.Response.status(403) }
+    } else if !browser_headers(req,host,origin) { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(res) { return res }
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    if req.header("danube-grant").is_some() { return http.Response.status(400) }
+    let browser = browser_cookies(origin,req.header("cookie") ?? "") ?? return http.Response.status(400)
+    let body = req.json<flow.SignedBrowserRetry>() ?? return http.Response.status(400)
+    let q = body.request
+    let order = flow.browser_order(q) ?? return http.Response.status(400)
+    if q.login.browser != origin || body.signature.is_empty() || body.signature.len() > 1024 {
+        return http.Response.status(400)
+    }
+    if req.header("danube-scope") != .Some(q.scope.clone()) { return http.Response.status(412) }
+    let denied = http.Response.status(401)
+    let reader = CheckReaders.decision_reader(browser.session,q.scope) ?? return denied
+    // A restart changes the listener as well as ending the session.
+    // Refuse the expired session consistently even if its port was reused.
+    if reader.login != q.login || order.invitation.port != port { return denied }
+    let sources = source_reader("source-policy") ?? return http.Response.status(409)
+    defer std.sys.Fs.close_quiet(move sources)
+    let guard = source_reader("roster") ?? return http.Response.status(409)
+    defer std.sys.Fs.close_quiet(move guard)
+    let now = std.sys.Clock.wall().ns
+    let .Active { revision,roster,.. } = access_directory(now) ?? return http.Response.status(503) else { return denied }
+    let subject = q.login.check ?? return denied
+    if !within_check(reader.window,revision,std.sys.Clock.now(),now) || reader.window.period.is_none() ||
+        active_period(subject.registration,subject.activation) != reader.window.period { return denied }
+    let .Verdict(current) = verdict(subject)? else { return http.Response.status(409) }
+    if !flow.valid_verdict(subject,current) || current.run != .Some(q.invitation.permission.scope.run.clone()) ||
+        diagnostic_status(reader,roster,current)?.is_none() { return http.Response.status(403) }
+    let decision = RetryProof { purpose:.BrowserRetry,packet:flow.browser_retry_packet(q),signature:body.signature.clone(),
+        proof:sha("danube-browser-retry-proof-v2:${std.json.encode(body)}"),window:.Some(reader.window.clone()),
+        session:session_id(q.scope) }
+    let result = signed_decision(state,order,decision)?
+    if result.status != 201 && result.status != 200 { return result }
+    result.with_header("Danube-Scope",q.scope).with_header("Danube-Retry",flow.browser_retry_digest(q))
+}
+
+test "a browser decision cannot outlive its session even if its invitation remains usable" {
+    let who = flow.Recipient { member:"ada",kind:.Person,roster:"roster" }
+    let p = flow.Permission { id:"p",scope:flow.Observation { client:"review",run:"r",job:"job",seconds:1 },
+        expires:"",recipient:.Some(who) }
+    let w = CheckWindow { roster:"roster",tick:12,wall:15,until:25,period:.Some(1) }
+    let lease = Lease { permission:p,start:5,wall:5,duration:100,period:1,browser:.Some(w) }
+    assert live(lease,21,24)
+    assert !live(lease,22,24) && !live(lease,21,25)
+    assert !live(lease,11,24) && !live(lease,21,14)
+    lease.period = 2
+    assert !live(lease,21,24)
+}

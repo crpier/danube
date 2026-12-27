@@ -1,0 +1,504 @@
+namespace local
+
+/// One attempt, never an arbitrary Casket argument list or a controller
+/// connection. Every operation after prepare checks the entire binding.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Binding { run: str, attempt: str, source: str, container: str }
+
+priv fn valid_binding(b: Binding) -> bool {
+    flow.token(b.run) && flow.token(b.attempt) && flow.digest(b.source) && flow.digest(b.container)
+}
+
+priv fn binding(work: flow.Work, attempt: str, id: str) -> Binding {
+    Binding { run: work.id.clone(), source: work.source.clone(), attempt: attempt.clone(), container: id.clone() }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv enum Operation {
+    Probe, TimedProbe,
+    Enroll(flow.WorkerChallenge),
+    Certify(flow.Retirement),
+    Witness(Collection),
+    WitnessParts(Collection),
+    ResultBlock { transfer: str, index: u64 },
+    OfferInputs(InputOffer),
+    InputBlock { transfer: str, index: u64, content: str },
+    PrepareInputs { transfer: str },
+    Prove(Binding),
+    Prepare { run: str, assignment: Assignment, @std.Json(omit_empty) products: Vec<str> = [] },
+    Start { bound: Binding, lease: flow.Launch },
+    Watch(Binding),
+    Extend { bound: Binding, grant: flow.Lease },
+    Stop(Binding),
+    Locate { bound: Binding, request: str },
+    Collect { bound: Binding, exporting: bool, testing: bool },
+    CollectService { bound: Binding, exporting: bool, testing: bool, service: str },
+    Remove { bound: Binding, prepared: bool },
+    RemoveRebooted { bound: Binding, request: str, evidence: flow.WorkerReboot },
+    Discard(Binding),
+    CloseUnbound { bound: Binding, request: str },
+    ConfirmUnstarted { bound: Binding, request: str },
+    List { run: str, source: str },
+}
+
+@derive(std.Json)
+priv enum Answer {
+    Lease(flow.Lease), Exited,
+    Signed(str),
+    Rebooted { evidence: flow.WorkerReboot, removed: bool },
+    Ok, Available(Capacity), Prepared(str), Located { container: str, state: str }, Absent, Inventory(str),
+    Completed { report: flow.Report, content: str, raw: str, @std.Json(omit_empty) blocks: Vec<str> = [] },
+    Block(str),
+    InputProgress { transfer: str, next: u64 },
+}
+
+priv fn valid_assignment(run: str, a: Assignment) -> bool {
+    valid_workspace(run,a,.None)
+}
+
+priv fn valid_workspace(run: str, a: Assignment, budget: Option<NativeBudget>) -> bool {
+    if a.task is .Some(ci.Task { guest_service:.Some(_), .. }) { return false }
+    let staged = staged_count(a)
+    if a.project.is_some() && (staged == 0 || budget.is_none()) { return false }
+    let limit = if staged > 0 { snapshots.PROJECT_FILES } else { 64u64 }
+    if a.task is .Some(task) {
+        if staged > 0 && (task.trees.is_empty() || task.scratch.is_some()) { return false }
+        if !task.artifact_files.is_empty() && (!a.exporting || !flow.valid_members(task.artifact_files)) { return false }
+        if task.mounts.len() > 8 { return false }
+        let count = a.files.len()/2
+        for mount in task.mounts {
+            if !mount.members.is_empty() && (!ci.file_path(mount.path) || !flow.valid_members(mount.members)) {
+                return false
+            }
+            if !mount.members.is_empty() { count += mount.members.len()-1 }
+        }
+        if count > limit { return false }
+    }
+    let scratch = a.task is .Some(ci.Task { scratch: .Some(_), .. })
+    if scratch != !a.header.is_empty() || scratch != a.script.is_empty() { return false }
+    if scratch {
+        let .Some(task) = a.task else { return false }
+        let .Some(image) = task.scratch else { return false }
+        if !ci.valid_scratch_task(task) || task.id != a.job || a.service.is_some() || a.testing.is_some() ||
+            a.shard.is_some() || a.exporting || a.args != [""] || a.files.len() != 2 || a.files[0] != "app" ||
+            a.files[1].len() > 43692 || a.header.len() != 684 { return false }
+        if a.files[1].starts_with("@") {
+            let block = std.enc.base64_decode_vec(a.header,.Standard) ?? return false
+            if block.len() != 512 || std.enc.base64_str(block,.Standard) != a.header { return false }
+        } else {
+            let bytes = std.enc.base64_decode_vec(a.files[1],.Standard) ?? return false
+            if !verify_scratch(image,a.header,bytes) { return false }
+        }
+    }
+    if a.service is .Some(spec) && !ci.valid_service(spec) { return false }
+    if a.testing is .Some(policy) && !flow.valid_testing(policy) { return false }
+    if !flow.token(run) || !flow.token(a.attempt) || !flow.token(a.job) || a.job.len() > 32 ||
+        a.name != "danube-$run-${a.attempt}" || !flow.digest(a.source) || !a.container.is_empty() ||
+        a.script.len() > 4096 || a.script.contains("\0") ||
+        a.args.is_empty() || a.args.len() > 17 || a.files.len() > limit*2 || a.files.len() % 2 != 0 { return false }
+    for i in 0..a.args.len() {
+        let value = a.args[i]
+        if value.contains("\0") || value.len() > 8192 || (i > 0 && value.len() > 2048) { return false }
+    }
+    let total = 0u64
+    let source_bytes = 0u64
+    let large = 0u64
+    for i in 0..(a.files.len() / 2) {
+        let path = a.files[i * 2]
+        let text = a.files[i * 2 + 1]
+        if !ci.file_path(path) { return false }
+        let bound = if i < staged { snapshots.PROJECT_FILE_BYTES } else { 32768u64 }
+        if text.len() > ((bound+2)/3)*4 { return false }
+        if (try std.text.strip_prefix(text,"@")) is .Ok(id) {
+            large += 1
+            if i < staged || native_limits(budget).artifact_bytes <= 32768 || !flow.digest(id) || large > 8 { return false }
+        } else {
+            let data = std.enc.base64_decode_vec(text, .Standard) ?? return false
+            if data.len() > bound || std.enc.base64_str(data, .Standard) != text { return false }
+            if i < staged { source_bytes += data.len() } else { total += data.len() }
+        }
+        if total > 393216 || source_bytes > snapshots.PROJECT_BYTES { return false }
+        for j in 0..i {
+            let other = a.files[j * 2]
+            if path == other || path.starts_with("$other/") || other.starts_with("$path/") { return false }
+        }
+    }
+    true
+}
+
+priv fn collect_bound(root: str, op: Operation, worker: str, pin: str) -> Finished
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    match op {
+        .Collect { bound, exporting, testing } | .CollectService { bound, exporting, testing, .. } => {
+            let state = inspect_container(root, bound, worker, pin)?
+            if state != "running" && state != "exited" {
+                fail problem("Uncertain lifecycle; refusing to repeat work. Cancel the run and use danube drain after the worker exits")
+            }
+            let service = match op { .CollectService { service, .. } => service.clone(), _ => "" }
+            collect(root,bound.container,exporting,testing,service,pin)?
+        },
+        _ => fail problem("Expected a worker collection"),
+    }
+}
+
+priv fn inline_result(done: Finished) -> Answer fails { Problem } {
+    let .Inline(data) = done.product else { fail problem("Expected an inline worker product") }
+    .Completed { report:done.report.clone(),content:std.enc.base64_str(data,.Standard),raw:done.raw.clone() }
+}
+
+priv fn perform(root: str, op: Operation, worker: str, pin: str, slots: u64) -> Answer needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if !supported_image(pin) { fail problem("Unsupported worker image") }
+    match op {
+        .Watch(_) | .Extend { .. } => fail problem("Execution leases require a worker-initiated link"),
+        .Enroll(_) => fail problem("Enrollment requires a worker-initiated link"),
+        .Certify(_) => fail problem("Retirement signing requires a worker-initiated link"),
+        .Witness(_) | .WitnessParts(_) | .ResultBlock { .. } => fail problem("Result signing requires a worker-initiated link"),
+        .OfferInputs(_) | .InputBlock { .. } | .PrepareInputs { .. } => fail problem("Input blocks require a worker-initiated link"),
+        .Prove(_) => fail problem("Preparation signing requires a worker-initiated link"),
+        .ConfirmUnstarted { .. } | .CloseUnbound { .. } | .RemoveRebooted { .. } => fail problem("Expected an enrolled worker journal"),
+        .Probe => { preflight(root, pin)?; .Available(Capacity { state: .Ready, slots, free: slots }) },
+        .TimedProbe => fail problem("Timed probes require an enrolled worker"),
+        .Prepare { .. } => fail problem("Preparation requires an explicit worker route"),
+        .Locate { bound, request } => locate(root, bound, request, worker, pin)?,
+        .Start { .. } => fail problem("Start requires a live launch authorization"),
+        .Stop(b) => {
+            let state = inspect_container(root, b, worker, pin)?
+            if state == "running" {
+                stop_native(root,b.container)?
+            } else if state != "exited" { fail problem("Cannot stop an unconfirmed attempt") }
+            .Ok
+        },
+        .Collect { .. } | .CollectService { .. } => fail problem("Expected a checked collection"),
+        .Remove { bound, .. } | .Discard(bound) => {
+            let expected = if op is .Remove { prepared: false, .. } { "exited" } else { "created" }
+            if inspect_container(root, bound, worker, pin)? != expected { fail problem("Container state changed before cleanup") }
+            remove_native(root,bound.container,expected)?
+            .Ok
+        },
+        .List { run, source } => {
+            if !flow.token(run) || !flow.digest(source) { fail problem("Invalid inventory scope") }
+            .Inventory(native_inventory(root,worker,.Exited { run: run.clone(), source: source.clone() })?)
+        },
+    }
+}
+
+priv fn measure_capacity(target: Target, timed: bool) -> (Capacity,Option<WorkerClock>)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let remote = timed && (target is .Remote { .. } || target is .Linked { .. })
+    let start = launch_clock()
+    let op = if remote { Operation.TimedProbe } else { Operation.Probe }
+    let .Available(info) = exchange(target,op)? else { fail problem("Worker preflight unavailable") }
+    let end = launch_clock()
+    if info.slots < 1 || info.slots > 2 || info.free > info.slots || info.state == .Revoked ||
+        (!(target is .Local { .. }) && !flow.digest(info.daemon)) ||
+        (info.budget.is_some() && target is .Local { .. }) ||
+        (target is .Linked { budget, .. } && info.budget != budget) {
+        fail problem("Invalid worker capacity")
+    }
+    let clock = worker_clock(remote,info.sample_ns,start,end)?
+    info.sample_ns = .None
+    (info.clone(),clock)
+}
+
+priv fn capacity(target: Target, fresh: bool = true) -> Capacity
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let (info,clock) = measure_capacity(target,fresh)?
+    require_worker_clock(clock)?
+    info
+}
+
+/// Recovery entries already in ready retain priority. Never take a job
+/// definition from the advisory ordering; resolve it in the current graph.
+priv fn append_queued(work: flow.Work, mut ready: Vec<flow.Job>) fails { Problem } {
+    let queued: Vec<flow.Job> = []
+    for stage in work.graph.stages {
+        for job in stage.jobs { if job.phase == .Queued { queued.push(job.clone()) } }
+    }
+    if !(work.budget is .Some(b) && b.turn.is_some()) {
+        for job in queued { ready.push(job.clone()) }
+        return
+    }
+    let error = "Invalid project job order"
+    if work.ready_jobs.len() != queued.len() { fail problem(error) }
+    let seen: Vec<str> = []
+    for i in 0..work.ready_jobs.len() {
+        let item = work.ready_jobs[i]
+        if !flow.valid_ready_job(item) || seen.contains(item.job) ||
+            (i > 0 && flow.ready_order(work.ready_jobs[i-1],item) != .Less) { fail problem(error) }
+        let found = for job in queued {
+            if job.id == item.job { break job.clone() }
+        } else { fail problem(error) }
+        seen.push(item.job.clone())
+        ready.push(found)
+    }
+}
+
+test "project order must cover the exact queued set and break ties by job id" {
+    let b = flow.Budget { generation:"g",slots:2,free:2,turn:.Some(flow.ProjectTurn { pool:"main",project:"lib" }) }
+    let w = flow.Work { id:"r",source:"s",revision:1,graph:flow.example(),budget:.Some(b) }
+    let jobs: Vec<flow.Job> = []
+    let a = flow.ReadyJob { job:"api",sequence:2 }
+    let bjob = flow.ReadyJob { job:"web",sequence:1 }
+    w.ready_jobs = [bjob.clone(),a.clone()]
+    append_queued(w,mut jobs)?
+    assert jobs.len() == 2 && jobs[0].id == "web" && jobs[1].id == "api"
+    bjob.sequence = 2
+    w.ready_jobs = [bjob.clone(),a.clone()]
+    assert (try append_queued(w,mut jobs)).is_err()
+    w.ready_jobs = [a.clone()]
+    assert (try append_queued(w,mut jobs)).is_err()
+    w.ready_jobs = [a.clone(),a.clone()]
+    assert (try append_queued(w,mut jobs)).is_err()
+    w.ready_jobs = [a.clone(),flow.ReadyJob { job:"elsewhere",sequence:3 }]
+    assert (try append_queued(w,mut jobs)).is_err()
+    w.ready_jobs = [a,bjob]
+    jobs = []
+    append_queued(w,mut jobs)?
+    assert jobs[0].id == "api"
+}
+
+/// Bound jobs go directly to collection. An unbound recovery may own
+/// the last slot through a lost create reply; reconcile it before queuing
+/// additional work. Prepare rechecks capacity under the enrollment lock.
+priv fn eligible(jobs: [flow.Job], info: Capacity, pending: u64) -> Vec<flow.Job> {
+    let selected: Vec<flow.Job> = []
+    if info.state != .Ready || pending >= info.slots { return selected }
+    for job in jobs {
+        if job.phase is .Running { .. } {
+            if job.container.is_empty() && pending == 0 { selected.push(job.clone()) }
+            return selected
+        }
+    }
+    let free = info.free
+    for job in jobs {
+        if free == 0 || selected.len() + pending >= info.slots { break }
+        if job.phase == .Queued {
+            selected.push(job.clone())
+            free -= 1
+        }
+    }
+    selected
+}
+
+test "admission accounts for pending, bound and uncertain preparations" {
+    let jobs = flow.example().stages[0].jobs.clone()
+    let info = Capacity { state: .Ready, slots: 1, free: 1 }
+    assert eligible(jobs, info, 0).len() == 1
+    assert eligible(jobs, info, 1).is_empty()
+    info.free = 0
+    assert eligible(jobs, info, 0).is_empty()
+    jobs[1].phase = .Running { attempt: "second" }
+    assert eligible(jobs, info, 0) == [jobs[1].clone()]
+    info.state = .Draining
+    assert eligible(jobs, info, 0).is_empty()
+    jobs[1].container = IMAGE
+    assert eligible(jobs, info, 0).is_empty()
+    info.state = .Ready
+    info.slots = 2
+    info.free = 1
+    assert eligible(jobs, info, 0).is_empty()
+    jobs[1].container = ""
+    assert eligible(jobs, info, 1).is_empty()
+}
+
+priv fn freeze_worker_host(target: Target) needs { std.sys.Fs } fails { Problem } {
+    if target is .Remote { dir, pin, record, .. } {
+        // A subsequent edit of known_hosts must never redirect an active run.
+        std.sys.Fs.write_atomic("$dir/host-$pin", record) ?? fail problem("Cannot freeze worker host pin")
+    }
+}
+
+priv fn inspect_capacity(target: Target, fresh: bool = true) -> Capacity needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    freeze_worker_host(target)?
+    capacity(target,fresh)?
+}
+
+priv fn probe(target: Target, recovery: bool, trees: Vec<snapshots.Tree> = [], scratch_bytes: u64 = 0)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let info = inspect_capacity(target,!recovery)?
+    if !recovery && info.state != .Ready { fail problem("Worker unavailable for new work") }
+    if !recovery && info.free == 0 { fail problem("Worker capacity exhausted") }
+    if !recovery {
+        let build = if target is .Local { budget, .. } { budget.is_some() } else { info.budget.is_some() }
+        for tree in trees {
+            if !build && tree.project == .Some(true) { fail problem("Project directories require a worker with a build budget") }
+        }
+        let limit = if target is .Local { budget, .. } { native_limits(budget).artifact_bytes }
+            else { flow.linked_artifact_limit(info.budget) }
+        if scratch_bytes > limit {
+            fail problem("Scratch application exceeds the worker input budget of $limit bytes; use a larger artifact budget")
+        }
+    }
+}
+
+priv fn remove(target: Target, bound: Binding, prepared: bool) needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    if !prepared { clear_result_blocks(target,bound)? }
+    let .Ok = exchange(target, .Remove { bound: bound.clone(), prepared })? else { fail problem("Unconfirmed cleanup") }
+}
+
+priv fn remove_unbound(target: Target, bound: Binding) needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let .Ok = exchange(target,.Discard(bound.clone()))? else { fail problem("Unconfirmed preparation discard") }
+}
+
+priv fn collect_operation(q: Collection) -> Operation {
+    let testing = q.testing.is_some()
+    if q.service.is_empty() { .Collect { bound: q.bound.clone(), exporting: q.exporting, testing } }
+    else { .CollectService { bound: q.bound.clone(), exporting: q.exporting, testing, service: q.service.clone() } }
+}
+
+/// The collecting worker and driver independently compute the same object
+/// and excerpt. Never accept a pointer supplied across the transport.
+priv fn seal_diagnostic(q: Collection, mut report: flow.Report) -> SealedLogs fails { Problem } {
+    if !report.stderr_log.is_empty() || !report.stdout_log.is_empty() || report.bulk_logs.is_some() {
+        fail problem("Unexpected remote diagnostic pointer")
+    }
+    if !flow.log_sizes(report.stdout.len(),report.stderr.len()) { fail problem("Invalid command output size") }
+    if !flow.log_sizes(report.stdout.len(),report.stderr.len(),flow.LOG_LIMIT) { report.bulk_logs = .Some(true) }
+    let logs = SealedLogs {}
+    if report.stdout.len() > 2048 {
+        let checked = flow.checked_log(report.stdout) ?? fail problem("Invalid extended stdout")
+        if checked.lines.len() > flow.BUILD_LOG_LINES { report.bulk_logs = .Some(true) }
+        logs.stdout = "${flow.stdout_header(q.bound.run,q.job,q.bound.attempt)}${report.stdout}"
+        report.stdout_log = hash(logs.stdout)
+        // Never put a partial value in the replay graph.
+        report.stdout = ""
+    }
+    if report.stderr.len() > 2048 {
+        let checked = flow.checked_log(report.stderr) ?? fail problem("Invalid extended diagnostic")
+        if checked.lines.len() > flow.BUILD_LOG_LINES { report.bulk_logs = .Some(true) }
+        logs.stderr = "${flow.stderr_header(q.bound.run,q.job,q.bound.attempt)}${report.stderr}"
+        report.stderr_log = hash(logs.stderr)
+        report.stderr = checked.preview
+    }
+    logs
+}
+
+priv fn check_report(target: Target, q: Collection, mut report: flow.Report, raw: str) -> SealedLogs fails { Problem } {
+    let linked = target is .Linked { .. }
+    let logs = seal_diagnostic(q,mut report)?
+    if report.bulk_logs.is_some() && !linked && !(target is .Local { .. }) { fail problem("Unexpected bulk output") }
+    if target is .Linked { budget, .. } && !flow.linked_output(budget,report) {
+        fail problem("Linked result exceeds approved budget")
+    }
+    let observed = match report.service { .Some(s) => s.name.clone(), .None => "" }
+    if observed != q.service { fail problem("Service result mismatch") }
+    // collect checks the sandbox's original budget even if the driver
+    // restarts with a smaller budget for new assignments.
+    if !flow.valid_report(report) || report.tests.is_some() || report.image != target_image(target) ||
+        raw.len() > 21853 || q.testing.is_some() != !raw.is_empty() || linked == report.signature.is_empty() ||
+        linked != report.execution.is_some() ||
+        report.memory.is_none() || report.artifact.is_some() != (q.exporting && flow.passed(report)) {
+        fail problem("Invalid worker report")
+    }
+    logs
+}
+
+priv fn check_inline(file: Option<flow.Artifact>, bytes: [u8], limit: u64) fails { Problem } {
+    if file is .Some(product) {
+        if bytes.len() > limit || bytes.len() != product.bytes || hash(bytes) != product.digest { fail problem("Worker artifact mismatch") }
+    } else if !bytes.is_empty() { fail problem("Unexpected artifact data") }
+}
+
+priv fn result(target: Target, q: Collection) -> Received needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let limit = transfer_limit(target)
+    if target is .Local { root,image, .. } {
+        if root.is_empty() || !supported_image(image) { fail problem("Missing native runtime or image") }
+        let Finished { container,report,product,raw } = collect_bound(root,collect_operation(q),"",image)?
+        let report = report.clone()
+        let logs = check_report(target,q,mut report,raw)?
+        let product: ReceivedProduct = match product {
+            .Inline(data) => { check_inline(report.artifact,data,limit)?; .Inline(data) },
+            .Direct => {
+                let .Some(file) = report.artifact else { fail problem("Missing direct worker result") }
+                if file.bytes == 0 || file.bytes > limit { fail problem("Invalid direct product") }
+                .Direct
+            },
+            .Blocks(_) => fail problem("Unexpected remote product"),
+        }
+        return Received { container,report,product,raw,logs }
+    }
+    let parts = q.exporting && target is .Linked { budget, .. } && flow.block_transfer(budget)
+    let request = if parts { Operation.WitnessParts(q.clone()) }
+        else if target is .Linked { .. } { Operation.Witness(q.clone()) } else { collect_operation(q) }
+    let .Completed { report, content, raw, blocks } = exchange(target, request)?
+        else { fail problem("Missing worker result") }
+    if content.len() > ((limit+2)/3)*4 { fail problem("Invalid worker report") }
+    let report = report.clone()
+    let logs = check_report(target,q,mut report,raw)?
+    let segmented = parts && report.artifact is .Some(file) && file.bytes > TRANSFER_BLOCK
+    if segmented != !blocks.is_empty() || (segmented && !content.is_empty()) { fail problem("Invalid worker transfer mode") }
+    let product: ReceivedProduct = if segmented {
+        let .Some(file) = report.artifact else { fail problem("Missing worker artifact") }
+        if file.bytes > limit { fail problem("Worker artifact mismatch") }
+        .Parts(receive_result_blocks(target,q,file,blocks)?)
+    } else {
+        let bytes = std.enc.base64_decode_vec(content, .Standard) ?? fail problem("Invalid worker artifact encoding")
+        check_inline(report.artifact,bytes,limit)?
+        .Inline(bytes)
+    }
+    Received { container: q.bound.container.clone(), report, product, raw: raw.clone(), logs }
+}
+
+test "worker preparation requires bounded inputs and a matching attempt" {
+    let a = Assignment { name: "danube-run-attempt", attempt: "attempt", job: "build", source: IMAGE,
+        script: "true", args: [""], files: ["src/data", "AA=="], container: "", recover: false, exporting: false }
+    assert valid_assignment("run", a)
+    assert !valid_assignment("other", a)
+    a.files = ["../data", "AA=="]
+    assert !valid_assignment("run", a)
+    a.files = ["src", "AA==", "src/data", "AA=="]
+    assert !valid_assignment("run", a)
+    a.files = ["src", "invalid"]
+    assert !valid_assignment("run", a)
+    a.files = ["src"]
+    assert !valid_assignment("run", a)
+    a.files = ["dist/file","@$IMAGE"]
+    assert !valid_assignment("run",a) && valid_workspace("run",a,.Some(.Build))
+    assert !valid_workspace("run",a,.Some(.EnrolledBuild))
+    assert valid_workspace("run",a,.Some(.EnrolledArtifacts))
+    a.files = ["dist/file","@../host"]
+    assert !valid_workspace("run",a,.Some(.Build))
+}
+
+test "a staged scratch check requires an artifact budget, canonical header and exactly one app" {
+    let task = ci.scratch_check("probe","Probe",ci.imported("binary"),"sha256:$IMAGE","sha256:$PYTHON")
+    let header = std.enc.base64_str(std.text.repeat("x",512),.Standard)
+    let a = Assignment { name:"danube-run-attempt",attempt:"attempt",job:"probe",source:IMAGE,
+        script:"",args:[""],files:["app","@$IMAGE"],task:.Some(task),header:header.clone(),
+        container:"",recover:false,exporting:false }
+    assert !valid_assignment("run",a) && !valid_workspace("run",a,.Some(.EnrolledBuild))
+    assert valid_workspace("run",a,.Some(.BulkBuild)) && valid_workspace("run",a,.Some(.LinkedBulkBuild))
+    a.header = std.text.repeat("?",684)
+    assert !valid_workspace("run",a,.Some(.BulkBuild))
+    a.header = header
+    a.files.push("extra")
+    a.files.push("@$IMAGE")
+    assert !valid_workspace("run",a,.Some(.BulkBuild))
+}
+
+test "project preparations keep source off argv and preserve the artifact suffix" {
+    let task = ci.Task { id:"build",label:"Build",script:"true",trees:["src"],
+        mounts:[ci.materialize(ci.imported("library"),"dist/lib")] }
+    let text = std.text.repeat("x",snapshots.PROJECT_FILE_BYTES)
+    let encoded = std.enc.base64_str(text,.Standard)
+    let a = Assignment { name:"danube-run-attempt",attempt:"attempt",job:"build",source:IMAGE,
+        script:"true",args:[""],files:["src/data",encoded.clone(),"dist/lib","@$IMAGE"],task:.Some(task),
+        container:"",recover:false,exporting:false,project:.Some(true) }
+    assert !valid_assignment("run",a)
+    assert valid_workspace("run",a,.Some(.Build))
+    let argv = supervision(a,native_limits(.Some(.Build)),false)
+    assert staged_count(a) == 1 && !argv.contains(encoded) && !argv.contains("src/data")
+    assert argv.contains("dist/lib") && argv.contains("@$IMAGE")
+    let op = Operation.Prepare { run:"run",assignment:a.clone() }
+    assert valid_request_size(op,1048576+PROJECT_FRAME_BYTES,1048576)
+    assert !valid_request_size(op,1048577+PROJECT_FRAME_BYTES,1048576)
+    a.files[1] = "@$IMAGE"
+    assert !valid_workspace("run",a,.Some(.Build))
+    a.files[1] = std.enc.base64_str("${text}x",.Standard)
+    assert !valid_workspace("run",a,.Some(.Build))
+    a.files[1] = encoded
+    a.project = .None
+    assert !valid_workspace("run",a,.Some(.Build))
+}

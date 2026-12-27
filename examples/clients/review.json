@@ -1,0 +1,88 @@
+{
+  "kind": "client-scenario",
+  "version": 1,
+  "case": "Commerce production review with removal before handoff",
+  "base": "/api/v1/orgs/o1",
+  "source": "../approvals.json",
+  "request": "deploy-commerce",
+  "clock": "2026-12-20T14:00:00Z",
+  "timeline": [
+    {"at": "2026-12-20T14:00:00Z", "reviewer": "cam1", "observer": "o1"},
+    {"at": "2026-12-20T14:03:00Z", "reviewer": "cam2", "observer": "o2"},
+    {"at": "2026-12-20T14:05:00Z", "command": "review", "reviewer": "cam3", "observer": "o3"}
+  ],
+  "policy": {
+    "membershipMaxAgeSeconds": 300,
+    "distinctPeople": true,
+    "excludeRequester": true,
+    "newRelationshipsEligible": false,
+    "requiredSlots": ["orders", "billing"]
+  },
+  "reviewer": {
+    "viewer": "cam",
+    "snapshot": {
+      "revision": 1, "cursor": "cam1",
+      "entities": [
+        {"kind": "binding", "id": "b9", "candidateId": "R17", "requester": "dev", "target": "aws/prod/commerce", "expectedGeneration": "prod41", "config": "cfg9", "policy": "policy6", "sourceRevisions": ["orders-c17", "billing-c9"], "subject": ["orders-O17", "billing-B9", "acceptance-A73", "verified-queue-Q2"], "deadline": "2026-12-21T14:00:00Z"},
+        {"kind": "evidence", "id": "acceptance-A73", "deploymentId": "D42", "generation": "qa42", "config": "qa-cfg9", "requiredShards": 80, "passedShards": 80, "result": "verified"},
+        {"kind": "evidence", "id": "verified-queue-Q2", "result": "verified"},
+        {"kind": "comparison", "id": "diff9", "current": ["orders-O16", "billing-B8"], "proposed": ["orders-O17", "billing-B9"], "order": ["orders", "billing"], "intermediateCompatibility": "verified"},
+        {"kind": "approval", "id": "p9", "bindingId": "b9", "revision": 5, "state": "approved", "votes": {"orders": "ana", "billing": "ben"}, "handoff": "waiting_for_capacity", "allowedActions": []}
+      ]
+    },
+    "events": [
+      {
+        "type": "approval.changed", "at": "2026-12-20T14:03:00Z", "baseRevision": 1, "revision": 2, "cursor": "cam2",
+        "upsert": [
+          {"kind": "approval", "id": "p9", "bindingId": "b9", "revision": 6, "state": "awaiting_approval", "votes": {"orders": "ana"}, "invalidated": [{"slot": "billing", "person": "ben", "reason": "relationship_ended"}], "handoff": "waiting_for_review", "eligibleSlots": ["billing"], "allowedActions": ["review"]}
+        ]
+      },
+      {
+        "type": "approval.changed", "at": "2026-12-20T14:05:00Z", "baseRevision": 2, "revision": 3, "cursor": "cam3",
+        "upsert": [
+          {"kind": "approval", "id": "p9", "bindingId": "b9", "revision": 7, "state": "approved", "votes": {"orders": "ana", "billing": "cam"}, "invalidated": [{"slot": "billing", "person": "ben", "reason": "relationship_ended"}], "handoff": "queued", "allowedActions": ["withdraw_vote"]}
+        ]
+      }
+    ],
+    "finalSnapshot": {
+      "revision": 3, "cursor": "cam3",
+      "entities": [
+        {"kind": "binding", "id": "b9", "candidateId": "R17", "requester": "dev", "target": "aws/prod/commerce", "expectedGeneration": "prod41", "config": "cfg9", "policy": "policy6", "sourceRevisions": ["orders-c17", "billing-c9"], "subject": ["orders-O17", "billing-B9", "acceptance-A73", "verified-queue-Q2"], "deadline": "2026-12-21T14:00:00Z"},
+        {"kind": "evidence", "id": "acceptance-A73", "deploymentId": "D42", "generation": "qa42", "config": "qa-cfg9", "requiredShards": 80, "passedShards": 80, "result": "verified"},
+        {"kind": "evidence", "id": "verified-queue-Q2", "result": "verified"},
+        {"kind": "comparison", "id": "diff9", "current": ["orders-O16", "billing-B8"], "proposed": ["orders-O17", "billing-B9"], "order": ["orders", "billing"], "intermediateCompatibility": "verified"},
+        {"kind": "approval", "id": "p9", "bindingId": "b9", "revision": 7, "state": "approved", "votes": {"orders": "ana", "billing": "cam"}, "invalidated": [{"slot": "billing", "person": "ben", "reason": "relationship_ended"}], "handoff": "queued", "allowedActions": ["withdraw_vote"]}
+      ]
+    }
+  },
+  "observer": {
+    "viewer": "status_only",
+    "snapshot": {"revision": 1, "cursor": "o1", "entities": [{"kind": "gate", "id": "g9", "state": "approved"}]},
+    "events": [
+      {"type": "gate.changed", "baseRevision": 1, "revision": 2, "cursor": "o2", "upsert": [{"kind": "gate", "id": "g9", "state": "awaiting_approval", "remaining": 1}]},
+      {"type": "gate.changed", "baseRevision": 2, "revision": 3, "cursor": "o3", "upsert": [{"kind": "gate", "id": "g9", "state": "approved"}]}
+    ],
+    "finalSnapshot": {"revision": 3, "cursor": "o3", "entities": [{"kind": "gate", "id": "g9", "state": "approved"}]}
+  },
+  "review": {
+    "at": "cam2", "viewer": "cam", "now": "2026-12-20T14:05:00Z",
+    "membershipVerifiedAt": "2026-12-20T14:04:59Z",
+    "humanConfirmation": "verified_for_binding_b9",
+    "method": "POST", "path": "/approvals/p9/votes",
+    "headers": {"Idempotency-Key": "\"k-vote-cam\""},
+    "body": {"context": "ctx-cam", "expectedRevision": 6, "bindingId": "b9", "slot": "billing", "decision": "approve"},
+    "response": {"status": 200, "body": {"commandId": "cmd9", "result": "vote_recorded", "approvalId": "p9", "revision": 7, "state": "approved"}},
+    "lostReply": {"repeatAt": "cam3", "sameResponse": true, "additionalVotes": 0}
+  },
+  "alternatives": [
+    {"at": "cam1", "change": "no removal delivery or fresh view by 14:05", "state": "verification_required", "code": "membership_stale", "handoff": "paused"},
+    {"at": "cam2", "change": "ben rejoins or val joins after opening", "status": 403, "code": "ineligible_relationship", "newRequestRequired": true},
+    {"at": "cam2", "change": "dev attempts a vote", "status": 403, "code": "requester_excluded"},
+    {"at": "cam2", "change": "delegated client attempts a human vote", "status": 403, "code": "human_required"},
+    {"at": "cam2", "change": "old revision 5, new key", "status": 409, "code": "stale_decision", "currentDecisionRevision": 6},
+    {"at": "cam2", "change": "billing artifact replaced", "status": 409, "code": "review_superseded", "dispatch": false},
+    {"at": "cam3", "change": "cam withdraws before handoff", "state": "awaiting_approval", "remaining": 1, "dispatch": false},
+    {"at": "cam3", "change": "cam loses review access before receipt lookup", "status": 404, "code": "not_found", "clearView": true},
+    {"at": "cam3", "change": "deadline reached before handoff", "state": "expired", "dispatch": false}
+  ]
+}

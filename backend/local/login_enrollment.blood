@@ -1,0 +1,168 @@
+namespace local
+
+priv fn login_id() -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(32) ?? fail problem("Cannot allocate login identifier")
+    let encoded = ""
+    std.enc.push_hex(mut encoded,bytes,32)
+    encoded
+}
+
+priv fn new_installation() -> flow.InstallationId needs { std.sys.Random } fails { Problem } {
+    flow.InstallationId { id:login_id()? }
+}
+
+priv fn check_login_authorization(dir: str, invitation: flow.LoginInvitation, signature: str) -> bool
+    needs { std.sys.Process, std.sys.Fs } {
+    let signer = signatures.Signer { id:invitation.person.name.clone(),key:invitation.member_key.clone() }
+    signatures.verify(dir,.LoginAuthorization,signer,flow.login_authorization_packet(invitation),signature)
+}
+
+@derive(std.Json)
+priv struct LoginAuthorizationPlan { digest: str, invitation: flow.LoginInvitation }
+
+/// Run on the member's signing device. Compare the invitation with an
+/// independently supplied public key; the private login key stays separate.
+priv fn authorize_invitation(args: [str]) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let preview = args.len() == 7 && args[6] == "--plan"
+    let signing = args.len() == 10 && args[6] == "--expect" && flow.digest(args[7]) &&
+        args[8] == "--key" && args[9].starts_with("/")
+    if (!preview && !signing) || !flow.digest(args[2]) || !flow.token(args[3]) ||
+        !args[4].starts_with("/") || !args[5].starts_with("/") {
+        fail problem("Usage: danube login authorize INSTALLATION PERSON /acceptance.json /login.pub --plan|--expect DIGEST --key /private/member")
+    }
+    let proof = std.json.decode<flow.LoginEnrollment>(read_file(args[4],4096)?) ?? fail problem("Invalid login acceptance")
+    let offer = proof.invitation
+    if offer.installation.id != args[2] || offer.person.name != args[3] || offer.member_key.is_empty() ||
+        !proof.authorization.is_empty() || proof.signature.is_empty() || proof.signature.len() > 1024 ||
+        !flow.live_invitation(offer,std.sys.Clock.wall().ns) { fail problem("Unexpected or expired login acceptance") }
+    if signatures.public_key(args[5]) != .Some(offer.key.clone()) { fail problem("Unexpected login public key") }
+    let digest = hash(flow.login_authorization_packet(offer))
+    if preview {
+        let plan = LoginAuthorizationPlan { digest,invitation:offer.clone() }
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print login authorization")
+        return 0
+    }
+    if digest != args[7] { fail problem("Login invitation differs from preview") }
+    let approval = signatures.authorize_login(args[9],offer) ?? fail problem("Expired invitation or mismatched member key")
+    proof.authorization = approval
+    std.sys.Stdio.write_out("${std.json.encode(proof)}\n") ?? fail problem("Cannot output login authorization")
+    0
+}
+
+/// The recipient needs no operator channel or state directory. Confirm
+/// both identities independently of the untrusted invitation file.
+priv fn accept_invitation(args: [str]) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if args.len() != 7 || !flow.digest(args[2]) || !flow.token(args[3]) ||
+        !args[4].starts_with("/") || args[5] != "--key" || !args[6].starts_with("/") {
+        fail problem("Usage: danube login accept INSTALLATION PERSON /invitation.json --key /private/key")
+    }
+    let invitation = std.json.decode<flow.LoginInvitation>(read_file(args[4],2048)?) ?? fail problem("Invalid login invitation")
+    if invitation.installation.id != args[2] || invitation.person.name != args[3] { fail problem("Unexpected login identity") }
+    let signature = signatures.accept_login(args[6],invitation) ?? fail problem("Expired invitation or mismatched login key")
+    let proof = flow.LoginEnrollment { invitation,signature }
+    std.sys.Stdio.write_out("${std.json.encode(proof)}\n") ?? fail problem("Cannot output login acceptance")
+    0
+}
+
+/// Keep only the most recent invitation per person. Pending offers are
+/// excluded from backups. A new roster head invalidates every old offer.
+priv fn login_command(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let invite = args.len() == 4 && args[1] == "invite" && args[3].starts_with("/")
+    let inspect = args.len() > 5 && args[5] == "--inspect-latest"
+    let start = if inspect { 6u64 } else { 5u64 }
+    let welcome = args.len() >= start && args.len() <= start+flow.ACTIVITY_BRANCHES && args[1] == "welcome" &&
+        flow.token(args[3]) && flow.check_origin(args[4])
+    let cancel = args.len() == 4 && args[1] == "cancel" && flow.digest(args[3])
+    let preview = args.len() == 5 && args[4] == "--plan"
+    let pinned = args.len() == 6 && args[4] == "--expect" && flow.digest(args[5])
+    let enroll = (preview || pinned) && args[1] == "enroll" && args[3].starts_with("/")
+    if (!invite && !enroll && !cancel && !welcome) || !flow.token(args[2]) {
+        fail problem("Usage: danube login welcome PERSON ORG ORIGIN [--inspect-latest] [REGISTRATION ...] | invite PERSON /key.pub | cancel PERSON NONCE | enroll PERSON /acceptance.json --plan|--expect DIGEST")
+    }
+    let state = Channel.storage()?
+    private_dir(state,false)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let lock = exclusive("roster")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let person = flow.PersonId { name:args[2].clone() }
+    let path = "$state/locks/login-${person.name}"
+    if cancel {
+        let pending = std.json.decode<flow.LoginInvitation>(read_file(path,2048)?) ?? fail problem("Missing invitation")
+        if pending.nonce != args[3] || pending.person != person { fail problem("Stale login invitation") }
+        std.sys.Fs.write_durable(path,"",.Stable) ?? fail problem("Cannot cancel invitation")
+        return 0
+    }
+    let head = roster_head()?
+    if !head.suspension.is_empty() { fail problem("Roster suspended") }
+    let prior = read_roster(head.revision)?
+    if prior.generation != head.generation { fail problem("Refresh restored membership before login enrollment") }
+    let .Some(site) = prior.installation else { fail problem("Refresh the legacy roster before login enrollment") }
+    let now = std.sys.Clock.wall()
+    if welcome {
+        // A public selection, not an invitation nonce, session or grant.
+        let deadline = flow.roster_deadline(prior.roster) ?? fail problem("Invalid membership deadline")
+        if now.ns < 0 || now.ns >= deadline { fail problem("Refresh expired membership first") }
+        let selection = flow.CheckLogin { person:person.name.clone(),organization:.Some(flow.OrganizationId { name:args[3].clone() }),
+            installation:.Some(site.clone()),browser:args[4].clone(),directory:.Some(.Registrations) }
+        let listed = flow.listed_validators(prior.roster,selection)
+        for name in args[start..] {
+            if !flow.token(name) { fail problem("Expected registration name") }
+            let current = pointer("$state/registrations/$name")?
+            let v = flow.BranchValidator { registration:name.clone(),activation:current.activation.clone() }
+            if flow.reading_period(current,v.activation).is_none() || !listed.contains(v) {
+                fail problem("Expected a listed active registration")
+            }
+            let reg = registered(name,v.activation)?
+            if reg.tag.is_some() || snapshots.pull_request(reg).is_some() || !snapshots.queue_base(reg).is_empty() {
+                fail problem("Expected an ordinary branch")
+            }
+            selection.follow.push(v)
+        }
+        if inspect { selection.inspect_latest = .Some(true) }
+        if flow.check_account(prior.roster,selection).is_none() { fail problem("Check enrollment, directory and latest grants") }
+        std.sys.Stdio.write_out("${std.json.encode(selection)}\n") ?? fail problem("Cannot write selection")
+        return 0
+    }
+    if invite {
+        let key = signatures.public_key(args[3]) ?? fail problem("Expected an OpenSSH Ed25519 public key")
+        let .Some(limit) = flow.roster_deadline(prior.roster) else { fail problem("Invalid membership deadline") }
+        if now.ns < 0 || now.ns >= limit { fail problem("Refresh expired membership before inviting") }
+        let end = if limit-now.ns < 300_000_000_000 { limit } else { now.ns+300_000_000_000 }
+        let member_key = flow.login_authorizer(prior.roster,person) ?? fail problem("Expected an active person")
+        let offer = flow.LoginInvitation { installation:site.clone(),roster:head.revision.clone(),person,key,member_key,
+            nonce:login_id()?,generation:head.generation.clone(),issued:std.time.format_rfc3339(now),
+            expires:std.time.format_rfc3339(std.time.Timestamp { ns:end }) }
+        if flow.enroll_login(prior,offer,now.ns).is_none() { fail problem("Expected an active person and unused login key within roster limits") }
+        let raw = std.json.encode(offer)
+        std.sys.Fs.write_durable(path,raw,.Stable) ?? fail problem("Cannot store invitation")
+        std.sys.Stdio.write_out("$raw\n") ?? fail problem("Cannot output invitation")
+        return 0
+    }
+    let proof = std.json.decode<flow.LoginEnrollment>(read_file(args[3],4096)?) ?? fail problem("Invalid login acceptance")
+    let offer = proof.invitation
+    if offer.person != person || offer.roster != head.revision || read_file(path,2048)? != std.json.encode(offer) {
+        fail problem("Stale login invitation")
+    }
+    let (roster,retired_logins) = flow.enroll_login(prior,offer,now.ns) ?? fail problem("Ineligible or expired login invitation")
+    let dir = verification_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let signer = signatures.Signer { id:person.name.clone(),key:offer.key.clone() }
+    if !signatures.verify(dir,.LoginEnrollment,signer,flow.enrollment_packet(offer),proof.signature) {
+        fail problem("Invalid login enrollment signature")
+    }
+    if !flow.enrollment_authorized(prior.roster,proof) || (!offer.member_key.is_empty() &&
+        !check_login_authorization(dir,offer,proof.authorization)) {
+        fail problem("Invalid or missing member authorization for login")
+    }
+    let record = flow.RosterRecord { installation:prior.installation.clone(),previous:head.revision.clone(),
+        generation:head.generation.clone(),share_policy:.Some(.Organization),review_scope:.Some(.Organization),
+        number:prior.number+1,installed:std.time.format_rfc3339(now),
+        reset:false,roster,retired_logins,retired_services:prior.retired_services.clone(),
+        enrollment:.Some(proof),guard:prior.guard.clone() }
+    if !flow.roster_successor(prior,record) { fail problem("Invalid enrollment change") }
+    install_roster(head,record,head.revision,preview,if pinned { args[5].clone() } else { "" })?
+}

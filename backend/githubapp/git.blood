@@ -1,0 +1,16 @@
+namespace githubapp
+
+/// Only the App adapter handles the installation token. The transport
+/// constructs a command for the registered destination before we supply it.
+priv fn fetch_source(repo: snapshots.GitHubRepository, request: FetchSource, token: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let cmd = gittransport.installed_fetch(request.registration,request.group,request.directory) ?? return false
+    let url = "https://github.com/${repo.name}.git"
+    let auth = "x-access-token:$token"
+    defer std.text.zeroize(mut auth)
+    let encoded = std.enc.base64_str(std.bytes.of_str(auth),.Standard)
+    defer std.text.zeroize(mut encoded)
+    let config = "[http \"$url\"]\n\textraHeader = Authorization: Basic $encoded\n"
+    defer std.text.zeroize(mut config)
+    app_pipe(cmd,config,0) == .Some("")
+}

@@ -1,0 +1,252 @@
+namespace local
+
+/// One reference per mount, including repeated uses of the same bytes.
+/// The wire inventory has separate boundaries at each MiB.
+priv struct InputLayout { files: Vec<flow.Artifact> = [], total: u64 = 0 }
+priv struct VerifiedMount { file: flow.Artifact, members: Vec<str> }
+priv enum InputOrigin { Retained(str), Saved { dir: str, transfer: InputTransfer } }
+
+priv fn input_layout(a: Assignment, origin: InputOrigin, limit: u64) -> InputLayout
+    needs { std.sys.Fs } fails { Problem } {
+    let layout = InputLayout {}
+    for i in 0..(a.files.len()/2) {
+        let .Ok(id) = try std.text.strip_prefix(a.files[i*2+1],"@") else { continue }
+        if !flow.digest(id) || layout.files.len() >= 8 { fail problem("Invalid worker artifact reference") }
+        let size = match origin {
+            .Retained(dir) => {
+                let stat = std.sys.Fs.lstat("$dir/$id") ?? fail problem("Cannot inspect worker input")
+                if !statefiles.single(stat) { fail problem("Unsafe worker input") }
+                stat.len
+            },
+            .Saved { transfer, .. } => {
+                if layout.files.len() >= transfer.offer.sizes.len() { fail problem("Missing input size") }
+                transfer.offer.sizes[layout.files.len()]
+            },
+        }
+        if size <= 32768 || size > limit-layout.total { fail problem("Invalid worker artifact size") }
+        layout.files.push(flow.Artifact { digest:id.clone(),bytes:size })
+        layout.total += size
+    }
+    if origin is .Saved { transfer, .. } {
+        if input_size(transfer.offer) != .Some(layout.total) || transfer.total != layout.total ||
+            transfer.offer.sizes.len() != layout.files.len() { fail problem("Invalid worker input manifest") }
+    }
+    layout
+}
+
+/// Append the part of a retained file needed for this transport block.
+/// A reopened path must still identify a regular, single-link object.
+priv fn retained_piece(dir: str, file: flow.Artifact, offset: u64, width: u64, mut data: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Problem } {
+    let invalid = "Worker input changed"
+    if !flow.digest(file.digest) || offset > file.bytes || width > file.bytes-offset || width > TRANSFER_BLOCK {
+        fail problem(invalid)
+    }
+    let path = "$dir/${file.digest}"
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail problem(invalid)
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = statefiles.inspect(fd,path) ?? fail problem(invalid)
+    if stat.len != file.bytes { fail problem(invalid) }
+    let before = data.len()
+    let n = std.sys.Fs.read_at(fd,offset,width,mut data) ?? fail problem(invalid)
+    if n != width || data.len() != before+width || statefiles.inspect(fd,path) != .Some(stat) { fail problem(invalid) }
+}
+
+/// Stage a direct input or output into a fresh private file. The caller
+/// must not publish the destination until all copied bytes authenticate.
+priv fn copy_product(fd: std.os.Fd, dir: str, file: flow.Artifact) needs { std.sys.Fs } fails { Problem } {
+    if file.bytes == 0 || file.bytes > flow.ARTIFACT_LIMIT { fail problem("Invalid product length") }
+    let data = std.bytes.Bytes.new()
+    let digest = std.crypto.Sha256.new()
+    let offset = 0u64
+    while offset < file.bytes {
+        let left = file.bytes-offset
+        let size = if left < TRANSFER_BLOCK { left } else { TRANSFER_BLOCK }
+        data.clear()
+        retained_piece(dir,file,offset,size,mut data) ?? fail problem("Native product changed during copy")
+        digest.update(data.view_of())
+        std.sys.Fs.write_all(fd,data.view_of()) ?? fail problem("Cannot stage native product")
+        offset += size
+    }
+    if std.enc.hex_32(digest.finish()) != file.digest { fail problem("Native product digest changed") }
+}
+
+priv fn retained_block(dir: str, layout: InputLayout, index: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Problem } {
+    let width = block_width(layout.total,index)
+    if width == 0 { fail problem("Invalid input block") }
+    let data = std.bytes.Bytes.with_capacity(width)
+    let skip = index*TRANSFER_BLOCK
+    for file in layout.files {
+        if skip >= file.bytes { skip -= file.bytes; continue }
+        let left = width-data.len()
+        let size = if file.bytes-skip < left { file.bytes-skip } else { left }
+        retained_piece(dir,file,skip,size,mut data)?
+        skip = 0
+        if data.len() == width { return data }
+    }
+    fail problem("Incomplete input block")
+}
+
+/// Inspect each product independently. The driver also computes transport
+/// hashes across product boundaries. Neither a saved block nor a signed
+/// assignment can replace verification of the full product and its members.
+priv struct InputHashes { running: std.crypto.Sha256, blocks: Vec<str> = [], offset: u64 = 0, collect: bool = false }
+
+priv fn inspect_mount(origin: InputOrigin, file: flow.Artifact, members: [str], mut hashes: InputHashes)
+    needs { std.sys.Fs } fails { Problem } {
+    if !inspect_product(origin,file,members,mut hashes)? { fail problem("Invalid worker file set") }
+}
+
+/// A malformed set from a completed job is a reportable command failure.
+/// Missing or changed custody bytes must instead stop collection. Finish
+/// verifying the outer digest even if a member fails partway through.
+priv fn inspect_product(origin: InputOrigin, file: flow.Artifact, members: [str], mut hashes: InputHashes)
+    -> bool needs { std.sys.Fs } fails { Problem } {
+    let reader = flow.file_set_reader(members)
+    if !members.is_empty() && reader.is_none() { fail problem("Invalid worker file set") }
+    let digest = std.crypto.Sha256.new()
+    let offset = 0u64
+    let data = std.bytes.Bytes.new()
+    while offset < file.bytes {
+        let start = hashes.offset%TRANSFER_BLOCK
+        let room = TRANSFER_BLOCK-start
+        let size = if file.bytes-offset < room { file.bytes-offset } else { room }
+        data.clear()
+        match origin {
+            .Retained(dir) => retained_piece(dir,file,offset,size,mut data)?,
+            .Saved { dir,transfer } => {
+                let block = input_checkpoint(dir,transfer,hashes.offset/TRANSFER_BLOCK)?
+                if start+size > block.len() { fail problem("Short input checkpoint") }
+                data.push_bytes(block.view_of()[start..start+size])
+            },
+        }
+        if reader is .Some(prior) {
+            let r = prior.clone()
+            let _ = flow.read_file_set(mut r,data.view_of())
+            reader = .Some(r)
+        }
+        digest.update(data.view_of())
+        if hashes.collect {
+            hashes.running.update(data.view_of())
+            if size == room {
+                hashes.blocks.push(std.enc.hex_32(hashes.running.finish()))
+                hashes.running = std.crypto.Sha256.new()
+            }
+        }
+        offset += size
+        hashes.offset += size
+    }
+    if std.enc.hex_32(digest.finish()) != file.digest { fail problem("Worker product digest changed") }
+    if reader is .Some(r) { return flow.finish_file_set(r).is_some() }
+    true
+}
+
+priv fn inspect_mounts(a: Assignment, task: ci.Task, origin: InputOrigin, layout: InputLayout, collect: bool = false)
+    -> (Vec<VerifiedMount>,Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    let files: Vec<VerifiedMount> = []
+    let hashes = InputHashes { running:std.crypto.Sha256.new(),collect }
+    let base = mount_start(a,task)?
+    for i in 0..task.mounts.len() {
+        let value = a.files[base+i*2+1]
+        if !value.starts_with("@") { continue }
+        if files.len() >= layout.files.len() { fail problem("Missing worker product") }
+        let file = layout.files[files.len()]
+        if value != "@${file.digest}" { fail problem("Worker product mismatch") }
+        let names = task.mounts[i].members
+        inspect_mount(origin,file,names,mut hashes)?
+        files.push(VerifiedMount { file:file.clone(),members:names.clone() })
+    }
+    if hashes.offset != layout.total || files.len() != layout.files.len() { fail problem("Unexpected worker product") }
+    if collect && hashes.offset%TRANSFER_BLOCK != 0 {
+        hashes.blocks.push(std.enc.hex_32(hashes.running.finish()))
+    }
+    (files,hashes.blocks.clone())
+}
+
+test "direct copies verify a short final block and reject a changed source even at the same size" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/in",0o700)?
+        let body = std.text.repeat("x",TRANSFER_BLOCK)
+        let file = flow.Artifact { digest:hash("${body}a"),bytes:TRANSFER_BLOCK+1 }
+        let path = "/in/${file.digest}"
+        let out = std.sys.Fs.open("/out",.CreateNew)?
+        defer std.sys.Fs.close_quiet(move out)
+        for suffix in ["a","b"] {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(std.bytes.of_str("$body$suffix"))
+            std.sys.Fs.write(path,bytes.into_vec())?
+            if suffix == "a" {
+                copy_product(out,"/in",file)?
+                let saved = std.sys.Fs.read_regular_bounded_nofollow("/out",file.bytes)?
+                assert hash(saved.view_of()) == file.digest
+            } else {
+                assert (try copy_product(out,"/in",file)).is_err()
+            }
+        }
+        std.sys.Fs.write(path,b"x")?
+        assert (try copy_product(out,"/in",file)).is_err()
+    }
+}
+
+test "input blocks cross unequal mounts and both hosts independently verify the complete products" {
+    provide { std.sys.MemFs } {
+        let one = std.text.repeat("A",524289)
+        let two = std.text.repeat("B",524288)
+        let data = "$one$two"
+        let first = hash(one)
+        let second = hash(two)
+        std.sys.Fs.create_dir_mode("/in",0o700)?
+        for value in [one.clone(),two.clone()] {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(std.bytes.of_str(value))
+            std.sys.Fs.write("/in/${hash(value)}",bytes.into_vec())?
+        }
+        let a = Assignment { name:"danube-run-a",attempt:"a",job:"pack",source:IMAGE,script:"true",
+            args:[""],files:["one","@$first","two","@$second"],container:"",recover:false,exporting:false }
+        let task = ci.Task { id:"pack",label:"Pack",script:"true",
+            mounts:[ci.materialize(ci.imported("one"),"one"),ci.materialize(ci.imported("two"),"two")] }
+        let store = InputOrigin.Retained("/in")
+        let layout = input_layout(a,store,flow.ARTIFACT_LIMIT)?
+        let (files,blocks) = inspect_mounts(a,task,store,layout,true)?
+        assert blocks == block_digests(std.bytes.of_str(data))
+        assert files.len() == 2 && files[0].file.digest == first && files[1].file.digest == second
+        let offer = InputOffer { run:"run",assignment:a.clone(),sizes:[524289,524288],blocks:blocks.clone() }
+        let active = InputTransfer { offer,identity:IMAGE,total:data.len(),next:2 }
+        for i in 0..2 {
+            let part = retained_block("/in",layout,i)?
+            assert hash(part.view_of()) == blocks[i]
+            std.sys.Fs.write("/in/input-$i.part",part.into_vec())?
+        }
+        let saved = InputOrigin.Saved { dir:"/in",transfer:active.clone() }
+        let (received,_) = inspect_mounts(a,task,saved,input_layout(a,saved,flow.ARTIFACT_LIMIT)?)?
+        assert observed_inputs(a,task,files)? == observed_inputs(a,task,received)?
+        active.offer.sizes = [524288,524289]
+        let shifted = InputOrigin.Saved { dir:"/in",transfer:active }
+        let sizes = input_layout(a,shifted,flow.ARTIFACT_LIMIT)?
+        assert (try inspect_mounts(a,task,shifted,sizes)).is_err()
+        std.sys.Fs.write("/in/input-1.part",b"C")?
+        assert (try inspect_mounts(a,task,saved,layout)).is_err()
+    }
+}
+
+/// Recheck the exact bytes being staged, including any checkpoint shared
+/// by two mounts. No Casket workspace is published until all files pass.
+priv fn stage_checkpoint(fd: std.os.Fd, dir: str, transfer: InputTransfer, file: flow.Artifact, start: u64)
+    needs { std.sys.Fs } fails { Problem } {
+    let digest = std.crypto.Sha256.new()
+    let offset = 0u64
+    while offset < file.bytes {
+        let position = start+offset
+        let block = input_checkpoint(dir,transfer,position/TRANSFER_BLOCK)?
+        let skip = position%TRANSFER_BLOCK
+        if skip >= block.len() { fail problem("Incomplete input checkpoint") }
+        let left = block.len()-skip
+        let size = if file.bytes-offset < left { file.bytes-offset } else { left }
+        let bytes = block.view_of()[skip..skip+size]
+        digest.update(bytes)
+        std.sys.Fs.write_all(fd,bytes) ?? fail problem("Cannot stage worker input")
+        offset += size
+    }
+    if std.enc.hex_32(digest.finish()) != file.digest { fail problem("Staged worker input mismatch") }
+}

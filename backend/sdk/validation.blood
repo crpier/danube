@@ -1,0 +1,85 @@
+namespace ci
+
+/// The evaluator and controller validate the proposal independently of
+/// the pipeline. No code in this file is mounted in its compiler.
+pub fn graph(plan: Plan) -> Option<flow.Graph> {
+    if plan.form is .Some(form) && !valid_form(form,plan.parameters) { return .None }
+    let stages: Vec<flow.Stage> = []
+    for stage in plan.stages {
+        let jobs: Vec<flow.Job> = []
+        for task in stage.tasks {
+            if task.id == "all" { return .None }
+            if task.stdout.is_some() && (plan.reads.contains(task.id) || plan.waiting == .Some(task.id.clone())) {
+                return .None
+            }
+            if task.guest_service.is_some() {
+                if !valid_guest_service(task) || plan.stages.len() != 1 || stage.tasks.len() != 1 ||
+                    plan.waiting.is_some() || !plan.reads.is_empty() { return .None }
+            } else if task.scratch.is_some() {
+                if !valid_scratch_task(task) || plan.waiting.is_some() || !plan.reads.is_empty() { return .None }
+            } else if task.script.is_empty() || task.script.len() > 4096 || task.script.contains("\0") { return .None }
+            if !task.input.is_empty() && !flow.token(task.input) { return .None }
+            if task.shard.is_some() && (plan.stages.len() != 1 || stage.tasks.len() != 1 ||
+                plan.waiting.is_some() || !plan.reads.is_empty() || !task.input.is_empty() ||
+                task.reuse.is_some() || !task.artifact.is_empty() ||
+                !(task.testing is .Some(flow.Testing { role: .Required, .. }))) { return .None }
+            if task.shard.is_some() && task.retry.is_some() && (task.service.is_some() ||
+                !(task.testing is .Some(flow.Testing { inventory:.Some(_), .. }))) { return .None }
+            if task.shard.is_some() && task.testing is .Some(t) && t.inventory is .Some(names) {
+                if names.len() > 31 || std.json.encode(names).len() > 4080 { return .None }
+                for name in names { if name.starts_with("shard-") { return .None } }
+            }
+            if task.service is .Some(spec) && !valid_service(spec) { return .None }
+            let .Some(deps) = resolve(stages, task) else { return .None }
+            let phase = if deps.is_empty() { flow.Phase.Queued } else { flow.Phase.Waiting }
+            let recipe = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(task))))
+            jobs.push(flow.Job {
+                id: task.id.clone(), label: task.label.clone(), dependencies: deps, phase,
+                recipe, artifact: task.artifact.clone(), retry: task.retry, reuse: task.reuse, testing: task.testing.clone(),
+                artifact_files: task.artifact_files.clone(), stdout:task.stdout,
+                imports: imports(task), scratch: task.scratch.clone(),
+                service: if task.guest_service == .Some(.Sqlite) { "sqlite" } else {
+                    match task.service { .Some(spec) => spec.name.clone(), .None => "" }
+                },
+            })
+        }
+        stages.push(flow.Stage { label: stage.label.clone(), jobs, on_failure: stage.on_failure })
+    }
+    let result = flow.Graph { stages, messages: plan.messages.clone() }
+    if !flow.admissible(result) { return .None }
+    .Some(result)
+}
+
+test "log-only stdout cannot supply future values, even with an artifact edge" {
+    let task = Task { id:"build",label:"Build",script:"make",artifact:"app",stdout:log_only() }
+    let consumer = Task { id:"check",label:"Check",script:"true",mounts:[materialize(artifact(task),"bin/app")] }
+    let plan = Plan { stages:[Stage { label:"Build",tasks:[task.clone()] },Stage { label:"Check",tasks:[consumer] }] }
+    let .Some(g) = graph(plan) else { assert false; return }
+    assert g.stages[0].jobs[0].stdout == .Some(.Log) && g.stages[1].jobs[0].dependencies == ["build"]
+    assert flow.initial(g,.Some("build")).is_none()
+    plan.stages[1].tasks[0].dependencies = inputs([stdout(task)])
+    assert graph(plan).is_none()
+    plan.stages[1].tasks[0].dependencies = []
+    plan.waiting = .Some("build")
+    assert graph(plan).is_none()
+    plan.waiting = .None
+    plan.reads = ["build"]
+    assert graph(plan).is_none()
+    plan.stages[0].tasks[0].stdout = .None
+    assert graph(plan).is_some()
+}
+
+pub fn matches(plan: Plan, answers: [Answer]) -> bool {
+    if plan.reads.len() != answers.len { return false }
+    let .Some(g) = graph(plan) else { return false }
+    for i in 0..answers.len {
+        let id = answers[i].job
+        if id != plan.reads[i] || answers[i].stdout.len() > 2048 || answers[i].stdout.contains("\0") ||
+            flow.producer(g, id, g.stages.len()).is_none() { return false }
+        for j in 0..i { if plan.reads[j] == id { return false } }
+    }
+    if plan.waiting is .Some(id) {
+        if contains(plan.reads, id) || flow.producer(g, id, g.stages.len()).is_none() { return false }
+    }
+    true
+}

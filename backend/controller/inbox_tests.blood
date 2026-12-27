@@ -1,0 +1,75 @@
+namespace controller
+
+test "upgrade preserves a pending decision and rebuilds its reminder" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed, UnsignedFixtures } {
+        pending_retry()?
+        sql.exec_script("DROP TABLE access_head; DROP TABLE custody_heads; DROP TABLE session_end_head; DROP TABLE session_ends; DROP TABLE login_head; DROP TABLE check_logins")?
+        sql.exec_script("DROP TABLE github_checks; DROP TABLE github_pushes; DROP TABLE guest_probes; DROP TABLE report_policy; DROP TABLE share_grants; DROP TABLE share_policy; DROP TABLE reservations; DROP TABLE fleet; DROP TABLE recovery; DROP TABLE access_events; DROP TABLE notices; DROP TABLE notice_route; DROP TABLE custody; DROP TABLE inbox; UPDATE installation SET format='danube-dev-4'")?
+        upgrade()?
+        verify()?
+        let page = inbox(flow.InboxRequest {})?
+        assert page.items.len() == 1 && page.items[0].purpose == .Retry && page.items[0].unread
+        assert page.items[0].causes[0].deadline == LIMIT_RETRY
+        assert expire(LIMIT_RETRY)?.len() == 1
+        assert expire(LIMIT_RETRY)?.is_empty()
+        assert inbox(flow.InboxRequest {})?.items[0].purpose == .Failure
+    }
+}
+
+test "operator acknowledgement tracks the exact decision, with no run mutation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed } {
+        pending_retry()?
+        let items = inbox(flow.InboxRequest {})?.items.clone()
+        assert items.len() == 1 && items[0].purpose == .Retry && items[0].revision == 4
+        assert items[0].causes[0].deadline == LIMIT_RETRY && items[0].causes[0].decision == .Some(4)
+        let q = flow.Acknowledge { run: "r", purpose: .Retry, revision: 4 }
+        let .Acknowledged(receipt) = acknowledge(q)? else { assert false; return }
+        assert !receipt.unread && inbox(flow.InboxRequest {})?.items.is_empty()
+        assert acknowledge(q)? is .Acknowledged(_)
+        assert commit(.Assign { key: "claim-web", run: "r", job: "web", revision: 4 }, "b", START_RETRY)? is .Accepted { .. }
+        assert inbox(flow.InboxRequest { all: true })?.items == [receipt.clone()]
+        assert expire(LIMIT_RETRY)?.len() == 1
+        assert acknowledge(q)? is .Conflict
+        let page = inbox(flow.InboxRequest { all: true })?
+        assert page.items.len() == 1 && page.items[0].purpose == .Failure && page.items[0].unread
+        assert page.items[0].causes == [flow.Cause { job: "api", attempt: "a" }]
+        assert page.items[0].revision == 6
+    }
+}
+
+test "one failure summary groups siblings, stale reads cannot acknowledge new causes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let _ = commit(.Start { key: "begin", source: "local" }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "left", run: "r", job: "api", revision: 1 }, "a", START_RETRY)?
+        let _ = commit(.Assign { key: "right", run: "r", job: "web", revision: 2 }, "b", START_RETRY)?
+        let first = flow.Command.Complete { key: "a1", run: "r", job: "api", attempt: "a", outcome: .Failed }
+        assert commit(first, "", START_RETRY)? is .Accepted { .. }
+        let q = flow.Acknowledge { run: "r", purpose: .Failure, revision: 4 }
+        assert acknowledge(q)? is .Acknowledged(_)
+        assert commit(first, "", START_RETRY)? is .Replayed(_)
+        assert inbox(flow.InboxRequest {})?.items.is_empty()
+        let second = flow.Command.Complete { key: "b1", run: "r", job: "web", attempt: "b", outcome: .Failed }
+        assert commit(second, "", START_RETRY)? is .Accepted { .. }
+        assert acknowledge(q)? is .Conflict
+        let page = inbox(flow.InboxRequest {})?
+        assert page.items.len() == 1 && page.items[0].revision == 5 && page.items[0].causes.len() == 2
+        assert page.items[0].causes[1].job == "web"
+    }
+}
+
+test "an inbox write failure rolls back the triggering decision and reminder removal" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        pending_retry()?
+        let _ = commit(.Start { key: "begin", source: "local" }, "s", START_RETRY)?
+        let _ = commit(.Assign { key: "left", run: "s", job: "api", revision: 1 }, "b", START_RETRY)?
+        let _ = commit(.Complete { key: "b1", run: "s", job: "api", attempt: "b", outcome: .Failed }, "", START_RETRY)?
+        sql.exec_script("CREATE UNIQUE INDEX one_per_purpose ON inbox(purpose)")?
+        assert (try commit(decision("stop", .Finish), "", START_RETRY)).is_err()
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert run.revision == 4 && run.graph.stages[0].jobs[0].phase == .AwaitingRetry
+        assert inbox(flow.InboxRequest {})?.items.len() == 2
+        sql.exec_script("DROP INDEX one_per_purpose")?
+        assert commit(decision("stop", .Finish), "", START_RETRY)? is .Accepted { .. }
+    }
+}

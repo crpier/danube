@@ -1,0 +1,47 @@
+namespace flow
+
+test "cancel before launch closes all admissions without spending another attempt" {
+    let graph = example()
+    graph.stages[0].jobs[0].recipe = std.text.repeat("b", 64)
+    let .Some(a) = advance(graph, 1, .Assign { job: "api", revision: 1 }, "attempt") else { assert false; return }
+    let .Some(stopped) = cancel(a, 2, "now") else { assert false; return }
+    assert conclusion(stopped) == .Some(.Cancelled)
+    assert stopped.stages[0].jobs[0].phase is .Finished { outcome: .Cancelled, .. }
+    assert stopped.stages[0].jobs[1].phase == .Cancelled
+    assert stopped.stages[1].jobs[0].phase == .Cancelled
+    assert cancel(stopped, 3, "later").is_none()
+    assert bind(stopped, 3, "attempt", std.text.repeat("d", 64)).is_none()
+    assert advance(stopped, 3, .Assign { job: "web", revision: 3 }, "b").is_none()
+    assert advance(stopped, 3, .Complete { job: "api", attempt: "attempt", outcome: .Succeeded }, "").is_none()
+    assert !admissible(stopped)
+}
+
+test "authorized work must drain and a late success cannot reopen a cancelled run" {
+    let id = std.text.repeat("c", 64)
+    let graph = example()
+    graph.stages[0].jobs[0].recipe = std.text.repeat("b", 64)
+    let .Some(a) = advance(graph, 1, .Assign { job: "api", revision: 1 }, "a") else { assert false; return }
+    assert bind(a, 2, "a", "invalid").is_none()
+    assert bind(a, 2, "other", id).is_none()
+    let .Some(b) = bind(a, 2, "a", id) else { assert false; return }
+    assert bind(b, 3, "a", id).is_none()
+    assert retire(b, 3, "a", id, "now").is_none()
+    let .Some(c) = cancel(b, 3, "now") else { assert false; return }
+    assert conclusion(c).is_none()
+    assert c.stages[0].jobs[0].container == id
+    assert retire(c, 4, "a", std.text.repeat("e", 64), "now").is_none()
+    let .Some(retired) = retire(c, 4, "a", id, "now") else { assert false; return }
+    assert conclusion(retired) == .Some(.Cancelled) && retired.stages[0].jobs[0].report.is_none()
+    let .Some(d) = advance(c, 4, .Complete { job: "api", attempt: "a", outcome: .Succeeded }, "") else { assert false; return }
+    assert d.stages[0].jobs[0].phase is .Finished { outcome: .Cancelled, .. }
+    assert conclusion(d) == .Some(.Cancelled)
+    assert d.stages[1].jobs[0].phase == .Cancelled
+}
+
+test "failure committed before cancellation remains the run conclusion" {
+    let .Some(a) = advance(example(), 1, .Assign { job: "api", revision: 1 }, "a") else { assert false; return }
+    let .Some(b) = advance(a, 2, .Complete { job: "api", attempt: "a", outcome: .Failed }, "") else { assert false; return }
+    let .Some(c) = cancel(b, 3, "now") else { assert false; return }
+    assert conclusion(c) == .Some(.Failed)
+    assert c.stages[1].jobs[0].phase == .Blocked
+}

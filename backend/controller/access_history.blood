@@ -1,0 +1,232 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct AccessRow { seq: i64, run: str, grant_id: str, revision: i64, body: str }
+
+priv fn access_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE access_events (seq INTEGER PRIMARY KEY, run TEXT NOT NULL, grant_id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, FOREIGN KEY(run,revision) REFERENCES transitions(run,revision))")?
+    let _ = tx.exec(sql"CREATE INDEX access_by_run ON access_events(run,seq)")?
+    let _ = tx.exec(sql"CREATE INDEX access_by_grant ON access_events(grant_id,seq)")?
+}
+
+priv fn decode_access(row: AccessRow) -> flow.AccessEvent fails { sql.Error } {
+    let event = std.json.decode<flow.AccessEvent>(row.body) ?? fail sql.Error.Decode
+    if row.seq <= 0 || event.permission.id != row.grant_id || event.permission.scope.run != row.run ||
+        event.revision != row.revision || std.json.encode(event) != row.body { fail sql.Error.Decode }
+    event
+}
+
+priv fn check_access_event(tx: sql.Tx, run: Run, event: flow.AccessEvent, before: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let id = event.permission.id
+    let scope = event.permission.scope
+    let prior = tx.query_opt<AccessRow>(sql"SELECT seq,run,grant_id,revision,body FROM access_events WHERE grant_id=$id AND seq<$before ORDER BY seq DESC LIMIT 1")?
+    let last: Option<flow.AccessEvent> = match prior { .Some(row) => .Some(decode_access(row)?), .None => .None }
+    if !flow.access_follows(last,event) || event.revision > run.revision || scope.run != run.id { fail sql.Error.Decode }
+    let revision = event.revision
+    let run_id = run.id
+    let recorded = tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE run=$run_id AND revision=$revision")?
+    if instant(event.at)? < instant(recorded)? { fail sql.Error.Decode }
+    if event.action == .Retry {
+        let row = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$run_id AND revision=$revision")?
+        check_retry_record(row,event)?
+    }
+    check_disclosure(run,event)?
+}
+
+priv fn check_disclosure(run: Run, event: flow.AccessEvent) fails { sql.Error } {
+    let scope = event.permission.scope
+    let .Some(job) = flow.producer(run.graph, scope.job, run.graph.stages.len()) else { fail sql.Error.Decode }
+    if scope.retry.is_some() {
+        if !retry_target(run,scope) { fail sql.Error.Decode }
+        if run.revision == event.revision && (event.action == .Invite || event.action == .Claim) &&
+            !retry_open(run,scope,event.at) { fail sql.Error.Decode }
+    }
+    if scope.artifact.is_some() && flow.granted_artifact(scope, run.id, run.source, run.graph).is_none() {
+        fail sql.Error.Decode
+    }
+    if event.action == .Logs || event.action == .Tests {
+        let .Some(report) = flow.observed_report(job, event.attempt) else { fail sql.Error.Decode }
+        if event.action == .Tests && report.tests.is_none() { fail sql.Error.Decode }
+    }
+}
+
+/// Consume authorizations in order alongside the graph reconstruction.
+/// A report present today may not have existed at the recorded revision.
+priv fn check_revision_access(tx: sql.Tx, run: Run, cursor: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let after = cursor
+    loop {
+        let rows = tx.query_as<AccessRow>(sql"SELECT seq,run,grant_id,revision,body FROM access_events WHERE run=$id AND seq>$after ORDER BY seq LIMIT 16")?
+        for row in rows {
+            if row.revision > run.revision { return after }
+            if row.revision != run.revision || row.seq <= after { fail sql.Error.Decode }
+            check_disclosure(run,decode_access(row)?)?
+            after = row.seq
+        }
+        if rows.len() < 16 { return -1 }
+    }
+}
+
+/// Separate from run transitions. If this write fails the server cannot
+/// return a grant or release a response body to an observer.
+priv fn record_access(permission: flow.Permission, action: flow.AccessAction, attempt: str, at: str)
+    needs { sql.Db } fails { sql.Error } {
+    let run = permission.scope.run
+    sql.tx_write { mut tx: sql.Tx =>
+        let .Some(current) = load(tx,run)? else { fail sql.Error.Decode }
+        append_access(tx,current,permission,action,attempt,at,.None)?
+    }?
+}
+
+priv fn append_access(tx: sql.Tx, current: Run, permission: flow.Permission, action: flow.AccessAction, attempt: str, at: str,
+    method: Option<flow.RetryMethod>)
+    needs { sql.Db } fails { sql.Error } {
+    let run = current.id
+    let id = permission.id
+    let revision = current.revision
+    let event = flow.AccessEvent { action, at: at.clone(), revision, permission: permission.clone(),
+        attempt: attempt.clone(),retry_method:method }
+    check_access_event(tx,current,event,9223372036854775807)?
+    let body = std.json.encode(event)
+    let head = access_tail(tx)?
+    let old = head.seq
+    let previous = head.checksum
+    let seq = old+1
+    let checksum = next_access(head,seq,body)?.checksum
+    let n = tx.exec(sql"INSERT INTO access_events(seq,run,grant_id,revision,body) VALUES($seq,$run,$id,$revision,$body)")?
+    if n != 1 { fail sql.Error.Internal }
+    if tx.exec(sql"UPDATE access_head SET seq=$seq,previous=$previous,checksum=$checksum WHERE singleton=1 AND seq=$old AND checksum=$previous")? != 1 {
+        fail sql.Error.Internal
+    }
+}
+
+priv fn read_access_page(tx: sql.Tx, run: Run, cursor: i64) -> flow.AccessPage needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let before = if cursor == 0 { 9223372036854775807i64 } else { cursor }
+    let rows = tx.query_as<AccessRow>(sql"SELECT seq,run,grant_id,revision,body FROM access_events WHERE run=$id AND seq<$before ORDER BY seq DESC LIMIT 17")?
+    let page = flow.AccessPage { events: [], before: .None }
+    for i in 0..rows.len() {
+        if i == 16 { page.before = .Some(rows[i-1].seq); break }
+        let event = decode_access(rows[i])?
+        check_access_event(tx,run,event,rows[i].seq)?
+        page.events.push(event)
+    }
+    page
+}
+
+/// Inventory already verifies the full command stream, including every
+/// signed retry. Operator pages independently verify the proofs they show.
+priv fn access_page(id: str, cursor: i64) -> flow.AccessPage needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let run = load(tx,id)? ?? fail sql.Error.Decode
+        read_access_page(tx,run,cursor)?
+    }?
+}
+
+priv fn verified_access_page(id: str, cursor: i64) -> Option<flow.AccessPage>
+    needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let result: Option<(flow.AccessPage,Vec<HostProof>)> = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,id)? else { return .None }
+        let page = read_access_page(tx,run,cursor)?
+        let proofs: Vec<HostProof> = []
+        for event in page.events {
+            if event.retry_method.is_none() { continue }
+            let revision = event.revision
+            let row = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND revision=$revision")?
+            let .Decide { endorsement:.Some(seal),delegation,.. } = decode_record(row)? else { fail sql.Error.Decode }
+            let permission = check_retry_history(tx,row,delegation)?
+            if permission != event.permission { fail sql.Error.Decode }
+            proofs.push(retry_proof(tx,run,permission,seal,row.recorded)?)
+        }
+        .Some((page,proofs))
+    }?
+    let .Some((page,proofs)) = result else { return .None }
+    verify_attempts(proofs)?
+    .Some(page)
+}
+
+@derive(Copy, std.Json)
+priv struct AccessTotals {
+    runs: i64 = 0, events: i64 = 0, issued: i64 = 0, invitations: i64 = 0,
+    claims: i64 = 0, reads: i64 = 0, retries: i64 = 0, revocations: i64 = 0,
+}
+
+priv fn count_authorization(mut totals: AccessTotals, action: flow.AccessAction) {
+    totals.events += 1
+    match action {
+        .Issue => { totals.issued += 1 },
+        .Invite => { totals.invitations += 1 },
+        .Claim => { totals.claims += 1 },
+        .Status | .Logs | .Tests | .Artifact | .Search | .Diagnosis => { totals.reads += 1 },
+        .Retry => { totals.retries += 1 },
+        .Revoke => { totals.revocations += 1 },
+    }
+}
+
+/// Sequence numbers are unique. Validate both the range and the
+/// number actually replayed, including rows with no surviving run.
+priv fn check_access_totals(totals: AccessTotals) needs { sql.Db } fails { BackupError, sql.Error } {
+    if sql.scalar<i64>("SELECT count(*) FROM access_events",[])? != totals.events ||
+        sql.scalar<i64>("SELECT COALESCE(max(seq),0) FROM access_events",[])? != totals.events ||
+        sql.scalar<i64>("SELECT count(*) FROM access_events WHERE seq<=0",[])? != 0 {
+        fail refuse("Incomplete observer history")
+    }
+    if sql.scalar<str>("SELECT format FROM installation WHERE singleton=1",[])? == flow.STATE_FORMAT {
+        let matches = sql.tx { mut tx: sql.Tx => access_chain(tx)? == access_tail(tx)? }?
+        if !matches { fail refuse("Observer history checksum mismatch") }
+    }
+}
+
+/// Both histories are newest first. Check every use against the interval
+/// of its pinned roster, even across pages. Keep only the current interval
+/// in memory; a long sequence of reads needs no further file lookups.
+priv fn audit_access(run: Run, roster: [str], mut totals: AccessTotals)
+    needs { sql.Db, std.sys.Fs } fails { BackupError, sql.Error } {
+    let cursor = 0i64
+    let index = 0u64
+    let revision = ""
+    let start = 0i64
+    let end = 9223372036854775807i64
+    loop {
+        let page = access_page(run.id, cursor)?
+        if cursor == 0 && !page.events.is_empty() { totals.runs += 1 }
+        for event in page.events {
+            count_authorization(mut totals,event.action)
+            let p = event.permission
+            let at = instant(event.at)?
+            let .Some(who) = p.recipient else {
+                // Unmanaged access ends permanently at first installation.
+                if index < roster.len() {
+                    index = roster.len()
+                    end = instant(share_roster(roster[index-1])?.installed)?
+                    revision = ""
+                }
+                if at > end { fail refuse("Unmanaged observer after roster installation") }
+                continue
+            }
+            if revision != who.roster {
+                while index < roster.len() && roster[index] != who.roster { index += 1 }
+                if index == roster.len() { fail refuse("Unknown or out-of-order observer roster") }
+                revision = who.roster.clone()
+                start = instant(share_roster(revision)?.installed)?
+                if index > 0 { end = instant(share_roster(roster[index-1])?.installed)? }
+            }
+            if at < start || at > end { fail refuse("Observer authorization outside roster interval") }
+            if event.action != .Invite { continue }
+            let record = share_roster(who.roster)?
+            let expires = instant(p.expires)?
+            let .Some(deadline) = flow.roster_deadline(record.roster) else { fail refuse("Invalid roster deadline") }
+            let matching = for account in record.roster.members {
+                if account.id == who.member && account.active && account.kind == who.kind &&
+                    flow.observer_lifetime(account,expires) { break true }
+            } else { false }
+            let rule = flow.observer_decision(record.roster, who.member, p.scope, branch_resource(run,p.scope.job), p.rule)
+            if !matching || expires > deadline || rule.state != .Allowed || rule.rule != p.rule {
+                fail refuse("Inconsistent historical observer permission")
+            }
+        }
+        let .Some(next) = page.before else { break }
+        cursor = next
+    }
+}

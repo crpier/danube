@@ -1,0 +1,421 @@
+namespace flow
+
+/// One approval identifies an enrolled execution target and one immutable
+/// runtime. Host names and credentials stay outside the controller.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Placement {
+    pub pin: str, pub image: str, pub slots: u64,
+    @std.Json(omit_empty) pub enrollment: str = "",
+    @std.Json(omit_empty) pub daemon: str = "",
+    @std.Json(omit_empty) pub validation: Option<BranchValidator> = .None,
+    @std.Json(omit_empty) pub validators: Vec<BranchValidator> = [],
+    @std.Json(omit_empty) pub per_validation: Option<u64> = .None,
+    @std.Json(omit_empty) pub pool: Option<Pool> = .None,
+    @std.Json(omit_empty) pub launch_key: str = "",
+    @std.Json(omit_empty) pub signature: str = "",
+    @std.Json(omit_empty) pub guest: Option<GuestRoute> = .None,
+    @std.Json(omit_empty) pub link_budget: Option<EnrollmentBudget> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BranchValidator { pub registration: str, pub activation: str }
+
+/// An operator-owned concurrency limit shared across independent routes.
+/// Membership never widens the set of validators a route may execute.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Pool {
+    pub name: str, pub limit: u64,
+    // Omission is the sole encoding of a one-unit charge. This also
+    // preserves existing signed invitations and historical approvals.
+    @std.Json(omit_empty) pub weight: Option<u64> = .None,
+    @std.Json(omit_empty) pub per_registration: Option<u64> = .None,
+    @std.Json(omit_empty) pub project: str = "",
+    @std.Json(omit_empty) pub per_project: Option<u64> = .None,
+    @std.Json(omit_empty) pub fleet_project: Option<u64> = .None,
+    @std.Json(omit_empty) pub protect_after: Option<u64> = .None,
+}
+
+pub fn valid_pool(pool: Pool) -> bool {
+    if pool.weight is .Some(units) && (units < 2 || units > pool.limit) { return false }
+    if pool.per_registration is .Some(cap) && (cap < (pool.weight ?? 1u64) || cap >= pool.limit) { return false }
+    if pool.per_project.is_some() != !pool.project.is_empty() { return false }
+    if pool.per_project is .Some(cap) && (!pool_name(pool.project) || cap < (pool.weight ?? 1u64) ||
+        cap >= pool.limit || (pool.per_registration ?? 0u64) > cap) { return false }
+    if pool.fleet_project is .Some(cap) && (cap > 128 || (pool.per_project ?? 129u64) > cap) { return false }
+    if pool.protect_after is .Some(n) && (pool.per_project.is_none() || !valid_queue_seconds(n)) { return false }
+    pool_name(pool.name) && pool.limit > 0 && pool.limit <= 128
+}
+
+/// Compare every prior approval, including withdrawn routes. An unrestricted
+/// worker could run a validator without the project charge. Guest approvals
+/// are disjoint: guest_graph rejects every registered checkout.
+priv fn compatible_routes(a: Placement, b: Placement) -> bool {
+    if a.guest.is_some() || b.guest.is_some() { return true }
+    let shared = (a.pool is .Some(p) && p.fleet_project.is_some()) ||
+        (b.pool is .Some(q) && q.fleet_project.is_some())
+    if shared && (!scoped(a) || !scoped(b)) { return false }
+    if a.pool is .Some(old) && b.pool is .Some(pool) {
+        if old.name == pool.name {
+            if old.limit != pool.limit || old.per_registration != pool.per_registration ||
+                old.per_project != pool.per_project || old.protect_after != pool.protect_after { return false }
+        } else if !shared { return true }
+        if old.project == pool.project { return old.fleet_project == pool.fleet_project }
+    } else if !shared { return true }
+    // Different projects may coexist but cannot claim the same registration.
+    let next = validator_scope(b)
+    for prior in validator_scope(a) {
+        for v in next { if v.registration == prior.registration { return false } }
+    }
+    true
+}
+
+priv fn consistent_pool(fleet: Fleet, target: Placement) -> bool {
+    for event in fleet.history {
+        if event.change is .Allow { target: prior, .. } && !compatible_routes(prior,target) { return false }
+    }
+    true
+}
+
+pub const MAX_VALIDATORS: u64 = 8
+
+/// Keep the signed single-validator encoding stable. Larger scopes have
+/// exactly one encoding, sorted by distinct registration name.
+pub fn scoped(target: Placement) -> bool { target.validation.is_some() || !target.validators.is_empty() }
+
+pub fn validator_scope(target: Placement) -> Vec<BranchValidator> {
+    if target.validation is .Some(v) { return [v.clone()] }
+    target.validators.clone()
+}
+
+pub fn branch_validator(graph: Graph) -> Option<BranchValidator> {
+    let .Some(c) = graph.checkout else { return .None }
+    if !graph.supervised || !graph.parent.is_empty() || !c.merge_group.is_empty() ||
+        !c.intended.is_empty() { return .None }
+    .Some(BranchValidator { registration: c.registration.clone(), activation: c.activation.clone() })
+}
+
+priv fn valid_target(target: Placement) -> bool {
+    if target.guest is .Some(route) { return guest_placement(route) == .Some(target.clone()) }
+    if target.link_budget.is_some() && target.launch_key.is_empty() { return false }
+    if !target.launch_key.is_empty() && (!reviewer_key(target.launch_key) || target.slots != 1) { return false }
+    if !target.signature.is_empty() && (target.signature.len() > 1024 ||
+        !target.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") ||
+        !target.signature.ends_with("-----END SSH SIGNATURE-----\n")) { return false }
+    if !target.enrollment.is_empty() && !digest(target.enrollment) { return false }
+    if !target.daemon.is_empty() && (!digest(target.daemon) || target.enrollment.is_empty()) { return false }
+    if target.validation is .Some(v) && (!token(v.registration) || !digest(v.activation)) { return false }
+    if target.pool is .Some(pool) && (!valid_pool(pool) || !scoped(target) || !digest(target.daemon)) { return false }
+    if target.per_validation is .Some(limit) &&
+        (target.validators.len() < 2 || limit == 0 || limit >= target.slots) { return false }
+    if !target.validators.is_empty() {
+        if target.validation.is_some() || target.validators.len() < 2 || target.validators.len() > MAX_VALIDATORS {
+            return false
+        }
+        for i in 0..target.validators.len() {
+            let v = target.validators[i]
+            if !token(v.registration) || !digest(v.activation) ||
+                (i > 0 && v.registration.cmp(target.validators[i-1].registration) != .Greater) { return false }
+        }
+    }
+    digest(target.pin) && digest(target.image) && target.slots >= 1 && target.slots <= 2
+}
+
+/// A worker pin alone never establishes the larger signed transfer budget.
+/// Unrestricted installations and unsigned approvals keep the prior bound.
+priv fn unsigned_imports(graph: Graph) -> bool {
+    if graph.worker.is_empty() { return true }
+    for entry in graph.imports { if entry.artifact.bytes > BUILD_ARTIFACT_LIMIT { return false } }
+    true
+}
+
+priv fn allows(target: Placement, graph: Graph) -> bool {
+    if target.pin != graph.worker || target.image != graph.image || target.guest != graph.guest { return false }
+    if target.guest.is_some() { return guest_graph(graph) }
+    // Check known imports during placement. The preparation proof also
+    // accounts for repeated mounts and outputs produced within the run.
+    if target.signature.is_empty() {
+        if !unsigned_imports(graph) { return false }
+    } else {
+        let limit = linked_artifact_limit(target.link_budget)
+        for stage in graph.stages {
+            for job in stage.jobs {
+                let remaining = limit
+                for entry in graph.imports {
+                    if entry.artifact.bytes <= 32768 || !job.imports.contains(entry.alias) { continue }
+                    if entry.artifact.bytes > remaining { return false }
+                    remaining -= entry.artifact.bytes
+                }
+            }
+        }
+    }
+    if !scoped(target) { return true }
+    let .Some(v) = branch_validator(graph) else { return false }
+    if target.validation is .Some(single) { return target.validators.is_empty() && single == v }
+    target.validators.contains(v)
+}
+
+/// A queued run must still have its own exact activation in scope.
+/// Removing another registration does not invalidate this one's work.
+pub fn preserves_placement(original: Placement, current: Placement, graph: Graph) -> bool {
+    allows(original,graph) && allows(current,graph) && (!scoped(original) || scoped(current)) &&
+        (original.pool.is_none() || original.pool == current.pool)
+}
+
+pub fn permits_graph(fleet: Fleet, graph: Graph) -> bool {
+    if !trial_period(fleet,graph) { return false }
+    if fleet.generation.is_empty() { return graph.guest.is_none() && unsigned_imports(graph) }
+    for target in fleet.allowed { if !target.daemon.is_empty() && allows(target,graph) { return true } }
+    false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Workers {
+    Show, Restrict,
+    Invite { invitation: WorkerInvite },
+    Allow { generation: str, revision: u64, target: Placement },
+    Withdraw { generation: str, revision: u64, pin: str },
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerDecision { pub at: str, pub after_transition: i64, pub change: Workers }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fleet {
+    pub generation: str, pub revision: u64 = 0,
+    pub allowed: Vec<Placement> = [], pub history: Vec<WorkerDecision> = [],
+    @std.Json(omit_empty) pub recovery: str = "",
+}
+
+pub fn valid_workers(q: Workers) -> bool {
+    match q {
+        .Show | .Restrict => true,
+        .Invite { invitation } => valid_worker_invite(invitation),
+        .Allow { generation, revision, target } => digest(generation) && revision < 128 &&
+            valid_target(target) && (target.launch_key.is_empty() || !target.signature.is_empty()),
+        .Withdraw { generation, revision, pin } => digest(generation) && revision < 128 && digest(pin),
+    }
+}
+
+pub fn permits_worker(fleet: Fleet, pin: str, image: str) -> bool {
+    if fleet.generation.is_empty() { return true }
+    for entry in fleet.allowed { if !entry.daemon.is_empty() && entry.pin == pin && entry.image == image { return true } }
+    false
+}
+
+/// Reserve a withdrawal for every active entry, including at the history
+/// bound. New grants and withdrawals both consume one revision.
+pub fn change_workers(mut fleet: Fleet, q: Workers, at: str, after: i64) -> bool {
+    if !valid_workers(q) || !digest(fleet.generation) || after < 0 ||
+        (!fleet.history.is_empty() && fleet.history[fleet.history.len()-1].after_transition > after) { return false }
+    let t = std.time.parse_rfc3339(at) ?? return false
+    if t.ns <= 0 || std.time.format_rfc3339(t) != at { return false }
+    match q {
+        .Show | .Restrict => return false,
+        .Invite { invitation } => {
+            if invitation.generation != fleet.generation || invitation.revision != fleet.revision ||
+                fleet.revision + fleet.allowed.len() + 3 > 128 || !consistent_pool(fleet,invitation.target) { return false }
+            for entry in fleet.allowed {
+                if entry.pin == invitation.target.pin || entry.enrollment == invitation.target.enrollment ||
+                    entry.daemon.is_empty() || entry.daemon == invitation.target.daemon { return false }
+            }
+            for event in fleet.history {
+                if event.change is .Invite { invitation: prior } && prior.challenge == invitation.challenge { return false }
+            }
+        },
+        .Allow { generation, revision, target } => {
+            if generation != fleet.generation || revision != fleet.revision ||
+                revision + fleet.allowed.len() + 2 > 128 || !consistent_pool(fleet,target) { return false }
+            if !target.signature.is_empty() {
+                let .Some(packet) = pending_worker(fleet) else { return false }
+                if !matches_worker(packet,target,t.ns) { return false }
+            }
+            for entry in fleet.allowed {
+                if entry.pin == target.pin { return false }
+                if entry.guest is .Some(left) && target.guest is .Some(right) {
+                    if !share_guest_slot(left,right) { return false }
+                    continue
+                }
+                // Empty IDs occur only in legacy history. They cannot
+                // establish independence from a newly identified worker.
+                if !target.enrollment.is_empty() &&
+                    (entry.enrollment.is_empty() || entry.enrollment == target.enrollment) { return false }
+                if !target.daemon.is_empty() &&
+                    (entry.daemon.is_empty() || entry.daemon == target.daemon) { return false }
+            }
+            for event in fleet.history {
+                if event.change is .Allow { target: prior, .. } && prior.guest is .Some(old) &&
+                    target.guest is .Some(route) && !compatible_preparations(old,route) { return false }
+                if event.change is .Allow { target: prior, .. } && prior.pin == target.pin &&
+                    prior.guest != target.guest { return false }
+                if event.change is .Invite { invitation } && invitation.target.pin == target.pin &&
+                    target.signature.is_empty() { return false }
+                if event.change is .Allow { target: prior, .. } && !prior.enrollment.is_empty() &&
+                    (target.enrollment.is_empty() || (prior.pin == target.pin && prior.enrollment != target.enrollment)) {
+                    return false
+                }
+                if event.change is .Allow { target: prior, .. } && !prior.daemon.is_empty() &&
+                    (target.daemon.is_empty() || (prior.enrollment == target.enrollment && prior.daemon != target.daemon)) {
+                    return false
+                }
+            }
+            fleet.allowed.push(target.clone())
+        },
+        .Withdraw { generation, revision, pin } => {
+            if generation != fleet.generation || revision != fleet.revision { return false }
+            let kept: Vec<Placement> = []
+            for entry in fleet.allowed { if entry.pin != pin { kept.push(entry.clone()) } }
+            if kept.len() == fleet.allowed.len() { return false }
+            fleet.allowed = kept
+        },
+    }
+    fleet.revision += 1
+    fleet.history.push(WorkerDecision { at: at.clone(), after_transition: after, change: q.clone() })
+    true
+}
+
+pub fn valid_fleet(fleet: Fleet) -> bool {
+    if (!fleet.generation.is_empty() && !digest(fleet.generation)) ||
+        (!fleet.recovery.is_empty() && (fleet.generation.is_empty() || !digest(fleet.recovery))) ||
+        fleet.revision != fleet.history.len() || fleet.revision > 128 { return false }
+    let expected = Fleet { generation: fleet.generation.clone(),recovery:fleet.recovery.clone() }
+    for event in fleet.history {
+        if !change_workers(mut expected,event.change,event.at,event.after_transition) { return false }
+    }
+    expected == fleet
+}
+
+/// On a validated history the last applicable decision for this pin wins.
+/// A withdrawal after a transition cannot retroactively invalidate it.
+pub fn approval_at(fleet: Fleet, pin: str, sequence: i64) -> Option<Placement> {
+    if sequence < 1 || fleet.generation.is_empty() { return .None }
+    for i in 0..fleet.history.len() {
+        let event = fleet.history[fleet.history.len()-1-i]
+        if event.after_transition >= sequence { continue }
+        match event.change {
+            .Invite { .. } => continue,
+            .Allow { target, .. } => {
+                if target.pin == pin { return .Some(target.clone()) }
+            },
+            .Withdraw { pin: removed, .. } => { if removed == pin { return .None } },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+pub fn placement_at(fleet: Fleet, graph: Graph, sequence: i64) -> Option<Placement> {
+    let .Some(target) = approval_at(fleet,graph.worker,sequence) else { return .None }
+    if !allows(target,graph) { return .None }
+    .Some(target)
+}
+
+pub fn slots_at(fleet: Fleet, graph: Graph, sequence: i64) -> u64 {
+    let .Some(target) = placement_at(fleet,graph,sequence) else { return 0 }
+    target.slots
+}
+
+pub fn permitted_at(fleet: Fleet, graph: Graph, sequence: i64) -> bool {
+    sequence > 0 && (fleet.generation.is_empty() || slots_at(fleet,graph,sequence) > 0)
+}
+
+test "a pinned worker cannot substitute another image or outlive a withdrawal" {
+    let pin = std.text.repeat("a",64)
+    let image = std.text.repeat("b",64)
+    let target = Placement { pin: pin.clone(), image: image.clone(), slots: 1,
+        enrollment: std.text.repeat("d",64), daemon: std.text.repeat("e",64) }
+    let generation = std.text.repeat("c",64)
+    let fleet = Fleet { generation: generation.clone() }
+    let grant = Workers.Allow { generation: generation.clone(), revision: 0, target }
+    let now = "2026-12-01T00:00:00Z"
+    assert !permits_worker(fleet,"",image)
+    assert change_workers(mut fleet,grant,now,1)
+    assert permits_worker(fleet,pin,image) && !permits_worker(fleet,pin,generation)
+    assert !change_workers(mut fleet,grant,now,2)
+    assert !change_workers(mut fleet,.Withdraw { generation: image.clone(), revision: 1, pin: pin.clone() },now,2)
+    let remove = Workers.Withdraw { generation, revision: 1, pin: pin.clone() }
+    assert !change_workers(mut fleet,remove,now,0)
+    assert change_workers(mut fleet,remove,now,3)
+    assert valid_fleet(fleet) && !permits_worker(fleet,pin,image)
+    let graph = Graph { worker: pin, image, stages: [] }
+    assert !permitted_at(fleet,graph,1) && permitted_at(fleet,graph,2)
+    assert permitted_at(fleet,graph,3) && !permitted_at(fleet,graph,4)
+    fleet.history[0].change = .Restrict
+    assert !valid_fleet(fleet)
+}
+
+test "validation placement follows one original branch check across revisions" {
+    let graph = example()
+    graph.worker = std.text.repeat("a",64)
+    graph.image = std.text.repeat("b",64)
+    let validation = BranchValidator { registration: "main", activation: std.text.repeat("c",64) }
+    let target = Placement { pin: graph.worker.clone(), image: graph.image.clone(), slots: 2, validation: .Some(validation.clone()),
+        enrollment: std.text.repeat("d",64), daemon: std.text.repeat("e",64) }
+    let generation = std.text.repeat("d",64)
+    let fleet = Fleet { generation: generation.clone() }
+    assert change_workers(mut fleet,.Allow { generation, revision: 0, target },"2026-12-01T00:00:00Z",0)
+    assert !permits_graph(fleet,graph)
+    let c = Checkout { registration: "main", activation: validation.activation.clone(), branch: "main",
+        definition: std.text.repeat("d",40), subject: std.text.repeat("e",40) }
+    graph.checkout = .Some(c.clone())
+    graph.supervised = true
+    assert permits_graph(fleet,graph) && slots_at(fleet,graph,1) == 2
+    graph.parent = "prior"
+    assert !permits_graph(fleet,graph)
+    graph.parent = ""
+    c.intended = "2026-12-01T00:00:00Z"
+    graph.checkout = .Some(c.clone())
+    assert !permits_graph(fleet,graph) && slots_at(fleet,graph,1) == 0
+    c.intended = ""
+    c.merge_group = "group"
+    graph.checkout = .Some(c)
+    assert !permitted_at(fleet,graph,1)
+}
+
+test "daemon identity survives route changes and separates independent capacity" {
+    let generation = std.text.repeat("c",64)
+    let now = "2026-12-01T00:00:00Z"
+    let fleet = Fleet { generation: generation.clone() }
+    let old = Placement { pin: std.text.repeat("a",64), image: std.text.repeat("b",64),
+        slots: 1, enrollment: std.text.repeat("d",64) }
+    let graph = Graph { worker: old.pin.clone(), image: old.image.clone(), stages: [] }
+    assert change_workers(mut fleet,.Allow { generation: generation.clone(), revision: 0, target: old.clone() },now,0)
+    assert valid_fleet(fleet) && permitted_at(fleet,graph,1) && !permits_graph(fleet,graph)
+    let a = old.clone()
+    a.daemon = std.text.repeat("e",64)
+    let b = a.clone()
+    b.pin = std.text.repeat("f",64)
+    b.enrollment = std.text.repeat("1",64)
+    assert !change_workers(mut fleet,.Allow { generation: generation.clone(), revision: 1, target: b.clone() },now,1)
+    assert change_workers(mut fleet,.Withdraw { generation: generation.clone(), revision: 1, pin: old.pin.clone() },now,1)
+    assert change_workers(mut fleet,.Allow { generation: generation.clone(), revision: 2, target: a.clone() },now,1)
+    assert !change_workers(mut fleet,.Allow { generation: generation.clone(), revision: 3, target: b.clone() },now,1)
+    b.daemon = std.text.repeat("2",64)
+    assert change_workers(mut fleet,.Allow { generation: generation.clone(), revision: 3, target: b.clone() },now,1)
+    assert permits_graph(fleet,graph) && valid_fleet(fleet)
+    assert change_workers(mut fleet,.Withdraw { generation: generation.clone(), revision: 4, pin: a.pin.clone() },now,2)
+    assert !change_workers(mut fleet,.Allow { generation: generation.clone(), revision: 5, target: old },now,2)
+    a.daemon = std.text.repeat("3",64)
+    a.pin = std.text.repeat("4",64)
+    assert !change_workers(mut fleet,.Allow { generation, revision: 5, target: a },now,2)
+}
+
+test "the approval limit reserves room for every remaining withdrawal" {
+    let pin = std.text.repeat("a",64)
+    let image = std.text.repeat("b",64)
+    let generation = std.text.repeat("c",64)
+    let fleet = Fleet { generation: generation.clone() }
+    let now = "2026-12-01T00:00:00Z"
+    for i in 0..64 {
+        let target = Placement { pin: pin.clone(), image: image.clone(), slots: 2 }
+        assert change_workers(mut fleet,.Allow { generation: generation.clone(), revision: i*2, target },now,0)
+        assert change_workers(mut fleet,.Withdraw { generation: generation.clone(), revision: i*2+1, pin: pin.clone() },now,0)
+    }
+    assert fleet.revision == 128 && fleet.allowed.is_empty() && valid_fleet(fleet)
+    assert !change_workers(mut fleet,.Allow { generation, revision:128, target: Placement { pin, image, slots: 2 } },now,0)
+}

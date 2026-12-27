@@ -1,0 +1,22 @@
+namespace flow
+
+/// One required foreground process inside the attempt's isolated container.
+/// Only its name and observations enter the controller graph.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ServiceState { Ready, NotReady, Exited, SetupFailed, Interrupted }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceResult {
+    pub name: str, pub state: ServiceState, pub command_exit: Option<u8>, pub log: str,
+}
+
+priv fn valid_service(result: ServiceResult, code: u8) -> bool {
+    if !token(result.name) || result.log.len() > 1024 || result.log.contains("\0") { return false }
+    match result.state {
+        .Ready => result.command_exit == .Some(code) || (code == 125 && result.command_exit.is_some()),
+        .Exited => code != 0,
+        .Interrupted | .NotReady | .SetupFailed => code != 0 && result.command_exit.is_none(),
+    }
+}

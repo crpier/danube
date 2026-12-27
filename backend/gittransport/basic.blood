@@ -1,0 +1,84 @@
+namespace gittransport
+
+/// Installed outside the object store. The activation binds the exact
+/// mirror, branch or tag, operator grants, destination and TLS key.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReadCredential {
+    activation: str, url: str, username: str, token: str, expires: i64,
+}
+
+priv fn read_id(reg: snapshots.Registration) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(reg))))
+}
+
+priv fn usable(c: ReadCredential, activation: str, url: str, now: i64) -> bool {
+    if c.activation != activation || c.url != url || now <= 0 || c.expires <= now || c.expires-now > 86400 ||
+        c.username.is_empty() || c.username.len() > 128 || c.token.len() < 16 || c.token.len() > 2048 {
+        return false
+    }
+    for i in 0..c.username.len() {
+        let b = c.username.byte(i)
+        if b < 33 || b > 126 || b == ':' { return false }
+    }
+    for i in 0..c.token.len() {
+        let b = c.token.byte(i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+/// Before launch and after Git exits, require the same private file
+/// contents and an unexpired grant. A rotation can discard a read.
+priv fn authenticated(reg: snapshots.Registration, store: Store, cmd: std.sys.Command, limit: u64)
+    -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sodium } {
+    let .Some(remote) = reg.remote else { return .None }
+    if !store.state.starts_with("/") || !snapshots.git_pin(remote.basic_pin) || snapshots.remote_ref(reg).is_none() {
+        return .None
+    }
+    let id = read_id(reg)
+    let path = "${store.state}/git-read-$id.sealed"
+    let raw = sealed_read(path) ?? return .None
+    let c = unlock(store,id,raw,std.sys.Clock.wall().ns/1_000_000_000) ?? return .None
+    defer std.text.zeroize(mut c.token)
+    if !usable(c,id,remote.url,std.sys.Clock.wall().ns/1_000_000_000) { return .None }
+    let pair = "${c.username}:${c.token}"
+    defer std.text.zeroize(mut pair)
+    let encoded = std.enc.base64_str(pair,.Standard)
+    defer std.text.zeroize(mut encoded)
+    let config = "[http \"${remote.url}\"]\n\tpinnedPubkey = ${remote.basic_pin}\n\textraHeader = Authorization: Basic $encoded\n"
+    defer std.text.zeroize(mut config)
+    let request = cmd.clone()
+    request.stderr = .Null
+    let child = std.sys.spawn_stdin(request) ?? return .None
+    if (try child.write_all(config)).is_err() { child.abort(); return .None }
+    child.close_stdin()
+    let reply = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_some(mut reply) ?? { child.abort(); return .None }
+        if n == 0 { break }
+        if reply.len() > limit { child.abort(); return .None }
+    }
+    let exit = child.close_exit() ?? return .None
+    if !(exit is .Code { code:0 }) { return .None }
+    if sealed_read(path) != .Some(raw.clone()) { return .None }
+    let current = unlock(store,id,raw,std.sys.Clock.wall().ns/1_000_000_000) ?? return .None
+    defer std.text.zeroize(mut current.token)
+    if !usable(current,id,remote.url,std.sys.Clock.wall().ns/1_000_000_000) { return .None }
+    .Some(reply.into_str() ?? return .None)
+}
+
+test "private Git reads require one activation, URL and short-lived Basic credential" {
+    let id = std.text.repeat("a",64)
+    let url = "https://git.example.test/team/project.git"
+    let c = ReadCredential { activation:id.clone(),url:url.clone(),username:"ci",token:std.text.repeat("x",16),expires:86401 }
+    assert usable(c,id,url,1) && usable(c,id,url,86400)
+    assert !usable(c,id,url,86401) && !usable(c,"other",url,1) && !usable(c,id,"$url.new",1)
+    c.expires += 1
+    assert !usable(c,id,url,1)
+    c.username = "ci:other"
+    assert !usable(c,id,url,2)
+    c.username = "ci"
+    c.token.push("\n")
+    assert !usable(c,id,url,2)
+}

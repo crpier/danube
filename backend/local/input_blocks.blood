@@ -1,0 +1,227 @@
+namespace local
+
+/// One ordered byte stream for every large mount, including repeated
+/// mounts. Product boundaries are independent of the transport blocks.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InputOffer {
+    run: str, assignment: Assignment, sizes: Vec<u64>, blocks: Vec<str>,
+}
+
+priv struct InputTransfer { offer: InputOffer, identity: str, total: u64, next: u64 }
+
+priv fn input_operation(op: Operation) -> bool {
+    op is .OfferInputs(_) || op is .InputBlock { .. } || op is .PrepareInputs { .. }
+}
+
+priv fn input_identity(pin: str, offer: InputOffer) -> str {
+    let request = request_digest(offer.assignment)
+    hash("danube-input-blocks-v1:$pin:${offer.run}:$request:${std.json.encode(offer.sizes)}:${std.json.encode(offer.blocks)}")
+}
+
+priv fn input_size(offer: InputOffer) -> Option<u64> {
+    if offer.sizes.is_empty() || offer.sizes.len() > 8 || offer.blocks.len() > MAX_BLOCKS { return .None }
+    let count = 0u64
+    let a = offer.assignment
+    for i in 0..(a.files.len()/2) {
+        if a.files[i*2+1].starts_with("@") { count += 1 }
+    }
+    if count != offer.sizes.len() { return .None }
+    let total = 0u64
+    for width in offer.sizes {
+        if width <= 32768 || width > flow.ARTIFACT_LIMIT-total { return .None }
+        total += width
+    }
+    if total <= TRANSFER_BLOCK || offer.blocks.len() != (total+TRANSFER_BLOCK-1)/TRANSFER_BLOCK { return .None }
+    for digest in offer.blocks { if !flow.digest(digest) { return .None } }
+    .Some(total)
+}
+
+/// Keep the same policy locks as a single-frame preparation. Recheck
+/// live assignment and sharing authority before each further disclosure.
+priv fn send_input_blocks(target: Target, run: str, a: Assignment, mode: TransferMode, dir: str, layout: InputLayout) -> Answer
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, Channel } fails { Problem } {
+    let task = a.task ?? fail problem("Missing linked recipe")
+    let (_,blocks) = inspect_mounts(a,task,.Retained(dir.clone()),layout,true)?
+    let sizes: Vec<u64> = []
+    for file in layout.files { sizes.push(file.bytes) }
+    let offer = InputOffer { run:run.clone(),assignment:a.clone(),sizes,blocks }
+    let transfer = input_identity(identity(target),offer)
+    if input_size(offer) != .Some(layout.total) { fail problem("Invalid worker input manifest") }
+    let count = offer.blocks.len()
+    check_input_transfer(target,run,a,mode)?
+    let offered = exchange(target,.OfferInputs(offer.clone()))?
+    if offered is .Prepared(_) && a.recover { return offered }
+    let .InputProgress { transfer:confirmed,next } = offered else { fail problem("Missing input progress") }
+    if confirmed != transfer || next > count { fail problem("Invalid worker input progress") }
+    for index in next..count {
+        let data = try { retained_block(dir,layout,index)? } catch { e => {
+            check_input_transfer(target,run,a,mode)?
+            fail e
+        } }
+        if hash(data.view_of()) != offer.blocks[index] { fail problem("Worker input changed after offer") }
+        let content = std.enc.base64_str(data.view_of(),.Standard)
+        check_input_transfer(target,run,a,mode)?
+        let .Ok = exchange(target,.InputBlock { transfer:transfer.clone(),index,content })?
+            else { fail problem("Unconfirmed worker input block") }
+    }
+    check_input_transfer(target,run,a,mode)?
+    exchange(target,.PrepareInputs { transfer })?
+}
+
+/// Fixed filenames bound storage even if a driver disappears before
+/// preparation. Only single-slot block transfers use them.
+/// The owner digest is written first and removed last under worker.lock.
+priv fn clear_input_blocks(dir: str) needs { std.sys.Fs } fails { Problem } {
+    let changed = false
+    for index in 0..(MAX_BLOCKS+1) {
+        let path = if index == MAX_BLOCKS { "$dir/input-owner" } else { "$dir/input-$index.part" }
+        if !saved_block(path)? { continue }
+        std.sys.Fs.remove(path) ?? fail problem("Cannot clear worker input staging")
+        changed = true
+    }
+    if changed { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail problem("Cannot sync worker input staging") }
+}
+
+priv fn input_owner(dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !saved_block("$dir/input-owner")? { return "" }
+    let id = read_file("$dir/input-owner",129)?
+    let parts = std.text.split_once(id,":") ?? fail problem("Invalid worker input owner")
+    if !flow.digest(parts.before) || !flow.digest(parts.after) { fail problem("Invalid worker input owner") }
+    id
+}
+
+priv fn input_attempt(run: str, attempt: str, source: str) -> str {
+    hash("danube-input-attempt-v1:$run:$attempt:$source")
+}
+
+priv fn clear_attempt_inputs(dir: str, current: Enrollment, bound: Binding) needs { std.sys.Fs } fails { Problem } {
+    if !flow.block_transfer(current.budget) { return }
+    let owner = input_attempt(bound.run,bound.attempt,bound.source)
+    if input_owner(dir)?.starts_with("$owner:") { clear_input_blocks(dir)? }
+}
+
+priv fn input_tag(active: InputTransfer) -> str {
+    let a = active.offer.assignment
+    "${input_attempt(active.offer.run,a.attempt,a.source)}:${active.identity}"
+}
+
+priv fn input_checkpoint(dir: str, active: InputTransfer, index: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Problem } {
+    let width = block_width(active.total,index)
+    let path = "$dir/input-$index.part"
+    if width == 0 || !saved_block(path)? { fail problem("Missing worker input block") }
+    transfer_checkpoint(path,width,active.offer.blocks[index])?
+}
+
+priv fn offer_inputs(host: LinkHost, current: Enrollment, offer: InputOffer, mut pending: Option<InputTransfer>) -> Answer
+    needs { std.sys.Fs } fails { Problem } {
+    let a = offer.assignment
+    if snapshots.test_image(current.image) || a.task.is_none() || !valid_workspace(offer.run,a,enrolled_budget(current.budget)) {
+        fail problem("Invalid input assignment")
+    }
+    let total = input_size(offer) ?? fail problem("Invalid worker input manifest")
+    if total > flow.linked_artifact_limit(current.budget) { fail problem("Input manifest exceeds worker budget") }
+    let held = current.held.contains(a.attempt)
+    if read_attempt(host.dir,current,a.attempt)? is .Some(prior) {
+        if !a.recover || prior.request != request_digest(a) || prior.bound.run != offer.run ||
+            prior.bound.source != a.source { fail problem("Worker input assignment mismatch") }
+        if prior.phase == .Prepared {
+            if !held || !flow.digest(prior.scope) { fail problem("Missing prepared input evidence") }
+            return recover_preparation(host.dir,host.root,current,prior)?
+        }
+        if prior.phase != .Preparing && prior.phase != .Discarded { fail problem("Worker input attempt already consumed") }
+    } else if held { fail problem("Missing worker input attempt") }
+    if !held && available_slots(host.dir,host.root,current)? == 0 { fail problem("Worker capacity exhausted") }
+    let transfer = input_identity(link_pin(host.route)?,offer)
+    let active = InputTransfer { offer:offer.clone(),identity:transfer.clone(),total,next:0 }
+    let tag = input_tag(active)
+    if input_owner(host.dir)? != tag {
+        clear_input_blocks(host.dir)?
+        std.sys.Fs.write_durable("${host.dir}/input-owner",tag,.Stable) ?? fail problem("Cannot persist worker input owner")
+    } else {
+        for index in 0..offer.blocks.len() {
+            if !saved_block("${host.dir}/input-$index.part")? { break }
+            let _ = input_checkpoint(host.dir,active,index)?
+            active.next += 1
+        }
+    }
+    let next = active.next
+    pending = .Some(active)
+    .InputProgress { transfer,next }
+}
+
+priv fn input_operation_reply(host: LinkHost, req: Request, mut pending: Option<InputTransfer>) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let lock = worker_lock(host.dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,daemon) = authorize_worker(host.dir,host.root,req)?
+    if current.state != .Ready || current.slots != 1 || current.id != host.route.worker ||
+        current.launch_key != host.route.launch_key || daemon != host.route.daemon ||
+        !flow.block_transfer(current.budget) || current.budget != host.route.budget {
+        fail problem("Worker input route changed")
+    }
+    if req.op is .OfferInputs(offer) {
+        pending = .None
+        return offer_inputs(host,current,offer,mut pending)?
+    }
+    let .Some(active) = pending else { fail problem("No active input transfer") }
+    if input_owner(host.dir)? != input_tag(active) { fail problem("Worker input transfer changed") }
+    if req.op is .InputBlock { transfer,index,content } {
+        let width = block_width(active.total,index)
+        if transfer != active.identity || index != active.next || width == 0 || content.len() != ((width+2)/3)*4 {
+            fail problem("Unexpected worker input block")
+        }
+        let data = std.enc.base64_decode_vec(content,.Standard) ?? fail problem("Invalid worker input encoding")
+        if data.len() != width || hash(data) != active.offer.blocks[index] || std.enc.base64_str(data,.Standard) != content {
+            fail problem("Worker input block mismatch")
+        }
+        let path = "${host.dir}/input-$index.part"
+        let _ = saved_block(path)?
+        std.sys.Fs.write_durable(path,data.view_of(),.Stable) ?? fail problem("Cannot save worker input block")
+        let updated = active.clone()
+        updated.next += 1
+        pending = .Some(updated)
+        return .Ok
+    }
+    let .PrepareInputs { transfer } = req.op else { fail problem("Invalid worker input operation") }
+    if transfer != active.identity || active.next != active.offer.blocks.len() { fail problem("Incomplete worker inputs") }
+    let origin = InputOrigin.Saved { dir:host.dir.clone(),transfer:active.clone() }
+    let received = active.offer.clone()
+    let task = received.assignment.task ?? fail problem("Missing input recipe")
+    let layout = input_layout(received.assignment,origin,flow.linked_artifact_limit(current.budget))?
+    let (files,_) = inspect_mounts(received.assignment,task,origin,layout)?
+    let staged = ProductSource.Checkpoints { dir:host.dir.clone(),transfer:active.clone(),layout }
+    pending = .None
+    prepare_delivered(host.dir,host.root,current,received.run,received.assignment,move staged,files)?
+}
+
+test "input transfer preserves ordered product boundaries across blocks and recovery" {
+    let one = std.text.repeat("A",524289)
+    let two = std.text.repeat("B",524288)
+    let data = "$one$two"
+    let a = Assignment { name:"danube-run-a",attempt:"a",job:"pack",source:IMAGE,script:"true",
+        args:[""],files:["one","@${hash(one)}","small","AA==","two","@${hash(two)}"],
+        container:"",recover:false,exporting:false }
+    let offer = InputOffer { run:"run",assignment:a,sizes:[524289,524288],blocks:block_digests(std.bytes.of_str(data)) }
+    let id = input_identity(IMAGE,offer)
+    offer.assignment.recover = true
+    assert input_identity(IMAGE,offer) == id
+    assert input_identity(hash("other"),offer) != id
+    assert input_size(offer) == .Some(1048577)
+    offer.sizes = [524288,524289]
+    assert input_identity(IMAGE,offer) != id
+    offer.sizes = [524288,524288]
+    assert input_size(offer).is_none()
+    offer.sizes = [1048576,32768]
+    assert input_size(offer).is_none()
+    offer.sizes = [1048576,18446744073709551615u64]
+    assert input_size(offer).is_none()
+    offer.sizes = [1048577]
+    assert input_size(offer).is_none()
+    offer.sizes = [524289,524288]
+    offer.blocks = [IMAGE]
+    assert input_size(offer).is_none()
+    offer.blocks = [IMAGE,"bad"]
+    assert input_size(offer).is_none()
+}

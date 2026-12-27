@@ -1,0 +1,14 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let task = ci.Task {
+        id: "accept", label: "Verify candidate", shard: ci.shard(),
+        mounts: [ci.materialize(ci.imported("api"), "package.bin")],
+        testing: ci.inventory(.Json, ["prefix"]),
+        script: r#"test "$1" -ge 1 && test "$1" -le "$2"
+            printf '\000\377' | cmp -n 2 - package.bin
+            printf 'generation=%s shard=%s/%s\n' "$3" "$1" "$2"
+            printf '[{"name":"prefix","result":"passed"},{"name":"shard-%s","result":"passed"}]' "$1" > "$DANUBE_REPORT""#,
+    }
+    plan.stages.push(ci.Stage { label: "Acceptance", tasks: [task] })
+}

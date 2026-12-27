@@ -1,0 +1,446 @@
+namespace local
+
+priv struct Options {
+    goals: Vec<str> = [],
+    allowed: Vec<str> = [], explain: bool = false,
+    trees: Vec<str> = [], projects: Vec<str> = [], project_inputs: str = "", expect: str = "",
+    binary_trees: Vec<str> = [],
+    scope: snapshots.Scope = .Local, since: str = "",
+    pipeline: str = "", retain: bool = false, enqueue: bool = false, key: str = "",
+    parameters: str = "", describe: bool = false, record_preview: bool = false,
+    helpers: Vec<Helper> = [],
+    grants: Vec<Grant> = [],
+    smoke: Option<flow.Scratch> = .None,
+    candidate: str = "",
+    guest: str = "", from_check: str = "",
+    queue_seconds: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct Explanation {
+    @std.Json(omit_empty) preview_id: str = "",
+    @std.Json(omit_empty) form: Option<ci.Form> = .None,
+    @std.Json(omit_empty) trial: Option<flow.Trial> = .None,
+    scope: snapshots.Scope, base: str, module: str, source: str, image: str,
+    evaluator: Option<snapshots.Evaluator>,
+    choices: Vec<ci.Choice>, waiting: Option<str>, empty: bool,
+    @std.Json(omit_empty) trees: Vec<snapshots.Tree> = [],
+    @std.Json(omit_empty) worker: str = "",
+    @std.Json(omit_empty) queue_seconds: Option<u64> = .None,
+    @std.Json(omit_empty) libraries: Vec<snapshots.Library> = [],
+    @std.Json(omit_empty) imports: Vec<flow.Import> = [],
+    @std.Json(omit_empty) images: Vec<flow.Scratch> = [],
+    @std.Json(omit_empty) candidate: str = "",
+    @std.Json(omit_empty) guest: Option<flow.GuestRoute> = .None,
+    @std.Json(omit_empty) producer: Option<flow.ValidationVerdict> = .None,
+}
+
+priv fn queue_duration(value: str) -> u64 fails { Problem } {
+    let usage = "Expected --queue-timeout SECONDS (1-86400)"
+    let seconds = std.num.parse_u64(value) ?? fail problem(usage)
+    if value != "$seconds" || !flow.valid_queue_seconds(seconds) { fail problem(usage) }
+    seconds
+}
+
+priv fn task_options(args: [str]) -> Options fails { Problem } {
+    let start = if args[0] == "resume" { 2u64 } else { 1u64 }
+    let i = start
+    let goals: Vec<str> = []
+    while i < args.len() && !args[i].starts_with("--") {
+        let name = args[i]
+        if !flow.token(name) || name.len() > 32 { fail problem("Invalid task name") }
+        if goals.len() >= 16 || goals.contains(name) { fail problem("Expected up to 16 distinct task names") }
+        goals.push(name.clone())
+        i += 1
+    }
+    if goals.is_empty() && args[0] != "check" { fail problem("Expected task name or all; list names with danube tasks") }
+    if goals.contains("all") && goals.len() > 1 { fail problem("Choose all or named tasks") }
+    let options = parse_options(args,i,if args[0] == "check" { .Check } else { .Run })?
+    if !goals.contains("all") { options.goals = goals }
+    if options.scope != .Local && options.scope != .Commit && !options.goals.is_empty() {
+        fail problem("Choose named tasks or a change scope")
+    }
+    options
+}
+
+/// Shell brace expansion is convenient for workspaces. Only names are
+/// consumed here; singular grants keep their original one-value grammar.
+priv fn project_end(args: [str], start: u64) -> u64 fails { Problem } {
+    let i = start
+    while i < args.len() && !args[i].starts_with("--") {
+        if !ci.file_path(args[i]) || i-start >= flow.WORKSPACE_DESTINATIONS {
+            fail problem("Expected at most 32 explicit --project-trees directories")
+        }
+        i += 1
+    }
+    if start == i { fail problem("Expected --project-trees DIR [DIR ...]") }
+    i
+}
+
+priv fn grant_tree(mut options: Options, path: str, project: bool) fails { Problem } {
+    if !ci.file_path(path) || options.trees.len() >= flow.WORKSPACE_DESTINATIONS ||
+        (!project && options.trees.len()-options.projects.len() >= 8) {
+        fail problem("Expected up to 32 directories including at most eight ordinary --tree grants")
+    }
+    for other in options.trees {
+        if intersects(path,other) {
+            fail problem("Overlapping directory grants")
+        }
+    }
+    if project { options.projects.push(path.clone()) }
+    options.trees.push(path.clone())
+}
+
+@derive(Copy, Eq)
+priv enum SelectionMode { Basic, Trial, Check, Run, Registration }
+
+priv fn parse_options(args: [str], start: u64, mode: SelectionMode = .Basic) -> Options fails { Problem } {
+    let trial = mode == .Trial
+    let project_inputs = mode == .Check || mode == .Run || mode == .Registration
+    let options = Options { enqueue:trial,retain:trial }
+    let i = start
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--plan" && !options.explain {
+            options.explain = true
+        } else if trial && flag == "--describe" && !options.describe {
+            options.describe = true
+        } else if trial && flag == "--record" && !options.record_preview {
+            options.record_preview = true
+        } else if flag == "--retain" && !options.retain {
+            options.retain = true
+        } else if flag == "--enqueue" && !options.retain {
+            options.enqueue = true
+            options.retain = true
+        } else if flag == "--guest" && options.guest.is_empty() {
+            if i >= args.len() || !flow.digest(args[i]) { fail problem("Expected --guest PIN") }
+            options.guest = args[i].clone()
+            i += 1
+        } else if mode == .Check && flag == "--from-check" && options.from_check.is_empty() {
+            if i >= args.len() || !oid(args[i]) || args[i] == std.text.repeat("0",args[i].len()) {
+                fail problem("Expected --from-check FULL_COMMIT")
+            }
+            options.from_check = args[i].clone()
+            i += 1
+        } else if flag == "--queue-timeout" && options.queue_seconds.is_none() {
+            if i >= args.len() { fail problem("Missing --queue-timeout SECONDS") }
+            options.queue_seconds = .Some(queue_duration(args[i])?)
+            i += 1
+        } else if flag == "--key" && options.key.is_empty() {
+            if i >= args.len() || !flow.token(args[i]) || args[i].len() > 90 { fail problem("Expected --key TOKEN") }
+            options.key = if trial { flow.trial_request_key(args[i]) } else { "queue-${args[i]}" }
+            i += 1
+        } else if flag == "--pipeline" && options.pipeline.is_empty() {
+            if i >= args.len() || !flow.token(args[i]) { fail problem("Expected --pipeline NAME") }
+            options.pipeline = args[i].clone()
+            i += 1
+        } else if flag == "--library" || flag == "--shared" || flag == "--signed-shared" || flag == "--published" {
+            if i >= args.len() || options.helpers.len() >= 8 { fail problem("Expected up to eight --library NAME[@SHA256]") }
+            let parts = std.text.split(args[i], "@")
+            if !flow.token(parts[0]) || parts.len() > 2 || (parts.len() == 2 && !flow.digest(parts[1])) {
+                fail problem("Expected --library NAME[@SHA256]")
+            }
+            for other in options.helpers { if other.name == parts[0] { fail problem("Duplicate library name") } }
+            let root = ""
+            let publisher = ""
+            if flag != "--library" {
+                i += 1
+                if i >= args.len() || !args[i].starts_with("/") { fail problem("Expected $flag NAME[@SHA256] /absolute/directory") }
+                root = args[i].clone()
+            }
+            if flag == "--signed-shared" || flag == "--published" {
+                i += 1
+                if i >= args.len() || !args[i].starts_with("/") { fail problem("Expected an absolute library publisher key path") }
+                publisher = args[i].clone()
+            }
+            let source: LibrarySource = if flag == "--library" { .Local } else if flag == "--published" { .Published } else { .Git }
+            options.helpers.push(Helper { name: parts[0].clone(), pin: if parts.len() == 2 { parts[1].clone() } else { "" }, source, root, publisher })
+            i += 1
+        } else if flag == "--candidate" && options.candidate.is_empty() {
+            if i >= args.len() || !flow.digest(args[i]) { fail problem("Expected --candidate SHA256") }
+            options.candidate = args[i].clone()
+            i += 1
+        } else if flag == "--import" || flag == "--scratch" {
+            if i + 4 > args.len() || options.grants.len() >= 8 || !flow.token(args[i]) ||
+                !flow.token(args[i + 1]) || !flow.token(args[i + 2]) || !flow.digest(args[i + 3]) {
+                fail problem("Expected $flag ALIAS RUN JOB SHA256${if flag == "--scratch" { " DIRECTORY" } else { "" }}")
+            }
+            for grant in options.grants { if grant.alias == args[i] { fail problem("Duplicate artifact grant") } }
+            let layout = ""
+            if flag == "--scratch" {
+                if i+4 >= args.len() || !ci.file_path(args[i+4]) || args[i+4].contains("/") {
+                    fail problem("Expected --scratch ALIAS RUN JOB SHA256 DIRECTORY")
+                }
+                layout = args[i+4].clone()
+            }
+            options.grants.push(Grant {
+                alias: args[i].clone(), run: args[i + 1].clone(), job: args[i + 2].clone(), digest: args[i + 3].clone(),
+                layout,
+            })
+            i += if flag == "--scratch" { 5 } else { 4 }
+        } else if project_inputs && flag == "--project-inputs" && options.project_inputs.is_empty() {
+            if i >= args.len() || !flow.digest(args[i]) { fail problem("Expected --project-inputs DIGEST from danube inputs") }
+            options.project_inputs = args[i].clone()
+            i += 1
+        } else if flag == "--project-trees" {
+            let end = project_end(args,i)?
+            for j in i..end { grant_tree(mut options,args[j],true)? }
+            i = end
+        } else if flag == "--tree" || flag == "--project-tree" || (project_inputs && flag == "--binary-tree") {
+            if i >= args.len() { fail problem("Expected $flag DIR") }
+            grant_tree(mut options,args[i],flag != "--tree")?
+            if flag == "--binary-tree" { options.binary_trees.push(args[i].clone()) }
+            i += 1
+        } else if flag == "--expect" && options.expect.is_empty() {
+            if i >= args.len() || !flow.digest(args[i]) { fail problem("Expected --expect SOURCE") }
+            options.expect = args[i].clone()
+            i += 1
+        } else if trial && flag == "--parameters" && options.parameters.is_empty() {
+            if i >= args.len() || !ci.bounded_parameters(args[i]) {
+                fail problem("Expected --parameters with one compact JSON object up to 1024 bytes")
+            }
+            options.parameters = args[i].clone()
+            i += 1
+        } else if flag == "--input" {
+            if i >= args.len() || !ci.file_path(args[i]) { fail problem("Expected --input FILE for each granted input") }
+            options.allowed.push(args[i].clone())
+            i += 1
+        } else if options.scope == .Local && flag == "--staged" {
+            options.scope = .Staged
+        } else if options.scope == .Local && flag == "--commit" && i < args.len() {
+            options.scope = .Commit
+            options.since = args[i].clone()
+            i += 1
+        } else if options.scope == .Local && flag == "--changed" {
+            options.scope = .Changed
+        } else if options.scope == .Local && flag == "--since" && i < args.len() {
+            options.scope = .Since
+            options.since = args[i].clone()
+            i += 1
+        } else { fail problem("Unknown, incomplete or conflicting selection flags") }
+    }
+    if !options.project_inputs.is_empty() &&
+        (!options.allowed.is_empty() || !options.trees.is_empty() || !options.guest.is_empty()) {
+        fail problem("Use --project-inputs without other source grants or guest placement")
+    }
+    for root in options.binary_trees {
+        if !options.guest.is_empty() { fail problem("Binary inputs require a project worker") }
+        for path in options.allowed {
+            if intersects(path,root) { fail problem("Overlapping binary directory and file grants") }
+        }
+    }
+    if !options.key.is_empty() && !options.enqueue { fail problem("--key requires --enqueue") }
+    if options.queue_seconds.is_some() && !options.enqueue && !options.explain {
+        fail problem("--queue-timeout requires --enqueue or --plan")
+    }
+    if !options.from_check.is_empty() {
+        if options.guest.is_empty() || !options.grants.is_empty() || !options.candidate.is_empty() ||
+            options.scope != .Local || !options.allowed.is_empty() || !options.trees.is_empty() ||
+            (options.explain && options.retain) ||
+            (!options.explain && (!options.enqueue || options.expect.is_empty())) {
+            fail problem("Use check --guest PIN --from-check FULL_COMMIT with --plan or --enqueue --expect SOURCE and no other inputs")
+        }
+    } else if !options.guest.is_empty() && ((!options.enqueue && !options.explain) ||
+        options.grants.len() != 1 || options.grants[0].alias != "probe" ||
+        options.scope != .Local || !options.candidate.is_empty()) {
+        fail problem("--guest requires --scratch probe or --import probe with --enqueue or --plan")
+    }
+    if options.explain && !options.expect.is_empty() { fail problem("Choose --plan or --expect SOURCE") }
+    if !options.candidate.is_empty() && !options.grants.is_empty() { fail problem("Choose --candidate or --import") }
+    if (!options.grants.is_empty() || !options.candidate.is_empty()) && options.scope != .Local && options.scope != .Commit {
+        fail problem("Use a full or named check for imported artifacts")
+    }
+    options
+}
+
+test "project directory lists agree with individual grants and stop before other options" {
+    let parsed = task_options(["check","--project-trees","src","lib/api","--tree","data","--changed"])?
+    assert parsed.projects == ["src","lib/api"] && parsed.trees == ["src","lib/api","data"] && parsed.scope == .Changed
+    assert (try task_options(["check","--project-trees","--plan"])).is_err()
+    assert (try task_options(["check","--project-trees","src","../extra"])).is_err()
+    assert (try task_options(["check","--project-trees","src","--tree","src/sub"])).is_err()
+    assert (try task_options(["check","--project-tree","src","lib"])).is_err()
+    let args: Vec<str> = ["check","--project-trees"]
+    for i in 0..flow.WORKSPACE_DESTINATIONS { args.push("dir$i") }
+    assert task_options(args)?.trees.len() == flow.WORKSPACE_DESTINATIONS
+    args.push("extra")
+    assert (try task_options(args)).is_err()
+}
+
+test "a guest check selects one complete Git object and requires confirmation before submission" {
+    let pin = std.text.repeat("b",64)
+    let sha = std.text.repeat("a",40)
+    assert task_options(["check","--from-check",sha.clone(),"--guest",pin.clone(),"--plan"])?.from_check == sha
+    assert task_options(["check","--guest",pin.clone(),"--from-check",pin.clone(),"--enqueue","--expect",pin.clone()])?.from_check == pin
+    for bad in ["main","latest","deadbeef",std.text.repeat("0",40)] {
+        assert (try task_options(["check","--guest",pin.clone(),"--from-check",bad.clone(),"--plan"])).is_err()
+    }
+    assert (try task_options(["check","--from-check",sha.clone(),"--plan"])).is_err()
+    assert (try task_options(["run","all","--guest",pin.clone(),"--from-check",sha.clone(),"--plan"])).is_err()
+    assert (try task_options(["check","--guest",pin.clone(),"--from-check",sha.clone(),"--enqueue"])).is_err()
+    assert (try task_options(["check","--guest",pin.clone(),"--from-check",sha.clone(),"--plan","--input","script"])).is_err()
+    assert (try task_options(["check","--guest",pin.clone(),"--from-check",sha.clone(),"--plan",
+        "--import","probe","run","job",pin.clone()])).is_err()
+}
+
+priv fn binary_input(name: str, data: [u8]) -> snapshots.Input {
+    snapshots.Input { name:name.clone(),text:"",base64:.Some(std.enc.base64_str(data,.Standard)) }
+}
+
+priv fn worktree_input(name: str, limit: u64, binary: bool) -> snapshots.Input needs { std.sys.Fs } fails { Problem } {
+    let parts = std.text.split(name, "/")
+    let path = "."
+    for i in 0..(parts.len() - 1) {
+        path = "$path/${parts[i]}"
+        let stat = std.sys.Fs.lstat(path) ?? fail problem("Missing input directory: $path")
+        if !(stat.kind is .Dir) { fail problem("Expected a real input directory: $path") }
+    }
+    if binary {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(name,limit) ?? fail problem("Cannot read bounded file $name")
+        return binary_input(name,data.view_of())
+    }
+    snapshots.Input { name:name.clone(),text:read_file(name,limit)? }
+}
+
+priv fn charge_source(mut budget: snapshots.CaptureBudget, project: bool, file: snapshots.Input) fails { Problem } {
+    let bytes = if file.base64.is_some() {
+        let raw = snapshots.input_bytes(file) ?? fail problem("Invalid binary input: ${file.name}")
+        raw.len()
+    } else { file.text.len() }
+    if !snapshots.charge(mut budget,project,bytes) {
+        if project { fail problem("Project inputs exceed ${snapshots.PROJECT_FILES} files or 8 MiB") }
+        fail problem("Source inputs exceed 64 files or 128 KiB, or project limit exceeded")
+    }
+}
+
+priv fn capture(plan: ci.Plan, options: Options, view: View, trees: [snapshots.Tree]) -> Vec<snapshots.Input>
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let files: Vec<snapshots.Input> = []
+    let budget = snapshots.CaptureBudget {}
+    for stage in plan.stages {
+        for job in stage.tasks {
+            for name in ci.sources(job) {
+                let granted = for grant in options.allowed { if grant == name { break true } } else { false }
+                if !granted { fail problem("Input not explicitly allowed: $name. Review danube tasks and grant files with --input FILE") }
+            }
+            for name in template_inputs(job, trees, view.branch_trees)? {
+                let present = false
+                for file in files { if file.name == name { present = true } }
+                if present { continue }
+                if trees.is_empty() && files.len() >= 16 { fail problem("Too many distinct source files") }
+                if options.scope == .Staged {
+                    if files.len() >= snapshots.PROJECT_FILES { fail problem("Too many staged inputs") }
+                    files.push(snapshots.Input { name:name.clone(),text:"" })
+                    continue
+                }
+                let project = snapshots.project_path(trees,name)
+                let binary = snapshots.binary_path(trees,name)
+                let limit = if project { snapshots.PROJECT_FILE_BYTES } else { 8192u64 }
+                // A managed template holds names only for application data.
+                // Poll replaces every deferred value before computing a run ID.
+                let deferred = for path in view.deferred { if path == name { break true } } else { false }
+                let input = if deferred {
+                    if options.scope != .Commit || view.definition_root.is_empty() { fail problem("Invalid deferred input") }
+                    snapshots.Input { name:name.clone(),text:"" }
+                } else if options.scope == .Commit {
+                    staged_input(view,name,limit,binary)?
+                } else { worktree_input(name,limit,binary)? }
+                charge_source(mut budget,project,input)?
+                files.push(input)
+            }
+        }
+    }
+    if options.scope == .Staged && !files.is_empty() {
+        let _ = commit_inputs(repository()?,view.base,[],trees,mut files,.Capture,view.staged)?
+    }
+    files
+}
+
+priv fn initial_proposal(pipeline: str, parameters: str = "") -> planning.InitialPlan
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    try { planning.initial(pipeline,parameters)? } catch { e => fail problem(e.message) }
+}
+
+/// Compare declared worktree inputs using the actual bytes captured for
+/// execution. Git alone can omit ignored, filtered or assume-unchanged files.
+priv fn prepare(initial: planning.InitialPlan, options: Options, move view: View, definition: str) -> (snapshots.Snapshot, Vec<ci.Choice>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let proposal = initial.proposal
+    let worktree = options.scope == .Changed || options.scope == .Since
+    let frozen: Vec<snapshots.Input> = []
+    let trees: Vec<snapshots.Tree> = []
+    if worktree {
+        trees = inventory(proposal.plan, options, mut view)?
+        frozen = capture(proposal.plan, options, view, trees)?
+        if !frozen.is_empty() {
+            let missed = commit_inputs(repository()?,view.base,view.paths,trees,mut frozen,.Compare)?
+            for path in missed { view.paths.push(path.clone()) }
+        }
+    }
+    let paths: Option<Vec<str>> = if options.scope == .Local || options.scope == .Commit { .None } else { .Some(view.paths.clone()) }
+    let .Some(selection) = ci.choose_many(proposal.plan, options.goals, paths) else {
+        fail problem("Invalid graph or unknown task; list initial tasks with danube tasks")
+    }
+    let files: Vec<snapshots.Input> = []
+    if worktree {
+        trees = selected_trees(selection.plan, trees)
+        let names: Vec<str> = []
+        for stage in selection.plan.stages {
+            for job in stage.tasks {
+                for name in captured_paths(job, trees)? { names.push(name.clone()) }
+            }
+        }
+        for file in frozen {
+            let used = for name in names { if name == file.name { break true } } else { false }
+            if used { files.push(file.clone()) }
+        }
+    } else {
+        trees = inventory(selection.plan, options, mut view)?
+        files = capture(selection.plan, options, view, trees)?
+    }
+    if !options.explain && options.expect.is_empty() {
+        for tree in trees {
+            if !tree.untracked.is_empty() {
+                fail problem("Untracked files under ${tree.root}; review --plan and repeat with --expect SOURCE")
+            }
+        }
+    }
+    let image = configured_image()?
+    if options.guest.is_empty() { check_runtime(selection.plan, image)? }
+    let snap = snapshots.Snapshot {
+        module: proposal.module.clone(), evaluator: .Some(initial.evaluator.clone()), plan: selection.plan.clone(), files, trees, image,
+        scope: options.scope, base: view.base.clone(), definition: definition.clone(),
+    }
+    if options.goals.len() > 1 {
+        for choice in selection.choices { if choice.reason == .Named { snap.goals.push(choice.job.clone()) } }
+    }
+    (snap, selection.choices.clone())
+}
+
+test "selection flags reject ambiguous scopes and incomplete file grants" {
+    let raw = task_options(["check","--binary-tree","vendor","--project-tree","src"])?
+    assert raw.projects == ["vendor","src"] && raw.binary_trees == ["vendor"]
+    assert (try task_options(["check","--binary-tree","vendor","--tree","vendor/lib"])).is_err()
+    assert (try task_options(["check","--binary-tree","vendor","--input","vendor/file"])).is_err()
+    assert (try task_options(["check","--binary-tree","vendor","--project-inputs",std.text.repeat("b",64)])).is_err()
+    assert (try parse_options(["--binary-tree","vendor"],0,.Trial)).is_err()
+    assert task_options(["check","one","two","--plan"])?.goals == ["one","two"]
+    assert task_options(["resume","id","two","one"])?.goals == ["two","one"]
+    assert task_options(["run","all","--staged"])?.goals.is_empty()
+    assert (try task_options(["run","--plan"])).is_err()
+    assert (try task_options(["run","a","a"])).is_err()
+    assert (try task_options(["check","a","all"])).is_err()
+    assert (try task_options(["check","a","b","--changed"])).is_err()
+    assert (try parse_options(["--staged", "--changed"], 0)).is_err()
+    assert (try parse_options(["--since"], 0)).is_err()
+    assert (try parse_options(["--input", "../secret"], 0)).is_err()
+    assert (try parse_options(["--key", "only"], 0)).is_err()
+    assert (try parse_options(["--enqueue", "--key", "ok", "--key", "next"], 0)).is_err()
+    assert parse_options(["--key", "one", "--enqueue"], 0)?.key == "queue-one"
+    assert parse_options(["--queue-timeout","60","--plan"],0)?.queue_seconds == .Some(60)
+    assert parse_options(["--enqueue","--queue-timeout","1"],0)?.queue_seconds == .Some(1)
+    assert (try parse_options(["--retain","--queue-timeout","60"],0)).is_err()
+    let options = parse_options(["--input", "api", "--plan", "--since", "origin/main"], 0)?
+    assert options.scope == .Since && options.explain && options.since == "origin/main"
+}

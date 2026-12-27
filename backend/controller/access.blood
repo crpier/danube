@@ -1,0 +1,478 @@
+namespace controller
+
+/// Credentials and live authority are private to one HTTP server lifetime.
+/// The audit trail retains the public scope and never restores a lease.
+priv struct Lease {
+    permission: flow.Permission, start: u64, wall: i64, duration: u64,
+    bearer: str = "", invitation: Option<flow.Invitation> = .None,
+    period: u64 = 0, signed_retry: str = "", browser: Option<CheckWindow> = .None,
+    endorsement: Option<flow.RetrySignature> = .None,
+}
+priv struct Permissions { leases: Vec<Lease> = [] }
+
+/// Even the first roster installation and first Git activation must
+/// serialize with a decision made in an unmanaged installation.
+priv fn prepare_access_locks() -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("locks") ?? return false) { std.sys.Fs.create_dir_mode("locks",0o700) ?? () }
+    if (try folder("locks")).is_err() { return false }
+    for key in ["source-policy","roster"] {
+        let fd = statefiles.lock_file("locks/$key",true) ?? return false
+        std.sys.Fs.close_quiet(move fd)
+    }
+    true
+}
+
+priv fn live(lease: Lease, now: u64, wall: i64) -> bool {
+    if lease.browser is .Some(window) {
+        let .Some(who) = lease.permission.recipient else { return false }
+        if window.period != .Some(lease.period) || !within_check(window,who.roster,now,wall) { return false }
+    }
+    now >= lease.start && now - lease.start < lease.duration &&
+        wall >= lease.wall && wall - lease.wall < lease.duration.to_i64()
+}
+
+priv fn access_id(token: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-observer-v1:$token")))
+}
+
+/// Stop the read at the requested end to sample the prefix digest once,
+/// then continue checking the suffix. Caller has validated end <= size.
+priv fn window_block(offset: u64, end: u64, size: u64) -> u64 {
+    let remaining = if offset < end { end-offset } else { size-offset }
+    if remaining < 262144 { remaining } else { 262144 }
+}
+
+test "verification crosses a short prefix boundary and always reads the suffix" {
+    assert window_block(0,0,0) == 0
+    assert window_block(0,0,100) == 100
+    assert window_block(0,262145,524289) == 262144
+    assert window_block(262144,262145,524289) == 1
+    assert window_block(262145,262145,524289) == 262144
+    assert window_block(524289,262145,524289) == 0
+}
+
+priv fn stored_product(file: flow.Artifact) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if !flow.digest(file.digest) || file.bytes > flow.ARTIFACT_LIMIT { return .None }
+    for path in ["objects", "objects/artifacts"] {
+        let stat = std.sys.Fs.lstat(path) ?? return .None
+        if !(stat.kind is .Dir) || (stat.mode & 0o077u16) != 0 { return .None }
+    }
+    let fd = std.sys.Fs.open("objects/artifacts/${file.digest}",.ReadNonBlockNoFollow) ?? return .None
+    .Some(move fd)
+}
+
+/// Retain only [start,end) relative to this file. For a selected member
+/// the base comes exclusively from a completed, verified archive scan.
+priv fn verified_window(fd: std.os.Fd, file: flow.Artifact, base: u64, start: u64, end: u64, names: [str])
+    -> Option<(std.bytes.Bytes,str,Vec<flow.FileMember>)> needs { std.sys.Fs } {
+    if base > flow.ARTIFACT_LIMIT || file.bytes > flow.ARTIFACT_LIMIT-base ||
+        start > end || end > file.bytes { return .None }
+    let reader = flow.file_set_reader(names)
+    if !names.is_empty() && reader.is_none() { return .None }
+    let data = std.bytes.Bytes.with_capacity(end-start)
+    let block = std.bytes.Bytes.with_capacity(window_block(0,0,file.bytes))
+    let hash = std.crypto.Sha256.new()
+    let prefix = ""
+    let offset = 0u64
+    while offset < file.bytes {
+        block.clear()
+        let wanted = window_block(offset,end,file.bytes)
+        let n = std.sys.Fs.read_at(fd,base+offset,wanted,mut block) ?? return .None
+        if n != wanted || n != block.len() { return .None }
+        let next = offset+n
+        hash.update(block.view_of())
+        if reader is .Some(prior) {
+            let r = prior.clone()
+            if !flow.read_file_set(mut r,block.view_of()) { return .None }
+            reader = .Some(r)
+        }
+        if next <= end && next > start {
+            let left = if start > offset { start-offset } else { 0u64 }
+            data.push_bytes(block.view_of()[left..n])
+        }
+        if next == end && end < file.bytes {
+            let snapshot = hash
+            prefix = std.enc.hex_32(snapshot.finish())
+        }
+        offset = next
+    }
+    if data.len() != end-start || std.enc.hex_32(hash.finish()) != file.digest { return .None }
+    if end == file.bytes { prefix = file.digest.clone() }
+    let entries: Vec<flow.FileMember> = if reader is .Some(r) { flow.finish_file_set(r) ?? return .None } else { [] }
+    .Some((move data,prefix,entries))
+}
+
+priv fn product_scan(file: flow.Artifact, names: [str], retain: bool)
+    -> Option<(std.bytes.Bytes,Vec<flow.FileMember>)> needs { std.sys.Fs } {
+    let fd = stored_product(file) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let path = "objects/artifacts/${file.digest}"
+    let stat = statefiles.inspect(fd,path) ?? return .None
+    if stat.len != file.bytes { return .None }
+    let end = if retain { file.bytes } else { 0u64 }
+    let (data,_,entries) = verified_window(fd,file,0,0,end,names) ?? return .None
+    if statefiles.inspect(fd,path) != .Some(stat) { return .None }
+    .Some((move data,entries))
+}
+
+priv fn download_bytes(file: flow.Artifact) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let (data,_) = product_scan(file,[],true) ?? return .None
+    .Some(move data)
+}
+
+priv fn valid_product(file: flow.Artifact, members: [str]) -> bool needs { std.sys.Fs } {
+    product_scan(file,members,false).is_some()
+}
+
+priv fn selected_member(entries: [flow.FileMember], pin: flow.ArtifactMember) -> Option<flow.FileMember> {
+    for entry in entries {
+        if entry.name == pin.name && entry.kind != .Some(.Directory) && entry.digest == pin.digest {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn available_download(grant: flow.GrantedArtifact) -> bool needs { std.sys.Fs } {
+    match grant {
+        .Whole(file) => valid_product(file,[]),
+        .Selected { archive,names,pin } => {
+            let (_,entries) = product_scan(archive,names,false) ?? return false
+            selected_member(entries,pin).is_some()
+        },
+    }
+}
+
+test "verified member windows retain no siblings and check even a rehashed invalid archive" {
+    provide { std.sys.MemFs } {
+        let payload = std.text.repeat("A",262145)
+        let id = sha(payload)
+        let prefix = "danube-files-v1\napp:262145:$id\n"
+        let valid = "${prefix}${payload}version:1:${sha("x")}\nx"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(std.bytes.of_str(valid))
+        std.sys.Fs.write("/set",bytes.into_vec())?
+        let fd = std.sys.Fs.open("/set",.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let archive = flow.Artifact { digest:sha(valid),bytes:valid.len() }
+        let names = ["app","version"]
+        let .Some((empty,_,entries)) = verified_window(fd,archive,0,0,0,names) else { assert false; return }
+        assert empty.len() == 0 && entries.len() == 2
+        let pin = flow.ArtifactMember { name:"app",digest:id.clone() }
+        let .Some(entry) = selected_member(entries,pin) else { assert false; return }
+        assert entry.offset == prefix.len() && entry.bytes == payload.len()
+        let member = flow.Artifact { digest:entry.digest.clone(),bytes:entry.bytes }
+        let .Some((slice,through,none)) = verified_window(fd,member,entry.offset,262142,262144,[]) else { assert false; return }
+        assert none.is_empty() && slice.len() == 2 && sha(slice.view_of()) == sha("AA")
+        assert through == sha(std.text.repeat("A",262144))
+        assert verified_window(fd,member,entry.offset+1,0,1,[]).is_none()
+        let damaged = "${prefix}${payload}version:1:${sha("x")}\ny"
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(std.bytes.of_str(damaged))
+        std.sys.Fs.write("/damaged",copy.into_vec())?
+        let other = std.sys.Fs.open("/damaged",.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move other)
+        archive.digest = sha(damaged)
+        assert verified_window(other,archive,0,0,0,[]).is_some()
+        assert verified_window(other,archive,0,0,0,names).is_none()
+    }
+}
+
+priv fn change_access(state: std.sync.Mutex<Permissions>, req: http.Request, port: i64) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let change = req.json<flow.AccessChange>() ?? return http.Response.status(400)
+    // Revocation and history remain available during policy maintenance.
+    if change is .Revoke { .. } || change is .History { .. } {
+        return apply_access(state,change,port)?
+    }
+    let sources = source_reader("source-policy") ?? return http.Response.status(409)
+    defer std.sys.Fs.close_quiet(move sources)
+    let roster = source_reader("roster") ?? return http.Response.status(409)
+    defer std.sys.Fs.close_quiet(move roster)
+    apply_access(state,change,port)?
+}
+
+priv fn apply_access(state: std.sync.Mutex<Permissions>, change: flow.AccessChange, port: i64) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let remove = ""
+    let secret = ""
+    let invitation: Option<flow.Invitation> = .None
+    let add: Option<Lease> = .None
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    if wall < 0 || wall > 9223368436854775807 { return http.Response.status(503) }
+    let directory = access_directory(wall) ?? Directory.Closed
+    match change.clone() {
+        .History { run, before } => {
+            if !flow.token(run) || before < 0 { return http.Response.status(400) }
+            let page = verified_access_page(run,before)? ?? return http.Response.status(404)
+            return http.Response.json(200, flow.AccessReceipt { grants: [], history: .Some(page) })
+                .with_header("Cache-Control", "no-store")
+        },
+        .Explain { member, roster, scope } => {
+            if !flow.token(member) || !flow.digest(roster) || !flow.valid_observation(scope) { return http.Response.status(400) }
+            let decision = access_decision(directory, member, roster, scope, wall, "")?
+            return http.Response.json(200, flow.AccessReceipt { grants: [], decision: .Some(decision) })
+                .with_header("Cache-Control", "no-store")
+        },
+        .Issue { scope } | .Invite { scope, .. } => {
+            if !flow.valid_observation(scope) { return http.Response.status(400) }
+            let duration = scope.seconds * 1000000000
+            let expires = std.time.format_rfc3339(std.time.Timestamp { ns: wall + duration.to_i64() })
+            let permission = flow.Permission { id: "", scope: scope.clone(), expires }
+            let bearer = ""
+            if change is .Invite { member, roster, .. } {
+                if !flow.token(member) || !flow.digest(roster) { return http.Response.status(400) }
+                let .Some(account) = recipient(directory, member, roster) else { return http.Response.status(409) }
+                let decision = access_decision(directory, member, roster, scope, wall, "")?
+                if decision.state != .Allowed { return http.Response.status(403) }
+                permission.rule = decision.rule
+                permission.recipient = .Some(flow.Recipient { member: member.clone(), kind: account.kind, roster: roster.clone() })
+                permission.pending = true
+                let challenge = credential() ?? return http.Response.status(503)
+                permission.id = flow.invitation_id(challenge)
+                invitation = .Some(flow.Invitation { purpose:flow.invitation_purpose(scope),port, permission: permission.clone(), challenge })
+            } else {
+                if scope.retry.is_some() || scope.organization.is_some() { return http.Response.status(403) }
+                secret = credential() ?? return http.Response.status(503)
+                bearer = access_id(secret)
+                permission.id = bearer.clone()
+            }
+            let .Some(period) = grant_period(directory,permission.rule) else { return http.Response.status(409) }
+            let lease = Lease { permission, start: now, wall, duration, bearer, invitation: invitation.clone(), period }
+            if !permitted(lease, directory) { return http.Response.status(409) }
+            if change is .Issue { .. } {
+                let .Some(run) = read_run(scope.run)? else { return http.Response.status(404) }
+                if flow.producer(run.graph, scope.job, run.graph.stages.len()).is_none() {
+                    return http.Response.status(404)
+                }
+                if scope.artifact.is_some() {
+                    if expired_jobs(run)?.contains(scope.job) { return http.Response.status(409) }
+                    let .Some(file) = flow.granted_artifact(scope, run.id, run.source, run.graph) else {
+                        return http.Response.status(409)
+                    }
+                    if !available_download(file) { return http.Response.status(503) }
+                }
+            }
+            if !still_live(lease) { return http.Response.status(409) }
+            add = .Some(lease)
+        },
+        .Revoke { id } => {
+            if !flow.digest(id) { return http.Response.status(400) }
+            remove = id.clone()
+        },
+        .List => (),
+    }
+    if remove.is_empty() { expire_paused(state,directory) }
+    let revoked: Option<flow.Permission> = .None
+    if !remove.is_empty() {
+        let .Some(prior) = update_grants(state, directory, .None, "", now, wall) else { return http.Response.status(409) }
+        for p in prior { if p.id == remove { revoked = .Some(p.clone()) } }
+    }
+    let .Some(entries) = update_grants(state, directory, add, remove, now, wall) else { return http.Response.status(409) }
+    if revoked is .Some(p) {
+        // A storage error can never re-enable a revoked permission.
+        record_access(p,.Revoke,"",std.time.format_rfc3339(std.time.Timestamp { ns: wall }))?
+    } else if add is .Some(created) {
+        let action = if created.permission.pending { flow.AccessAction.Invite } else { flow.AccessAction.Issue }
+        if !record_grant(state,directory,created.permission,action,now,wall) { return http.Response.status(503) }
+    }
+    http.Response.json(200, flow.AccessReceipt { grants: entries, secret, invitation }).with_header("Cache-Control", "no-store")
+}
+
+priv fn record_grant(state: std.sync.Mutex<Permissions>, directory: Directory, grant: flow.Permission,
+    action: flow.AccessAction, now: u64, wall: i64) -> bool needs { sql.Db } {
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: wall })
+    if (try record_access(grant,action,"",at)).is_ok() { return true }
+    let _ = update_grants(state,directory,.None,grant.id,now,wall)
+    false
+}
+
+/// Drop idle sessions and unused invitations before listing or allocating
+/// capacity. Sample pointers under source-policy, outside the lease mutex.
+priv fn expire_paused(state: std.sync.Mutex<Permissions>, directory: Directory) needs { std.sys.Fs } {
+    let .Active { roster, .. } = directory else { return }
+    let periods: Vec<Option<u64>> = []
+    for rule in roster.observers { periods.push(resource_period(rule.resource)) }
+    std.sync.Mutex.with<Permissions,()>(state,|mut store: Permissions| -> () {
+        for i in 0..store.leases.len() {
+            for j in 0..roster.observers.len() {
+                if store.leases[i].permission.rule == roster.observers[j].id &&
+                    periods[j] != .Some(store.leases[i].period) { store.leases[i].duration = 0 }
+            }
+        }
+    })
+}
+
+priv fn update_grants(state: std.sync.Mutex<Permissions>, directory: Directory, add: Option<Lease>,
+    remove: str, now: u64, wall: i64) -> Option<Vec<flow.Permission>> {
+    std.sync.Mutex.with<Permissions, Option<Vec<flow.Permission>>>(state,
+        |mut store: Permissions| -> Option<Vec<flow.Permission>> {
+            let active: Vec<Lease> = []
+            let result: Vec<flow.Permission> = []
+            for lease in store.leases {
+                if !live(lease, now, wall) || !permitted(lease, directory) || lease.permission.id == remove { continue }
+                if add is .Some(new) && (lease.permission.id == new.permission.id ||
+                    (!new.bearer.is_empty() && new.bearer == lease.bearer)) { return .None }
+                active.push(lease.clone())
+                if add.is_none() { result.push(lease.permission.clone()) }
+            }
+            if add is .Some(new) {
+                if active.len() >= 64 { return .None }
+                active.push(new.clone())
+                result.push(new.permission.clone())
+            }
+            store.leases = active
+            .Some(result)
+        })
+}
+
+priv fn permission(state: std.sync.Mutex<Permissions>, auth: str) -> Option<Lease>
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, AttemptVerifier } {
+    if auth.len() != 71 { return .None }
+    let secret = std.text.strip_prefix(auth, "Bearer ") ?? return .None
+    if !flow.digest(secret) { return .None }
+    let id = access_id(secret)
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    let lease = std.sync.Mutex.with<Permissions, Option<Lease>>(state,
+        |mut store: Permissions| -> Option<Lease> {
+            for i in 0..store.leases.len() {
+                if store.leases[i].permission.pending || store.leases[i].bearer.is_empty() ||
+                    !std.crypto.ct_eq(store.leases[i].bearer, id) { continue }
+                if live(store.leases[i], now, wall) { return .Some(store.leases[i].clone()) }
+                // Once observed expired, never revive on a wall clock adjustment.
+                store.leases[i].duration = 0
+                return .None
+            }
+            .None
+        })
+    let .Some(active) = lease else { return .None }
+    let directory = access_directory(wall) ?? Directory.Closed
+    if !authorized_lease(active, directory) || !still_live(active) {
+        let _ = update_grants(state, directory, .None, active.permission.id, now, wall)
+        return .None
+    }
+    .Some(active.clone())
+}
+
+/// Request.header returns the first value, including an empty one.
+/// Reject ambiguous scope or range headers before selecting any bytes.
+priv fn unique_headers(req: http.Request, fields: [str]) -> bool {
+    let offset = req.head.headers.off.to_u64()
+    let text = http.text(req.rx.view_of(),offset,offset+req.head.headers.len.to_u64()) ?? return false
+    let seen: Vec<str> = []
+    for line in std.text.lines(text) {
+        let pair = std.text.split_once(line,":") ?? continue
+        for field in fields {
+            if !std.text.eq_ignore_ascii_case(pair.before,field) { continue }
+            if seen.contains(field) { return false }
+            seen.push(field.clone())
+        }
+    }
+    true
+}
+
+priv fn artifact_range(req: http.Request, digest: str) -> str {
+    let tag = "\"$digest\""
+    let range = req.header("range") ?? ""
+    if (req.header("if-range") ?? tag.clone()) == tag { range.clone() } else { "" }
+}
+
+priv fn download_headers(move response: http.Response, digest: str) -> http.Response {
+    response.with_content_type("application/octet-stream")
+        .with_header("Accept-Ranges","bytes")
+        .with_header("ETag","\"$digest\"")
+        .with_header("Content-Disposition","attachment")
+        .with_header("X-Content-Type-Options","nosniff")
+}
+
+/// Verify all siblings before trusting a member offset. Rehash the chosen
+/// member on the same descriptor while extracting just its requested range.
+/// Check the descriptor and path again before releasing any response.
+priv fn artifact_response(req: http.Request, grant: flow.GrantedArtifact) -> http.Response needs { std.sys.Fs } {
+    let outer = match grant { .Whole(file) | .Selected { archive:file, .. } => file.clone() }
+    let path = "objects/artifacts/${outer.digest}"
+    let fd = stored_product(outer) ?? return http.Response.status(503)
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = statefiles.inspect(fd,path) ?? return http.Response.status(503)
+    if stat.len != outer.bytes { return http.Response.status(503) }
+    let (file,base) = match grant {
+        .Whole(item) => (item.clone(),0u64),
+        .Selected { archive,names,pin } => {
+            let (_,_,entries) = verified_window(fd,archive,0,0,0,names) ?? return http.Response.status(503)
+            let entry = selected_member(entries,pin) ?? return http.Response.status(503)
+            (flow.Artifact { digest:entry.digest.clone(),bytes:entry.bytes },entry.offset)
+        },
+    }
+    let reply = window_response(req,fd,file,base)
+    if statefiles.inspect(fd,path) != .Some(stat) { return http.Response.status(503) }
+    reply
+}
+
+/// Even an unsatisfiable request must verify custody before returning
+/// length information. All HTTP coordinates refer to the granted bytes.
+priv fn window_response(req: http.Request, fd: std.os.Fd, file: flow.Artifact, base: u64) -> http.Response needs { std.sys.Fs } {
+    let response = match http.parse_byte_range(artifact_range(req,file.digest),file.bytes) {
+        .Satisfied(part) => {
+            let (chunk,prefix,_) = verified_window(fd,file,base,part.start,part.end,[]) ?? return http.Response.status(503)
+            http.Response.bytes(206,chunk.into_vec())
+                .with_header("Content-Range","bytes ${part.start}-${part.end-1}/${file.bytes}")
+                .with_header("Danube-Prefix-SHA256",prefix)
+        },
+        .Unsatisfiable => {
+            if verified_window(fd,file,base,0,0,[]).is_none() { return http.Response.status(503) }
+            return http.Response.status(416).with_header("Content-Range","bytes */${file.bytes}")
+        },
+        .None | .Ignore => {
+            let (data,_,_) = verified_window(fd,file,base,0,file.bytes,[]) ?? return http.Response.status(503)
+            http.Response.bytes(200,data.into_vec())
+        },
+    }
+    download_headers(move response,file.digest)
+}
+
+/// Select the grant's job first. Never perform a global attempt lookup.
+priv fn scoped_read(scope: flow.Observation, route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let attempt = req.param(0) ?? ""
+    if (route == 15 && !scope.logs) || (route == 16 && !scope.tests) ||
+        (route == 19 && scope.artifact.is_none()) || (route == 101 && scope.diagnosis != .Some(true)) { return http.Response.status(403) }
+    let .Some(run) = diagnostic_run(scope.run)? else { return http.Response.status(404) }
+    if route == 19 {
+        if !unique_headers(req,["range","if-range"]) { return http.Response.status(400) }
+        let .Some(grant) = scope.artifact else { return http.Response.status(403) }
+        if attempt != grant.attempt { return http.Response.status(404) }
+        if expired_jobs(run)?.contains(scope.job) { return http.Response.status(404) }
+        let .Some(file) = flow.granted_artifact(scope, run.id, run.source, run.graph) else {
+            return http.Response.status(404)
+        }
+        return artifact_response(req,file)
+    }
+    if route == 14 {
+        let .Some(view) = flow.observe(scope, run.graph) else { return http.Response.status(404) }
+        return http.Response.json(200, view)
+    }
+    let .Some(job) = flow.producer(run.graph, scope.job, run.graph.stages.len()) else { return http.Response.status(404) }
+    if route == 101 {
+        let view = observed_diagnosis(scope,run.graph,job) ?? fail sql.Error.Decode
+        return http.Response.json(200,view)
+    }
+    let .Some(report) = flow.observed_report(job, attempt) else { return http.Response.status(404) }
+    if route == 15 {
+        let data = report_logs(scope.run,scope.job,attempt,report)
+        return http.Response.json(200, complete_logs(data) ?? return http.Response.status(503))
+    }
+    if route == 16 && report.tests is .Some(t) { return http.Response.json(200, t) }
+    http.Response.status(404)
+}
+
+test "both elapsed and wall deadlines end an observer lease" {
+    let scope = flow.Observation { client: "reader", run: "r", job: "j", seconds: 1 }
+    let p = flow.Permission { id: "id", scope, expires: "" }
+    let lease = Lease { permission: p, start: 5, wall: 10, duration: 100 }
+    assert live(lease, 104, 109)
+    assert !live(lease, 105, 109) && !live(lease, 104, 110)
+    assert !live(lease, 4, 10) && !live(lease, 5, 9)
+}

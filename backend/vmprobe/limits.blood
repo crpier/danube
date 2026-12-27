@@ -1,0 +1,118 @@
+namespace vmprobe
+
+/// Linux x86-64 SO_PEERCRED returns the process that connected this
+/// socket, with identifiers translated into the supervisor's namespaces.
+@repr(C) @derive(Copy)
+priv struct Credentials { pid: i32 = 0, uid: u32 = 0, gid: u32 = 0 }
+
+priv extern service Peer {
+    fn credentials(fd: i32, level: i32, name: i32, mut value: Credentials, mut length: u32) -> i32 = "getsockopt";
+    fn uid() -> u32 = "geteuid";
+    fn gid() -> u32 = "getegid";
+}
+
+priv fn channel_peer(fd: i32) -> str needs { Peer } fails { Failure } {
+    let c = Credentials {}
+    let size = 12u32
+    if Peer.credentials(fd,1,17,mut c,mut size) != 0 || size != 12 || c.pid <= 1 ||
+        c.uid != Peer.uid() || c.gid != Peer.gid() { fail error("Unexpected guest channel identity") }
+    "${c.pid}"
+}
+
+/// Bubblewrap mounts the outer systemd scope read-only at /limits. The
+/// cgroup namespace must be rooted at that same scope. PIDs outside the
+/// private PID namespace can appear as zero in cgroup.procs.
+priv fn member(pid: str, processes: str) -> bool {
+    if pid.is_empty() || pid == "0" { return false }
+    for line in std.text.lines(processes) {
+        if line == pid { return true }
+    }
+    false
+}
+
+priv fn observed(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) ?? fail error("Missing guest resource observation: $path")
+}
+
+priv fn check_scope() -> str needs { std.sys.Fs } fails { Failure } {
+    let mounted = false
+    for line in std.text.lines(observed("/proc/self/mountinfo")?) {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 10 || fields[4] != "/limits" { continue }
+        if mounted || fields[3] != "/" || !fields[5].starts_with("ro,") || !line.contains(" - cgroup2 ") {
+            fail error("Expected read-only guest cgroup")
+        }
+        mounted = true
+    }
+    if !mounted { fail error("Missing guest cgroup mount") }
+    let pid = std.sys.Fs.read_link("/proc/self") ?? fail error("Missing supervisor PID")
+    let processes = observed("/limits/cgroup.procs")?
+    let expected = flow.guest_limits()
+    if !member(pid,processes) || observed("/proc/self/cgroup")? != "0::/\n" ||
+        observed("/limits/memory.max")? != "${expected.memory_bytes}\n" ||
+        observed("/limits/memory.swap.max")? != "${expected.swap_bytes}\n" ||
+        observed("/limits/pids.max")? != "${expected.tasks}\n" ||
+        observed("/limits/cpu.max")? != "${expected.cpu_quota_us} ${expected.cpu_period_us}\n" {
+        fail error("Expected bounded guest scope")
+    }
+    let clean = false
+    for line in std.text.lines(observed("/limits/memory.events")?) {
+        if line == "oom_kill 0" { clean = true }
+    }
+    if !clean { fail error("Guest scope memory kill or missing observation") }
+    processes
+}
+
+priv fn report_limits() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let _ = check_scope()?
+    std.sys.Stdio.write_out(flow.guest_limits_packet()) ?? fail error("Cannot report guest limits")
+    0
+}
+
+/// Read after libvirt and the process inventory agree that QEMU exited.
+/// The scope is never reused, so these peaks belong to this single boot.
+priv fn guest_usage() -> flow.GuestUsage needs { std.sys.Fs } fails { Failure } {
+    let _ = check_scope()?
+    let events = observed("/limits/memory.events")?
+    if flow.cgroup_counter(events,"oom") != .Some(0) || flow.cgroup_counter(events,"oom_kill") != .Some(0) ||
+        flow.cgroup_counter(observed("/limits/pids.events")?,"max") != .Some(0) {
+        fail error("Guest exhausted its resource budget")
+    }
+    let usage = flow.GuestUsage {
+        cpu_us:flow.cgroup_counter(observed("/limits/cpu.stat")?,"usage_usec") ?? 0,
+        peak_bytes:std.num.parse_u64(std.text.trim(observed("/limits/memory.peak")?)) ?? 0,
+        peak_tasks:std.num.parse_u64(std.text.trim(observed("/limits/pids.peak")?)) ?? 0,
+    }
+    if !flow.valid_usage(usage) { fail error("Invalid guest resource counters") }
+    usage
+}
+
+test "guest task peaks cannot exceed the scope budget" {
+    assert !flow.valid_usage(flow.GuestUsage { cpu_us:1,peak_bytes:100,peak_tasks:129 })
+}
+/// Check the actual emulator before allowing the one-way handoff. A
+/// session daemon moving QEMU into a different scope must fail closed.
+priv fn check_emulator(peer: str) needs { std.sys.Fs } fails { Failure } {
+    let processes = check_scope()?
+    let dir = std.sys.Fs.list_lossless("/proc") ?? fail error("Cannot check emulator ownership")
+    let found = false
+    for entry in dir.entries {
+        let pid = entry.name
+        let number: Option<u64> = try std.num.parse_u64(pid)
+        if number.is_none() { continue }
+        let name = std.sys.Fs.read_text("/proc/$pid/comm") ?? continue
+        if !name.starts_with("qemu-system") { continue }
+        if found || pid != peer || !member(pid,processes) || observed("/proc/$pid/cgroup")? != "0::/\n" ||
+            (std.sys.Fs.read_link("/proc/$pid/exe") ?? "") != "/usr/bin/qemu-system-x86_64" {
+            fail error("Unexpected emulator or guest scope")
+        }
+        found = true
+    }
+    if !found { fail error("Missing bounded emulator") }
+}
+
+test "guest scope membership requires a visible whole process ID" {
+    assert member("15","0\n1\n15\n150\n")
+    assert !member("15","0\n1\n150\n")
+    assert !member("0","0\n1\n150\n")
+}

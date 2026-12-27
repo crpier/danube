@@ -1,0 +1,5 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results, ci.Logging } fails { ci.ReadError } {
+    example.components(mut plan)?
+}

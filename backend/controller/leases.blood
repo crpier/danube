@@ -1,0 +1,111 @@
+namespace controller
+
+@derive(Eq)
+priv struct ExecutionProof { purpose: signatures.Purpose, packet: str, signature: str }
+
+/// A report may arrive after expiry. Only execution completed within the
+/// signed interval may carry output; a stop can be reported at any time.
+priv fn execution_proof(e: flow.Execution, launch: flow.Launch, prepared: str) -> Option<ExecutionProof> {
+    let finished = std.time.parse_rfc3339(e.finished) ?? return .None
+    let grant = flow.Lease { launch: launch.clone(), step: e.step, signature: e.signature.clone() }
+    if !flow.valid_lease(grant) || utc(finished.ns) != e.finished ||
+        (!e.expired && !flow.lease_live(grant,finished.ns)) { return .None }
+    let purpose: signatures.Purpose = if e.step == 0 { .Launch } else { .Renewal }
+    .Some(ExecutionProof { purpose, packet: flow.lease_packet(grant,prepared), signature: e.signature.clone() })
+}
+
+@derive(Eq)
+priv struct RenewalEvidence { proof: HostProof, imports: Option<CheckedImports> }
+
+/// A renewal can extend one running sandbox. Reconstruct the authorization
+/// from the original Bind and current reservation, never from a driver key.
+priv fn renewal_proof(tx: sql.Tx, q: flow.Lease) -> Option<RenewalEvidence> needs { sql.Db } fails { sql.Error } {
+    let id = q.launch.run
+    let attempt = q.launch.attempt
+    let revision = q.launch.revision
+    let .Some(run) = load(tx,id)? else { return .None }
+    let fleet = current_fleet(tx)?
+    if fleet.generation.is_empty() || run.graph.cancelled || !placement_allowed(tx,fleet,run)? { return .None }
+    let active = false
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            if job.phase is .Running { attempt: a } && a == attempt && job.container == q.launch.container { active = true }
+        }
+    }
+    if !active || !available_inputs(tx,run.graph)? { return .None }
+    let pin = run.graph.worker
+    let generation = fleet.generation
+    if tx.scalar<i64>(sql"SELECT count(*) FROM reservations WHERE run=$id AND generation=$generation AND pin=$pin AND attempt=$attempt AND released=0")? != 1 {
+        return .None
+    }
+    let .Some(row) = tx.query_opt<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND revision=$revision")? else { return .None }
+    let bind = decode_record(row)?
+    let .Bind { attempt: bound, container, proof: .Some(_), .. } = bind else { return .None }
+    if bound != attempt || container != q.launch.container || row.recorded != q.launch.issued { return .None }
+    let .Signed(proof) = attempt_proof(tx,fleet,run,bind)? else { return .None }
+    if proof.launch_key.is_empty() || q.step >= flow.lease_limit(proof.link_budget) { return .None }
+    let imports: Option<CheckedImports> = .None
+    if local_inputs(run.graph) {
+        imports = dispatch_inputs(tx,run.graph)?
+        if imports.is_none() { return .None }
+    }
+    .Some(RenewalEvidence { proof:proof.clone(),imports })
+}
+
+/// A step has a fixed time interval relative to the committed binding.
+/// A retry recovers the same permit without moving its deadline. Only a
+/// valid permit for the preceding interval can request its successor.
+priv fn renew(q: flow.Lease) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier } fails { sql.Error } {
+    if !flow.renewable(q,std.sys.Clock.wall().ns) { return .Conflict }
+    let prior = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
+    let .Some(evidence) = prior else { return .Conflict }
+    let proof = evidence.proof
+    let purpose: signatures.Purpose = if q.step == 0 { .Launch } else { .Renewal }
+    if !verify_host(purpose,proof.launch_key,flow.lease_packet(q,proof.packet),q.signature) ||
+        !AttemptVerifier.accepts(proof) || !signatures.launch_ready(proof.launch_key) { return .Conflict }
+    // Collecting a result needs no new input grant. Extending an execution
+    // does: verify every direct producer outside the SQL reader.
+    if evidence.imports is .Some(checked) && !check_origins(checked) { return .Conflict }
+    let .Some(run) = read_run(q.launch.run)? else { return .Conflict }
+    if retained_issue(run.source,run.graph).is_some() { return .Conflict }
+    let next = q.clone()
+    next.step += 1
+    next.signature = signatures.sign(".",.Renewal,flow.lease_packet(next,proof.packet)) ?? return .Conflict
+    if flow.branch_validator(run.graph) is .Some(v) {
+        let reader = registration_reader(v.registration) ?? return .Conflict
+        defer std.sys.Fs.close_quiet(move reader)
+        let (head,reg) = current_registration(v.registration,v.activation) ?? return .Conflict
+        if head.paused { return .Conflict }
+        let admission: Option<flow.Command> = sql.tx { mut tx: sql.Tx =>
+            let .Some(snapshot) = load(tx,run.id)? else { return .None }
+            if snapshot.revision != run.revision { return .None }
+            .Some(reconstruct(tx,snapshot)?)
+        }?
+        let .Some(.Submit { graph, .. }) = admission else { return .Conflict }
+        if !matches_validator(reg,graph) { return .Conflict }
+        if !run.graph.imports.is_empty() {
+            let guard = source_reader("source-policy") ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move guard)
+            let roster = source_reader("roster") ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move roster)
+            let .Some(permit) = upstreams_current(run.graph)? else { return .Conflict }
+            return confirm_renewal(q,next,prior,run.graph,.Some(permit.clone()))?
+        }
+        return confirm_renewal(q,next,prior,run.graph,.None)?
+    }
+    confirm_renewal(q,next,prior,run.graph,.None)?
+}
+
+priv fn confirm_renewal(q: flow.Lease, next: flow.Lease, prior: Option<RenewalEvidence>,
+    graph: flow.Graph, permit: Option<SharePermit>)
+    -> flow.Reply needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // No signer runs under SQL locks. A withdrawal, cancellation or report
+    // that committed during verification prevents delivery of this grant.
+    let current = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
+    // The final SQL read may span the roster deadline even while the
+    // worker's previous lease is still renewable.
+    let now = std.sys.Clock.wall().ns
+    if current.is_none() || current != prior || !flow.renewable(q,now) || !share_authorized(graph,permit,utc(now)) { return .Conflict }
+    .Renewed(next.clone())
+}

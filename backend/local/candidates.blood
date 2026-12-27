@@ -1,0 +1,113 @@
+namespace local
+
+@derive(std.Json)
+priv struct SelectionReceipt { candidate: str, components: Vec<flow.Import> }
+
+priv fn read_candidate(id: str) -> flow.Candidate needs { Channel, std.sys.Fs } fails { Problem } {
+    let data = checked_object(objects(false)?, id)?
+    let text = data.into_str() ?? fail problem("Invalid candidate encoding")
+    let value = std.json.decode<flow.Candidate>(text) ?? fail problem("Invalid candidate manifest")
+    if !flow.matches_candidate(value.components, id) { fail problem("Unsupported candidate manifest") }
+    value
+}
+
+priv fn component_sources(value: flow.Candidate) -> Vec<flow.ComponentSource> needs { Channel, std.sys.Fs } fails { Problem } {
+    let pins: Vec<flow.ComponentSource> = []
+    for entry in value.components {
+        let work = read_evidence(entry.run)?
+        let .Some(pin) = flow.component_source(entry, work) else {
+            fail problem("Expected a direct Git validation producer for ${entry.alias}")
+        }
+        let _ = retained(work)?
+        pins.push(pin)
+    }
+    pins
+}
+
+/// Reconfirm all original validations, including registration liveness,
+/// against the command history. Never reselect an origin by content hash.
+priv fn current_sources(pins: [flow.ComponentSource]) -> bool needs { Channel } fails { Problem } {
+    for pin in pins {
+        let .Verdict(result) = Channel.call(.Verdict(pin.validation.subject.clone()))? else { return false }
+        if result != pin.validation { return false }
+    }
+    true
+}
+
+/// Replay custody and the retained task before using the worker's result.
+/// A review can select the original bytes long after the layout was removed.
+priv fn checked_smoke(value: flow.Candidate, run: str, job: str, expected: str) -> (flow.SmokeEvidence,snapshots.ScratchContent)
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let work = read_evidence(run)?
+    let .Some(proof) = flow.smoke_evidence(value,work,job,expected) else {
+        fail problem("Expected an original retained scratch check of this exact candidate matching the requested stdout")
+    }
+    let snap = retained(work)?
+    if !snapshots.matches_smoke(snap,work,proof) { fail problem("Retained scratch recipe mismatch") }
+    let data = imported_bytes(value.components,snap.images[0].alias)?
+    let .Some(content) = snapshots.scratch_content(proof.image,snap.images[0].header,data.view_of()) else {
+        fail problem("Candidate image no longer matches scratch evidence")
+    }
+    (proof,content)
+}
+
+priv fn reviewed_image(value: flow.Candidate, policy: flow.ReviewPolicy) -> Option<snapshots.ScratchContent>
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let .Some(expected) = policy.scratch else { return .None }
+    let (proof,content) = checked_smoke(value,expected.run,expected.job,expected.stdout_sha256)?
+    if proof != expected { fail problem("Review scratch evidence mismatch") }
+    .Some(content)
+}
+
+priv fn candidate_command(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube candidate create --import NAME RUN JOB SHA256 ... [--plan] | show ID | sources ID | evidence ID RUN JOB | smoke ID RUN JOB [--expect-stdout SHA256]"
+    if args.len() < 3 { fail problem(usage) }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let value = if args[1] == "create" {
+        let options = parse_options(args, 2)?
+        let expected = 2 + 5 * options.grants.len() + (if options.explain { 1u64 } else { 0u64 })
+        if args.len() != expected || options.grants.is_empty() { fail problem(usage) }
+        let entries: Vec<flow.Import> = []
+        for grant in options.grants { entries.push(resolve_grant(grant)?) }
+        let .Some(manifest) = flow.candidate(entries) else { fail problem("Expected distinct component attempts") }
+        if !options.explain {
+            publish(objects(false)?, flow.candidate_id(manifest), std.bytes.of_str(std.json.encode(manifest)))?
+        }
+        manifest
+    } else {
+        let asserted = args[1] == "smoke" && args.len() == 7 && args[5] == "--expect-stdout" && flow.digest(args[6])
+        let evidence = (args[1] == "evidence" || args[1] == "smoke") && (args.len() == 5 || asserted) && flow.token(args[4])
+        if !flow.digest(args[2]) || (!evidence && ((args[1] != "show" && args[1] != "sources") || args.len() != 3)) {
+            fail problem(usage)
+        }
+        let manifest = read_candidate(args[2])?
+        for entry in manifest.components { let _ = imported_bytes(manifest.components, entry.alias)? }
+        if args[1] == "sources" {
+            let lock = state_lock("source-policy", false)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let pins = component_sources(manifest)?
+            if !current_sources(pins)? { fail problem("Candidate requires current successful Git validations") }
+            std.sys.Stdio.write_out("${std.json.encode(pins)}\n") ?? fail problem("Cannot write candidate sources")
+            return 0
+        }
+        if args[1] == "smoke" {
+            let (proof,_) = checked_smoke(manifest,args[3],args[4],if asserted { args[6].clone() } else { "" })?
+            std.sys.Stdio.write_out("${std.json.encode(proof)}\n") ?? fail problem("Cannot write scratch evidence")
+            return 0
+        }
+        if evidence {
+            let work = read_evidence(args[3])?
+            let .Some(proof) = flow.candidate_evidence(args[2], work, args[4]) else {
+                fail problem("Expected a successful candidate run with a fresh required test of every component")
+            }
+            std.sys.Stdio.write_out("${std.json.encode(proof)}\n") ?? fail problem("Cannot write test evidence")
+            return 0
+        }
+        manifest
+    }
+    let receipt = SelectionReceipt { candidate: flow.candidate_id(value), components: value.components }
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? fail problem("Cannot write candidate receipt")
+    0
+}

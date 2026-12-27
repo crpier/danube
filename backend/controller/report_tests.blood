@@ -1,0 +1,108 @@
+namespace controller
+
+test "test comparisons freeze at admission and exclude changed recipes, sources and policies" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let digest = std.text.repeat("d",64)
+        let other = std.text.repeat("e",64)
+        let policy = flow.Testing { format:.Json,role:.Required }
+        let graph = flow.Graph { image:digest.clone(),stages:[flow.Stage { label:"Test",jobs:[
+            flow.Job { id:"unit",label:"Unit",recipe:digest.clone(),dependencies:[],phase:.Queued,testing:.Some(policy.clone()) }
+        ] }] }
+        for i in 0..10 {
+            let run = "r-$i"
+            let attempt = "attempt-$i"
+            let source = if i == 5 { other.clone() } else { digest.clone() }
+            let current = graph.clone()
+            if i == 6 { current.stages[0].jobs[0].recipe = other.clone() }
+            let contract = policy.clone()
+            if i == 7 { contract.role = .Diagnostic }
+            current.stages[0].jobs[0].testing = .Some(contract.clone())
+            assert commit(.Submit { key:"submit-$i",source,graph:current },run,START_RETRY)? is .Accepted { .. }
+            if i == 9 { break }
+            assert commit(.Assign { key:"take-$i",run:run.clone(),job:"unit",revision:1 },attempt,START_RETRY)? is .Accepted { .. }
+            assert commit(.Bind { key:"bind-$i",run:run.clone(),attempt:attempt.clone(),container:digest.clone() },"",START_RETRY)? is .Accepted { .. }
+            if i == 8 {
+                assert commit(.Submit { key:"overlap",source:digest.clone(),graph:graph.clone() },"concurrent",START_RETRY)? is .Accepted { .. }
+            }
+            let result = flow.Report { image:digest.clone(),code:0,stdout:"",stderr:"",memory:.Some(.NoKill),
+                tests:.Some(flow.Tests { policy:contract,coverage:.Complete,cases:[flow.Case { name:"sample",result:.Failed }] }) }
+            assert commit(.Report { key:"done-$i",job:"unit",run,attempt,result },"",START_RETRY)? is .Accepted { .. }
+        }
+        let .TestHistory(before) = test_history("concurrent","unit")? else { assert false; return }
+        assert before.truncated && before.previous.len() == 4 && before.previous[0].run == "r-4" && before.previous[3].run == "r-1"
+        let .TestHistory(after) = test_history("r-9","unit")? else { assert false; return }
+        assert after.truncated && after.current.attempts.is_empty() && after.previous.len() == 4
+        assert after.previous[0].run == "r-8" && after.previous[1].run == "r-4" && !after.previous[0].attempts[0].passed
+        assert test_history("r-9","other")? is .Missing
+        sql.exec_script("UPDATE transitions SET attempt='wrong' WHERE run='r-8' AND revision=3")?
+        assert (try test_history("r-9","unit")).is_err()
+        assert test_history("concurrent","unit")? is .TestHistory(_)
+    }
+}
+
+test "the controller independently checks test inventory, including on replay" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let digest = std.text.repeat("d", 64)
+        let policy = flow.Testing { format: .Json, role: .Required, inventory: .Some(["a", "b"]) }
+        let graph = flow.Graph { image: digest.clone(), stages: [
+            flow.Stage { label: "Test", jobs: [
+                flow.Job { id: "unit", label: "Unit", recipe: digest.clone(), dependencies: [], phase: .Queued, testing: .Some(policy.clone()) },
+            ] },
+        ] }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "claim", run: "r", job: "unit", revision: 1 }, "a", START_RETRY)?
+        let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", START_RETRY)?
+        let tests = flow.Tests { policy: policy.clone(), coverage: .Complete, cases: [flow.Case { name: "a", result: .Passed }] }
+        let report = flow.Report { image: digest.clone(), code: 0, stdout: "", stderr: "",
+            memory: .Some(.NoKill), tests: .Some(tests.clone()) }
+        assert !flow.valid_report(report) && !flow.passed(report)
+        assert commit(.Report { key: "omission", run: "r", job: "unit", attempt: "a", result: report.clone() }, "", START_RETRY)? is .Conflict
+        tests.policy.inventory = .None
+        report.tests = .Some(tests.clone())
+        assert flow.passed(report)
+        assert commit(.Report { key: "changed", run: "r", job: "unit", attempt: "a", result: report.clone() }, "", START_RETRY)? is .Conflict
+        tests.policy = policy
+        tests.coverage = .Partial
+        report.tests = .Some(tests)
+        assert flow.valid_report(report) && !flow.passed(report)
+        assert commit(.Report { key: "partial", run: "r", job: "unit", attempt: "a", result: report }, "", START_RETRY)? is .Accepted { .. }
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert flow.conclusion(run.graph) == .Some(.Failed)
+        audit_history(run)?
+    }
+}
+
+test "a zero exit cannot bypass the admitted required test contract" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let digest = std.text.repeat("d", 64)
+        let policy = flow.Testing { format: .Junit, role: .Required }
+        let graph = flow.Graph { image: digest.clone(), stages: [
+            flow.Stage { label: "Test", jobs: [
+                flow.Job { id: "unit", label: "Unit", recipe: digest.clone(), dependencies: [], phase: .Queued, testing: .Some(policy.clone()) },
+            ] },
+        ] }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "claim", run: "r", job: "unit", revision: 1 }, "a", START_RETRY)?
+        let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", START_RETRY)?
+        let report = flow.Report { image: digest.clone(), code: 0, stdout: "", stderr: "", memory: .Some(.NoKill) }
+        assert commit(.Report { key: "omitted", run: "r", job: "unit", attempt: "a", result: report.clone() }, "", START_RETRY)? is .Conflict
+        let tests = flow.Tests { policy: policy.clone(), coverage: .Complete, cases: [flow.Case { name: "test", result: .Failed }] }
+        tests.policy.role = .Diagnostic
+        report.tests = .Some(tests.clone())
+        assert flow.passed(report)
+        assert commit(.Report { key: "weaker", run: "r", job: "unit", attempt: "a", result: report.clone() }, "", START_RETRY)? is .Conflict
+        tests.policy = policy
+        report.tests = .Some(tests.clone())
+        assert !flow.passed(report)
+        report.image = std.text.repeat("e", 64)
+        assert commit(.Report { key: "image", run: "r", job: "unit", attempt: "a", result: report.clone() }, "", START_RETRY)? is .Conflict
+        report.image = digest.clone()
+        assert commit(.Report { key: "actual", run: "r", job: "unit", attempt: "a", result: report }, "", START_RETRY)? is .Accepted { .. }
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert flow.conclusion(run.graph) == .Some(.Failed)
+        assert flow.evidence(run.graph, "unit").is_none()
+    }
+}

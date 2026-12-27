@@ -1,0 +1,224 @@
+namespace snapshots
+
+/// Private object-store format shared by the driver and controller. This
+/// package has no capabilities and is absent from pipeline workspaces.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Scope { Local, Staged, Changed, Since, Commit }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tree {
+    pub root: str, pub paths: Vec<str>,
+    @std.Json(omit_empty) pub untracked: Vec<str> = [],
+    @std.Json(omit_empty) pub project: Option<bool> = .None,
+    @std.Json(omit_empty) pub binary: Option<bool> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Input {
+    pub name: str, pub text: str,
+    @std.Json(omit_empty) pub base64: Option<str> = .None,
+}
+
+/// Every member of a binary tree uses the same canonical representation,
+/// including empty files and files that happen to be valid text.
+pub fn input_bytes(file: Input) -> Option<Vec<u8>> {
+    if file.base64 is .Some(encoded) {
+        if !file.text.is_empty() || encoded.len() > ((PROJECT_FILE_BYTES+2)/3)*4 { return .None }
+        let data = std.enc.base64_decode_vec(encoded,.Standard) ?? return .None
+        if data.len() > PROJECT_FILE_BYTES || std.enc.base64_str(data,.Standard) != encoded { return .None }
+        return .Some(data)
+    }
+    if file.text.len() > PROJECT_FILE_BYTES || file.text.contains("\0") { return .None }
+    .Some(std.bytes.of_str(file.text))
+}
+
+pub fn input_digest(file: Input) -> Option<str> {
+    let data = input_bytes(file) ?? return .None
+    .Some(std.enc.hex_32(std.crypto.sha256(data)))
+}
+
+/// The payload stays under the producer's artifact retention policy. The
+/// only non-derived bytes needed to verify the exact layer are its header.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImageInput { pub alias: str, pub header: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Evaluator { pub executable: str, pub wasmtime: str }
+
+@derive(Eq, std.Json)
+pub struct Snapshot {
+    pub module: str, pub plan: ci.Plan, pub files: Vec<Input>, pub image: str,
+    @std.Json(omit_empty) pub trees: Vec<Tree> = [],
+    pub scope: Scope, pub base: str,
+    @std.Json(omit_empty) pub definition: str = "",
+    @std.Json(omit_empty) pub libraries: Vec<Library> = [],
+    @std.Json(omit_empty) pub worker: str = "",
+    @std.Json(omit_empty) pub guest: Option<flow.GuestRoute> = .None,
+    @std.Json(omit_empty) pub queue_seconds: Option<u64> = .None,
+    @std.Json(omit_empty) pub branch_queue: Option<flow.BranchQueue> = .None,
+    @std.Json(omit_empty) pub checkout: Option<flow.Checkout> = .None,
+    @std.Json(omit_empty) pub trial: Option<flow.Trial> = .None,
+    @std.Json(omit_empty) pub imports: Vec<flow.Import> = [],
+    @std.Json(omit_empty) pub images: Vec<ImageInput> = [],
+    @std.Json(omit_empty) pub candidate: str = "",
+    @std.Json(omit_empty) pub shard: Option<flow.Shard> = .None,
+    @std.Json(omit_empty) pub evaluator: Option<Evaluator> = .None,
+    /// Multi-task local selection, in declaration order. Preserve existing
+    /// single-task and full-scope source identities.
+    @std.Json(omit_empty) pub goals: Vec<str> = [],
+}
+
+priv fn valid_goals(snap: Snapshot) -> bool {
+    if snap.goals.is_empty() { return true }
+    if snap.goals.len() < 2 || snap.goals.len() > 16 || snap.checkout.is_some() || snap.trial.is_some() ||
+        snap.shard.is_some() || snap.guest.is_some() || snap.branch_queue.is_some() ||
+        (snap.scope != .Local && snap.scope != .Commit) || snap.plan.waiting.is_some() || !snap.plan.reads.is_empty() {
+        return false
+    }
+    let next = 0u64
+    for stage in snap.plan.stages {
+        for task in stage.tasks {
+            if next < snap.goals.len() && task.id == snap.goals[next] { next += 1 }
+        }
+    }
+    if next != snap.goals.len() { return false }
+    let .Some(s) = ci.choose_many(snap.plan,snap.goals,.None) else { return false }
+    s.plan == snap.plan
+}
+
+test "multi-task snapshots require canonical local goals and their exact closure" {
+    let plan = ci.Plan { stages:[ci.Stage { label:"First",tasks:[
+        ci.Task { id:"b",label:"B",script:"true" },
+        ci.Task { id:"a",label:"A",script:"true" },
+        ci.Task { id:"c",label:"C",script:"true" },
+    ] }] }
+    let snap = Snapshot { module:"",plan,files:[],image:"",scope:.Local,base:"",goals:["b","a","c"] }
+    assert decode(std.json.encode(snap)).is_some()
+    let invalid: Vec<Vec<str>> = [["b","a"],["a","b","c"],["b","a","a"],["b"],["b","a","c","extra"]]
+    for goals in invalid {
+        snap.goals = goals.clone()
+        assert decode(std.json.encode(snap)).is_none()
+        assert submission(snap,.Supervised).is_none()
+    }
+    snap.goals = ["b","a","c"]
+    snap.scope = .Changed
+    assert decode(std.json.encode(snap)).is_none()
+}
+
+pub fn decode(raw: str) -> Option<Snapshot> {
+    let snap = std.json.decode<Snapshot>(raw) ?? return .None
+    if snap.trial.is_none() && !snap.plan.parameters.is_empty() { return .None }
+    if snap.trial is .Some(t) && !trial_snapshot(t,snap) { return .None }
+    if snap.queue_seconds is .Some(n) && (snap.shard.is_some() || !flow.valid_queue_seconds(n)) {
+        return .None
+    }
+    if snap.evaluator is .Some(e) && (!flow.digest(e.executable) || !flow.digest(e.wasmtime)) { return .None }
+    if std.json.encode(snap) != raw || !valid_libraries(snap.libraries) ||
+        !ci.matches(snap.plan,[]) || !image_inputs(snap) || !valid_goals(snap) { return .None }
+    .Some(snap)
+}
+
+/// One canonical header per image grant, in first-use order. A grant
+/// cannot double as an ordinary file mount, even on a different task.
+priv fn image_inputs(snap: Snapshot) -> bool {
+    if snap.images.len() > 8 { return false }
+    let seen: Vec<str> = []
+    for stage in snap.plan.stages {
+        for task in stage.tasks {
+            if task.guest_service.is_some() && (snap.guest.is_none() || !ci.valid_guest_service(task)) { return false }
+            if task.scratch.is_some() && (!ci.valid_scratch_task(task) || snap.checkout.is_some() ||
+                !snap.candidate.is_empty() || snap.shard.is_some()) { return false }
+            for mount in task.mounts {
+                if !mount.producer.is_empty() { continue }
+                let alias = mount.name
+                let image = for input in snap.images { if input.alias == alias { break true } } else { false }
+                if image != task.scratch.is_some() { return false }
+                if !image { continue }
+                let known = for name in seen { if name == alias { break true } } else { false }
+                if known { continue }
+                let granted = for entry in snap.imports { if entry.alias == alias { break true } } else { false }
+                if !granted || seen.len() >= snap.images.len() { return false }
+                let input = snap.images[seen.len()]
+                if alias != input.alias || input.header.len() != 684 { return false }
+                let header = std.enc.base64_decode_vec(input.header,.Standard) ?? return false
+                if header.len() != 512 || std.enc.base64_str(header,.Standard) != input.header { return false }
+                seen.push(alias.clone())
+            }
+        }
+    }
+    seen.len() == snap.images.len()
+}
+
+/// The template and recipe stay fixed across shards. Both admission and
+/// resume derive the concrete inventory from the same retained ordinal.
+pub fn concrete_graph(snap: Snapshot) -> Option<flow.Graph> {
+    let .Some(graph) = ci.graph(snap.plan) else { return .None }
+    if snap.shard is .Some(shard) {
+        if snap.plan.stages.len() != 1 || snap.plan.stages[0].tasks.len() != 1 ||
+            snap.plan.stages[0].tasks[0].shard.is_none() { return .None }
+        if graph.stages[0].jobs[0].testing is .Some(t) && t.inventory is .Some(names) {
+            let list = names.clone()
+            list.push("shard-${shard.ordinal}")
+            graph.stages[0].jobs[0].testing = .Some(flow.Testing { role: .Required, format: t.format, inventory: .Some(list) })
+        }
+    }
+    .Some(graph)
+}
+
+@derive(Copy, Eq)
+pub enum Execution { Foreground, Retained, Supervised }
+
+pub fn submission(snap: Snapshot, mode: Execution) -> Option<flow.Graph> {
+    if !valid_goals(snap) { return .None }
+    if snap.trial.is_none() && !snap.plan.parameters.is_empty() { return .None }
+    if snap.trial is .Some(t) && (mode != .Supervised || !trial_snapshot(t,snap)) { return .None }
+    if snap.queue_seconds.is_some() && mode != .Supervised { return .None }
+    let .Some(graph) = concrete_graph(snap) else { return .None }
+    if snap.plan.stages[0].tasks[0].shard.is_some() != snap.shard.is_some() { return .None }
+    let .Some(initial) = flow.initial(graph,snap.plan.waiting) else { return .None }
+    initial.worker = snap.worker.clone()
+    initial.guest = snap.guest.clone()
+    initial.queue_seconds = snap.queue_seconds
+    initial.branch_queue = snap.branch_queue
+    initial.image = snap.image.clone()
+    initial.supervised = mode == .Supervised
+    initial.retained = mode == .Retained
+    initial.imports = snap.imports.clone()
+    initial.candidate = snap.candidate.clone()
+    initial.checkout = snap.checkout.clone()
+    initial.trial = snap.trial.clone()
+    initial.shard = snap.shard.clone()
+    if !flow.bound_imports(initial) || !matches_mounts(snap.plan,snap.imports) { return .None }
+    .Some(initial)
+}
+
+pub fn validation_graph(snap: Snapshot) -> Option<flow.Graph> {
+    if snap.trial.is_some() { return .None }
+    let .Some(graph) = submission(snap,.Supervised) else { return .None }
+    graph.checkout = .None
+    .Some(graph)
+}
+
+/// Rebuild the public admission from the retained recipe and grants. This
+/// comparison is also available to offline audit with no evaluator installed.
+pub fn matches_submission(snap: Snapshot, graph: flow.Graph) -> bool {
+    if denied_pass(snap.plan,snap).is_some() || !matches_inventory(snap,flow.Workspace {}) { return false }
+    let mode = if graph.supervised { Execution.Supervised } else { Execution.Retained }
+    let .Some(expected) = submission(snap,mode) else { return false }
+    expected == graph
+}
+
+/// Check the retained recipe against command history independently of
+/// the workstation that originally assembled and submitted the image.
+pub fn matches_smoke(snap: Snapshot, work: flow.Work, proof: flow.SmokeEvidence) -> bool {
+    let .Some(graph) = ci.graph(snap.plan) else { return false }
+    if snap.worker != work.graph.worker || snap.image != work.graph.image || snap.imports != work.graph.imports ||
+        snap.images.len() != 1 || graph.stages.len() != 1 || graph.stages[0].jobs.len() != 1 ||
+        snap.imports.len() != 1 || snap.images[0].alias != snap.imports[0].alias { return false }
+    let job = graph.stages[0].jobs[0]
+    job.id == proof.job && job.recipe == proof.recipe && job.scratch == .Some(proof.image.clone())
+}

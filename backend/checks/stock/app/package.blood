@@ -1,0 +1,5 @@
+Package {
+    name: "stock"
+    entry: "stock.main"
+    caps: [.Stdio]
+}

@@ -1,0 +1,111 @@
+namespace controller
+
+/// Cap all feeds and roles together so long-lived subscriptions
+/// cannot take all 64 reactor slots. A reset is not proof of disconnection.
+priv const HTTP_CONNECTIONS: u64 = 64
+priv const MAX_STREAMS: u64 = HTTP_CONNECTIONS - 16
+priv const MAX_BROWSER_STREAMS: u64 = 24
+@derive(Copy)
+priv struct Subscription { conn: http.ConnId, viewer: bool, browser: bool = false }
+@derive(Copy)
+priv enum HttpAccess { Allowed, Unauthorized, Busy }
+
+priv fn local_stream() -> http.Outcome {
+    .Sse { head:http.ResponseHead.sse(),config:http.SseConfig { max_queue_bytes:262144,write_timeout_ms:5000 } }
+}
+
+priv struct ViewerState {
+    current: str, enabled: bool = true, streams: Vec<Subscription> = [],
+}
+
+priv fn viewer_state(access: flow.Connection) -> std.sync.Mutex<ViewerState> {
+    std.sync.Mutex.new(ViewerState { current:flow.viewer_id(access.viewer) })
+}
+
+priv fn local_subscription(route: u32) -> bool { route == 3 || route == 40 || route == 75 }
+
+priv fn bearer_token(auth: str) -> Option<str> {
+    let token = std.text.strip_prefix(auth,"Bearer ") ?? return .None
+    if !flow.digest(token) { return .None }
+    .Some(token)
+}
+
+priv fn http_access(viewers: std.sync.Mutex<ViewerState>, meta: http.RequestMeta, auth: str, worker: str) -> HttpAccess {
+    let token = bearer_token(auth) ?? return .Unauthorized
+    let viewer = !std.crypto.ct_eq(token,worker)
+    if viewer && !viewer_route(meta.route_id) { return .Unauthorized }
+    let id = if viewer { flow.viewer_id(token) } else { "" }
+    std.sync.Mutex.with<ViewerState,HttpAccess>(viewers,|mut s: ViewerState| -> HttpAccess {
+        if viewer && (!s.enabled || !std.crypto.ct_eq(s.current,id)) { return .Unauthorized }
+        // Register before subscription. The exchange closes failed
+        // requests too, including a rejected replay cursor.
+        if local_subscription(meta.route_id) {
+            if s.streams.len() >= MAX_STREAMS { return .Busy }
+            s.streams.push(Subscription { conn:meta.conn_id,viewer })
+        }
+        .Allowed
+    })
+}
+
+priv fn forget_stream(viewers: std.sync.Mutex<ViewerState>, conn: http.ConnId) {
+    std.sync.Mutex.with<ViewerState,()>(viewers,|mut s: ViewerState| {
+        for i in 0..s.streams.len() {
+            if s.streams[i].conn == conn {
+                try { let _ = s.streams.swap_remove(i)? } catch { std.NotFound { .. } => assert false }
+                break
+            }
+        }
+    })
+}
+
+/// Count reset connections until the client actually closes the stream.
+priv fn reserve_browser_stream(viewers: std.sync.Mutex<ViewerState>, conn: http.ConnId) -> bool {
+    std.sync.Mutex.with<ViewerState,bool>(viewers,|mut s: ViewerState| -> bool {
+        if s.streams.len() >= MAX_STREAMS { return false }
+        let count = 0u64
+        for stream in s.streams { if stream.browser { count += 1 } }
+        if count >= MAX_BROWSER_STREAMS { return false }
+        s.streams.push(Subscription { conn,viewer:false,browser:true })
+        true
+    })
+}
+
+/// Only the single exchange reactor may issue or replace a viewer.
+/// Revoke first: even an unavailable random source or full disk cannot
+/// restore an old subscription. The same precondition permits repair.
+priv fn rotate_viewer(viewers: std.sync.Mutex<ViewerState>, access: flow.Connection, req: http.Request)
+    -> http.Response needs { std.sys.Random, std.sys.Fs, http.SseHub } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let change = req.json<flow.RotateViewer>() ?? return http.Response.status(400)
+    if !flow.digest(change.expected) { return http.Response.status(400) }
+    let prior = std.sync.Mutex.with<ViewerState,Option<Vec<http.ConnId>>>(viewers,
+        |mut s: ViewerState| -> Option<Vec<http.ConnId>> {
+            if s.current != change.expected { return .None }
+            s.enabled = false
+            let active: Vec<http.ConnId> = []
+            for i in 0..s.streams.len() {
+                if s.streams[i].viewer {
+                    active.push(s.streams[i].conn)
+                    s.streams[i].viewer = false
+                }
+            }
+            .Some(active)
+        })
+    let .Some(streams) = prior else { return http.Response.status(409) }
+    for conn in streams {
+        http.SseHub.unsubscribe_all(conn)
+        let _ = http.SseHub.push_to(conn,http.SseFrame {
+            event:"view.reset",data:r#"{"type":"view.reset","reason":"reauthorize"}"#,
+        })
+    }
+    let viewer = credential() ?? return http.Response.status(503)
+    let id = flow.viewer_id(viewer)
+    if viewer == access.worker || id == change.expected { return http.Response.status(503) }
+    let next = flow.Connection { port:access.port,worker:access.worker.clone(),viewer }
+    std.sys.Fs.write_atomic(flow.CONNECTION,std.json.encode(next)) ?? return http.Response.status(503)
+    std.sync.Mutex.with<ViewerState,()>(viewers,|mut s: ViewerState| {
+        s.current = id.clone()
+        s.enabled = true
+    })
+    http.Response.status(204)
+}

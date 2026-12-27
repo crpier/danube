@@ -1,0 +1,332 @@
+namespace local
+
+/// Development-only, single-hop OCI Distribution client. A signed
+/// destination and an independent operator setting must match. Only these
+/// fixed requests are sent, with no redirects, tag writes or credential lookup.
+@derive(std.Json)
+priv struct RegistryObservation {
+    publication: flow.Publication, present: Vec<str>, missing: Vec<str>,
+}
+
+priv const REGISTRY_TIMEOUT_MS: i64 = flow.UPLOAD_TIMEOUT_MS
+
+priv fn registry_base(registry: flow.TestRegistry) -> str {
+    "http://127.0.0.1:${registry.port}/v2/danube-lab/${registry.repository}"
+}
+
+/// Check the archived interval, even when no reviewer changed roles.
+/// A later suspension or restore can never authorize another upload.
+priv fn check_transfer(record: flow.Publication, review: flow.Review, decisions: flow.Reviewed, names: [str])
+    needs { Channel, flow.ReviewWitness, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let .Some(t) = record.transfer else {
+        if !review.transfer_profile.is_empty() { fail problem("Missing transfer evidence") }
+        return
+    }
+    try { flow.check_handoff(review,decisions,t,names)? } catch { e => fail problem(e.message) }
+    check_write_period(t,last_decision(record)?)?
+}
+
+priv fn check_write_period(t: flow.Transfer, last: i64)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let id = roster_head()?.revision
+    let current = read_roster(id)?
+    while id != t.roster {
+        if current.previous.is_empty() || review_time(current.installed)? < last {
+            fail problem("Superseded or unknown publication roster")
+        }
+        id = current.previous.clone()
+        let prior = read_roster(id)?
+        if !flow.roster_successor(prior,current) { fail problem("Invalid publication roster history") }
+        current = prior
+    }
+    if review_time(current.installed)? > review_time(t.at)? { fail problem("Publication predates roster") }
+}
+
+priv fn publication_record(revision: str) -> Option<flow.Publication> needs { Channel, std.sys.Fs } fails { Problem } {
+    let dir = "${Channel.storage()?}/publications"
+    if !(std.sys.Fs.exists(dir) ?? fail problem("Cannot inspect publication directory")) { return .None }
+    private_dir(dir,false)?
+    match (try std.sys.Fs.lstat("$dir/$revision")) {
+        .Err(err) => {
+            if err.kind is .NotFound { return .None }
+            fail problem("Cannot inspect publication intent")
+        },
+        .Ok(info) => if !(info.kind is .File) { fail problem("Expected a regular publication record") },
+    }
+    let raw = read_file("$dir/$revision",4096)?
+    let record = std.json.decode<flow.Publication>(raw) ?? fail problem("Invalid publication history")
+    if std.json.encode(record) != raw || !flow.valid_publication(record) || record.revision != revision {
+        fail problem("Invalid publication encoding")
+    }
+    .Some(record)
+}
+
+priv fn after_publication(revision: str, now: i64) needs { Channel, std.sys.Fs } fails { Problem } {
+    if publication_record(revision)? is .Some(p) && last_decision(p)? > now {
+        fail problem("Review clock predates publication")
+    }
+}
+
+/// A withdrawal creates another revision of the same review. Match the
+/// exact signed prefix, even after the whole request has been replaced.
+priv fn published_revision(record: flow.Publication) needs { Channel, std.sys.Fs } fails { Problem } {
+    let root = "${Channel.storage()?}/reviews"
+    private_dir(root,false)?
+    let head = std.json.decode<ReviewHead>(read_file("$root/${record.target}",512)?) ?? fail problem("Invalid review pointer")
+    let dir = objects(false)?
+    let id = head.revision.clone()
+    let last = last_decision(record)?
+    let until = 9223372036854775807i64
+    for _ in 0..flow.MAX_REVIEWS_PER_TARGET {
+        if id == record.revision {
+            if last > until { fail problem("Publication after review replacement") }
+            return
+        }
+        let prior = prior_review(dir,id,record.target,until)?
+        for i in 0..prior.events.len() {
+            if prior.events[i].revision != record.revision { continue }
+            if last > review_time(prior.events[i].recorded)? {
+                fail problem("Publication after review decision")
+            }
+            while prior.events.len() > i { let _ = prior.events.pop() ?? fail problem("Invalid review history") }
+            if hash(std.json.encode(prior)) != record.revision { fail problem("Invalid publication prefix") }
+            return
+        }
+        if prior.previous == "new" { break }
+        until = review_time(prior.opened)?
+        id = prior.previous.clone()
+    }
+    fail problem("Publication outside retained review history")
+}
+
+priv fn publication_history(review: flow.Review, revision: str, decisions: flow.Reviewed, inputs: ReviewInputs)
+    -> (flow.Publication,Vec<str>)
+    needs { Channel, flow.ReviewWitness, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let record = publication_record(revision)? ?? fail problem("No recorded publication intent")
+    let suite = if review.policy.acceptance is .Some(rule) {
+        checked_object(objects(false)?,rule.revision)?.into_str() ?? fail problem("Invalid acceptance encoding")
+    } else { "" }
+    let names = snapshots.publication_inventory(record,review,inputs.value,inputs.statements,suite,inputs.image)
+        ?? fail problem("Publication differs from review")
+    check_transfer(record,review,decisions,names)?
+    published_revision(record)?
+    (record,names)
+}
+
+/// Only a previously verified local publication can be a prerequisite.
+/// Derive its blob list from local custody, never from registry-supplied
+/// descriptors. This establishes availability of data, not a live service.
+priv fn prerequisite_blobs(prior: flow.Publication) -> Vec<str>
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    if !flow.valid_publication(prior) || !prior.verified_once { fail problem("Expected verified prerequisite") }
+    let data = checked_object(objects(false)?, prior.revision)?
+    let text = data.into_str() ?? fail problem("Invalid prerequisite encoding")
+    let review = std.json.decode<flow.Review>(text) ?? fail problem("Invalid prerequisite review")
+    if std.json.encode(review) != text || !flow.valid_review_policy(review.policy) {
+        fail problem("Invalid prerequisite identity")
+    }
+    let dir = verification_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let inputs = reviewed_inputs(review,dir)?
+    let (recorded,blobs) = provide { LocalReview(dir.clone()) } {
+        let state = try { flow.replay_review(review,inputs.value,.None)? } catch { e => fail problem(e.message) }
+        if state.tally.rejected || state.tally.seats.len() != state.policy.slots.len() {
+            fail problem("Prerequisite lacks required approvals")
+        }
+        publication_history(review,prior.revision,state,inputs)?
+    }
+    let manifest = blobs.pop() ?? fail problem("Missing prerequisite manifest")
+    if recorded != prior || manifest != prior.manifest { fail problem("Publication prerequisite mismatch") }
+    blobs
+}
+
+priv fn verify_prerequisite(policy: flow.ReviewPolicy)
+    needs { Channel, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } fails { Problem } {
+    let .Some(prior) = policy.prerequisite else { return }
+    if std.sys.Env.var("DANUBE_TEST_PREREQUISITE") != .Some(flow.registry_path(prior.registry)) {
+        fail problem("Expected DANUBE_TEST_PREREQUISITE matching the reviewed prerequisite")
+    }
+    let blobs = prerequisite_blobs(prior)?
+    let base = registry_base(prior.registry)
+    if !registry_read(base, prior.manifest, true)? { fail problem("Missing prerequisite manifest") }
+    for id in blobs {
+        if !flow.digest(id) || !registry_read(base, id, false)? { fail problem("Missing prerequisite blob") }
+    }
+}
+
+priv fn write_time(review: flow.Review, timing: ReviewTiming) -> str needs { std.sys.Clock } fails { Problem } {
+    let now = std.sys.Clock.wall().ns
+    let timeout = REGISTRY_TIMEOUT_MS * 1_000_000
+    if now < timing.checked_at || now >= timing.deadline || timing.deadline - now <= timeout {
+        fail problem("Review clock changed or too little time remains for publication")
+    }
+    if review.policy.window is .Some(window) && !flow.permits_write(window, now, timeout) {
+        fail problem("Outside the signed publication window, frozen or too little time remains")
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns:now })
+}
+
+priv fn registry_request(move request: http.ClientRequest, limit: u64 = 1048576) -> http.ClientResponse
+    needs { http.Client } fails { Problem } {
+    request.timeout = http.ClientTimeout { total_ms: REGISTRY_TIMEOUT_MS.to_u64() }
+    request.max_response_bytes = limit
+    http.Client.execute(request) ?? fail problem("Registry response unavailable; reconcile before deciding on recovery")
+}
+
+priv fn registry_get(base: str, id: str, manifest: bool) -> http.ClientResponse needs { http.Client } fails { Problem } {
+    let path = if manifest { "manifests" } else { "blobs" }
+    let media = if manifest { MANIFEST_TYPE } else { "application/octet-stream" }
+    let get = http.ClientRequest.get("$base/$path/sha256:$id")
+    let req = get.with_header("Accept", media) ?? fail problem("Invalid registry request")
+    if manifest { return registry_request(move req)? }
+    registry_request(move req,snapshots.LAYER_LIMIT)?
+}
+
+priv fn registry_visibility(reply: http.ClientResponse, id: str, manifest: bool) -> flow.ObjectVisibility {
+    if reply.status == 404 { return .Missing }
+    if reply.status != 200 { return .Unavailable }
+    if reply.headers.get_all("Docker-Content-Digest") != ["sha256:$id"] || hash(reply.bytes()) != id ||
+        (manifest && reply.headers.get_all("Content-Type") != [MANIFEST_TYPE]) { return .Invalid }
+    .Present
+}
+
+priv fn registry_read(base: str, id: str, manifest: bool) -> bool needs { http.Client } fails { Problem } {
+    let reply = registry_get(base,id,manifest)?
+    match registry_visibility(reply,id,manifest) {
+        .Present => true,
+        .Missing => false,
+        .Invalid => fail problem("Registry content mismatch; refusing publication"),
+        .Unavailable => fail problem("Unexpected registry read HTTP ${reply.status}"),
+    }
+}
+
+priv fn store_publication(path: str, record: flow.Publication) needs { std.sys.Fs } fails { Problem } {
+    let raw = std.json.encode(record)
+    if !flow.valid_publication(record) || raw.len() > 4096 { fail problem("Invalid publication history") }
+    std.sys.Fs.write_durable(path,raw,.Stable) ?? fail problem("Cannot record publication intent")
+}
+
+/// Recheck after preflight, including a destination which already has
+/// every blob. No write can be attempted until this record is durable.
+priv fn begin_transfer(path: str, mut record: flow.Publication, before: RegistryObservation,
+    timing: ReviewTiming, review: flow.Review, roster: str) needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    let sources = state_lock("source-policy",false)?
+    defer std.sys.Fs.close_quiet(move sources)
+    if !current_sources(review.policy.sources)? { fail problem("Candidate validation superseded before publication") }
+    let guard = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    require_roster(roster)?
+    let at = write_time(review,timing)?
+    record.transfer = .Some(flow.Transfer { roster:roster.clone(),at,missing:before.missing.clone() })
+    store_publication(path,record)?
+}
+
+priv fn registry_write(base: str, bundle: Bundle, id: str, path: str, mut record: flow.Publication,
+    timing: ReviewTiming, review: flow.Review)
+    needs { Channel, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Problem } {
+    let .Some(intent) = record.transfer else { fail problem("Missing publication intent") }
+    let manifest = id == record.manifest
+    let bytes = checked_object(bundle.blobs,id,if manifest { 1048576u64 } else { snapshots.LAYER_LIMIT })?
+    let upload = if manifest { http.ClientRequest.put("$base/manifests/sha256:$id") }
+        else { http.ClientRequest.post("$base/blobs/uploads/?digest=sha256:$id") }
+    let media = if manifest { MANIFEST_TYPE } else { "application/octet-stream" }
+    let req = upload.with_bytes_body(bytes.into_vec()).with_header("Content-Type", media)
+        ?? fail problem("Invalid registry upload")
+    verify_prerequisite(review.policy)?
+    let sources = state_lock("source-policy", false)?
+    defer std.sys.Fs.close_quiet(move sources)
+    if review.policy.sources.is_empty() || !current_sources(review.policy.sources)? {
+        fail problem("Candidate validation superseded before registry write")
+    }
+    let guard = state_lock("roster", false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    require_roster(intent.roster)?
+    let at = write_time(review,timing)?
+    let issued = flow.issued_transfer(intent,id,at) ?? fail problem("Invalid publication order or clock")
+    record.transfer = .Some(issued)
+    store_publication(path,record)?
+    let _ = write_time(review,ReviewTiming { checked_at:review_time(at)?,deadline:timing.deadline })?
+    let reply = registry_request(move req)?
+    if reply.status != 201 || reply.headers.get_all("Docker-Content-Digest") != ["sha256:$id"] {
+        fail problem("Unconfirmed registry write HTTP ${reply.status}; reconcile the destination")
+    }
+}
+
+priv fn observe_registry(base: str, names: [str], record: flow.Publication) -> RegistryObservation
+    needs { http.Client } fails { Problem } {
+    let present: Vec<str> = []
+    let missing: Vec<str> = []
+    for id in names {
+        if registry_read(base, id, id == record.manifest)? { present.push(id.clone()) }
+        else { missing.push(id.clone()) }
+    }
+    RegistryObservation { publication: record.clone(), present, missing }
+}
+
+priv fn registry_destination(registry: flow.TestRegistry) -> str needs { std.sys.Env } fails { Problem } {
+    if !flow.valid_registry(registry) || std.sys.Env.var("DANUBE_TEST_REGISTRY") != .Some(flow.registry_path(registry)) {
+        fail problem("Expected DANUBE_TEST_REGISTRY matching the reviewed loopback destination")
+    }
+    registry_base(registry)
+}
+
+/// Reconciliation needs only verified digests. It never uses an upload
+/// directory or a current grant, and it cannot initiate a transfer.
+priv fn confirm_registry(record: flow.Publication, names: [str]) -> u8
+    needs { Channel, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let result = observe_registry(registry_destination(record.registry)?,names,record)?
+    if result.missing.is_empty() && !record.verified_once {
+        result.publication.verified_once = true
+        store_publication("${Channel.storage()?}/publications/${record.revision}",result.publication)?
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print registry observation")
+    if result.missing.is_empty() { 0 } else { 1 }
+}
+
+/// The review lock spans preflight, intent, uploads, verification and the
+/// durable receipt. Seeing any earlier intent switches to GET only, even
+/// if the process died before the first upload actually left the machine.
+priv fn transfer(bundle: Bundle, review: flow.Review, timing: ReviewTiming, roster: str,
+    decisions: flow.Reviewed) -> u8
+    needs { Channel, flow.ReviewWitness, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { Problem } {
+    let .Some(registry) = review.policy.test_registry else { fail problem("Review does not include a test registry") }
+    let base = registry_destination(registry)?
+    let manifest = std.text.strip_prefix(bundle.receipt.manifest, "sha256:") ?? fail problem("Invalid manifest identity")
+    let record = flow.Publication {
+        target: bundle.receipt.target.clone(), revision: bundle.receipt.revision.clone(),
+        organization:review.policy.organization.clone(),
+        candidate: bundle.receipt.candidate.clone(), manifest: manifest.clone(), registry: registry.clone(), verified_once: false,
+    }
+    if !flow.valid_publication(record) || bundle.names.is_empty() || bundle.names[bundle.names.len() - 1] != manifest {
+        fail problem("Invalid publication identity")
+    }
+    let state = Channel.storage()?
+    let dir = "$state/publications"
+    private_dir(dir,true)?
+    let path = "$dir/${record.revision}"
+    if publication_record(record.revision)? is .Some(prior) {
+        record.verified_once = prior.verified_once
+        record.transfer = prior.transfer.clone()
+        if prior != record { fail problem("Publication identity mismatch") }
+        check_transfer(prior,review,decisions,bundle.names)?
+    } else {
+        // Historical intents remain readable. An old ballot without an
+        // explicit requirement cannot authorize a fresh transfer.
+        if review.transfer_profile != flow.TRANSFER_PROFILE || review.policy.build_policy.is_none() {
+            fail problem("Open a new review with a build policy before publication")
+        }
+        let _ = write_time(review, timing)?
+        verify_prerequisite(review.policy)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state)) ?? fail problem("Cannot sync publication directory")
+        let before = observe_registry(base,bundle.names,record)?
+        if !before.missing.is_empty() && before.missing[before.missing.len()-1] != manifest {
+            fail problem("Registry manifest exists with incomplete contents")
+        }
+        begin_transfer(path,mut record,before,timing,review,roster)?
+        for id in before.missing {
+            registry_write(base,bundle,id,path,mut record,timing,review)?
+            if id != manifest && !registry_read(base,id,false)? { fail problem("Registry did not retain uploaded blob") }
+        }
+    }
+    confirm_registry(record,bundle.names)?
+}

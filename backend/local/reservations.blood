@@ -1,0 +1,67 @@
+namespace local
+
+/// Call only after the worker verified and removed the exact container,
+/// or recovery independently verified its absence under the run lock.
+priv fn release_slot(target: Target, work: flow.Work, attempt: str, container: str)
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let .Some(budget) = work.budget else { return }
+    let q = flow.Cleanup { run: work.id.clone(), generation: budget.generation.clone(),
+        pin: work.graph.worker.clone(), attempt: attempt.clone(), container: container.clone() }
+    if target is .Linked { .. } {
+        let latest = read_work(work.id)?
+        let .Some(packet) = flow.retirement(q,work.source,latest.graph) else { fail problem("No retired linked attempt") }
+        let .Signed(signature) = exchange(target,.Certify(packet))? else { fail problem("Missing retirement signature") }
+        q.signature = signature.clone()
+    }
+    let .Cleaned(record) = Channel.call(.Cleanup(q.clone()))? else { fail problem("Worker cleanup receipt unavailable") }
+    if record != q { fail problem("Wrong worker cleanup receipt") }
+}
+
+priv fn release_retired(target: Target, work: flow.Work)
+    -> bool needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let .Some(budget) = work.budget else { return false }
+    let changed = false
+    for entry in budget.held {
+        if entry.run != work.id { continue }
+        let .Some(container) = flow.retired_container(work.graph,entry.attempt) else { continue }
+        let bound = binding(work,entry.attempt,container)
+        let expected = recorded_reboot(work.graph,entry.attempt)
+        match exchange(target,.Locate { bound, request: "" })? {
+            .Absent if expected.is_none() => (),
+            .Rebooted { evidence,removed:true } if expected == .Some(evidence.clone()) => (),
+            _ => fail problem("Worker reservation still occupied or retirement changed"),
+        }
+        release_slot(target,work,entry.attempt,container)?
+        changed = true
+    }
+    changed
+}
+
+/// Recovery after a lost cleanup receipt needs no pipeline or checkout.
+priv fn reconcile_slots(run: str) -> u8
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let result = recover_slots(run,destination()?,false)?
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot write worker budget")
+    0
+}
+
+priv fn recover_slots(run: str, target: Target, supervised: bool) -> flow.Budget
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !flow.token(run) { fail problem("Expected run ID") }
+    let owner = exclusive("run-$run")?
+    defer std.sys.Fs.close_quiet(move owner)
+    let work = read_work(run)?
+    if work.archived.is_some() || work.budget.is_none() { fail problem("No current worker reservations for run") }
+    if supervised && !work.graph.supervised { fail problem("Run was not enqueued") }
+    if identity(target) != work.graph.worker || target_image(target) != work.graph.image {
+        fail problem("Worker or image changed since admission")
+    }
+    if supervised && !flow.needs_cleanup(work) {
+        return work.budget ?? fail problem("Missing worker budget")
+    }
+    probe(target,true)?
+    reconcile(target,work)?
+    let _ = release_retired(target,work)?
+    let .Some(result) = read_work(run)?.budget else { fail problem("Missing worker budget") }
+    result.clone()
+}

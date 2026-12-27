@@ -1,0 +1,179 @@
+namespace controller
+
+const START_RETRY: str = "2026-12-23T00:00:00Z"
+const LIMIT_RETRY: str = "2026-12-23T00:01:00Z"
+
+priv layer RetryClock(tick: u64, at: i64): std.sys.Clock {
+    fn now() -> u64 { tick }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns:at } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn pending_retry() needs { sql.Db } fails { sql.Error } {
+    bootstrap()?
+    open_retry()?
+}
+
+priv fn open_retry() needs { sql.Db } fails { sql.Error } {
+    retry_fixture(flow.example())?
+}
+
+priv fn retry_fixture(initial: flow.Graph) needs { sql.Db } fails { sql.Error } {
+    let graph = initial.clone()
+    let digest = std.text.repeat("d", 64)
+    graph.stages[0].jobs[0].recipe = digest.clone()
+    graph.stages[0].jobs[1].recipe = digest.clone()
+    graph.stages[1].jobs[0].recipe = digest.clone()
+    graph.stages[0].jobs[0].retry = .Some(flow.Retry { seconds: 60 })
+    if graph.checkout is .Some(c) {
+        let event = flow.SourceEvent { id:flow.DeliveryId { registration:c.registration.clone(),delivery:"poll" },
+            activation:c.activation.clone(),subject:c.subject.clone() }
+        let cmd = flow.Command.Submit { key:flow.check_key(event),source:digest.clone(),graph:graph.clone() }
+        let accepted = sql.tx_write { mut tx: sql.Tx => admit(tx,graph,cmd,"r",digest,START_RETRY,.None)? }?
+        if !(accepted is .Accepted { .. }) { fail sql.Error.Internal }
+    } else {
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", START_RETRY)?
+    }
+    let _ = commit(.Assign { key: "claim", run: "r", job: "api", revision: 1 }, "a", START_RETRY)?
+    let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", START_RETRY)?
+    let report = flow.Report { image: digest.clone(), code: 1, stdout: "partial", stderr: "broken", memory: .Some(.NoKill) }
+    let _ = commit(.Report { key: "result", run: "r", job: "api", attempt: "a", result: report }, "", START_RETRY)?
+}
+
+priv fn decision(key: str, choice: flow.Choice) -> flow.Command {
+    .Decide { key: key.clone(), run: "r", job: "api", attempt: "a", decision: 4, choice }
+}
+
+test "operator diagnosis checks the decision deadline and each CLI receipt key independently" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        pending_retry()?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let job = run.graph.stages[0].jobs[0]
+        assert manual_actions(run,job,START_RETRY)? == [flow.Choice.Retry,flow.Choice.Finish]
+        assert manual_actions(run,job,LIMIT_RETRY)?.is_empty()
+        assert commit(.Start { key:"retry-a",source:"local" },"other",START_RETRY)? is .Accepted { .. }
+        assert manual_actions(run,job,START_RETRY)? == [flow.Choice.Finish]
+        assert commit(decision("stop",.Finish),"",START_RETRY)? is .Accepted { .. }
+        let .Some(done) = read_run("r")? else { assert false; return }
+        assert manual_actions(done,done.graph.stages[0].jobs[0],START_RETRY)?.is_empty()
+    }
+}
+
+test "a retry rejoins behind uninterrupted jobs even if it is first in the graph" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        pending_retry()?
+        let .Some(before) = read_run("r")? else { assert false; return }
+        let waiting = sql.tx { mut tx: sql.Tx => project_jobs(tx,before)? }?
+        assert waiting.len() == 1 && waiting[0].job == "web" && waiting[0].sequence == 1
+        let _ = commit(.Start { key:"another",source:"local" },"next",START_RETRY)?
+        assert commit(decision("retry",.Retry),"",START_RETRY)? is .Accepted { .. }
+        let .Some(after) = read_run("r")? else { assert false; return }
+        sql.exec_script("UPDATE transitions SET payload='obsolete'")?
+        let jobs = sql.tx { mut tx: sql.Tx => project_jobs(tx,after)? }?
+        assert jobs.len() == 2 && jobs[0] == waiting[0]
+        assert jobs[1].job == "api" && jobs[1].sequence == 6 && after.revision == 5
+    }
+}
+
+test "only one retry reservation, original logs survive and consumers receive only the successful output" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        pending_retry()?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert run.revision == 4 && run.graph.stages[0].jobs[0].phase == .AwaitingRetry
+        assert run.graph.stages[1].jobs[0].phase == .Waiting && flow.evidence(run.graph, "api").is_none()
+        assert commit(.Assign { key: "sibling", run: "r", job: "web", revision: 4 }, "b", START_RETRY)? is .Accepted { .. }
+        assert commit(.Decide { key: "stale", run: "r", job: "api", attempt: "a", decision: 5, choice: .Retry }, "", START_RETRY)? is .Conflict
+        assert commit(decision("early", .Expire), "", START_RETRY)? is .Conflict
+        let retry = decision("retry", .Retry)
+        assert commit(retry, "", "2026-12-23T00:00:59.999Z")? is .Accepted { .. }
+        assert commit(retry, "", LIMIT_RETRY)? is .Replayed(_)
+        assert commit(decision("other", .Retry), "", START_RETRY)? is .Conflict
+        assert commit(decision("stop", .Finish), "", START_RETRY)? is .Conflict
+        let .Some(queued) = read_run("r")? else { assert false; return }
+        assert queued.graph.stages[0].jobs[0].phase == .Queued && queued.revision == 6
+        assert commit(.Assign { key: "second", run: "r", job: "api", revision: 6 }, "a2", LIMIT_RETRY)? is .Accepted { .. }
+        let id = std.text.repeat("e", 64)
+        assert commit(.Bind { key: "second-bind", run: "r", attempt: "a2", container: id.clone() }, "", LIMIT_RETRY)? is .Accepted { .. }
+        let report = flow.Report { image: std.text.repeat("d", 64), code: 0, stdout: "accepted", stderr: "", memory: .Some(.NoKill) }
+        assert commit(.Report { key: "old", run: "r", job: "api", attempt: "a", result: report.clone() }, "", LIMIT_RETRY)? is .Conflict
+        assert commit(.Report { key: "new", run: "r", job: "api", attempt: "a2", result: report.clone() }, "", LIMIT_RETRY)? is .Accepted { .. }
+        let .Some(first) = logs("a")? else { assert false; return }
+        let .Some(second) = logs("a2")? else { assert false; return }
+        assert first.stderr == "broken" && second.stdout == "accepted"
+        let .Some(done) = read_run("r")? else { assert false; return }
+        assert flow.evidence(done.graph, "api").is_some()
+        let .RunDiagnosis(view) = diagnose_run("r")? else { assert false; return }
+        assert view.failures.is_empty() && view.decisions.is_empty() && view.interrupted.is_empty()
+        assert view.recovered == [flow.Cause { job:"api",attempt:"a" }]
+        assert commit(.Bind { key: "sibling-bind", run: "r", attempt: "b", container: std.text.repeat("f", 64) }, "", LIMIT_RETRY)? is .Accepted { .. }
+        assert commit(.Report { key: "sibling-result", run: "r", job: "web", attempt: "b", result: report }, "", LIMIT_RETRY)? is .Accepted { .. }
+        let .Some(ready) = read_run("r")? else { assert false; return }
+        assert ready.graph.stages[1].jobs[0].phase == .Queued
+    }
+}
+
+test "a sweep before the deadline cannot authorize a later retry or finish" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        pending_retry()?
+        let end = instant(LIMIT_RETRY)?
+        let .Some(waiting) = read_run("r")? else { assert false; return }
+        assert !retry_due(waiting.graph,utc(end-1)) && retry_due(waiting.graph,LIMIT_RETRY)
+        assert expire(utc(end-1))?.is_empty()
+        provide { RetryClock(1,end), ProcessTimings } {
+            assert timed_commit(decision("late",.Retry),"",.None,.None)? is .Conflict
+            assert timed_commit(decision("finish",.Finish),"",.None,.None)? is .Conflict
+        }
+        assert expire(LIMIT_RETRY)?.len() == 1
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert run.revision == 5 && run.graph.stages[0].jobs[0].phase == .Exhausted
+    }
+}
+
+test "a retry committed a nanosecond before expiry keeps its original receipt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        pending_retry()?
+        let end = instant(LIMIT_RETRY)?
+        let cmd = decision("retry",.Retry)
+        provide { RetryClock(1,end-1), ProcessTimings } {
+            assert timed_commit(cmd,"",.None,.None)? is .Accepted { recorded, .. } && recorded == utc(end-1)
+        }
+        provide { RetryClock(2,end), ProcessTimings } {
+            assert timed_commit(cmd,"",.None,.None)? is .Replayed(_)
+            assert timed_commit(decision("other",.Retry),"",.None,.None)? is .Conflict
+        }
+    }
+}
+
+test "expiry includes equality and commits final failure once after recovery" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        pending_retry()?
+        verify()?
+        assert expire(START_RETRY)?.is_empty()
+        assert commit(decision("late", .Retry), "", LIMIT_RETRY)? is .Conflict
+        assert expire(LIMIT_RETRY)?.len() == 1
+        assert expire(LIMIT_RETRY)?.is_empty()
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert run.graph.stages[0].jobs[0].phase == .Exhausted
+        assert run.graph.stages[1].jobs[0].phase == .Blocked
+        assert flow.conclusion(run.graph).is_none()
+        let .Some(stopped) = flow.cancel(run.graph, 5, LIMIT_RETRY) else { assert false; return }
+        assert flow.conclusion(stopped) == .Some(.Failed)
+    }
+}
+
+test "cancelling an open decision or queued retry consumes no second attempt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        pending_retry()?
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let .Some(stopped) = flow.cancel(run.graph, 4, START_RETRY) else { assert false; return }
+        assert flow.conclusion(stopped) == .Some(.Cancelled)
+        assert flow.decide(stopped, 5, "api", "a", 4, .Retry, START_RETRY).is_none()
+        assert commit(decision("retry", .Retry), "", START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel { key: "stop", run: "r" }, "", START_RETRY)? is .Accepted { .. }
+        let .Some(cancelled) = read_run("r")? else { assert false; return }
+        assert cancelled.revision == 6 && flow.conclusion(cancelled.graph) == .Some(.Cancelled)
+        assert logs("a")?.is_some()
+        assert commit(.Assign { key: "new", run: "r", job: "api", revision: 6 }, "a2", START_RETRY)? is .Conflict
+    }
+}

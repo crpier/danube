@@ -1,0 +1,61 @@
+namespace local
+
+/// A checked-in pin never selects a host path, transport, tag or branch.
+/// The caller grants read access to one named helper in one local repository.
+priv fn shared_source(root: str, name: str, commit: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if !flow.token(name) || !oid(commit) { fail problem("Expected a complete library commit ID") }
+    if !root.is_empty() {
+        let stat = std.sys.Fs.lstat(root) ?? fail problem("Missing shared repository")
+        if !root.starts_with("/") || !(stat.kind is .Dir) { fail problem("Expected an absolute shared repository root") }
+    }
+    if git_at(root, ["rev-parse", "--show-prefix"], 4096)? != "\n" { fail problem("Expected shared repository root") }
+    let actual = commit_at(root, commit)?
+    if actual != commit { fail problem("Expected exact library commit") }
+    let path = "danube/lib/$name.blood"
+    let .Some(entry) = original_at(root, commit, path)? else { fail problem("Missing shared library: $path") }
+    blob_at(root, entry, 65536)?
+}
+
+priv fn library_pin(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.len() != 3 && (args.len() != 5 || args[3] != "--publish" || !args[4].starts_with("/")) {
+        fail problem("Usage: danube library-pin NAME COMMIT [--publish /directory]")
+    }
+    let source = shared_source("", args[1], args[2])?
+    let pin = snapshots.LibraryPin { name: args[1].clone(), commit: args[2].clone(), digest: hash(source) }
+    if args.len() == 5 {
+        // Emit the same signable pin only after durable publication. A
+        // repeated publication verifies the existing object before reuse.
+        let dir = args[4]
+        private_dir(dir,true)?
+        publish(dir,pin.digest,std.bytes.of_str(source))?
+    }
+    std.sys.Stdio.write_out(snapshots.library_packet(pin)) ?? fail problem("Cannot write library pin")
+    0
+}
+
+/// The consumer supplies a trusted public key and grants access to one
+/// store. A checked-in pin cannot select a URL or an arbitrary file.
+priv fn published_source(root: str, pin: snapshots.LibraryPin, signer: Option<snapshots.LibraryPublisher>) -> str
+    needs { std.sys.Fs } fails { Problem } {
+    if signer.is_none() || !flow.digest(pin.digest) || !oid(pin.commit) {
+        fail problem("Expected a signed library pin and full commit ID")
+    }
+    let stat = std.sys.Fs.lstat(root) ?? fail problem("Missing published library directory")
+    if !root.starts_with("/") || !(stat.kind is .Dir) { fail problem("Expected a library directory") }
+    read_file("$root/${pin.digest}",65536)?
+}
+
+/// The caller supplies the key separately. Verify before looking up any
+/// commit from the pin, including during staged and activation previews.
+priv fn library_publisher(helper: Helper, scope: snapshots.Scope, mut view: View, scratch: str,
+    pin: snapshots.LibraryPin, raw: str) -> Option<snapshots.LibraryPublisher>
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if helper.publisher.is_empty() { return .None }
+    if raw != snapshots.library_packet(pin) { fail problem("Expected canonical library pin: ${helper.name}") }
+    let key = signatures.public_key(helper.publisher) ?? fail problem("Invalid library publisher key")
+    let signature = repository_source(scope,mut view,"lib","danube/lib/${helper.name}.pin.sig",1024)?
+    let signer = signatures.Signer { id:"publisher",key:key.clone() }
+    if !signatures.verify(scratch,.Library,signer,raw,signature) { fail problem("Invalid library signature: ${helper.name}") }
+    .Some(snapshots.LibraryPublisher { key,signature })
+}

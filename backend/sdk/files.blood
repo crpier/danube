@@ -1,0 +1,63 @@
+namespace ci
+
+/// Relative repository paths and their in-container destinations have
+/// exactly the same spelling. No aliases, hidden metadata or shell syntax.
+pub fn file_path(path: str) -> bool {
+    flow.repository_path(path)
+}
+
+priv fn compatible(files: [str]) -> bool {
+    if files.len() > flow.WORKSPACE_DESTINATIONS { return false }
+    for i in 0..files.len() {
+        let a = files[i]
+        if !file_path(a) { return false }
+        for j in 0..i {
+            let b = files[j]
+            if a == b || a.starts_with("$b/") || b.starts_with("$a/") { return false }
+        }
+    }
+    true
+}
+
+pub fn sources(task: Task) -> Vec<str> {
+    let files = task.files.clone()
+    if !task.input.is_empty() && !contains(files, task.input) { files.push(task.input.clone()) }
+    files
+}
+
+priv fn in_tree(task: Task, path: str) -> bool {
+    for root in task.trees { if path.starts_with("$root/") { return true } }
+    false
+}
+
+@tag("core")
+test "tree declarations select deleted paths and cannot shadow other mounts" {
+    let task = Task { id: "build", label: "Build", script: "true", trees: ["src"] }
+    let plan = Plan { stages: [Stage { label: "First", tasks: [
+        task, Task { id: "lint", label: "Lint", script: "true", files: ["src2/data"] },
+    ] }] }
+    let .Some(choice) = choose(plan, "", .Some(["src/old/file"])) else { assert false; return }
+    assert choice.choices[0].reason == .Input && choice.choices[0].via == "src/old/file"
+    assert choice.choices[1].reason == .Skipped
+    let .Some(other) = choose(plan, "", .Some(["src2/data"])) else { assert false; return }
+    assert other.choices[0].reason == .Skipped
+    plan.stages[0].tasks[0].files = ["src/lib.rs"]
+    assert graph(plan).is_none()
+    plan.stages[0].tasks[0].files = []
+    plan.stages[0].tasks[0].trees = ["src", "src/tests"]
+    assert graph(plan).is_none()
+    plan.stages[0].tasks[0].trees = ["src"]
+    plan.stages[0].tasks[0].mounts = [materialize(imported("product"), "src/input")]
+    assert graph(plan).is_none()
+}
+
+@tag("core")
+test "workspace grants name exact non-overlapping files" {
+    assert compatible(["Cargo.toml", "src/lib.rs", "src/bin/check-tool.rs", "tests/test_math.py"])
+    for path in ["", "/", "../private", "file/", ".git/config", "a//b", "b/../c", "-rf", "a b", "a\\b", "p/.env", "$(cmd)"] {
+        assert !file_path(path)
+    }
+    assert !compatible(["src", "src/main.rs"])
+    assert !compatible(["src/main.rs", "src"])
+    assert !compatible(["a", "a"])
+}

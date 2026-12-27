@@ -1,0 +1,110 @@
+namespace local
+
+@derive(std.Json)
+priv struct BrowserPlan { digest: str, request: flow.CheckChallenge }
+
+@derive(std.Json)
+priv struct BrowserRetryPlan { digest: str, request: flow.BrowserRetry }
+
+@derive(std.Json)
+priv struct BrowserStopPlan { digest: str, statement: flow.StopStatement }
+
+priv fn sign_browser_stop(args: [str], preview: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let q = std.json.decode<flow.BrowserStop>(read_file(args[5],4096)?) ?? fail problem("Invalid browser stop")
+    let statement = flow.stop_statement(q) ?? fail problem("Expected a single branch verdict login and exact revision")
+    if q.login.browser != args[2] || q.login.installation != .Some(flow.InstallationId { id:args[3].clone() }) ||
+        q.login.person != args[4] { fail problem("Unexpected browser origin, installation or person") }
+    let digest = flow.stop_digest(statement)
+    if preview {
+        let plan = BrowserStopPlan { digest,statement }
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print stop preview")
+        return 0
+    }
+    if args[7] != digest { fail problem("Browser stop differs from preview") }
+    let signature = signatures.sign_browser_stop(args[9],statement) ?? fail problem("Cannot sign browser stop")
+    let result = flow.SignedBrowserStop { request:q,signature }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print signed browser stop")
+    0
+}
+
+priv fn sign_browser_retry(args: [str], preview: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let q = std.json.decode<flow.BrowserRetry>(read_file(args[5],8192)?) ?? fail problem("Invalid browser retry")
+    let order = flow.browser_order(q) ?? fail problem("Expected a matching retry-enabled login and invitation")
+    if q.login.browser != args[2] || order.installation.id != args[3] || q.login.person != args[4] {
+        fail problem("Unexpected browser origin, installation or person")
+    }
+    let permission = order.invitation.permission
+    let end = std.time.parse_rfc3339(permission.expires) ?? fail problem("Invalid retry expiration")
+    let now = std.sys.Clock.wall().ns
+    if now < 0 || end.ns <= now || end.ns-now > permission.scope.seconds.to_i64()*1_000_000_000 ||
+        std.time.format_rfc3339(end) != permission.expires { fail problem("Unexpected or expired retry invitation") }
+    let digest = flow.browser_retry_digest(q)
+    if preview {
+        let plan = BrowserRetryPlan { digest,request:q.clone() }
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print browser retry preview")
+        return 0
+    }
+    if args[7] != digest { fail problem("Browser retry differs from preview") }
+    let signature = signatures.sign_browser_retry(args[9],q) ?? fail problem("Cannot sign browser retry")
+    let result = flow.SignedBrowserRetry { request:q,signature }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print signed browser retry")
+    0
+}
+
+/// The browser keeps both cookies. The signer needs only the public
+/// challenge and an independent pin for the installation and HTTPS origin.
+priv fn sign_browser(args: [str]) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let preview = args.len() == 7 && args[6] == "--plan"
+    let signing = args.len() == 10 && args[6] == "--expect" && flow.digest(args[7]) &&
+        args[8] == "--key" && args[9].starts_with("/")
+    let review = args.len() == 9 && args[1] == "sign-browser" && args[6] == "--review" &&
+        args[7] == "--key" && args[8].starts_with("/")
+    let paste = review && args[5] == "-"
+    if (!preview && !signing && !review) || !flow.check_origin(args[2]) || !flow.digest(args[3]) ||
+        !flow.token(args[4]) || (!paste && !args[5].starts_with("/")) {
+        fail problem("Usage: danube checks sign-browser|sign-browser-retry|sign-browser-stop ORIGIN INSTALLATION PERSON /request.json --plan|--expect DIGEST --key /private/key")
+    }
+    if args[1] == "sign-browser-retry" { return sign_browser_retry(args,preview)? }
+    if args[1] == "sign-browser-stop" { return sign_browser_stop(args,preview)? }
+    let raw = if paste {
+        std.sys.Stdio.eprintln("Paste one browser challenge JSON line, then press Enter:")
+        link_read(0,8192,120) ?? fail problem("Expected one challenge line within two minutes")
+    } else { read_file(args[5],8192)? }
+    let packet = std.json.decode<flow.CheckChallenge>(raw) ?? fail problem("Invalid browser challenge")
+    let login = packet.login
+    if !flow.valid_check_login(login) || login.browser != args[2] || login.person != args[4] ||
+        login.installation != .Some(flow.InstallationId { id:args[3].clone() }) ||
+        !flow.digest(packet.challenge) || packet.port < 1 || packet.port > 65535 {
+        fail problem("Unexpected browser origin, installation, person or challenge")
+    }
+    let end = std.time.parse_rfc3339(packet.expires) ?? fail problem("Invalid browser challenge expiry")
+    let now = std.sys.Clock.wall().ns
+    if now < 0 || end.ns <= now || end.ns-now > 30_000_000_000 || std.time.format_rfc3339(end) != packet.expires {
+        fail problem("Unexpected or expired browser challenge")
+    }
+    let digest = hash(signatures.browser_preview(packet))
+    if preview || review {
+        let plan = BrowserPlan { digest:digest.clone(),request:packet.clone() }
+        if preview {
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print browser request")
+            return 0
+        }
+        std.sys.Stdio.eprintln(std.json.encode(plan))
+        std.sys.Stdio.eprintln("Verify ${login.person} at ${login.browser} and the installation and organization above.")
+        if login.inspect_latest == .Some(true) {
+            std.sys.Stdio.eprintln("Includes listed jobs and permitted evidence on the latest followed checks. No retry.")
+        }
+        if login.invited_retry == .Some(true) { std.sys.Stdio.eprintln("Includes separately invited retry for this job.") }
+        std.sys.Stdio.eprintln("Verify all selected checks and access. Enter the full reviewed digest to sign:")
+        std.sys.Stdio.eprintln(digest)
+        let expected = link_read(0,64,30) ?? fail problem("Review cancelled or expired; request a new challenge")
+        if expected != digest { fail problem("Browser request differs from preview") }
+    } else if args[7] != digest { fail problem("Browser request differs from preview") }
+    // Sign the exact packet shown, checking its expiry again after review.
+    let key = if review { args[8] } else { args[9] }
+    let claim = sign_challenge(packet.port,login,key,.SignIn,packet)?
+    std.sys.Stdio.write_out("${std.json.encode(claim)}\n") ?? fail problem("Cannot print browser claim")
+    0
+}

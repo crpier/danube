@@ -1,0 +1,104 @@
+namespace flow
+
+priv layer RecordedReview(move record: RosterRecord): ReviewWitness {
+    fn observed(key: str, packet: str, signature: str) -> bool { false }
+    fn registration(run: str) -> Option<str> { .Some(run.clone()) }
+
+    fn directory(revision: str) -> Option<RosterRecord> {
+        if revision != review_hash(std.json.encode(record)) { return .None }
+        .Some(record.clone())
+    }
+
+    fn accepts(who: Reviewer, packet: str, signature: str) -> bool {
+        who.id == "ana" && signature == review_hash(packet)
+    }
+}
+
+test "review history pins each ballot to its prefix and permits withdrawal after membership ages out" {
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let record = RosterRecord {
+        installed:"2026-12-23T12:00:00Z",previous:"",number:1,reset:false,
+        roster:Roster { observed:"2026-12-23T11:59:00Z",members:[
+            Member { id:"ana",key:key.clone(),kind:.Person,active:true },
+            Member { id:"build",key:"AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",kind:.Service,active:true },
+        ] },
+    }
+    let id = review_hash(std.json.encode(record))
+    let .Some(value) = candidate([Import {
+        alias:"app",job:"pack",attempt:"first",run:"one",source:id.clone(),slot:"file",
+        artifact:Artifact { digest:id.clone(),bytes:420 },
+    }]) else { assert false; return }
+    let r = Review {
+        nonce:"review1",previous:"new",opened:"2026-12-23T12:00:00Z",expires:"2026-12-23T12:10:00Z",
+        policy:ReviewPolicy { target:"release",requester:"build",lifetime:600,test_source:id.clone(),test_job:"suite",
+            reviewers:[Reviewer { id:"ana",key }],slots:[Slot { id:"ops",people:["ana"] }],
+            roster:id.clone(),roster_max_age:.Some(300) },
+        evidence:CandidateEvidence { candidate:candidate_id(value),run:"test",source:id.clone(),job:"suite",
+            recipe:id.clone(),attempt:"second",evidence:id.clone(),passed:1,skipped:0,retried:false },
+        events:[],
+    }
+    let seat = Seat { person:"ana",slot:"ops" }
+    let opening = review_hash(std.json.encode(r))
+    let owned = record.clone()
+    owned.roster.check_organizations = [CheckOrganization { id:OrganizationId { name:"north" },
+        registrations:["one"],members:[] }]
+    let unpinned = r.clone()
+    unpinned.policy.roster = review_hash(std.json.encode(owned))
+    provide { RecordedReview(owned.clone()) } {
+        assert (try replay_review(unpinned,value,.None)).is_ok()
+    }
+    owned.review_scope = .Some(.Organization)
+    unpinned.policy.roster = review_hash(std.json.encode(owned))
+    provide { RecordedReview(owned.clone()) } {
+        assert (try replay_review(unpinned,value,.None)).is_err()
+    }
+    let downgrade = owned.clone()
+    downgrade.number += 1
+    downgrade.previous = unpinned.policy.roster.clone()
+    downgrade.roster.observed = "2026-12-23T12:00:00Z"
+    assert roster_successor(owned,downgrade)
+    downgrade.review_scope = .None
+    assert !roster_successor(owned,downgrade)
+    owned.share_policy = .Some(.Organization)
+    downgrade.review_scope = owned.review_scope
+    assert !roster_successor(owned,downgrade)
+    let packet = ballot(r,value,opening,seat,.Approve,id)
+    let proposed = std.json.decode<Ballot>(packet)?
+    let now = review_instant(r.opened)?
+    assert checked_ballot(r,opening,proposed,now) == reviewer(r.policy,"ana")
+    assert checked_ballot(r,opening,proposed,now-1).is_none()
+    assert checked_ballot(r,opening,proposed,review_instant(r.expires)?).is_none()
+    assert checked_ballot(r,id,proposed,now).is_none()
+    let changed = proposed.clone()
+    changed.evidence.passed += 1
+    assert checked_ballot(r,opening,changed,now).is_none()
+    changed = proposed.clone()
+    changed.components[0].attempt = "replacement"
+    assert checked_ballot(r,opening,changed,now).is_none()
+    changed = proposed.clone()
+    changed.seat.slot = "another"
+    assert checked_ballot(r,opening,changed,now).is_none()
+    changed = proposed.clone()
+    changed.organization = .Some(OrganizationId { name:"other" })
+    assert checked_ballot(r,opening,changed,now).is_none()
+    let removed = r.clone()
+    removed.events.push(ReviewEvent { revision:opening.clone(),roster:id.clone(),recorded:r.opened.clone(),change:.Remove("ana") })
+    changed = proposed.clone()
+    changed.revision = review_hash(std.json.encode(removed))
+    assert checked_ballot(removed,changed.revision,changed,now).is_none()
+    let signature = review_hash(packet)
+    r.events.push(ReviewEvent { revision:opening,roster:id.clone(),recorded:"2026-12-23T12:04:00Z",
+        change:.Vote(SignedVote { seat:seat.clone(),decision:.Approve,signature:signature.clone() }) })
+    provide { RecordedReview(record) } {
+        assert (try replay_review(r,value,.None)).is_err()
+        r.events[0].recorded = "2026-12-23T12:03:59Z"
+        let voted = review_hash(std.json.encode(r))
+        let withdrawal = ballot(r,value,voted,seat,.Withdraw,id)
+        r.events.push(ReviewEvent { revision:voted.clone(),roster:id,recorded:"2026-12-23T12:04:00Z",
+            change:.Vote(SignedVote { seat,decision:.Withdraw,signature:review_hash(withdrawal) }) })
+        let accepted = replay_review(r,value,.Vote { packet,signature })?
+        assert accepted.duplicate == voted && accepted.votes == 2 && accepted.tally.seats.is_empty()
+        r.events[0].recorded = "2026-12-23T12:03:58Z"
+        assert (try replay_review(r,value,.None)).is_err()
+    }
+}

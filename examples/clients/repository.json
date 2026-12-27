@@ -1,0 +1,24 @@
+{
+  "kind": "design-example",
+  "case": "Catalog enrollment, branch trial and required validation",
+  "source": "edge-cases.json",
+  "repository": {"provider": "GitHub App", "name": "sample/catalog", "id": "repo-304", "project": "Catalog", "branch": "main", "commit": "C16"},
+  "enrollment": {"preset": "Checks only", "isolation": "Disposable VM", "maxAttempts": 2, "cpuPerAttempt": 4, "gibPerAttempt": 8, "previews": "Project contributors", "automaticStartsOnConnect": 0},
+  "discovery": [
+    {"key": "check", "path": "danube/pipelines/check.blood", "ref": "main", "commit": "C16", "definition": "D7", "registration": "P42"},
+    {"key": "soak", "path": "danube/pipelines/soak.blood", "ref": "feature/soak", "commit": "C17", "definition": "D1", "registration": "P43"}
+  ],
+  "helper": "danube/lib/database.blood",
+  "trial": {"backend": ["SQLite", "MariaDB", "All"], "minSeconds": 30, "maxSeconds": 1800, "defaults": {"backend": "All", "seconds": 1800}, "variantsPerBackend": 2, "releaseEligible": false},
+  "merge": {"commit": "C21", "definition": "D1", "trigger": "manual", "starts": 0, "reason": "no_matching_subscription"},
+  "required": {
+    "source": "C18", "branch": "fix/imports", "owner": "Validation owners",
+    "active": {"definition": "D7", "jobs": ["API", "Importer"], "result": "failed", "error": "importer.rs:42 · Missing currency code"},
+    "proposal": {"definition": "D8", "jobs": ["API"], "result": "passed", "releaseEligible": false}
+  },
+  "invalid": {"source": "C22", "definition": "D9", "error": "check.blood:12 · Unresolved import catalog.tests", "active": "D7"},
+  "schedules": [
+    {"label": "Daily at 02:00 UTC", "cron": "0 2 * * *", "next": ["21 Dec", "22 Dec", "23 Dec"]},
+    {"label": "Mondays at 06:00 UTC", "cron": "0 6 * * 1", "next": ["21 Dec", "28 Dec", "4 Jan"]}
+  ]
+}

@@ -1,0 +1,428 @@
+namespace local
+
+/// Process death releases ownership. Never unlink the lock file: another
+/// process could still hold a descriptor referring to the original inode.
+priv fn exclusive(name: str) -> std.os.Fd needs { Channel, std.sys.Fs } fails { Problem } {
+    state_lock(name, true)?
+}
+
+priv fn state_lock(name: str, writing: bool) -> std.os.Fd needs { Channel, std.sys.Fs } fails { Problem } {
+    let state = Channel.storage()?
+    private_dir(state, false)?
+    let locks = "$state/locks"
+    private_dir(locks, true)?
+    let fd = statefiles.lock_file("$locks/$name",true) ?? fail problem("Cannot open execution lock")
+    if (try std.sys.Fs.lock(fd, if writing { .ExclusiveNonBlocking } else { .SharedNonBlocking })).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        fail problem("Execution already owned: $name")
+    }
+    move fd
+}
+
+priv fn queue_page(after: i64) -> flow.Page needs { Channel } fails { Problem } {
+    let .Queue(page) = Channel.call(.Queue(after))? else { fail problem("Missing queue page") }
+    if page.ready.len() > 32 || (page.more && page.through <= after) ||
+        (after == 0 && page.more && (page.last ?? 0i64) < page.through) { fail problem("Invalid queue cursor") }
+    let previous = after
+    for item in page.ready {
+        if !flow.token(item.run) || (!item.registration.is_empty() && !flow.token(item.registration)) ||
+            (item.turn is .Some(turn) && !flow.valid_turn(turn)) ||
+            (item.oldest is .Some(job) && (item.turn.is_none() || !flow.valid_ready_job(job))) ||
+            item.number <= previous || item.number > page.through { fail problem("Invalid queue entry") }
+        previous = item.number
+    }
+    page
+}
+
+/// One pass over the queue has a fixed upper bound, even when newer
+/// submissions appear between pages. Live eligibility can still change.
+@derive(Copy)
+priv struct QueueScan { after: i64 = 0, last: i64 = 0, done: bool = false }
+
+priv fn scan_page(mut scan: QueueScan, page: flow.Page) -> Vec<flow.Ready> {
+    if scan.done { return [] }
+    if scan.after == 0 { scan.last = page.last ?? page.through }
+    scan.after = page.through
+    scan.done = !page.more || page.through >= scan.last
+    let rows: Vec<flow.Ready> = []
+    for item in page.ready {
+        if item.number > scan.last { break }
+        rows.push(item.clone())
+    }
+    rows
+}
+
+priv fn next_page(mut scan: QueueScan) -> Vec<flow.Ready> needs { Channel } fails { Problem } {
+    let page = queue_page(scan.after)?
+    scan_page(mut scan,page)
+}
+
+priv struct ProjectChoice { project: str, run: str, first: flow.ReadyJob }
+
+/// Replay-only work has no job to start and cannot claim a project turn.
+/// Among jobs in the chosen project, age wins over registration order.
+priv fn consider_project(turn: flow.ProjectTurn, mut best: ProjectChoice, item: flow.Ready) {
+    let .Some(other) = item.turn else { return }
+    let .Some(job) = item.oldest else { return }
+    if item.state != .Ready || other.pool != turn.pool || other.sequence != turn.sequence ||
+        other.previous != turn.previous { return }
+    if turn.previous.is_empty() || other.project == best.project {
+        if flow.ready_order(job,best.first) != .Less { return }
+    } else if !flow.prefer_project(turn,other.project,best.project) { return }
+    best.project = other.project.clone()
+    best.run = item.run.clone()
+    best.first = job.clone()
+}
+
+/// Another supervisor may be absent. Give it two idle scan intervals
+/// before trying the same observed cursor. The writer refuses a race
+/// even if both assignments would fit. Never wait with a live sibling.
+priv fn project_window(turn: flow.ProjectTurn, run: str, first: flow.ReadyJob, idle: bool) -> bool
+    needs { Channel, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let pages = QueueScan {}
+    let best = ProjectChoice { project:turn.project.clone(),run:run.clone(),first:first.clone() }
+    while !pages.done {
+        for item in next_page(mut pages)? {
+            consider_project(turn,mut best,item)
+        }
+    }
+    if best.run == run { return true }
+    if !idle { return false }
+    if best.project == turn.project {
+        std.sys.Stdio.eprintln("Waiting for older job ${best.run}/${best.first.job} in project ${turn.project}")
+    } else {
+        std.sys.Stdio.eprintln("Waiting for project ${best.project} in pool ${turn.pool} after assignment ${turn.sequence}")
+    }
+    std.sys.Clock.sleep(std.time.millis(1000))
+    true
+}
+
+test "project preference ignores ineligible, unrelated and stale queue entries" {
+    let turn = flow.ProjectTurn { pool:"builders",project:"api",previous:"api",sequence:10 }
+    let other = turn.clone()
+    other.project = "web"
+    let job = flow.ReadyJob { job:"build",sequence:8 }
+    let item = flow.Ready { run:"r",number:3,worker:"other",state:.Ready,turn:.Some(other.clone()),oldest:.Some(job.clone()) }
+    let best = ProjectChoice { project:"api",run:"s",first:job.clone() }
+    consider_project(turn,mut best,item)
+    assert best.project == "web"
+    best.project = "api"
+    item.state = .PoolLimit
+    consider_project(turn,mut best,item)
+    assert best.project == "api"
+    item.state = .Ready
+    other.sequence = 9
+    item.turn = .Some(other.clone())
+    consider_project(turn,mut best,item)
+    assert best.project == "api"
+    other.sequence = 10
+    other.pool = "tests"
+    item.turn = .Some(other)
+    consider_project(turn,mut best,item)
+    assert best.project == "api"
+}
+
+test "a project chooses the longest queued job even when it comes from a newer run" {
+    let turn = flow.ProjectTurn { pool:"builders",project:"api",previous:"web",sequence:7 }
+    let best = ProjectChoice { project:"api",run:"first",first:flow.ReadyJob { job:"retry",sequence:10 } }
+    let item = flow.Ready { run:"second",number:2,worker:"other",state:.Ready,turn:.Some(turn.clone()) }
+    consider_project(turn,mut best,item)
+    assert best.run == "first"
+    item.oldest = .Some(flow.ReadyJob { job:"slow",sequence:6 })
+    consider_project(turn,mut best,item)
+    assert best.run == "second" && best.first.job == "slow"
+    item.run = "third"
+    item.oldest = .Some(flow.ReadyJob { job:"api",sequence:11 })
+    consider_project(turn,mut best,item)
+    assert best.run == "second"
+}
+
+test "a queue scan stops at the original high-water mark across empty and overlapping pages" {
+    let scan = QueueScan {}
+    let first = flow.Page { ready:[],through:32,more:true,last:.Some(34) }
+    assert scan_page(mut scan,first).is_empty() && scan.after == 32 && !scan.done
+    let page = flow.Page { ready:[],through:65,more:true,last:.Some(100) }
+    for n in 33..36 {
+        page.ready.push(flow.Ready { run:"r-$n",number:n.to_i64(),worker:"",state:.Ready })
+    }
+    let rows = scan_page(mut scan,page)
+    assert rows.len() == 2 && rows[0].number == 33 && rows[1].number == 34 && scan.done
+    assert scan_page(mut scan,page).is_empty()
+}
+
+priv fn show_queue(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    let after = 0i64
+    if args.len() == 2 { after = std.num.parse_i64(args[1]) ?? -1i64 }
+    if args.len() > 2 || after < 0 || (args.len() == 2 && args[1] != "$after") {
+        fail problem("Usage: danube queue [AFTER]")
+    }
+    let page = queue_page(after)?
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write queue")
+    0
+}
+
+/// The first eligible run wins ties, including across page boundaries.
+/// A missing cursor starts at the oldest eligible run. Thereafter use
+/// lexical registration order, wrapping through the shared local queue.
+priv fn precedes(previous: Option<str>, candidate: str, best: str) -> bool {
+    let .Some(last) = previous else { return false }
+    let ahead = candidate.cmp(last) == .Greater
+    if ahead != (best.cmp(last) == .Greater) { return ahead }
+    candidate.cmp(best) == .Less
+}
+
+/// A refill scan only asks whether to end the current turn. Another
+/// registration can wait beyond the first page. Existing assignments on
+/// this worker take priority even if they belong to the same registration.
+priv fn contender(item: flow.Ready, serving: str, registration: str) -> bool {
+    if item.run == serving { return false }
+    match item.state {
+        .Bound | .Cleanup | .Assigned => true,
+        .Ready => item.registration != registration,
+        .Preparing | .BootBackoff | .BootSuspended | .PreparationLimit | .GuestBlocked | .WorkerBlocked | .ImportsBlocked | .SourceBlocked | .Capacity | .ValidatorLimit | .PoolLimit => false,
+    }
+}
+
+priv enum Scan {
+    Select { previous: Option<str>, once: bool },
+    Refill { run: str, registration: str, first: Option<flow.ReadyJob> },
+}
+
+/// Only an idle continuous supervisor can hold a preference. Probe the
+/// actual worker outside the controller and recheck the oldest job after
+/// the probe. A stalled probe cannot extend an earlier observation.
+priv fn refresh_standby(target: Target, job: flow.WaitingJob)
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let tick = std.sys.Clock.now()
+    let at = std.sys.Clock.wall().ns
+    let info = inspect_capacity(target)?
+    if info.state != .Ready || info.free == 0 { return }
+    let work = read_work(job.run)?
+    let .Some(b) = work.budget else { return }
+    if work.waiting != .Some(job.clone()) || job.worker != identity(target) ||
+        work.graph.worker != job.worker || work.graph.image != target_image(target) ||
+        b.daemon != info.daemon || b.slots != info.slots || b.enrollment != enrollment_id(target) ||
+        (target is .Linked { .. } && b.linked != .Some(true)) { return }
+    let offer = flow.Standby { job:job.clone(),at,tick }
+    if !flow.live_standby(offer,std.sys.Clock.wall().ns,std.sys.Clock.now()) { return }
+    let path = "${Channel.storage()?}/locks/standby-${job.worker}"
+    std.sys.Fs.write_atomic(path,std.json.encode(offer)) ?? fail problem("Cannot publish worker availability")
+}
+
+priv fn next_run(target: Target, scan: Scan) -> Option<str>
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let worker = identity(target)
+    let image = target_image(target)
+    let pages = QueueScan {}
+    let best: Option<str> = .None
+    let preferred: Option<str> = .None
+    let waiting: Option<flow.WaitingJob> = .None
+    let oldest: Option<flow.ReadyJob> = .None
+    let registration = ""
+    let assigned: Option<str> = .None
+    let cleanup: Option<str> = .None
+    let blocked = false
+    let missing = false
+    let unavailable = false
+    while !pages.done {
+        for item in next_page(mut pages)? {
+            if item.worker != worker || !image_matches(item.image,image) { continue }
+            if scan is .Refill { run, registration: group, first } {
+                if item.state == .Ready && item.run != run && first is .Some(current) && item.oldest is .Some(job) {
+                    if flow.ready_order(job,current) == .Less { return .Some(item.run.clone()) }
+                    continue
+                }
+                if contender(item,run,group) { return .Some(item.run.clone()) }
+                continue
+            }
+            match item.state {
+                .Bound => return .Some(item.run.clone()),
+                .Cleanup => { if cleanup.is_none() { cleanup = .Some(item.run.clone()) } },
+                .Assigned => { if assigned.is_none() { assigned = .Some(item.run.clone()) } },
+                .WorkerBlocked => { blocked = true },
+                .ImportsBlocked => { missing = true },
+                .SourceBlocked => { unavailable = true },
+                .Preparing | .BootBackoff | .BootSuspended | .PreparationLimit | .GuestBlocked | .Capacity | .ValidatorLimit => (),
+                .PoolLimit => {
+                    if item.waiting is .Some(job) && (waiting.is_none() ||
+                        (waiting is .Some(old) && flow.ready_order(job.first,old.first) == .Less)) {
+                        waiting = .Some(job.clone())
+                    }
+                },
+                .Ready => {
+                    let .Select { previous, .. } = scan else { fail problem("Unexpected queue scan") }
+                    if item.protected_for is .Some(hold) && hold.run == item.run { preferred = .Some(item.run.clone()) }
+                    let prefer = match (item.oldest,oldest) {
+                        (.Some(job),.Some(current)) => flow.ready_order(job,current) == .Less,
+                        (.None,.None) => precedes(previous,item.registration,registration),
+                        // Finish a pending replay before comparing the jobs
+                        // it may introduce with the current project queue.
+                        _ => item.oldest.is_none(),
+                    }
+                    if best.is_none() || prefer {
+                        best = .Some(item.run.clone())
+                        oldest = item.oldest.clone()
+                        registration = item.registration.clone()
+                    }
+                },
+            }
+        }
+    }
+    if cleanup.is_some() { return cleanup }
+    if assigned.is_some() { return assigned }
+    if preferred.is_some() { return preferred }
+    if best.is_none() && scan is .Select { once:false, .. } && waiting is .Some(job) {
+        refresh_standby(target,job)?
+    }
+    if scan is .Select { once: true, .. } && blocked && best.is_none() {
+        fail problem("Worker approval withdrawn or inactive; inspect danube queue")
+    }
+    if scan is .Select { once: true, .. } && missing && best.is_none() {
+        fail problem("Artifact imports unavailable; inspect danube queue and producer evidence")
+    }
+    if scan is .Select { once: true, .. } && unavailable && best.is_none() {
+        fail problem("Retained source unavailable; inspect source_issue in danube queue")
+    }
+    best
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Turn { registration: str }
+
+priv fn last_turn(path: str) -> Option<str> needs { std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot inspect supervisor cursor")) { return .None }
+    let turn = std.json.decode<Turn>(read_file(path,256)?) ?? fail problem("Invalid supervisor cursor")
+    if !turn.registration.is_empty() && !flow.token(turn.registration) { fail problem("Invalid supervisor registration") }
+    .Some(turn.registration.clone())
+}
+
+/// The graph is the durable queue. A private marker also covers a crash
+/// between the final accepted report and cleanup, when active=0 already.
+priv fn supervise(args: [str]) -> u8
+    needs { ImageExport, Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Clock }
+    fails { Problem } {
+    if args.len() > 2 || (args.len() == 2 && args[1] != "--once") { fail problem("Usage: danube supervise [--once]") }
+    let once = args.len() == 2
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let target = destination()?
+    let worker = identity(target)
+    let image = target_image(target)
+    let name = if worker.is_empty() { "local" } else { worker.clone() }
+    let lock = exclusive("supervisor-$name")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let standby = "${Channel.storage()?}/locks/standby-$name"
+    if std.sys.Fs.exists(standby) ?? fail problem("Cannot inspect prior standby") {
+        std.sys.Fs.remove(standby) ?? fail problem("Cannot clear prior standby")
+    }
+    // Take both locks before the first scan. Offline maintenance checks
+    // locks/ under exclusive state ownership, including between turns.
+    let lifetime = hold_state("${Channel.storage()?}/locks")?
+    defer std.sys.Fs.close_quiet(move lifetime)
+    let marker = "${Channel.storage()?}/locks/current-$name"
+    let cursor = "${Channel.storage()?}/locks/turn-$name-$image"
+    loop {
+        let recovering = std.sys.Fs.exists(marker) ?? fail problem("Cannot inspect supervisor journal")
+        let next: Option<str> = if recovering {
+            .Some(read_file(marker, 96)?)
+        } else { next_run(target, .Select { previous: last_turn(cursor)?, once })? }
+        if next is .Some(run) {
+            let work = read_work(run)?
+            if !work.graph.supervised || work.graph.worker != worker { fail problem("Unexpected queue assignment") }
+            if !image_matches(work.graph.image, image) { fail problem("Image changed since admission") }
+            // A driver can die after writing the marker but before Assign.
+            // Another run may now own the last slot for this validator.
+            // Don't let the marker prevent recovery of the actual owner.
+            let state = flow.queue_state(work)
+            // A missing source cannot authorize any more work. For a
+            // later revision finish cleanup before relinquishing the turn.
+            if (state == .Capacity || state == .ValidatorLimit || state == .PoolLimit || state == .SourceBlocked ||
+                (state == .ImportsBlocked && work.revision == 1)) && flow.runnable(work.graph) {
+                if recovering {
+                    if state == .SourceBlocked && work.revision > 1 { let _ = collect_existing(target,work)? }
+                    std.sys.Fs.remove(marker) ?? fail problem("Cannot close supervisor journal")
+                }
+                continue
+            }
+            // The reservation itself survives another crash. A cleanup
+            // found outside the interrupted turn must never advance the
+            // turn cursor or start the next job in this run.
+            if state == .Cleanup {
+                let _ = recover_slots(run,target,true)?
+                std.sys.Stdio.eprintln("Reconciled: $run")
+                if recovering && flow.conclusion(work.graph).is_some() {
+                    let turn = Turn { registration: flow.queue_registration(work.graph) }
+                    std.sys.Fs.write_durable(cursor, std.json.encode(turn), .Stable) ?? fail problem("Cannot persist supervisor cursor")
+                    std.sys.Fs.remove(marker) ?? fail problem("Cannot close supervisor journal")
+                }
+                if once { return 0 }
+                continue
+            }
+            std.sys.Fs.write_durable(marker, run, .Stable) ?? fail problem("Cannot journal supervisor assignment")
+            std.sys.Stdio.eprintln("Supervising: $run")
+            let code = if work.graph.cancelled {
+                drain(["drain", run.clone()])?
+            } else {
+                let turn_owner = lock_journal(marker)?
+                defer std.sys.Fs.close_quiet(move turn_owner)
+                restore(run, if recovering { DriveMode.RecoverTurn } else { DriveMode.Supervise }, maintenance)?
+            }
+            if code != 4 {
+                let turn = Turn { registration: flow.queue_registration(work.graph) }
+                std.sys.Fs.write_durable(cursor, std.json.encode(turn), .Stable) ?? fail problem("Cannot persist supervisor cursor")
+            }
+            std.sys.Fs.remove(marker) ?? fail problem("Cannot close supervisor journal")
+            if code == YIELDED { std.sys.Stdio.eprintln("Yielded: $run") }
+            else { std.sys.Stdio.eprintln("Released: $run (exit $code)") }
+            if once && code == 4 { fail problem("Worker approval withdrawn, artifact imports unavailable or retained source unavailable; inspect danube queue") }
+            if once { return 0 }
+        } else {
+            if once { return 0 }
+            // Idle supervisors also yield between scans.
+            // Reacquire before consulting the marker, cursor or queue.
+            std.sys.Fs.lock(maintenance,.Unlock) ?? fail problem("Cannot yield idle supervisor lock")
+            std.sys.Clock.sleep(std.time.millis(500))
+            std.sys.Fs.lock(maintenance,.Shared) ?? fail problem("Cannot resume idle supervisor")
+        }
+    }
+}
+
+test "registration turns wrap, preserve admission order and share a single local turn" {
+    assert !precedes(.None,"a","b")
+    assert precedes(.Some("a"),"b","a")
+    assert precedes(.Some("a"),"b","c")
+    assert !precedes(.Some("a"),"b","b")
+    assert !precedes(.Some("a"),"","c")
+    assert precedes(.Some("c"),"","a")
+    assert precedes(.Some(""),"a","")
+}
+
+test "only recovery or a different eligible registration can interrupt a refill" {
+    let item = flow.Ready { run: "x", number: 2, worker: "", registration: "a", state: .Ready }
+    assert !contender(item,"y","a")
+    assert contender(item,"y","")
+    item.registration = ""
+    assert !contender(item,"y","")
+    assert contender(item,"y","a")
+    item.state = .Bound
+    assert !contender(item,"x","")
+    assert contender(item,"y","")
+    item.state = .Assigned
+    assert contender(item,"y","")
+    item.state = .Cleanup
+    assert contender(item,"y","")
+    assert !contender(item,"x","")
+    item.state = .Capacity
+    assert !contender(item,"y","a")
+    item.state = .ValidatorLimit
+    assert !contender(item,"y","a")
+    item.state = .PoolLimit
+    assert !contender(item,"y","a")
+    item.state = .ImportsBlocked
+    assert !contender(item,"y","a")
+    item.state = .SourceBlocked
+    assert !contender(item,"y","a")
+    item.state = .WorkerBlocked
+    assert !contender(item,"y","a")
+}

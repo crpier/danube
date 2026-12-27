@@ -1,0 +1,1120 @@
+namespace local
+
+priv fn repository() -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    repository_at("")?
+}
+
+priv fn repository_at(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if !root.is_empty() {
+        let stat = std.sys.Fs.lstat(root) ?? fail problem("Missing definition repository")
+        if !root.starts_with("/") || !(stat.kind is .Dir) { fail problem("Expected an absolute definition repository root") }
+    }
+    if git_at(root, ["rev-parse", "--show-prefix"], 4096)? != "\n" { fail problem("Expected repository root") }
+    let path = std.text.strip_suffix(git_at(root, ["rev-parse", "--absolute-git-dir"], 4096)?, "\n")
+        ?? fail problem("Invalid repository location")
+    std.sys.Fs.resolve(path) ?? fail problem("Cannot resolve Git directory")
+}
+
+priv fn pointer(path: str) -> flow.RegistrationHead needs { std.sys.Fs } fails { Problem } {
+    let value = std.json.decode<flow.RegistrationHead>(read_file(path, 1024)?) ?? fail problem("Invalid registration pointer")
+    if !flow.valid_head(value) { fail problem("Invalid registration pointer") }
+    value
+}
+
+priv fn publish_pointer(path: str, value: flow.RegistrationHead) -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    // Keep multi-repository decisions consistent across the final pointer
+    // change. Compilation and proposal review do not own this lock.
+    let lock = exclusive("source-policy")?
+    defer std.sys.Fs.close_quiet(move lock)
+    write_pointer(path,value)?
+}
+
+/// Caller holds exclusive source-policy and registration ownership.
+priv fn write_pointer(path: str, value: flow.RegistrationHead) -> str needs { std.sys.Fs } fails { Problem } {
+    let data = std.json.encode(value)
+    if data.len() > 1024 || !flow.valid_head(value) { fail problem("Invalid registration pointer") }
+    std.sys.Fs.write_durable(path, data, .Stable) ?? fail problem("Cannot persist registration")
+    data
+}
+
+priv fn set_pointer(path: str, value: flow.RegistrationHead) needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let data = publish_pointer(path,value)?
+    std.sys.Stdio.write_out("$data\n") ?? fail problem("Cannot write registration receipt")
+}
+
+priv fn registered(name: str, activation: str) -> snapshots.Registration needs { Channel, std.sys.Fs } fails { Problem } {
+    let bytes = checked_object(objects(false)?, activation)?
+    let raw = bytes.into_str() ?? fail problem("Invalid registration encoding")
+    let reg = snapshots.registration(name,raw) ?? fail problem("Registration identity mismatch")
+    if reg.connection is .Some(c) && connection_record(c.project)?.connection != c {
+        fail problem("Registration connection changed")
+    }
+    if reg.from_trial.is_some() && before_first_submission()? { fail problem("Missing activation trial history") }
+    if reg.from_product.is_some() && before_first_submission()? { fail problem("Missing activation product history") }
+    if reg.from_tag_creation.is_some() && before_first_submission()? { fail problem("Missing tag creation history") }
+    reg
+}
+
+priv fn resolve_tag(reference: str) -> flow.GitTag needs { std.sys.Process } fails { Problem } {
+    if !flow.tag_reference(reference) { fail problem("Expected a complete refs/tags/NAME reference") }
+    git_tag_at(reference,reference)?
+}
+
+priv fn git_tag_at(name: str, reference: str) -> flow.GitTag needs { std.sys.Process } fails { Problem } {
+    let raw = git(["for-each-ref","--format=%(objectname) %(refname) %(symref)",reference.clone()],512)?
+    let direct = std.text.strip_suffix(raw," $reference \n") ?? fail problem("Missing or symbolic Git tag")
+    if !oid(direct) { fail problem("Invalid Git tag object") }
+    let tag = flow.GitTag { reference:name.clone(),object:direct.clone(),commit:commit_id(direct)? }
+    if !flow.valid_git_tag(tag) { fail problem("Invalid Git tag binding") }
+    tag
+}
+
+priv fn activate_connected(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { Problem } {
+    let start = if args[0] == "replace" { 3u64 } else { 2u64 }
+    if args.len() < start+3 { fail problem("Expected --connection PROJECT with --plan or --expect DIGEST") }
+    let record = connection_record(args[start+1])?
+    let c = record.connection
+    let tip = connected_tip(c)?
+    let normalized: Vec<str> = []
+    for i in 0..start { normalized.push(args[i].clone()) }
+    normalized.push(tip.clone())
+    normalized.push(c.branch.clone())
+    if args[start+2] == "--from-trial" {
+        let review = TrialReviewInput {}
+        let end = start+4
+        let forward = args[0] == "replace" && args.len() > end && args[end] == "--fast-forward"
+        if forward { end += 1 }
+        if args[0] == "replace" && args.len() > end+1 && args[end] == "--reviewer" {
+            review.person = args[end+1].clone()
+            if !flow.token(review.person) { fail problem("Expected --reviewer PERSON") }
+            end += 2
+        }
+        if args[0] == "replace" && args.len() > end+1 && args[end] == "--review" {
+            review.file = args[end+1].clone()
+            if !review.file.starts_with("/") { fail problem("Expected --review /absolute/signature") }
+            end += 2
+        }
+        review.request = args[0] == "replace" && review.file.is_empty() &&
+            args.len() == end+1 && args[end] == "--request-review"
+        let plan = args.len() == end+1 && args[end] == "--plan"
+        let apply = args.len() == end+2 && args[end] == "--expect" && flow.digest(args[end+1])
+        if (!plan && !apply && !review.request) || !flow.token(args[start+3]) ||
+            (forward && !review.request && review.file.is_empty()) {
+            fail problem("Expected --connection PROJECT --from-trial RUN [--fast-forward] [--reviewer PERSON] (--request-review | [--review SIGNATURE] --plan | [--review SIGNATURE] --expect DIGEST)")
+        }
+        let link = reviewed_trial(c,args[start+3],mut normalized)?
+        if forward {
+            if apply {
+                let target = flow.BranchValidator { registration:args[1].clone(),activation:args[end+1].clone() }
+                if installed_trial(path,target,args[2],link,review)? { return 0 }
+                if tip != link.trial.commit {
+                    let prior = registered(args[1],args[2])?
+                    if prior.trial_review_team.is_some() || !review.person.is_empty() {
+                        let _ = team_review(prior,review.person)?
+                    }
+                    let _ = git(["merge-base","--is-ancestor",tip.clone(),link.trial.commit.clone()],128)
+                        ?? fail problem("Connected branch cannot fast-forward to the trial commit")
+                    std.sys.Stdio.eprintln("Waiting for the exact trial commit on the connected branch")
+                    return 3
+                }
+            } else if tip != link.trial.commit {
+                if proposal_tip(c,link.trial.branch)? != link.trial.commit { fail problem("Trial branch changed") }
+                // This substitution is preview-only. A write always uses
+                // the observed integration tip and checks it again at publication.
+                normalized[start] = link.trial.commit.clone()
+                review.prospective_tip = tip.clone()
+            }
+        } else {
+            let _ = git(["merge-base","--is-ancestor",link.trial.commit.clone(),tip.clone()],128)
+                ?? fail problem("Trial commit must be integrated into the connected branch")
+        }
+        if review.request { normalized.push("--plan") }
+        else { for i in end..args.len() { normalized.push(args[i].clone()) } }
+        return activate_definition(normalized,path,.Some(c.clone()),.Some(link),review)?
+    }
+    for i in start+2..args.len() { normalized.push(args[i].clone()) }
+    activate_definition(normalized,path,.Some(c.clone()))?
+}
+
+/// Compare both isolated adapters on the same committed entry and helper
+/// set. This runs before the registration lock and publishes no objects.
+priv fn confirm_description(options: Options, snap: snapshots.Snapshot)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let scratch = compiler_dir()?
+    defer { std.sys.Fs.remove_tree(scratch) ?? std.sys.Stdio.eprintln("Could not remove compiler scratch $scratch") }
+    let request = options.clone()
+    request.describe = true
+    let inputs: Vec<snapshots.Library> = []
+    let view = View { base:snap.base.clone() }
+    let entry = compile(request,mut view,scratch,mut inputs)?
+    let info = try { planning.describe("$scratch/out/program.wasm")? } catch { e => fail problem(e.message) }
+    if entry != snap.definition || inputs != snap.libraries || snap.evaluator != .Some(info.evaluator.clone()) ||
+        snap.plan.form != .Some(info.form.clone()) { fail problem("Trigger description differs from planned definition") }
+}
+
+priv fn activate_definition(args: [str], path: str, connection: Option<snapshots.RepositoryConnection>,
+    from_trial: Option<snapshots.TrialLink> = .None, review: TrialReviewInput = TrialReviewInput {}) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { Problem } {
+    let replace = args[0] == "replace"
+    let start = if replace { 3u64 } else { 2u64 }
+    let tagged = args.len() >= start+3 && args[start+1] == "--tag"
+    if args.len() < start + 2 || !oid(args[start]) || (!tagged && !flow.branch(args[start + 1])) {
+        fail problem("Usage: danube activate NAME COMMIT (BRANCH | --tag refs/tags/NAME) [--definitions /repository] [--git-url HTTPS_URL [--git-basic sha256//BASE64] | --github ID OWNER/REPO [--github-app APP_ID INSTALLATION_ID] [--pull-request NUMBER BASE_SHA | --merge-queue BASE_SHA]] [--cron UTC_CRON] [--queue-timeout SECONDS] [--branch-queue latest] [--pipeline NAME] [--library NAME] [--input FILE | --fixed FILE | --tree DIR | --project-tree DIR | --project-trees DIR ... | --fixed-tree DIR ... | --binary-tree DIR | --fixed-binary-tree DIR | --project-inputs DIGEST] [--import ALIAS RUN JOB SHA256 ...] [--plan | --expect DIGEST]")
+    }
+    let name = args[1]
+    let previous = if replace { args[2].clone() } else { "" }
+    let dir = repository()?
+    let paused = false
+    let original: Option<flow.RegistrationHead> = .None
+    if replace {
+        let current = pointer(path)?
+        if current.activation != previous { fail problem("Stale activation") }
+        paused = current.paused
+        original = .Some(current)
+        check_lineage(name, previous, dir)?
+        if registered(name,previous)?.connection != connection { fail problem("Cannot change a registration connection") }
+    } else if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect registration") {
+        fail problem("Name already registered; use replace with its current activation digest")
+    }
+    let flags: Vec<str> = []
+    let fixed: Vec<str> = []
+    let branch_trees: Vec<str> = []
+    let cron = ""
+    let event_key = ""
+    let trial_review_key = ""
+    let trial_review_team: Option<flow.TrialTeam> = .None
+    let queue_seconds: Option<u64> = .None
+    let branch_queue: Option<flow.BranchQueue> = .None
+    let expect = ""
+    let root = ""
+    let github: Option<snapshots.GitHubRepository> = .None
+    let remote_git: Option<snapshots.GitRemote> = .None
+    let preview = args[args.len() - 1] == "--plan"
+    let end = if preview { args.len() - 1 } else { args.len() }
+    let i = if tagged { start+3 } else { start+2 }
+    while i < end {
+        if i + 1 >= end { fail problem("Missing registration option value") }
+        let flag = args[i]
+        if flag == "--project-trees" {
+            let next = project_end(args,i+1)?
+            for j in i+1..next {
+                flags.push("--project-tree")
+                flags.push(args[j].clone())
+                branch_trees.push(args[j].clone())
+            }
+            i = next
+            continue
+        }
+        if connection.is_some() && flag != "--input" && flag != "--fixed" && flag != "--tree" && flag != "--project-tree" && flag != "--project-inputs" &&
+            flag != "--binary-tree" && flag != "--fixed-binary-tree" &&
+            flag != "--fixed-tree" && flag != "--pipeline" && flag != "--library" && flag != "--queue-timeout" &&
+            flag != "--branch-queue" && flag != "--event-key" && flag != "--trial-review-key" && flag != "--trial-review-team" &&
+            flag != "--import" && flag != "--expect" { fail problem("Unsupported option for a repository connection") }
+        if flag == "--trial-review-team" {
+            if connection.is_none() || trial_review_team.is_some() || !trial_review_key.is_empty() ||
+                i+2 >= end || !flow.token(args[i+1]) || !flow.token(args[i+2]) {
+                fail problem("Expected one --trial-review-team ORGANIZATION TEAM for a connected registration")
+            }
+            trial_review_team = .Some(review_policy(name,args[i+1],args[i+2])?)
+            i += 3
+            continue
+        }
+        if flag == "--trial-review-key" {
+            if connection.is_none() || trial_review_team.is_some() || !trial_review_key.is_empty() || !args[i+1].starts_with("/") {
+                fail problem("Expected one --trial-review-key /public-key for a connected registration")
+            }
+            trial_review_key = signatures.public_key(args[i+1]) ?? fail problem("Expected an OpenSSH Ed25519 public key")
+            i += 2
+            continue
+        }
+        if flag == "--event-key" {
+            if connection.is_none() || !event_key.is_empty() || !args[i+1].starts_with("/") {
+                fail problem("Expected one --event-key /public-key for a connected registration")
+            }
+            event_key = signatures.public_key(args[i+1]) ?? fail problem("Expected an OpenSSH Ed25519 public key")
+            i += 2
+            continue
+        }
+        if flag == "--git-url" {
+            if remote_git.is_some() || !snapshots.git_url(args[i+1]) { fail problem("Expected one credential-free --git-url HTTPS_URL") }
+            remote_git = .Some(snapshots.GitRemote { url:args[i+1].clone(),format:mirror_format()? })
+            i += 2
+            continue
+        } else if flag == "--git-basic" {
+            let .Some(remote) = remote_git else { fail problem("Use --git-url before --git-basic") }
+            if !remote.basic_pin.is_empty() || !snapshots.git_pin(args[i+1]) {
+                fail problem("Expected one --git-basic sha256//BASE64 server public key pin")
+            }
+            remote_git = .Some(snapshots.GitRemote { url:remote.url.clone(),format:remote.format,basic_pin:args[i+1].clone() })
+            i += 2
+            continue
+        } else if flag == "--github" {
+            if github.is_some() || i + 2 >= end { fail problem("Expected one --github ID OWNER/REPO") }
+            let id = std.num.parse_i64(args[i+1]) ?? fail problem("Expected a numeric GitHub repository ID")
+            let repo = snapshots.GitHubRepository { id,name:args[i+2].clone() }
+            if args[i+1] != "$id" || !snapshots.valid_github(repo) { fail problem("Invalid GitHub repository") }
+            github = .Some(repo)
+            i += 3
+            continue
+        } else if flag == "--github-app" {
+            let usage = "Expected --github ID OWNER/REPO --github-app APP_ID INSTALLATION_ID"
+            let .Some(remote) = github else { fail problem(usage) }
+            if remote.connection.is_some() || i+2 >= end { fail problem(usage) }
+            let repo = remote.clone()
+            repo.connection = .Some(snapshots.GitHubApp {
+                app:github_number(args[i+1],usage)?,installation:github_number(args[i+2],usage)? })
+            if !snapshots.valid_github(repo) { fail problem(usage) }
+            github = .Some(repo)
+            i += 3
+            continue
+        } else if flag == "--merge-queue" {
+            let .Some(remote) = github else { fail problem("Specify --github before --merge-queue") }
+            if !remote.queue_base.is_empty() || remote.pull_request.is_some() || !flow.github_sha(args[i+1]) {
+                fail problem("Expected one --merge-queue BASE_SHA without --pull-request")
+            }
+            let repo = remote.clone()
+            repo.queue_base = args[i+1].clone()
+            github = .Some(repo)
+            i += 2
+            continue
+        } else if flag == "--pull-request" {
+            let .Some(remote) = github else { fail problem("Specify --github before --pull-request") }
+            if remote.pull_request.is_some() || !remote.queue_base.is_empty() || i + 2 >= end {
+                fail problem("Expected one --pull-request NUMBER BASE_SHA without --merge-queue")
+            }
+            let number = std.num.parse_i64(args[i+1]) ?? fail problem("Invalid pull request number")
+            let pr = flow.PullRequest { number,base:args[i+2].clone() }
+            if args[i+1] != "$number" || !flow.valid_pull(pr) { fail problem("Invalid pull request number or base SHA") }
+            let repo = remote.clone()
+            repo.pull_request = .Some(pr)
+            github = .Some(repo)
+            i += 3
+            continue
+        } else if flag == "--definitions" {
+            if !root.is_empty() || !args[i + 1].starts_with("/") { fail problem("Expected one absolute definition repository") }
+            root = args[i + 1].clone()
+            i += 2
+            continue
+        } else if flag == "--expect" {
+            if preview || !expect.is_empty() || !flow.digest(args[i + 1]) {
+                fail problem("Expected one activation digest, without --plan")
+            }
+            expect = args[i + 1].clone()
+            i += 2
+            continue
+        } else if flag == "--branch-queue" {
+            if branch_queue.is_some() || args[i+1] != "latest" { fail problem("Expected one --branch-queue latest") }
+            branch_queue = .Some(.Latest)
+            i += 2
+            continue
+        } else if flag == "--queue-timeout" {
+            if queue_seconds.is_some() { fail problem("Expected one --queue-timeout") }
+            queue_seconds = .Some(queue_duration(args[i+1])?)
+            i += 2
+            continue
+        } else if flag == "--cron" {
+            if !cron.is_empty() || (try schedule.CronSchedule.parse(args[i + 1])).is_err() {
+                fail problem("Expected one valid UTC cron expression")
+            }
+            cron = args[i + 1].clone()
+            i += 2
+            continue
+        } else if flag == "--tree" || flag == "--project-tree" || flag == "--fixed-tree" ||
+            flag == "--binary-tree" || flag == "--fixed-binary-tree" {
+            flags.push(match flag {
+                "--fixed-tree" => "--tree", "--fixed-binary-tree" => "--binary-tree", _ => flag.clone(),
+            })
+            if flag != "--fixed-tree" && flag != "--fixed-binary-tree" { branch_trees.push(args[i + 1].clone()) }
+        } else if flag == "--fixed" {
+            flags.push("--input")
+            fixed.push(args[i + 1].clone())
+        } else if flag == "--import" {
+            if i + 4 >= end { fail problem("Expected --import ALIAS RUN JOB SHA256") }
+            for j in i..i+5 { flags.push(args[j].clone()) }
+            i += 5
+            continue
+        } else if flag == "--shared" || flag == "--signed-shared" || flag == "--published" {
+            let count = if flag == "--shared" { 3u64 } else { 4u64 }
+            if i + count > end { fail problem("Missing shared library repository or publisher key") }
+            for j in i..i+count { flags.push(args[j].clone()) }
+            i += count
+            continue
+        } else if flag == "--input" || flag == "--pipeline" || flag == "--library" || flag == "--project-inputs" {
+            flags.push(flag.clone())
+        } else { fail problem("Unsupported registration option") }
+        flags.push(args[i + 1].clone())
+        i += 2
+    }
+    if remote_git.is_some() {
+        if github.is_some() { fail problem("Choose either --git-url or --github") }
+        if root.is_empty() { fail problem("Remote Git requires a separate --definitions repository") }
+        if !preview && expect.is_empty() { fail problem("Remote Git requires --plan then --expect DIGEST") }
+    }
+    let tag: Option<flow.GitTag> = .None
+    if tagged {
+        if !cron.is_empty() || branch_queue.is_some() {
+            fail problem("Git tags exclude schedules and branch supersession")
+        }
+        if !preview && expect.is_empty() { fail problem("Git tags require --plan then --expect DIGEST") }
+        let pin = resolve_tag(args[start+2])?
+        if github is .Some(remote) && !snapshots.github_tag(remote,pin) {
+            fail problem("GitHub tags require SHA-1 Git without a pull request or merge queue")
+        }
+        tag = .Some(pin)
+    }
+    if github is .Some(remote) && !snapshots.valid_github(remote) { fail problem("Invalid GitHub binding") }
+    if github.is_some() && root.is_empty() { fail problem("GitHub requires a separate --definitions repository") }
+    if github.is_some() && args[start+1].starts_with("gh-readonly-queue/") {
+        fail problem("Use --merge-queue on the target branch for temporary GitHub refs")
+    }
+    if replace && registered(name,previous)?.github is .Some(old) {
+        let .Some(next) = github else { fail problem("Cannot remove GitHub verification; use a separate registration") }
+        if old.connection.is_some() && next.connection.is_none() {
+            fail problem("Cannot remove GitHub App verification; use a separate registration")
+        }
+    }
+    if replace && registered(name,previous)?.remote is .Some(old) {
+        let .Some(next) = remote_git else { fail problem("Cannot remove the reviewed Git URL; use a separate registration") }
+        if !old.basic_pin.is_empty() && next.basic_pin.is_empty() {
+            fail problem("Cannot remove Git authentication; use a separate registration")
+        }
+    }
+    let options = parse_options(flags,0,.Registration)?
+    if !options.binary_trees.is_empty() && !preview && expect.is_empty() {
+        fail problem("Binary directories require --plan then --expect DIGEST for registration")
+    }
+    if !options.project_inputs.is_empty() && !preview && expect.is_empty() {
+        fail problem("Use --project-inputs with --plan then --expect DIGEST for registration")
+    }
+    let pipeline = if options.pipeline.is_empty() { "check" } else { options.pipeline.clone() }
+    let generation = current_generation()?
+    if connection is .Some(c) {
+        if !preview && expect.is_empty() { fail problem("Repository connections require --plan then --expect DIGEST") }
+        check_entry(args[start],pipeline,c)?
+        if replace {
+            let prior = registered(name,previous)?
+            if from_trial.is_some() {
+                trial_review_key = prior.trial_review_key.clone()
+                trial_review_team = prior.trial_review_team.clone()
+            }
+            if prior.pipeline != pipeline { fail problem("Cannot change a connected pipeline entry") }
+            let _ = git(["merge-base","--is-ancestor",prior.definition.clone(),args[start].clone()],128)
+                ?? fail problem("Connected definition must descend from the previous activation")
+        }
+    }
+    if tagged && !options.grants.is_empty() { fail problem("Git tags exclude registered imports") }
+    if github is .Some(remote) && !remote.queue_base.is_empty() &&
+        (!cron.is_empty() || !options.grants.is_empty() || branch_queue.is_some()) {
+        fail problem("Merge queues exclude schedules, imports and branch supersession")
+    }
+    if github is .Some(remote) && remote.pull_request.is_some() && (!cron.is_empty() || !options.grants.is_empty()) {
+        fail problem("Pull request checks exclude schedules and imports")
+    }
+    if !options.grants.is_empty() && !cron.is_empty() { fail problem("Registered imports require branch checks without a schedule") }
+    for tree in options.trees {
+        for file in options.allowed {
+            if intersects(file,tree) {
+                fail problem("Overlapping registration file and directory grants")
+            }
+        }
+    }
+    options.scope = .Commit
+    options.since = args[start].clone()
+    let provider = ""
+    let view = if root.is_empty() { git_view(options)? } else {
+        let origin = repository_at(root)?
+        if origin == dir { fail problem("Use --definitions only for a separate repository") }
+        if commit_at(root, options.since)? != options.since { fail problem("Expected exact definition commit") }
+        provider = hash("danube-definition-v1:$origin")
+        let deferred: Vec<str> = []
+        for file in options.allowed {
+            let frozen = for item in fixed { if item == file { break true } } else { false }
+            if !frozen { deferred.push(file.clone()) }
+        }
+        View { base: options.since.clone(), definition_root: root, deferred }
+    }
+    view.branch_trees = branch_trees
+    let scratch = compiler_dir()?
+    defer { std.sys.Fs.remove_tree(scratch) ?? std.sys.Stdio.eprintln("Could not remove compiler scratch $scratch") }
+    let libraries: Vec<snapshots.Library> = []
+    let definition = compile(options, mut view, scratch, mut libraries)?
+    let wasm = "$scratch/out/program.wasm"
+    let initial = initial_proposal(wasm)?
+    if !options.project_inputs.is_empty() {
+        apply_project_inputs(mut options,initial.proposal.plan)?
+        view.branch_trees = options.trees.clone()
+        if !view.definition_root.is_empty() { view.deferred = options.allowed.clone() }
+    }
+    let (snap, _) = prepare(initial, options, move view, definition)?
+    if suite_plan(snap.plan) { fail problem("Cannot register a sharded suite as a branch check") }
+    for stage in snap.plan.stages {
+        for task in stage.tasks {
+            if task.scratch.is_some() { fail problem("Cannot register a scratch check") }
+            if task.guest_service.is_some() { fail problem("Cannot register a guest service check") }
+        }
+    }
+    snap.imports = capture_imports(snap.plan, options.grants)?
+    check_upstreams(name,snap.imports)?
+    let count = options.allowed.len()
+    for tree in snap.trees {
+        for file in tree.paths {
+            fixed.push(file.clone())
+            count += 1
+        }
+    }
+    if snap.files.len() != count || snap.trees.len() != options.trees.len() {
+        fail problem("Registration grants must exactly match the definition inputs")
+    }
+    if fixed.len() > 64 { fail problem("At most 64 fixed files including directory members") }
+    snap.worker = identity(destination()?)
+    snap.queue_seconds = queue_seconds
+    snap.branch_queue = branch_queue
+    snap.libraries = libraries
+    if snap.plan.form is .Some(form) && form.triggers.is_some() {
+        let .Some(c) = connection else { fail problem("Declared triggers require a repository connection") }
+        cron = snapshots.connected_schedule(c.branch,snap.plan) ?? fail problem("Trigger must match the connected branch")
+        confirm_description(options,snap)?
+    }
+    if (trial_review_team.is_some() || !trial_review_key.is_empty()) && (!fixed.is_empty() || !cron.is_empty() || !event_key.is_empty() ||
+        !snap.trees.is_empty() || queue_seconds.is_some() || branch_queue.is_some()) {
+        fail problem("Trial review requires branch file grants without schedules, event keys or queue policy")
+    }
+    let encoded = std.json.encode(snap)
+    if encoded.len() > snapshots.SNAPSHOT_BYTES { fail problem("Encoded source exceeds 16 MiB") }
+    let source = hash(encoded)
+    let reg = snapshots.Registration {
+        name: name.clone(), repository: dir, branch: if tagged { "" } else { args[start + 1].clone() }, tag,
+        definition: args[start].clone(), snapshot: source, fixed, previous, cron, provider, github, remote:remote_git,
+        pipeline,connection:connection.clone(),event_key,from_trial:from_trial.clone(),trial_review_key,trial_review_team,
+        validator: flow.validator_digest(validation_graph(snap)?),
+    }
+    // Independent restores can have the same predecessor and checkout.
+    // Connected checks also use this generation for event authorization.
+    if connection.is_some() { reg.connection_generation = generation }
+    else { reg.approval_generation = generation }
+    if original is .Some(prior) {
+        let period = flow.registration_period(prior) ?? fail problem("Invalid registration period")
+        reg.prior_period = "$period"
+        reg.restoration = prior.suspension.clone()
+    }
+    if connection is .Some(c) {
+        reg.tracked_paths = snapshots.tracked_paths(snap,reg.fixed) ?? fail problem("Tracked paths must cover all branch files and tree roots without imports")
+        if !snap.imports.is_empty() && !snapshots.connected_imports_allowed(reg) {
+            fail problem("Connected imports require explicit branch approval without schedules or event and review keys")
+        }
+        check_trial_template(reg,snap,paused,review.prospective_tip)?
+        if from_trial.is_some() { check_trial_review(mut reg,snap,review)? }
+        // Compilation used immutable Git objects. An import pin identifies
+        // one producer receipt; live sharing is decided at admission.
+        // Compare the entire pointer, including an intervening pause/resume,
+        // under the same lock as publication. Maintenance fences restore.
+        let lock = state_lock("registration-$name",!preview)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if original is .Some(prior) {
+            if pointer(path)? != prior { fail problem("Registration changed during activation") }
+            if registered(name,reg.previous)?.connection != connection { fail problem("Registration connection changed") }
+        } else if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect registration") {
+            fail problem("Name already registered during activation")
+        }
+        if !review.prospective_tip.is_empty() {
+            let .Some(link) = reg.from_trial else { fail problem("Missing prospective trial") }
+            if !preview || reg.definition != link.trial.commit || proposal_tip(c,link.trial.branch)? != reg.definition {
+                fail problem("Expected a preview of the current trial branch")
+            }
+            confirm_connection(c,review.prospective_tip)?
+        } else if preview { confirm_connection(c,reg.definition)? }
+        if review.request {
+            if snapshots.activated_validator(reg,snap).is_none() { fail problem("Invalid trial review template") }
+            let packet = snapshots.trial_review_packet(reg,snap) ?? fail problem("Invalid trial review or packet exceeds 16 KiB")
+            std.sys.Stdio.write_out(packet) ?? fail problem("Cannot print trial review")
+            return 0
+        }
+        return finish_activation(path,reg,snap,wasm,preview,paused,expect,review.prospective_tip)?
+    }
+    finish_activation(path,reg,snap,wasm,preview,paused,expect)?
+}
+
+priv fn finish_activation(path: str, reg: snapshots.Registration, snap: snapshots.Snapshot, wasm: str,
+    preview: bool, paused: bool, expect: str, fast_forward_from: str = "") -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let record = std.json.encode(reg)
+    if snapshots.registration(reg.name,record).is_none() || snapshots.activated_validator(reg,snap).is_none() {
+        fail problem("Invalid activated template")
+    }
+    if preview { return activation_diff(reg, snap, .Some(paused),std.sys.Clock.wall().ns,fast_forward_from)? }
+    if !fast_forward_from.is_empty() { fail problem("Cannot publish a prospective trial") }
+    let activation = hash(record)
+    if !expect.is_empty() && expect != activation { fail problem("Activation differs from preview") }
+    if reg.tag is .Some(pin) && resolve_tag(pin.reference)? != pin { fail problem("Git tag changed during activation") }
+    let _ = retain(snap, reg.snapshot, wasm)?
+    publish(objects(false)?, activation, record)?
+    if reg.trial_review_team.is_some() {
+        publish_team_activation(path,reg,flow.RegistrationHead { activation,paused })?
+        return 0
+    }
+    if reg.connection is .Some(c) { confirm_connection(c,reg.definition)? }
+    let since = if reg.cron.is_empty() { "" } else { std.time.format_rfc3339(std.sys.Clock.wall()) }
+    set_pointer(path, flow.RegistrationHead { activation, paused, since })?
+    0
+}
+
+@derive(std.Json)
+priv struct Poll {
+    checkout: flow.Checkout, source: str, worker: str, image: str,
+    @std.Json(omit_empty) remote: Option<snapshots.GitRemote> = .None,
+    @std.Json(omit_empty) github: Option<snapshots.GitHubRepository> = .None,
+    @std.Json(omit_empty) queue_seconds: Option<u64> = .None,
+    @std.Json(omit_empty) branch_queue: Option<flow.BranchQueue> = .None,
+    @std.Json(omit_empty) imports: Vec<flow.Import> = [],
+    @std.Json(omit_empty) trees: Vec<snapshots.Tree> = [],
+    @std.Json(omit_empty) libraries: Vec<snapshots.Library> = [],
+    fixed: Vec<str>, inputs: Vec<str>, receipt: Option<flow.Ack>,
+}
+
+priv fn print_delivery(value: flow.Delivery) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(value)}\n") ?? fail problem("Cannot write Git delivery receipt")
+    0
+}
+
+/// Ask the controller first: an exact retry can recover a receipt even
+/// during a provider outage. Add context without hiding the original error.
+priv fn poll_problem(reg: snapshots.Registration, original: Problem) -> Problem
+    needs { Channel, std.sys.Fs, std.sys.Clock } {
+    if reg.github is .Some(repo) && repo.connection.is_none() {
+        let state = Channel.storage() ?? return original.clone()
+        if githubapp.public_limit(state) is .Some(err) { return problem("${original.message}; ${err.message}") }
+    }
+    original.clone()
+}
+
+priv fn route_source(reg: snapshots.Registration, route: flow.Routing) -> u8
+    needs { Channel, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let response = Channel.call(.Route(route.clone()))?
+    if response is .SourceHistoryFull { fail problem("Delivery history full; no new decision was recorded") }
+    let .Delivery(receipt) = response else { fail poll_problem(reg,problem("Git delivery conflict")) }
+    if !flow.same_delivery(receipt,route.event) {
+        fail problem("Invalid Git delivery receipt")
+    }
+    if route.all_imports.is_some() {
+        let .Some(.Submit { graph, .. }) = route.admission else { fail problem("Missing import admission") }
+        let events = flow.import_events(reg.name,route.event.activation,route.event.subject,graph.imports)
+            ?? fail problem("Invalid import deliveries")
+        let batch = import_batch(events)?
+        if batch.run != receipt.run || batch.archived { fail problem("Unexpected consumer validation") }
+        for item in batch.items { if !item.received { fail problem("Incomplete import deliveries") } }
+        return print_import_batch(batch)?
+    }
+    print_delivery(receipt)?
+}
+
+/// Resolve the complete receipt from the reviewed template. A retry is
+/// identified independently of the current checkout and registration.
+priv fn deliver_import(args: [str], path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if (args.len() == 5 || (args.len() == 6 && args[5] == "--plan") ||
+        (args.len() == 7 && args[5] == "--expect" && flow.digest(args[6]))) && args[4] == "--all" &&
+        flow.digest(args[2]) && oid(args[3]) {
+        return deliver_all_imports(args,path)?
+    }
+    if args.len() != 8 || !flow.digest(args[2]) || !oid(args[3]) || !flow.token(args[4]) ||
+        !flow.token(args[5]) || !flow.token(args[6]) || !flow.digest(args[7]) {
+        fail problem("Usage: danube deliver-import NAME ACTIVATION COMMIT (ALIAS RUN JOB SHA256 | --all [--plan | --expect DIGEST])")
+    }
+    let id = flow.DeliveryId { registration:args[1].clone(),delivery:flow.import_delivery(args[2],args[5],args[6]) }
+    if before_first_submission()? { fail problem("No upstream run") }
+    let prior = Channel.call(.Delivery(id.clone()))?
+    let entry = if prior is .Delivery(saved) {
+        saved.event.upstream.clone() ?? fail problem("Import delivery conflict")
+    } else {
+        if !(prior is .Missing) { fail problem("Cannot confirm previous import delivery") }
+        let current = pointer(path)?
+        if current.activation != args[2] { fail problem("Stale activation") }
+        let reg = registered(args[1],current.activation)?
+        if reg.github.is_some() || reg.remote.is_some() || reg.tag.is_some() {
+            fail problem("Expected a local branch with registered imports")
+        }
+        let snap = activated_snapshot(reg)?
+        for input in snap.imports {
+            if input.alias == args[4] { break input.clone() }
+        } else { fail problem("Unknown registered import") }
+    }
+    if entry.alias != args[4] || entry.run != args[5] || entry.job != args[6] || entry.artifact.digest != args[7] {
+        fail problem("Import delivery conflict")
+    }
+    let event = flow.SourceEvent { id,activation:args[2].clone(),subject:args[3].clone(),upstream:.Some(entry) }
+    if !flow.valid_event(event) { fail problem("Invalid import delivery") }
+    if prior is .Delivery(saved) {
+        if !flow.same_delivery(saved,event) { fail problem("Import delivery conflict") }
+        return print_delivery(saved)?
+    }
+    poll(args[1],path,.Delivery(event))?
+}
+
+/// Check the transport receipt before consulting the mutable registration
+/// or Git ref. The registration lock spans capture and controller acceptance.
+priv fn delivery(args: [str], path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let lookup = args[0] == "delivery"
+    let explain = lookup && args.len() == 4 && args[3] == "--explain"
+    if (lookup && !explain && args.len() != 3) || (!lookup && args.len() != 5 && args.len() != 7) ||
+        !flow.delivery_id(args[2]) || (!lookup && !flow.token(args[2])) {
+        fail problem("Usage: danube delivery NAME ID [--explain] | deliver NAME ID ACTIVATION COMMIT [--merge-group GROUP | --branch BRANCH]")
+    }
+    let id = flow.DeliveryId { registration: args[1].clone(), delivery: args[2].clone() }
+    if explain {
+        if before_first_submission()? { fail problem("Unknown Git delivery") }
+        let response = Channel.call(.ExplainDelivery(id.clone()))?
+        if response is .Missing { fail problem("Unknown Git delivery") }
+        let .ExplainedDelivery(view) = response else { fail problem("Delivery explanation unavailable") }
+        let tracked = view.receipt.event.tip is .Some(t) && t.intake.is_some()
+        if tracked != view.github_match.is_some() ||
+            (view.github_match is .Some(token) && !token.is_empty() && !flow.push_id(token)) {
+            fail problem("Invalid GitHub intake explanation")
+        }
+        if view.receipt.event.id != id || flow.delivery_reason(view.receipt) != .Some(view.reason) ||
+            view.receipt.run.is_some() != view.result.is_some() ||
+            !flow.matches_product_link(view) { fail problem("Invalid delivery explanation") }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write delivery explanation")
+        return 0
+    }
+    let prior = if Channel.origin().is_none() && !(std.sys.Fs.exists("${Channel.storage()?}/controller.lock")
+        ?? fail problem("Cannot inspect controller state")) { flow.Reply.Missing }
+        else { Channel.call(.Delivery(id.clone()))? }
+    if lookup {
+        let .Delivery(receipt) = prior else { fail problem("Unknown Git delivery") }
+        if receipt.event.id != id { fail problem("Unexpected delivery identity") }
+        return print_delivery(receipt)?
+    }
+    let event = flow.SourceEvent { id, activation: args[3].clone(), subject: args[4].clone() }
+    if args.len() == 7 && args[5] == "--branch" {
+        if !flow.branch(args[6]) { fail problem("Expected --branch BRANCH") }
+        let subscribed = if prior is .Delivery(saved) {
+            let .Some(b) = saved.event.branches else { fail problem("Git delivery conflict") }
+            b.subscribed.clone()
+        } else {
+            let head = pointer(path)?
+            if event.activation != head.activation { fail problem("Stale activation") }
+            let reg = registered(args[1],head.activation)?
+            if reg.connection.is_none() { fail problem("--branch requires a connected registration") }
+            reg.branch.clone()
+        }
+        event.branches = .Some(flow.BranchMatch { pushed:args[6].clone(),subscribed })
+    } else if args.len() == 7 {
+        if args[5] != "--merge-group" || !flow.token(args[6]) { fail problem("Expected --merge-group GROUP") }
+        event.merge_group = args[6].clone()
+    }
+    if !flow.valid_event(event) { fail problem("Expected activation digest and full Git commit ID") }
+    if prior is .Delivery(receipt) {
+        if receipt.event != event { fail problem("Git delivery conflict") }
+        return print_delivery(receipt)?
+    }
+    if !(prior is .Missing) { fail problem("Cannot confirm previous Git delivery") }
+    poll(args[1], path, .Delivery(event))?
+}
+
+/// An activation can precede the very first submission. Read-only
+/// observations must leave an uninitialized controller that way.
+priv fn before_first_submission() -> bool needs { Channel, std.sys.Fs } fails { Problem } {
+    let state = Channel.storage()?
+    Channel.origin().is_none() &&
+        !(std.sys.Fs.exists("$state/controller.lock") ?? fail problem("Cannot inspect controller state")) &&
+        !(std.sys.Fs.exists("$state/danube.db") ?? fail problem("Cannot inspect controller state"))
+}
+
+priv fn verdict(args: [str], current: flow.RegistrationHead) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.len() != 4 && (args.len() != 6 || args[4] != "--merge-group" || !flow.token(args[5])) {
+        fail problem("Usage: danube verdict NAME ACTIVATION COMMIT [--merge-group GROUP]")
+    }
+    let q = flow.ValidationSubject {
+        registration: args[1].clone(), activation: args[2].clone(), commit: args[3].clone(),
+        merge_group: if args.len() == 6 { args[5].clone() } else { "" },
+    }
+    if !flow.valid_event(flow.validation_event(q)) { fail problem("Expected activation digest and full Git commit ID") }
+    if current.activation != q.activation { fail problem("Stale activation") }
+    if current.paused { fail problem("Registration is paused") }
+    let reg = registered(q.registration, q.activation)?
+    if !flow.digest(reg.validator) { fail problem("Replace this older activation before requesting a verdict") }
+    let result = if before_first_submission()? {
+        flow.ValidationVerdict { subject: q.clone(), definition: reg.definition.clone(), state: .Missing }
+    } else {
+        match Channel.call(.Verdict(q.clone()))? {
+            .Verdict(value) => value.clone(),
+            .ArchivedVerdict(record) => {
+                if !flow.valid_archived_verdict(q,record) || record.verdict.definition != reg.definition {
+                    fail problem("Unexpected archived verdict")
+                }
+                return print_archive(record)?
+            },
+            _ => fail problem("Cannot establish validation verdict"),
+        }
+    }
+    if !flow.valid_verdict(q, result) || result.definition != reg.definition { fail problem("Unexpected validation verdict") }
+    print_verdict(result)?
+}
+
+priv fn decode_verdict(response: http.ClientResponse, q: flow.ValidationSubject) -> flow.Reply fails { Problem } {
+    if (try response.json<flow.ValidationVerdict>()) is .Ok(v) && flow.valid_verdict(q,v) { return .Verdict(v.clone()) }
+    let record = response.json<flow.ArchivedVerdict>() ?? fail problem("Invalid verdict")
+    if !flow.valid_archived_verdict(q,record) { fail problem("Invalid archived verdict") }
+    .ArchivedVerdict(record)
+}
+
+priv fn print_archive(record: flow.ArchivedVerdict) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(record)}\n") ?? fail problem("Cannot write archived verdict")
+    3
+}
+
+priv fn print_verdict(result: flow.ValidationVerdict) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot write verdict")
+    match result.state { .Succeeded => 0, .Failed | .Cancelled => 1, .Pending | .Missing => 3 }
+}
+
+/// Release the registration and maintenance locks between invocations.
+/// A paused or replaced activation stops the watcher just like a one-shot tick.
+priv fn watch_schedule(name: str, activation: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { Problem } {
+    let args = ["tick", name.clone(), activation.clone()]
+    loop {
+        let code = registration(args)?
+        if code != 0 { return code }
+        let now = std.sys.Clock.wall().ns
+        if now <= 0 { fail problem("Invalid schedule clock") }
+        std.sys.Clock.sleep(std.time.nanos((60_000_000_000 - now % 60_000_000_000).to_u64()))
+    }
+}
+
+priv fn history(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Problem } {
+    if args.len() < 2 || args.len() > 3 { fail problem("Usage: danube occurrences NAME [BEFORE_UTC]") }
+    let q = flow.HistoryRequest { name: args[1].clone(), before: if args.len() == 3 { args[2].clone() } else { "" } }
+    if !flow.valid_history_request(q) { fail problem("Expected registration and optional UTC minute") }
+    let .Occurrences(page) = Channel.call(.Occurrences(q))? else { fail problem("Cannot read schedule history") }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write schedule history")
+    0
+}
+
+priv fn calendar(tick: flow.Tick) -> flow.Calendar needs { Channel } fails { Problem } {
+    let response = Channel.call(.Tick(tick.clone()))?
+    if response is .SourceHistoryFull { fail problem("Schedule history full; no new decision was recorded") }
+    let .Calendar(view) = response else { fail problem("Schedule changed; check the current registration") }
+    if view.name != tick.name || view.activation != tick.activation { fail problem("Invalid schedule response") }
+    if !tick.intended.is_empty() {
+        let .Some(item) = view.latest else { fail problem("Missing scheduled decision") }
+        if item.name != tick.name || item.activation != tick.activation || item.intended != tick.intended {
+            fail problem("Unexpected scheduled decision")
+        }
+    }
+    view.clone()
+}
+
+priv fn print_calendar(view: flow.Calendar) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write schedule response")
+    0
+}
+
+priv fn scheduled(args: [str], path: str, current: flow.RegistrationHead) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let inspect = args[0] == "schedule"
+    if (inspect && args.len() != 2) || (!inspect && args.len() != 3) {
+        fail problem("Usage: danube schedule NAME | tick NAME ACTIVATION [--watch]")
+    }
+    if !inspect && args[2] != current.activation { fail problem("Stale activation") }
+    if !inspect && current.paused { fail problem("Registration is paused") }
+    if registered(args[1], current.activation)?.cron.is_empty() { fail problem("No schedule for this registration") }
+    let tick = flow.Tick { name: args[1].clone(), activation: current.activation.clone() }
+    let view = calendar(tick)?
+    if inspect || view.due.is_none() { return print_calendar(view)? }
+    let .Some(intended) = view.due else { fail problem("Missing intended minute") }
+    tick.intended = intended.clone()
+    if !view.needs_source { return print_calendar(calendar(tick)?)? }
+    poll(args[1], path, .Schedule(tick))?
+}
+
+priv fn validation_graph(snap: snapshots.Snapshot) -> flow.Graph fails { Problem } {
+    snapshots.validation_graph(snap) ?? fail problem("Invalid registration graph")
+}
+
+priv enum PollCause {
+    Preview, Current, Fetch { activation: str, expected: str }, Delivery(flow.SourceEvent), Schedule(flow.Tick),
+}
+
+priv fn poll(name: str, path: str, cause: PollCause, batch: str = "") -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let current = pointer(path)?
+    if cause is .Fetch { activation, .. } && (current.paused || current.activation != activation) {
+        fail problem("Expected the current active registration")
+    }
+    if current.paused { fail problem("Registration is paused") }
+    if cause is .Delivery(event) && event.activation != current.activation { fail problem("Stale activation") }
+    let reg = registered(name, current.activation)?
+    if reg.validator.is_empty() { fail problem("Replace this older activation before admitting new checks") }
+    if repository()? != reg.repository { fail problem("Registration belongs to another repository") }
+    // Delivery lookup and the due/overlap decision have already happened.
+    // Only a new event or a due, runnable tick needs fresh Git objects.
+    if cause is .Delivery(event) && flow.branch_filtered(event) {
+        let .Some(c) = reg.connection else { fail problem("Expected a connected registration") }
+        let .Some(b) = event.branches else { fail problem("Missing branch observation") }
+        let observed = proposal_tip(c,b.pushed)?
+        if observed != event.subject { fail problem("Expected the current pushed branch commit") }
+        return route_source(reg,flow.Routing { event:event.clone(),observed,admission:.None })?
+    }
+    let automatic = reg.remote.is_some() && (cause is .Delivery(_) || cause is .Schedule(_))
+    // Signed intake already owns its fetch lock. A tracked GitHub
+    // observation must fetch independently of the webhook queue.
+    let tracked = reg.github.is_some() && cause is .Delivery(d) && d.tip.is_some()
+    if automatic || tracked || cause is .Fetch { .. } {
+        let guard = exclusive("fetch-${current.activation}")?
+        defer std.sys.Fs.close_quiet(move guard)
+        if reg.remote is .Some(remote) {
+            let width = snapshots.git_width(remote.format)
+            if cause is .Delivery(event) && (reg.tag.is_some() || !snapshots.direct_delivery(remote.format,event)) {
+                fail problem("Remote Git deliveries require a branch commit without a merge group")
+            }
+            if cause is .Fetch { expected, .. } && !expected.is_empty() && expected.len() != width {
+                fail problem("Expected a commit matching the Git mirror format")
+            }
+            if mirror_format()? != remote.format { fail problem("Unexpected Git mirror format") }
+            let destination = snapshots.git_reference(reg,"") ?? fail problem("Invalid Git remote")
+            fetch_staged(reg,"",destination)?
+        } else {
+            if cause is .Fetch { expected, .. } && !expected.is_empty() && !flow.github_sha(expected) {
+                fail problem("Expected a full GitHub commit ID")
+            }
+            fetch_github(reg,"")?
+        }
+        return capture_poll(reg,current.activation,cause)?
+    }
+    capture_poll(reg,current.activation,cause,batch)?
+}
+
+priv fn capture_poll(reg: snapshots.Registration, activation: str, cause: PollCause, batch: str = "") -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let name = reg.name
+    let explain = cause is .Preview
+    let incoming: Option<flow.SourceEvent> = match cause { .Delivery(event) => .Some(event.clone()), _ => .None }
+    let scheduled_tick: Option<flow.Tick> = match cause { .Schedule(tick) => .Some(tick.clone()), _ => .None }
+    let group = match incoming { .Some(event) => event.merge_group.clone(), .None => "" }
+    let tip = if reg.connection.is_some() {
+        let .Some(format) = snapshots.delivery_format(reg) else { fail problem("Invalid repository connection") }
+        if incoming is .Some(event) && !snapshots.direct_delivery(format,event) {
+            fail problem("Repository connections require direct branch commits")
+        }
+        let (id,entry) = inspect_entry(reg)?
+        if !entry.interrupted.is_empty() {
+            fail problem("Connected pipeline interrupted at ${entry.interrupted}; inspect registration $name --entry and review a replacement")
+        }
+        id
+    } else { match reg.tag {
+        .Some(pin) => {
+            if incoming.is_some() || scheduled_tick.is_some() { fail problem("Git tags require an explicit poll") }
+            let reference = snapshots.git_reference(reg,group) ?? fail problem("Invalid tag activation")
+            if git_tag_at(pin.reference,reference)? != pin { fail problem("Git tag changed; review a replacement activation") }
+            pin.commit.clone()
+        },
+        .None => {
+            let reference = snapshots.git_reference(reg,group) ?? fail problem("GitHub merge group does not match the activation")
+            let id = std.text.trim(git(["show-ref", "--hash", "--verify", reference], 128)?)
+            if !oid(id) || commit_id(id)? != id { fail problem("Cannot resolve branch commit") }
+            id.clone()
+        },
+    } }
+    if cause is .Fetch { expected, .. } && !expected.is_empty() && tip != expected {
+        if reg.remote.is_some() { fail problem("Fetched Git ref differs from expected commit") }
+        if reg.tag.is_some() { fail problem("Fetched GitHub tag differs from expected commit; review the activation") }
+        fail problem("Fetched GitHub head differs from expected commit; inspect pushes --tip again")
+    }
+    if incoming is .Some(event) && event.subject != tip {
+        if event.tip.is_some() { fail problem("Git branch differs from expected observation") }
+        if event.external.is_some() { fail problem("Expected the current connected branch commit") }
+        if event.upstream.is_some() { fail problem("Expected the current consumer branch commit") }
+        return route_source(reg,flow.Routing { event: event.clone(), observed: tip.clone(), admission: .None })?
+    }
+    let snap = activated_snapshot(reg)?
+    if incoming is .Some(event) && flow.path_filtered(event) {
+        return route_source(reg,flow.Routing { event:event.clone(),observed:tip.clone(),admission:.None })?
+    }
+    if !snap.imports.is_empty() {
+        if !group.is_empty() || scheduled_tick.is_some() { fail problem("Registered imports require branch checks") }
+        if explain { check_upstreams(name,snap.imports)? }
+    }
+    let subject = View { base: tip.clone() }
+    for i in 0..snap.trees.len() {
+        if !snap.trees[i].paths.is_empty() { continue }
+        let root = snap.trees[i].root.clone()
+        let tree = tree_at(root, .Commit, mut subject,snap.trees[i].project)?
+        tree.binary = snap.trees[i].binary
+        if snapshots.bind_tree(mut snap,i,tree) is .Some(issue) { fail capture_problem(issue) }
+    }
+    let inputs = commit_inputs(reg.repository,tip,reg.fixed,snap.trees,mut snap.files,.Capture)?
+    check_tree_capture(snap)?
+    let checkout = flow.Checkout {
+        registration: name.clone(), activation: activation.clone(), branch: reg.branch.clone(),
+        definition: reg.definition.clone(), subject: tip.clone(), merge_group: group, tag:reg.tag.clone(),
+        provider: reg.provider.clone(), pull_request:snapshots.pull_request(reg), queue_base:snapshots.queue_base(reg),
+    }
+    if scheduled_tick is .Some(tick) { checkout.intended = tick.intended.clone() }
+    snap.checkout = .Some(checkout.clone())
+    snap.base = tip.clone()
+    let encoded = std.json.encode(snap)
+    if encoded.len() > snapshots.SNAPSHOT_BYTES { fail problem("Encoded source exceeds 16 MiB") }
+    let source = hash(encoded)
+    let receipt: Option<flow.Ack> = .None
+    if !explain {
+        let initial = validation_graph(snap)?
+        initial.checkout = .Some(checkout.clone())
+        publish(objects(false)?,source,encoded,snapshots.SNAPSHOT_BYTES)?
+        if scheduled_tick is .Some(tick) {
+            let request = tick.clone()
+            let key = flow.tick_key(tick.activation, tick.intended)
+            request.admission = .Some(.Submit { key, source: source.clone(), graph: initial })
+            return print_calendar(calendar(request)?)?
+        }
+        let event = incoming ?? flow.SourceEvent {
+            id: flow.DeliveryId { registration: name.clone(), delivery: "poll" },
+            activation: activation.clone(), subject: tip.clone(),
+        }
+        let cmd = flow.Command.Submit { key: flow.check_key(event), source: source.clone(), graph: initial }
+        if incoming.is_some() {
+            let route = flow.Routing { event:event.clone(),observed:tip.clone(),admission:.Some(cmd) }
+            if !batch.is_empty() { route.all_imports = .Some(true); route.import_expect = batch.clone() }
+            return route_source(reg,route)?
+        }
+        let ack = try { send(cmd)? } catch { err => fail poll_problem(reg,err) }
+        receipt = .Some(ack)
+    }
+    let report = Poll { checkout, source, worker: snap.worker, image: snap.image, libraries: snap.libraries, trees: snap.trees,
+        github:reg.github.clone(), remote:reg.remote.clone(), queue_seconds:snap.queue_seconds, branch_queue:snap.branch_queue,
+        imports: snap.imports, fixed: reg.fixed.clone(), inputs, receipt }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot write poll receipt")
+    0
+}
+
+priv fn registration(args: [str]) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { Problem } {
+    if args.len() < 2 || !flow.token(args[1]) { fail problem("Expected a registration name") }
+    let state = Channel.storage()?
+    let create = args[0] == "activate"
+    let dir = "$state/registrations"
+    let path = "$dir/${args[1]}"
+    if create && args.len() >= 3 && args[args.len() - 1] == "--plan" && args[2] != "--connection" {
+        // A first preview needs no installation. It has no side effects on
+        // registration state; a later commit checks ownership under lock.
+        if !state.starts_with("/") { fail problem("Expected an absolute local state directory") }
+        if !(std.sys.Fs.exists(state) ?? fail problem("Cannot check local state")) { return activate_definition(args,path,.None)? }
+        private_dir(state, false)?
+        if !(std.sys.Fs.exists(dir) ?? fail problem("Cannot inspect registrations")) { return activate_definition(args,path,.None)? }
+    }
+    private_dir(state, create)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    if args[0] == "poll" && args.len() == 4 && args[2] == "--track" {
+        private_dir(dir,false)?
+        return track_tip(args[1],path,args[3])?
+    }
+    if args[0] == "poll" && args.len() == 4 && (args[2] == "--tip" || args[2] == "--watch") {
+        private_dir(dir,false)?
+        return git_tip(args[1],path,args[3],args[2] == "--watch")?
+    }
+    if args[0] == "pushes" && args.len() >= 4 && args[3] == "--app-deliveries" {
+        private_dir(dir,false)?
+        return inspect_deliveries(args,path)?
+    }
+    if args[0] == "pushes" && args.len() >= 4 && args[3] == "--delivery-scan" {
+        private_dir(dir,false)?
+        return delivery_scan(args,path)?
+    }
+    if args[0] == "pushes" && args.len() == 4 && args[3] == "--tip" {
+        private_dir(dir,false)?
+        return inspect_tip(args[1],path,args[2])?
+    }
+    if args[0] == "refresh-base" {
+        private_dir(dir,false)?
+        return refresh_base(args,path)?
+    }
+    // Keep the published check available until the final comparison.
+    // Pinned upstream checks use their own shared source-policy lock.
+    let start = if create { 2u64 } else { 3u64 }
+    if args[0] == "replace" && args.len() > 3 && args[3] == "--delegate-trial" {
+        private_dir(dir,false)?
+        return delegate_trial(args,path)?
+    }
+    if args[0] == "replace" && args.len() > 3 && args[3] == "--follow-product" {
+        private_dir(dir,false)?
+        return follow_product(args,path)?
+    }
+    if args[0] == "replace" && args.len() > 3 && args[3] == "--from-product" {
+        private_dir(dir,false)?
+        return replace_product(args,path)?
+    }
+    if args[0] == "replace" && args.len() > 3 && args[3] == "--from-tag-creation" {
+        private_dir(dir,false)?
+        return replace_tag_creation(args,path)?
+    }
+    if (create || args[0] == "replace") && args.len() > start && args[start] == "--connection" {
+        private_dir(dir,create)?
+        return activate_connected(args,path)?
+    }
+    // Both the Git reader and the controller hold this lock through
+    // admission. Activation changes always require exclusive ownership.
+    let writing = create || args[0] == "replace" || args[0] == "pause" || args[0] == "unpause"
+    let lock = state_lock("registration-${args[1]}", writing)?
+    defer std.sys.Fs.close_quiet(move lock)
+    private_dir(dir, create)?
+    if args[0] == "replace" && args.len() >= 4 && args[3] == "--retained" { return renew_validator(args,path)? }
+    if create || args[0] == "replace" { return activate_definition(args,path,.None)? }
+    if args[0] == "pushes" { return github_pushes(args,path)? }
+    if args[0] == "deliver-import" { return deliver_import(args,path)? }
+    if args[0] == "request-check" || args[0] == "deliver-check" { return external_check(args,path)? }
+    if args[0] == "deliver" || args[0] == "delivery" { return delivery(args, path)? }
+    if args[0] == "poll" {
+        let usage = "Usage: danube poll NAME [--plan | --fetch ACTIVATION [--expect HEAD_SHA] | --tip ACTIVATION | --watch ACTIVATION [--interval SECONDS] | --track ACTIVATION[:SIGNED_SUCCESSOR|:team:POLICY] [--interval SECONDS]]"
+        if args.len() >= 3 && args[2] == "--fetch" {
+            let pinned = args.len() == 6 && args[4] == "--expect" && oid(args[5]) && args[5] != std.text.repeat("0",args[5].len())
+            if args.len() != 4 && !pinned { fail problem(usage) }
+            return poll(args[1],path,.Fetch { activation:args[3].clone(),expected:if pinned { args[5].clone() } else { "" } })?
+        }
+        if args.len() > 3 || (args.len() == 3 && args[2] != "--plan") { fail problem(usage) }
+        return poll(args[1], path, if args.len() == 3 { .Preview } else { .Current })?
+    }
+    let current = pointer(path)?
+    if args[0] == "verdict" { return verdict(args, current)? }
+    if args[0] == "github-check" { return github_check(args,current)? }
+    if args[0] == "registration" && args.len() == 3 && args[2] == "--entry" { return show_entry(args[1],current)? }
+    if args[0] == "registration" && args.len() >= 3 && args[2] == "--tips" { return show_tips(args,path)? }
+    if args[0] == "registration" && args.len() >= 3 && args[2] == "--products" { return show_products(args,current)? }
+    if args[0] == "registration" && args.len() >= 3 && args[2] == "--updates" { return show_updates(args,current)? }
+    if args[0] == "registration" && args.len() >= 3 && (args[2] == "--trials" || args[2] == "--previews") {
+        return registration_trials(args)?
+    }
+    if args[0] == "registration" && args.len() > 2 { return activation_history(args, current)? }
+    if args[0] == "schedule" || args[0] == "tick" { return scheduled(args, path, current)? }
+    if args[0] == "registration" && args.len() == 2 {
+        let _ = registered(args[1], current.activation)?
+        std.sys.Stdio.write_out("${std.json.encode(current)}\n") ?? fail problem("Cannot write registration")
+        return 0
+    }
+    let confirmed = args[0] == "unpause" && args.len() == 5 && args[3] == "--recovery"
+    if (!confirmed && args.len() != 3) || (args[0] != "pause" && args[0] != "unpause") {
+        fail problem("Usage: danube registration NAME | pause NAME ACTIVATION | unpause NAME ACTIVATION [--recovery GENERATION]")
+    }
+    if current.activation != args[2] { fail problem("Stale activation") }
+    if args[0] == "unpause" {
+        if current.suspension.is_some() { fail problem("Suspended entry requires a reviewed replacement") }
+        let restored = current_recovery()?
+        if restored is .Some(r) {
+            if !confirmed || args[4] != r.generation { fail problem("Expected --recovery GENERATION from danube doctor") }
+        } else if confirmed { fail problem("Unexpected recovery generation") }
+        if !flow.resume_registration(mut current,std.time.format_rfc3339(std.sys.Clock.wall())) {
+            fail problem("Registration resume limit reached")
+        }
+    } else {
+        current.paused = true
+    }
+    set_pointer(path, current)?
+    0
+}

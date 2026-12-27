@@ -1,0 +1,168 @@
+namespace qaowner
+
+priv const KEY: str = "/tmp/1731/key"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    action: str, session: str,
+    @std.Json(omit_empty) suite: Option<flow.Suite> = .None,
+    @std.Json(omit_empty) component: Option<flow.Import> = .None,
+    @std.Json(omit_empty) data: str = "",
+    @std.Json(omit_empty) sample: Option<flow.ShardSample> = .None,
+    @std.Json(omit_empty) record: Option<flow.SuiteRecord> = .None,
+}
+
+@derive(std.Json)
+priv struct Reply {
+    status: str, epoch: i64, rows: i64,
+    @std.Json(omit_empty) signature: str = "",
+}
+
+priv struct Reservation {
+    record: flow.SuiteRecord, component: flow.Import, epoch: i64,
+    last_sample: str = "", broken: bool = false,
+}
+
+priv struct Owner {
+    key: str, active: Option<Reservation> = .None, retired: Vec<str> = [],
+    last_request: str = "", last_signature: str = "",
+    confirmed: Option<flow.SuiteRecord> = .None,
+}
+
+priv fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// One owner, one serial interface and no second connection to the target.
+/// A lost owner cannot start a second process under the same signing key.
+priv fn claim(mut owner: Owner, q: Request) -> Option<str>
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let suite = q.suite ?? return .None
+    let entry = q.component ?? return .None
+    let record = flow.SuiteRecord { suite:suite.clone(),session:q.session.clone(),state:.Active }
+    if !flow.valid_suite(record) || suite.target != "catalog" || suite.retry.is_some() ||
+        suite.observer != owner.key || !flow.suite_action_allowed(record,.Claim,std.sys.Clock.wall().ns) ||
+        entry.alias != "prices" || !entry.members.is_empty() || q.data.len() != entry.artifact.bytes ||
+        digest(q.data) != entry.artifact.digest || !flow.matches_candidate([entry.clone()],suite.candidate) ||
+        owner.retired.contains(q.session) || owner.retired.len() >= 16 { return .None }
+    if owner.active is .Some(held) {
+        if held.record.session == q.session && !held.broken && held.epoch == (epoch() ?? return .None) {
+            return .Some(held.record.claim.clone())
+        }
+        return .None
+    }
+    if (inventory() ?? return .None) != 0 { return .None }
+    let version = deploy(q.data,suite.count) ?? return .None
+    // Keep an unsigned reservation if the clock expires during signing.
+    // Only discard can release an installed but unclaimed candidate.
+    let .Some(signature) = signatures.sign_suite(KEY,record,.Claim) else {
+        owner.active = .Some(Reservation { record,component:entry.clone(),epoch:version,broken:true })
+        return .None
+    }
+    record.claim = signature.clone()
+    owner.active = .Some(Reservation { record,component:entry.clone(),epoch:version })
+    .Some(signature)
+}
+
+priv fn observe(mut held: Reservation, sample: flow.ShardSample) -> bool needs { sql.Db, std.sys.Clock } {
+    let record = held.record
+    if held.broken || !flow.suite_live(record.suite,std.sys.Clock.wall().ns) ||
+        (epoch() ?? return false) != held.epoch { return false }
+    let id = digest(std.json.encode(sample))
+    if id == held.last_sample { return true }
+    let next = flow.observed_shard(record,[held.component.clone()],sample) ?? return false
+    let report = sample.job.report ?? return false
+    let tests = report.tests ?? return false
+    let ordinal = sample.shard.ordinal
+    let .Ok(actual) = (try query(ordinal)) else { held.broken = true; return false }
+    if sample.job.id != "lookup" || tests.policy.inventory != .Some(["price","shard-$ordinal"]) ||
+        actual != report.stdout { held.broken = true; return false }
+    held.record = next
+    held.last_sample = id
+    true
+}
+
+/// A lost confirmation may arrive after the controller invalidated the
+/// session. Re-attest cleanup only for that same complete record, before
+/// another claim. Never recreate the deployment to recover a reply.
+priv fn lost_confirmation(mut owner: Owner, q: Request, request: str) -> Option<str>
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if q.action != "discard" || (inventory() ?? return .None) != 0 { return .None }
+    let previous = owner.confirmed.clone() ?? return .None
+    previous.state = .Invalidated
+    if previous.session != q.session || q.record != .Some(previous.clone()) { return .None }
+    let signature = signatures.sign_suite(KEY,previous,.Discard) ?? return .None
+    owner.confirmed = .None
+    owner.last_request = request.clone()
+    owner.last_signature = signature.clone()
+    .Some(signature)
+}
+
+priv fn apply(mut owner: Owner, q: Request) -> Option<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if q.action == "claim" { return claim(mut owner,q) }
+    let request = digest(std.json.encode(q))
+    if request == owner.last_request { return .Some(owner.last_signature.clone()) }
+    let .Some(held) = owner.active.clone() else { return lost_confirmation(mut owner,q,request) }
+    if q.session != held.record.session { return .None }
+    if q.action == "replace" {
+        // The emergency path deliberately bypasses normal admission. Its
+        // updates use the same monotonic deployment history.
+        let _ = deploy(q.data,held.record.suite.count) ?? return .None
+        return .Some("")
+    }
+    if q.action == "observe" {
+        let sample = q.sample ?? return .None
+        let ok = observe(mut held,sample)
+        owner.active = .Some(held)
+        if !ok { return .None }
+        return .Some("")
+    }
+    let record = q.record ?? return .None
+    let action: flow.SuiteAction = match q.action {
+        "confirm" => .Confirm, "discard" => .Discard, _ => return .None,
+    }
+    if !flow.valid_suite(record) || record.suite != held.record.suite ||
+        !flow.suite_action_allowed(record,action,std.sys.Clock.wall().ns) { return .None }
+    if action == .Confirm {
+        if held.broken || record != held.record || (epoch() ?? return .None) != held.epoch { return .None }
+    } else if !record.claim.is_empty() && record.claim != held.record.claim { return .None }
+    // No further reads once cleanup starts. A failed signature cannot
+    // recreate continuity; a separately authorized discard can still drain.
+    let _ = cleanup() ?? return .None
+    let signature = signatures.sign_suite(KEY,record,action) ?? return .None
+    owner.active = .None
+    owner.confirmed = if action == .Confirm { .Some(record.clone()) } else { .None }
+    owner.retired.push(q.session.clone())
+    owner.last_request = request
+    owner.last_signature = signature.clone()
+    .Some(signature)
+}
+
+priv fn serve() -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, sql.Error } {
+    let key = signatures.identity_key("/",KEY) ?? return 3
+    let owner = Owner { key }
+    initialize()?
+    std.sys.Stdio.write_out("Ready: catalog\n")?
+    loop {
+        let line = std.bytes.Bytes.new()
+        loop {
+            let size = std.sys.Stdio.read_in(mut line)?
+            if size == 0 || line.len() > 98304 { return 4 }
+            if line.view_of()[line.len()-1] == 10 { break }
+        }
+        let raw = line.into_str() ?? return 5
+        let q = std.json.decode<Request>(raw) ?? return 6
+        let result = apply(mut owner,q)
+        let reply = Reply { status:if result.is_some() { "ok" } else { "refused" },
+            epoch:epoch()?,rows:inventory()?,signature:result ?? "" }
+        std.sys.Stdio.write_out("QA: ${std.json.encode(reply)}\n")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { provide { sql.sqlite.Memory } { serve()? } } catch {
+            _ => { std.sys.Stdio.eprintln("Catalog database or console failure"); 2u8 }
+        }
+    }
+}

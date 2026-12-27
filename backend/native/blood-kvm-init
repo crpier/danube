@@ -1,0 +1,63 @@
+#!/bin/sh
+# PID 1 on a fresh development guest. ttyS0 is discarded. Only this
+# supervisor writes to ttyS1; job output is data, never console syntax.
+set -eu
+set -o pipefail
+export PATH=/bin:/usr/bin:/sbin
+test "$$" = 1
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs -o nodev,nosuid,noexec,mode=1777,size=256m tmpfs /tmp
+mount -t tmpfs -o nodev,nosuid,uid=65534,gid=65534,mode=0700,size=3072m tmpfs /build
+test "$(cat /sys/block/vda/ro)" = 1
+test "$(ls /sys/class/net)" = lo
+chmod 600 /dev/ttyS1
+stty raw -echo </dev/ttyS1
+umask 077
+cd /build
+cp -a /usr/blood/pkgs .
+chown -R 65534:65534 pkgs
+digest=$(sha256sum /dev/vda | cut -d' ' -f1)
+su -s /bin/sh nobody -c 'exec setpriv --nnp tar -xf -' </dev/vda
+status=0
+su -s /bin/sh nobody -c '
+    set -eu
+    cd /build/source
+    script=$(cat /build/recipe && printf .)
+    exec setpriv --nnp env -i HOME=/build TMPDIR=/build PATH=/bin:/usr/bin \
+      BLOOD_CC=/usr/bin/clang BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_PKG_CACHE=/build/pkgs \
+      LD_LIBRARY_PATH=/lib:/usr/lib BLOOD_JOBS=4 BLOOD_THREADS=4 RAYON_NUM_THREADS=4 \
+      BLOOD_NO_VERDICT_CACHE=1 DANUBE_REPORT=/build/report \
+      /bin/sh -eu -c "${script%.}" "$(cat /build/job)" ""
+' </dev/null >/out 2>/err || status=$?
+# The outer cgroup accounts for QEMU, not processes killed by the guest
+# kernel. An otherwise successful wrapper cannot mask a guest OOM kill.
+if ! grep -qx 'oom_kill 0' /proc/vmstat; then
+    status=125
+    printf 'Guest kernel could not confirm zero OOM kills\n' >/err
+fi
+# Limit each field independently. One extra byte makes overflow detectable
+# by the worker. Open the untrusted report as the job account.
+{
+    printf 'danube-kvm-v1 %s %s\n' "$digest" "$status"
+    head -c 131073 /out | base64 -w 0
+    printf '\n'
+    head -c 131073 /err | base64 -w 0
+    printf '\n'
+    su -s /bin/sh nobody -c '
+        set -eo pipefail
+        if [ -L report ]; then echo -n invalid
+        elif [ ! -e report ]; then echo -n missing
+        elif [ ! -f report ]; then echo -n invalid
+        else
+            printf "data:"
+            head -c 16385 report | base64 -w 0
+        fi'
+    printf '\n'
+} >/frame
+{
+    cat /frame
+    sha256sum /frame | cut -d' ' -f1
+} >/dev/ttyS1
+poweroff -f

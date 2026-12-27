@@ -1,0 +1,154 @@
+namespace local
+
+priv fn tracked_page(q: flow.TipQuery, path: str) -> flow.TipPage needs { Channel, std.sys.Fs } fails { Problem } {
+    if !flow.valid_tip_query(q) { fail problem("Invalid tip history query") }
+    if before_first_submission()? {
+        // A connected validator may exist before the first database write.
+        // Follow only published predecessors, never staged approvals.
+        let reg = published_activation(q.registration,pointer(path)?,q.activation) ?? fail problem("Tip history unavailable")
+        if q.before != 0 || snapshots.tracking_format(reg).is_none() ||
+            !reg.connection_generation.is_empty() || !reg.approval_generation.is_empty() || reg.renewal.is_some() {
+            fail problem("Tip history unavailable")
+        }
+        return flow.TipPage {}
+    }
+    let .Tips(page) = Channel.call(.Tips(q.clone()))? else { fail problem("Tip history unavailable") }
+    if page.items.len() > 8 { fail problem("Invalid tip history page") }
+    let before = q.before
+    for d in page.items {
+        let .Some(t) = d.event.tip else { fail problem("Expected a tracked tip") }
+        if flow.delivery_reason(d).is_none() || d.event.activation != q.activation ||
+            d.event.id.registration != q.registration || (before != 0 && t.sequence+1 != before) {
+            fail problem("Unexpected tip observation")
+        }
+        before = t.sequence
+    }
+    if (before > 1 && (page.before != .Some(before) || page.items.len() != 8)) ||
+        (before <= 1 && page.before.is_some()) { fail problem("Invalid tip history cursor") }
+    page
+}
+
+priv fn show_tips(args: [str], path: str) -> u8 needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.len() != 4 && args.len() != 5 { fail problem("Usage: danube registration NAME --tips ACTIVATION [BEFORE]") }
+    let q = flow.TipQuery { registration:args[1].clone(),activation:args[3].clone() }
+    if args.len() == 5 {
+        q.before = std.num.parse_u64(args[4]) ?? fail problem("Invalid tip cursor")
+        if q.before == 0 || "${q.before}" != args[4] { fail problem("Invalid tip cursor") }
+    }
+    let page = tracked_page(q,path)?
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write tip history")
+    0
+}
+
+/// Only tracking opts into a durable stop. A replacement must incorporate
+/// the observation, even if a force-push later hides the interrupted commit.
+priv fn suspend_tracked(reg: snapshots.Registration, path: str, activation: str, period: u64,
+    tip: str, interrupted: str) needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let lock = exclusive("registration-${reg.name}")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let head = pointer(path)?
+    if flow.reading_period(head,activation) != .Some(period) {
+        fail problem("Registration changed during Git observation")
+    }
+    let .Some(c) = reg.connection else { fail problem("Missing repository connection") }
+    if !gittransport.confirmed_interruption(reg,interrupted) {
+        fail problem("Cannot confirm interrupted entry; tracking stopped without suspension")
+    }
+    confirm_connection(c,tip)?
+    if !flow.suspend_entry(mut head,tip,interrupted,std.time.format_rfc3339(std.sys.Clock.wall())) {
+        fail problem("Cannot record entry suspension")
+    }
+    let _ = publish_pointer(path,head)?
+}
+
+/// An operator can name a single signed successor before it is installed.
+/// Only inspect the published side of the pair; staged objects may exist
+/// even if publication failed. The observation rechecks this selection.
+priv fn tracking_target(name: str, path: str, pin: str) -> (str,u64,snapshots.Registration)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    if flow.digest(pin) {
+        let period = observation_period(name,path,pin)?
+        return (pin.clone(),period,registered(name,pin)?)
+    }
+    let usage = "Expected the activation digest, PRIOR:SIGNED_SUCCESSOR or PRIOR:team:POLICY"
+    let pair = std.text.split_once(pin,":") ?? fail problem(usage)
+    let delegated = pair.after.starts_with("team:")
+    let target = if delegated { std.text.strip_prefix(pair.after,"team:") ?? fail problem(usage) } else { pair.after.clone() }
+    if !flow.digest(pair.before) || !flow.digest(target) || pair.before == target { fail problem(usage) }
+    let head = pointer(path)?
+    if !delegated && head.activation != pair.before && head.activation != target { fail problem("Stale activation") }
+    let period = observation_period(name,path,head.activation)?
+    let reg = registered(name,head.activation)?
+    if !snapshots.requires_trial_review(reg) { fail problem("Tracking a successor requires a pinned trial reviewer or team") }
+    if delegated && reg.trial_review_team.is_none() { fail problem("Expected a managed trial review team") }
+    if head.activation != pair.before {
+        if delegated && reg.trial_delegation != target { fail problem("Unexpected trial delegation") }
+        if reg.previous != pair.before || reg.from_trial.is_none() { fail problem("Expected the direct signed trial replacement") }
+        retained_trial_review(reg,activated_snapshot(reg)?)?
+    }
+    (head.activation.clone(),period,reg)
+}
+
+/// Take the cursor before observing Git. A changed tip must pass both
+/// the normal pinned capture and a compare-and-append inside the writer.
+priv fn track_tip(name: str, path: str, pin: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    let (activation,period,reg) = tracking_target(name,path,pin)?
+    if snapshots.tracking_format(reg).is_none() || repository()? != reg.repository {
+        fail problem("Track a connected, HTTPS Git or GitHub branch or a pinned GitHub PR from its registered repository")
+    }
+    let generation = current_generation()?
+    if reg.connection.is_some() && generation != reg.connection_generation {
+        fail problem("Approve a fresh connected activation after restore")
+    }
+    let query = flow.TipQuery { registration:name.clone(),activation:activation.clone() }
+    let page = tracked_page(query,path)?
+    let commit = if reg.connection.is_some() {
+        let (id,entry) = inspect_entry(reg)?
+        if !entry.interrupted.is_empty() {
+            suspend_tracked(reg,path,activation,period,id,entry.interrupted)?
+            fail problem("Connected pipeline interrupted at ${entry.interrupted}; suspended until reviewed replacement")
+        }
+        id
+    } else if reg.github.is_some() {
+        let state = Channel.storage()?
+        try { githubapp.current_head(state,reg)? } catch { err => fail problem(err.message) }
+    } else { RemoteGit.advertised(reg)? }
+    let reader = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move reader)
+    if flow.reading_period(pointer(path)?,activation) != .Some(period) {
+        fail problem("Registration changed during Git observation")
+    }
+    let t = flow.TipChange { sequence:1,previous:"",resumes:period,generation }
+    if !page.items.is_empty() {
+        let prior = page.items[0]
+        let .Some(last) = prior.event.tip else { fail problem("Missing prior tip") }
+        if last.resumes == period && last.generation == t.generation && prior.event.subject == commit {
+            // A concurrent observer can have advanced A to B while this
+            // read was in flight. Do not lose a return to A in that case.
+            let latest = tracked_page(query,path)?
+            if latest.items.is_empty() || latest.items[0] != prior {
+                fail problem("Tip history changed during Git observation; observe again")
+            }
+            return print_delivery(prior)?
+        }
+        t.sequence = last.sequence+1
+        t.previous = prior.event.subject.clone()
+    }
+    if !reg.tracked_paths.is_empty() {
+        let entries = gittransport.observe_paths(reg,commit) ?? fail problem("Cannot verify tracked input paths")
+        let changed: Option<Vec<str>> = .None
+        if !page.items.is_empty() {
+            let last = page.items[0].event.tip ?? fail problem("Missing prior observation")
+            if !flow.matches_tip_paths(last,reg.tracked_paths) { fail problem("Missing prior path evidence") }
+            changed = flow.compare_paths(t,entries,last)
+        }
+        t.paths = .Some(flow.PathObservation { entries,changed })
+    }
+    let delivery = flow.tip_id(activation,t.sequence)
+    if delivery.is_empty() { fail problem("Delivery history full; no new decision was recorded") }
+    let event = flow.SourceEvent { id:flow.DeliveryId { registration:name.clone(),delivery },activation:activation.clone(),
+        subject:commit,tip:.Some(t) }
+    if !flow.valid_event(event) { fail problem("Invalid tracked tip") }
+    poll(name,path,.Delivery(event))?
+}

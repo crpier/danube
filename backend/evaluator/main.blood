@@ -1,0 +1,200 @@
+namespace evaluator
+
+const CAPACITY: u64 = 65536
+const MEMORY: u64 = 4194304
+
+priv struct Refused { message: str, reason: Option<ci.GuestFailure> = .None }
+priv fn refuse(message: str) -> Refused { Refused { message: message.clone() } }
+priv fn invalid(message: str) -> Refused { Refused { message: message.clone(), reason: .Some(.InvalidProposal) } }
+
+priv fn check(error: Option<std.ffi.Ptr<()>>, trap: Option<std.ffi.Ptr<()>>, reason: str)
+    needs { Runtime } fails { Refused } {
+    if error is .Some(e) { Runtime.drop_error(e); fail refuse(reason) }
+    if trap is .Some(t) {
+        Runtime.drop_trap(t)
+        fail Refused { message: "Pipeline trapped or exhausted its fuel", reason: .Some(.Trapped) }
+    }
+}
+
+priv fn lookup(ctx: std.ffi.Ptr<()>, instance: Instance, name: str, kind: u8)
+    -> Payload needs { Runtime } fails { Refused } {
+    let item = Item {}
+    let handle = instance
+    if !Runtime.lookup(ctx, mut handle, name, mut item) { fail refuse("Missing guest export: $name") }
+    let payload = item.data
+    let actual = item.kind
+    Runtime.drop_item(mut item)
+    if actual != kind { fail refuse("Wrong export kind: $name") }
+    payload
+}
+
+priv fn call(ctx: std.ffi.Ptr<()>, instance: Instance, name: str, args: [Item], result: bool)
+    -> u64 needs { Runtime } fails { Refused } {
+    let func = lookup(ctx, instance, name, 0)?
+    let results: Vec<Item> = []
+    if result { results.push(Item {}) }
+    let trap: Option<std.ffi.Ptr<()>> = .None
+    let error = Runtime.invoke(ctx, mut func, args, mut results, mut trap)
+    check(error, trap, "Invalid call to $name")?
+    if !result { return 0 }
+    let item = results[0]
+    let kind = item.kind
+    let word = item.data.word & 0xffff_ffffu64
+    Runtime.unroot(mut item)
+    if kind != 0 { fail refuse("Expected an i32 result from $name") }
+    word
+}
+
+priv fn number(value: u64) -> Item { Item { data: Payload { word: value } } }
+
+/// One fresh engine, store and instance per process. No imported services
+/// are supplied. A successful call yields bounded bytes, never authority.
+priv fn evaluate(bytes: [u8], input: str, parallel: bool, describe: bool = false) -> str needs { Runtime, std.Unsafe } fails { Refused } {
+    if std.mem.size_of<Item>() != 32 || std.mem.size_of<Instance>() != 16 ||
+        std.mem.size_of<std.ffi.Ptr<()>>() != 8 { fail refuse("Unsupported Wasmtime ABI") }
+    let config = Runtime.config()
+    Runtime.fuel_enabled(config, true)
+    Runtime.threads(config, false)
+    Runtime.relaxed(config, false)
+    Runtime.canonical(config, true)
+    // Each pass compiles once, runs once and discards the module. Avoid
+    // optimizing for repeated invocation (WASMTIME_OPT_LEVEL_NONE).
+    Runtime.optimization(config, 0)
+    Runtime.parallel(config, parallel)
+    // Wasmtime's default reservation alone exceeds the native address
+    // space budget. Keep its guard regions and the independent store limit.
+    Runtime.reservation(config, MEMORY)
+    // Exactly one instance: no shared file-backed initial memory image.
+    Runtime.copy_on_write(config, false)
+    let engine = Runtime.engine(config)
+    if engine.is_null() { fail refuse("Cannot create Wasmtime engine") }
+    defer Runtime.drop_engine(engine)
+    let store = Runtime.store(engine, .None, .None)
+    defer Runtime.drop_store(store)
+    Runtime.limit(store, MEMORY.to_i64(), 256, 1, 1, 1)
+    let ctx = Runtime.context(store)
+    check(Runtime.fuel(ctx, 10_000_000), .None, "Cannot set fuel limit")?
+    let compiled: Option<std.ffi.Ptr<()>> = .None
+    check(Runtime.compile(engine, bytes, mut compiled), .None, "Invalid Wasm module")?
+    let .Some(module) = compiled else { fail refuse("Missing module") }
+    defer Runtime.drop_module(module)
+    let instance = Instance {}
+    let trap: Option<std.ffi.Ptr<()>> = .None
+    let error = Runtime.instantiate(ctx, module, [], mut instance, mut trap)
+    check(error, trap, "Guest must fit resource limits and import nothing")?
+    let _ = call(ctx, instance, "__wasm_call_ctors", [], false)?
+    let offset = call(ctx, instance, "blood_alloc", [number(CAPACITY), number(16)], true)?
+    if offset == 0 { fail refuse("Guest allocation failed") }
+    let length = if describe {
+        call(ctx, instance, "danube_describe", [number(offset), number(8192)], true)?
+    } else if input.is_empty() {
+        call(ctx, instance, "danube_plan", [number(offset), number(CAPACITY)], true)?
+    } else {
+        let address = call(ctx, instance, "blood_alloc", [number(input.len()), number(16)], true)?
+        let mem = lookup(ctx, instance, "memory", 3)?
+        let size = Runtime.size(ctx, mut mem)
+        if address == 0 || address + input.len() > size || offset + CAPACITY > size ||
+            (address < offset + CAPACITY && offset < address + input.len()) {
+            fail refuse("Invalid or overlapping replay buffers")
+        }
+        let ptr = Runtime.data(ctx, mut mem)
+        if ptr.is_null() { fail refuse("Missing linear memory") }
+        let dest = std.ffi.MutPtr.from_raw<u8>(ptr.raw())
+        for i in 0..input.len() { dest.write_at(address + i, input.byte(i)) }
+        call(ctx, instance, "danube_replay", [
+            number(address), number(input.len()), number(offset), number(CAPACITY),
+        ], true)?
+    }
+    if describe && (length == 0 || length > 8192) { fail refuse("Invalid form length") }
+    if length == 0xffff_fffdu64 { fail invalid("Invalid or unused trial parameters") }
+    if length == 0xffff_fffeu64 {
+        fail Refused { message: "Invalid structured output", reason: .Some(.InvalidOutput) }
+    }
+    if length == 0 || length > CAPACITY { fail invalid("Invalid plan length") }
+    // Obtain the base only after the final guest call (memory can grow).
+    // The offset and length are both guest-controlled, widened before addition.
+    let memory = lookup(ctx, instance, "memory", 3)?
+    if offset + length > Runtime.size(ctx, mut memory) { fail invalid("Invalid plan address") }
+    let ptr = Runtime.data(ctx, mut memory)
+    if ptr.is_null() { fail refuse("Missing linear memory") }
+    let out = std.bytes.Bytes.new()
+    for i in 0..length { out.push_byte(ptr.read_at(offset + i)) }
+    out.into_str() ?? fail invalid("Invalid plan encoding")
+}
+
+priv fn proposal(wasm: [u8], input: str, answers: [ci.Answer], parameters: str, parallel: bool) -> ci.Plan
+    needs { Runtime, std.Unsafe } fails { Refused } {
+    let data = evaluate(wasm, input, parallel)?
+    let plan = std.json.decode<ci.Plan>(data) ?? fail invalid("Invalid plan JSON")
+    if plan.parameters != parameters { fail invalid("Invalid or unused trial parameters") }
+    if !ci.matches(plan, answers) { fail invalid("Invalid graph or divergent replay") }
+    plan
+}
+
+priv fn run() needs { Runtime, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    let args = std.os.args()
+    let describe = args.len() == 2 && args[1] == "--describe"
+    if !describe && args.len() != 1 && (args.len() != 3 || args[1] != "--replay") {
+        fail refuse("Usage: danube-evaluate PIPELINE.wasm [--describe | --replay MODULE_DIGEST]")
+    }
+    let wasm = std.sys.Fs.read_regular_bounded_nofollow(args[0], 1048576) ?? fail refuse("Cannot read Wasm (limit 1 MiB)")
+    let module = std.enc.hex_32(std.crypto.sha256(wasm.view_of()))
+    let answers: Vec<ci.Answer> = []
+    let input = ""
+    let parameters = ""
+    if args.len() == 3 {
+        if args[2] != module { fail refuse("Pipeline changed during replay") }
+        let bytes = std.sys.Stdio.read_all_bytes(196608) ?? fail refuse("Replay input too large")
+        let raw = bytes.into_str() ?? fail refuse("Invalid replay encoding")
+        if raw.starts_with("{") {
+            let request = std.json.decode<ci.Invocation>(raw) ?? fail refuse("Invalid trial parameters")
+            if !ci.bounded_parameters(request.parameters) || std.json.encode(request) != raw {
+                fail refuse("Invalid trial parameters")
+            }
+            parameters = request.parameters.clone()
+            answers = request.answers.clone()
+            input = raw
+        } else {
+            answers = std.json.decode<Vec<ci.Answer>>(raw) ?? fail refuse("Invalid replay input")
+            if answers.is_empty() { fail refuse("Invalid answer count") }
+            input = std.json.encode(answers)
+        }
+        if answers.len() > 16 { fail refuse("Invalid answer count") }
+        for answer in answers {
+            if answer.stdout.len() > 2048 || answer.stdout.contains("\0") || answer.job.len() > 32 {
+                fail refuse("Invalid answer")
+            }
+        }
+    }
+    // Older launchers do not bound Rayon's global pool. Compile serially
+    // there and when invoked directly without the isolated launch settings.
+    let parallel = std.sys.Env.var("RAYON_NUM_THREADS") == .Some("4") &&
+        std.sys.Env.var("MALLOC_ARENA_MAX") == .Some("2")
+    if describe {
+        let data = evaluate(wasm.view_of(),"",parallel,true)?
+        let form = std.json.decode<ci.Form>(data) ?? fail refuse("Invalid form JSON")
+        if !ci.valid_form(form) || std.json.encode(form) != data { fail refuse("Invalid manual form") }
+        std.sys.Stdio.write_out(data) ?? fail refuse("Cannot write manual form")
+        return
+    }
+    let plan = match (try proposal(wasm.view_of(), input, answers, parameters, parallel)) {
+        .Ok(value) => value,
+        .Err(err) => {
+            if !input.is_empty() && err.reason is .Some(reason) {
+                let observations = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(input)))
+                let result = ci.Refusal { module: module.clone(), observations, reason }
+                std.sys.Stdio.write_out(std.json.encode(result)) ?? fail refuse("Cannot write refusal")
+            }
+            fail err
+        },
+    }
+    std.sys.Stdio.write_out(std.json.encode(ci.Proposal { module, plan })) ?? fail refuse("Cannot write plan")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Runtime, std.Unsafe } {
+        try { run()?; 0u8 } catch {
+            err => { std.sys.Stdio.eprintln(err.message); 1u8 },
+        }
+    }
+}

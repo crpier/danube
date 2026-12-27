@@ -1,0 +1,128 @@
+namespace flow
+
+/// Local controller protocol. Scripts and source bytes never go to the
+/// controller. The submitter sends a digest and a dependency graph only.
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Command {
+    Start { key: str, source: str },
+    Submit { key: str, source: str, graph: Graph },
+    Rerun { key: str, parent: str, revision: i64, source: str, selected: str, supervised: bool },
+    Expand { key: str, run: str, source: str, revision: i64, batch: Expansion },
+    Reject { key: str, run: str, source: str, revision: i64, evidence: str, reason: ReplayFailure },
+    Assign { key: str, run: str, job: str, revision: i64,
+        @std.Json(omit_empty) turn: Option<ProjectTurn> = .None },
+    Bind { key: str, run: str, attempt: str, container: str,
+        @std.Json(omit_empty) proof: Option<PreparationProof> = .None },
+    Cancel { key: str, run: str, @std.Json(omit_empty) replacement: str = "",
+        @std.Json(omit_empty) stop: Option<StopSeal> = .None },
+    Decide { key: str, run: str, job: str, attempt: str, decision: i64, choice: Choice,
+        @std.Json(omit_empty) delegation: str = "",
+        @std.Json(omit_empty) endorsement: Option<RetrySignature> = .None,
+        @std.Json(omit_empty) qa: Option<ShardApproval> = .None },
+    Retire { key: str, run: str, attempt: str, container: str,
+        @std.Json(omit_empty) reboot: Option<WorkerReboot> = .None },
+    ReplaceUnstarted { key: str, run: str, attempt: str, container: str },
+    Complete { key: str, run: str, job: str, attempt: str, outcome: Outcome },
+    Report { key: str, run: str, job: str, attempt: str, result: Report },
+}
+
+pub fn request_key(cmd: Command) -> str {
+    match cmd {
+        .Start { key, .. } => key.clone(),
+        .Submit { key, .. } => key.clone(),
+        .Rerun { key, .. } => key.clone(),
+        .Expand { key, .. } | .Reject { key, .. } => key.clone(),
+        .Assign { key, .. } => key.clone(),
+        .Decide { key, .. } => key.clone(),
+        .Bind { key, .. } | .Cancel { key, .. } | .Retire { key, .. } | .ReplaceUnstarted { key, .. } => key.clone(),
+        .Complete { key, .. } => key.clone(),
+        .Report { key, .. } => key.clone(),
+    }
+}
+
+pub fn valid_command(cmd: Command) -> bool {
+    if !token(request_key(cmd)) { return false }
+    if cmd is .Retire { reboot:.Some(r), .. } && !valid_reboot(r) { return false }
+    if cmd is .Bind { proof: .Some(p), .. } && (!digest(p.request) || p.signature.len() > 1024 || p.inputs.len() > 25 ||
+        !p.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") ||
+        !p.signature.ends_with("-----END SSH SIGNATURE-----\n")) { return false }
+    match cmd {
+        .Start { source, .. } => token(source),
+        .Rerun { parent, revision, source, selected, .. } => token(parent) && revision > 0 && digest(source) &&
+            (selected.is_empty() || token(selected)),
+        .Submit { source, graph, .. } => {
+            if !digest(source) || !admissible(graph) || !bound_imports(graph) { return false }
+            for stage in graph.stages {
+                for job in stage.jobs { if !digest(job.recipe) { return false } }
+            }
+            true
+        },
+        .Reject { run, source, revision, evidence, .. } => token(run) && digest(source) && revision > 0 && digest(evidence),
+        .Expand { run, source, revision, batch, .. } => {
+            token(run) && digest(source) && revision > 0 && digest(batch.evidence) &&
+                batch.reads.len() <= 16 && batch.proposal.passes.is_empty() && admissible(batch.proposal)
+        },
+        .Assign { run, job, revision, turn, .. } => token(run) && token(job) && revision > 0 &&
+            (turn.is_none() || (turn is .Some(t) && valid_turn(t))),
+        .Bind { run, attempt, container, .. } | .Retire { run, attempt, container, .. } |
+        .ReplaceUnstarted { run, attempt, container, .. } => {
+            token(run) && token(attempt) && digest(container)
+        },
+        .Cancel { run, replacement, key, stop } => {
+            if !token(run) { return false }
+            if stop is .Some(seal) {
+                return replacement.is_empty() && reserved_stop_key(key) && digest(seal.session) &&
+                    seal.revision >= 1 && seal.revision < 64 && observation_signature(seal.signature)
+            }
+            !reserved_stop_key(key) && (replacement.is_empty() ||
+                (token(replacement) && replacement != run && key == "supersede-$replacement"))
+        },
+        .Decide { run, job, attempt, decision, choice, delegation, endorsement, key, qa } => {
+            if !token(run) || !token(job) || !token(attempt) || decision <= 0 { return false }
+            if qa is .Some(proof) {
+                return delegation.is_empty() && endorsement.is_none() && choice == .Retry &&
+                    key == "qa-retry-$attempt" && observation_signature(proof.signature) &&
+                    proof.suite.retry.is_some() && reviewer_key(proof.suite.observer)
+            }
+            if delegation.is_empty() { return endorsement.is_none() }
+            if choice != .Retry || !digest(delegation) { return false }
+            if endorsement is .Some(proof) { return key == "retry-signed-$delegation" && valid_retry_signature(proof) }
+            key == "retry-grant-$delegation"
+        },
+        .Complete { run, job, attempt, outcome, .. } => token(run) && token(job) && token(attempt) && outcome != .Cancelled,
+        .Report { run, job, attempt, result, .. } => {
+            token(run) && token(job) && token(attempt) && valid_report(result) &&
+                (result.execution.is_none() || !result.signature.is_empty())
+        },
+    }
+}
+
+@derive(std.Json)
+pub struct Work {
+    pub id: str, pub revision: i64, pub source: str, pub graph: Graph,
+    @std.Json(omit_empty) pub queue_deadline: str = "",
+    @std.Json(omit_empty) pub expired: Vec<str> = [],
+    @std.Json(omit_empty) pub archived: Option<str> = .None,
+    pub withdrawn: bool = false,
+    pub imports_blocked: bool = false,
+    @std.Json(omit_empty) pub guest_issue: Option<GuestIssue> = .None,
+    @std.Json(omit_empty) pub source_issue: Option<SourceIssue> = .None,
+    @std.Json(omit_empty) pub budget: Option<Budget> = .None,
+    @std.Json(omit_empty) pub ready_jobs: Vec<ReadyJob> = [],
+    @std.Json(omit_empty) pub waiting: Option<WaitingJob> = .None,
+    @std.Json(omit_empty) pub protected_for: Option<WaitingJob> = .None,
+}
+
+pub fn artifact_expired(work: Work, job: str) -> bool {
+    for id in work.expired { if id == job { return true } }
+    false
+}
+
+@derive(std.Json)
+pub struct Logs {
+    pub run: str, pub job: str, pub attempt: str, pub stdout: str, pub stderr: str,
+    @std.Json(omit_empty) pub stderr_log: str = "",
+    @std.Json(omit_empty) pub stdout_log: str = "",
+    @std.Json(omit_empty) pub service: Option<str> = .None,
+}

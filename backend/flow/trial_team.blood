@@ -1,0 +1,48 @@
+namespace flow
+
+/// A separate delegation per registration. Neither membership in a global
+/// team nor permission to read the check supplies review authority.
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrialTeam {
+    pub installation: InstallationId, pub organization: OrganizationId, pub team: TeamId,
+}
+
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrialReviewer {
+    pub roster: str, pub signer: TeamSigner, pub expires: str,
+}
+
+pub fn trial_team(record: RosterRecord, name: str, org: OrganizationId, team: TeamId) -> Option<TrialTeam> {
+    let site = record.installation ?? return .None
+    if record.guard.is_none() || check_owner(record.roster,name) != .Some(org.clone()) ||
+        !managed(record.roster,org,team) { return .None }
+    .Some(TrialTeam { installation:site.clone(),organization:org.clone(),team:team.clone() })
+}
+
+/// Derive identical evidence for live authorization and historical replay.
+/// The caller checks reachability, signatures and the recovery generation.
+pub fn trial_reviewer(record: RosterRecord, name: str, policy: TrialTeam, person: PersonId) -> Option<TrialReviewer> {
+    if trial_team(record,name,policy.organization,policy.team) != .Some(policy.clone()) { return .None }
+    let signer = team_signer(record.roster,policy.organization,policy.team,person) ?? return .None
+    let deadline = roster_deadline(record.roster) ?? return .None
+    let roster = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(record))))
+    .Some(TrialReviewer { roster,signer,expires:std.time.format_rfc3339(std.time.Timestamp { ns:deadline }) })
+}
+
+pub fn valid_trial_team(policy: TrialTeam) -> bool {
+    digest(policy.installation.id) && token(policy.organization.name) && token(policy.team.name)
+}
+
+pub fn valid_trial_reviewer(policy: TrialTeam, evidence: TrialReviewer) -> bool {
+    let end = std.time.parse_rfc3339(evidence.expires) ?? return false
+    valid_trial_team(policy) && digest(evidence.roster) && valid_owner(evidence.signer) &&
+        evidence.signer.team == policy.team && std.time.format_rfc3339(end) == evidence.expires
+}
+
+pub fn live_trial_team(record: RosterRecord, now: i64) -> bool {
+    let begin = std.time.parse_rfc3339(record.installed) ?? return false
+    let end = roster_deadline(record.roster) ?? return false
+    now >= begin.ns && now < end
+}

@@ -1,0 +1,20 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let api = ci.imported("api")
+    let web = ci.imported("web")
+    let pair = ci.Task {
+        id: "pair", label: "Compare protocol versions", testing: ci.json_tests(.Required),
+        mounts: [ci.materialize(web, "web.bin"), ci.materialize(api, "api.bin")],
+        reuse: ci.reusable(),
+        script: r#"cmp api.bin web.bin
+            echo '[{"name":"matching protocol","result":"passed"}]' > "$DANUBE_REPORT""#,
+    }
+    let single = ci.Task {
+        id: "prefix", label: "Inspect API", testing: ci.json_tests(.Required),
+        mounts: [ci.materialize(api, "file.bin")],
+        script: r#"printf '\000\377' | cmp -n 2 - file.bin
+            echo '[{"name":"format","result":"passed"}]' > "$DANUBE_REPORT""#,
+    }
+    plan.stages.push(ci.Stage { label: "Compatibility", tasks: [pair, single] })
+}

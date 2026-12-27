@@ -1,0 +1,111 @@
+namespace local
+
+/// Check UTC on both hosts. Also bound time spent locally, including
+/// waiting on the worker lock, Casket inspection and durable intent.
+@derive(Copy)
+priv struct LaunchClock { wall: i64, tick: u64 }
+
+priv fn launch_clock() -> LaunchClock needs { std.sys.Clock } {
+    LaunchClock { tick: std.sys.Clock.now(), wall: std.sys.Clock.wall().ns }
+}
+
+priv fn timely(lease: flow.Launch, b: Binding, start: LaunchClock, now: LaunchClock) -> bool {
+    if now.tick < start.tick || now.wall < start.wall ||
+        !flow.launch_live(lease,b.run,b.attempt,b.container,now.wall) { return false }
+    let issued = std.time.parse_rfc3339(lease.issued) ?? return false
+    let age = if start.wall > issued.ns { (start.wall-issued.ns).to_u64() } else { 0u64 }
+    age < flow.LAUNCH_NS && now.tick-start.tick < flow.LAUNCH_NS-age
+}
+
+priv fn require_launch(lease: flow.Launch, b: Binding, start: LaunchClock) needs { std.sys.Clock } fails { Problem } {
+    if !timely(lease,b,start,launch_clock()) {
+        fail problem("Invalid or expired launch authorization; reconcile the original attempt")
+    }
+}
+
+/// There is deliberately only one Casket start call. Once the worker
+/// records start intent, even a local timeout leaves an uncertain start.
+priv fn issue_start(root: str, lease: flow.Launch, b: Binding, start: LaunchClock)
+    -> Answer needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    require_launch(lease,b,start)?
+    start_native(root,b,lease,start)?
+    .Ok
+}
+
+priv fn enrolled_start(root: str, dir: str, req: Request, linked: Option<LinkRoute>)
+    -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let start = launch_clock()
+    let .Start { bound, lease } = req.op else { fail problem("Expected launch request") }
+    if req.version != WORKER_VERSION || !supported_image(req.image) || !flow.digest(req.worker) ||
+        !flow.launch_live(lease,bound.run,bound.attempt,bound.container,start.wall) {
+        fail problem("Invalid worker launch")
+    }
+    let lock = worker_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,_) = authorize_worker(dir,root,req)?
+    let r = bound_attempt(dir,current,bound)?
+    if r.phase != .Prepared || preparation_label(root,bound.container)? != r.request ||
+        sandbox(root,bound.container)?.budget != enrolled_budget(current.budget) ||
+        inspect_container(root,bound,current.id,current.image)? != "created" {
+        fail problem("Worker start already issued or assignment changed")
+    }
+    if linked is .Some(route) {
+        if current.launch_key.is_empty() || current.launch_key != route.launch_key || current.budget != route.budget ||
+            current.id != route.worker || current.daemon != route.daemon || !flow.digest(r.scope) ||
+            sandbox(root,bound.container)?.leased != .Some(true) {
+            fail problem("Missing controller launch identity")
+        }
+        let grant = flow.Lease { launch: lease.clone(), step: 0, signature: req.launch_signature.clone() }
+        verify_controller(dir,current.launch_key,grant,prepared_packet(route,r)?)?
+        if !flow.lease_live(grant,std.sys.Clock.wall().ns) { fail problem("Execution lease already expired") }
+        r.launch_signature = req.launch_signature.clone()
+    } else if !current.launch_key.is_empty() || !req.launch_signature.is_empty() {
+        fail problem("Controller launch requires the pinned worker link")
+    }
+    require_isolation(root,bound.container)?
+    require_launch(lease,bound,start)?
+    if linked.is_some() {
+        let grant = flow.Lease { launch: lease.clone(), step: 0, signature: r.launch_signature.clone() }
+        if !flow.lease_live(grant,std.sys.Clock.wall().ns) { fail problem("Execution lease expired during preparation") }
+        write_lease("$root/attempts/${bound.container}",grant)?
+    }
+    r.phase = .StartIssued
+    r.start_issued = true
+    r.launch = .Some(lease.clone())
+    if linked.is_none() { r.launch_boot = host_boot()? }
+    write_attempt(dir,r)?
+    issue_start(root,lease,bound,start)?
+}
+
+priv fn dispatch_start(target: Target, lease: flow.Launch, b: Binding, start: LaunchClock, signature: str)
+    -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    require_launch(lease,b,start)?
+    if (target is .Linked { .. }) == signature.is_empty() { fail problem("Unexpected controller launch authority") }
+    if target is .Local { root, image, budget } {
+        if inspect_container(root,b,"",image)? != "created" { fail problem("Refusing to repeat start") }
+        if sandbox(root,b.container)?.budget != budget { fail problem("Local budget changed after preparation") }
+        require_isolation(root,b.container)?
+        return issue_start(root,lease,b,start)?
+    }
+    let op = Operation.Start { bound: b.clone(), lease: lease.clone() }
+    if target is .Linked { dir, pin, image, worker, .. } {
+        let request = Request { version: WORKER_VERSION, worker: worker.clone(), image: image.clone(),
+            op, launch_signature: signature.clone() }
+        return link_exchange(dir,pin,std.json.encode(request))?
+    }
+    if target is .Enrolled { root, dir, worker, image, .. } {
+        return enrolled_start(root,dir,Request { version: WORKER_VERSION, worker: worker.clone(), image: image.clone(), op },.None)?
+    }
+    remote_exchange(target,op)?
+}
+
+test "a stalled or reversing wall clock cannot extend a launch while waiting on the host" {
+    let b = Binding { run: "r", attempt: "a", source: std.text.repeat("d",64), container: std.text.repeat("c",64) }
+    let lease = flow.Launch { run: "r", attempt: "a", revision: 3, container: b.container.clone(), issued: "2026-12-01T00:00:00Z" }
+    let wall = std.time.parse_rfc3339(lease.issued)?.ns + 29_000_000_000
+    let start = LaunchClock { wall, tick: 100 }
+    assert timely(lease,b,start,LaunchClock { wall, tick: 1_000_000_099 })
+    assert !timely(lease,b,start,LaunchClock { wall, tick: 1_000_000_100 })
+    assert !timely(lease,b,start,LaunchClock { wall: wall-1, tick: 101 })
+    assert !timely(lease,b,start,LaunchClock { wall, tick: 99 })
+}

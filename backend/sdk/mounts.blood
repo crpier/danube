@@ -1,0 +1,69 @@
+namespace ci
+
+/// A producer slot is not a storage credential. The controller resolves
+/// its digest only after accepting the exact producing attempt's report.
+@derive(Copy)
+pub struct Blob {}
+
+@derive(Copy)
+pub struct FileSet {}
+
+pub struct ArtifactRef<T> { priv producer: str, priv name: str, priv members: Vec<str> = [] }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Mount {
+    pub producer: str, pub name: str, pub path: str,
+    @std.Json(omit_empty) pub members: Vec<str> = [],
+}
+
+pub fn artifact(task: Task) -> ArtifactRef<Blob> {
+    ArtifactRef<Blob> { producer: task.id.clone(), name: task.artifact.clone() }
+}
+
+/// The author names a slot. The operator binds an exact external receipt.
+pub fn imported(alias: str) -> ArtifactRef<Blob> {
+    ArtifactRef<Blob> { producer: "", name: alias.clone() }
+}
+
+pub fn materialize(file: ArtifactRef<Blob>, path: str) -> Mount {
+    Mount { producer: file.producer.clone(), name: file.name.clone(), path: path.clone() }
+}
+
+pub fn file_set(task: Task) -> ArtifactRef<FileSet> {
+    ArtifactRef<FileSet> { producer:task.id.clone(), name:task.artifact.clone(), members:task.artifact_files.clone() }
+}
+
+pub fn imported_files(alias: str, move members: Vec<str>) -> ArtifactRef<FileSet> {
+    ArtifactRef<FileSet> { producer:"", name:alias.clone(), members }
+}
+
+pub fn materialize_files(files: ArtifactRef<FileSet>, directory: str) -> Mount {
+    Mount { producer:files.producer.clone(), name:if files.members.is_empty() { "" } else { files.name.clone() },
+        path:directory.clone(), members:files.members.clone() }
+}
+
+/// Invoke the fixed /app entry point of one operator-granted scratch image.
+/// No shell, toolchain, arguments, sidecars or other workspace inputs.
+pub fn scratch_check(id: str, label: str, app: ArtifactRef<Blob>, manifest: str, index: str) -> Task {
+    Task { id: id.clone(), label: label.clone(), script: "", mounts: [materialize(app,"app")],
+        scratch: .Some(flow.Scratch { manifest: manifest.clone(), index: index.clone() }) }
+}
+
+/// Store one imported blob in a fresh guest database and check the
+/// reopened service over private loopback. No client or server script.
+pub fn sqlite_check(id: str, label: str, data: ArtifactRef<Blob>) -> Task {
+    Task { id:id.clone(),label:label.clone(),script:"",mounts:[materialize(data,"input")],guest_service:.Some(.Sqlite) }
+}
+
+/// Package one module with the signed guest's metadata and offline backend.
+pub fn wheel_build(id: str, label: str, module: ArtifactRef<Blob>) -> Task {
+    Task { id:id.clone(),label:label.clone(),script:"",mounts:[materialize(module,"input")],
+        guest_service:.Some(.Wheel),artifact:"wheel" }
+}
+
+/// One verified flat set under src/app. The signed bundle owns pyproject.toml.
+pub fn wheel_package(id: str, label: str, modules: ArtifactRef<FileSet>) -> Task {
+    Task { id:id.clone(),label:label.clone(),script:"",mounts:[materialize_files(modules,"input")],
+        guest_service:.Some(.WheelFiles),artifact:"wheel" }
+}

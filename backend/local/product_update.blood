@@ -1,0 +1,144 @@
+namespace local
+
+priv struct ProductChoice {
+    consumer: flow.BranchValidator, update: snapshots.ProductUpdate, run: str,
+    expect: str = "", deliver: bool = false,
+}
+
+priv fn exact_product(v: flow.BranchValidator, input: flow.Import, run: str) -> flow.ProductEvent
+    needs { Channel } fails { Problem } {
+    let q = flow.ProductQuery { registration:v.registration.clone(),activation:v.activation.clone(),
+        job:input.job.clone(),run:.Some(run.clone()) }
+    let .Products(page) = Channel.call(.Products(q.clone()))? else { fail problem("Product history unavailable") }
+    if !flow.matches_products(q,page) || page.items.len() != 1 || page.items[0].archived {
+        fail problem("Expected a successful current-generation product from the same validator")
+    }
+    let item = page.items[0].clone()
+    item.receipt.alias = input.alias.clone()
+    item
+}
+
+/// A preapproved update must not displace the installed check while
+/// waiting for the owners of the inputs to approve the new activation.
+/// The controller checks all grants again at admission, assignment and bind.
+priv fn publish_product(reg: snapshots.Registration, snap: snapshots.Snapshot, path: str) -> bool
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let .Some(c) = reg.connection else { fail problem("Expected a connected consumer") }
+    let after = validator(reg,snap)?
+    let state = Channel.storage()?
+    let roster = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move roster)
+    if !(std.sys.Fs.exists("$state/roster.json") ?? fail problem("Cannot inspect sharing approvals")) { return false }
+    let head = roster_head()?
+    if !head.suspension.is_empty() { return false }
+    let record = read_roster(head.revision)?
+    check_share_signatures(record)?
+    let deadline = follow_deadline(reg,after.required_shares,record)?
+    let raw = std.json.encode(reg)
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    if record.share_policy.is_none() || !flow.authorized_shares(record,at,after.required_shares) { return false }
+    let dir = objects(false)?
+    publish(dir,reg.snapshot,std.bytes.of_str(std.json.encode(snap)),snapshots.SNAPSHOT_BYTES)?
+    publish(dir,after.activation,raw)?
+    let policy = exclusive("source-policy")?
+    defer std.sys.Fs.close_quiet(move policy)
+    for grant in after.required_shares {
+        let producer = pointer("$state/registrations/${grant.producer.registration}")?
+        if producer.paused || producer.activation != grant.producer.activation { fail problem("Upstream activation changed") }
+    }
+    confirm_connection(c,reg.definition)?
+    let now = std.sys.Clock.wall()
+    if deadline is .Some(end) && now.ns >= end { fail problem("Product subscription expired") }
+    if !flow.authorized_shares(record,std.time.format_rfc3339(now),after.required_shares) { return false }
+    let _ = write_pointer(path,flow.RegistrationHead { activation:after.activation.clone(),paused:false })?
+    true
+}
+
+/// Publish at most once. On retry the successor itself supplies the
+/// predecessor period. Reconstruct the approved change before reporting
+/// success or continuing to a pending delivery.
+priv fn install_product(choice: ProductChoice, path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let name = choice.consumer.registration
+    let previous = choice.consumer.activation
+    let preview = choice.expect.is_empty()
+    let lock = state_lock("registration-$name",!preview)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let head = pointer(path)?
+    let installed = !preview && head.activation == choice.expect
+    if !installed && head.activation != previous { fail problem("Stale activation") }
+    if !installed && head.paused { fail problem("Registration is paused") }
+    let prior = registered(name,previous)?
+    let .Some(c) = prior.connection else { fail problem("Expected a connected consumer") }
+    if !snapshots.connected_imports_allowed(prior) || prior.connection_generation != current_generation()? {
+        fail problem("Expected a connected import in the current recovery generation")
+    }
+    let before = activated_snapshot(prior)?
+    let update = choice.update
+    let old = snapshots.product_input(before,update.alias) ?? fail problem("Unknown registered import")
+    let origin = read_work(old.run)?
+    let v = flow.branch_validator(origin.graph) ?? fail problem("Missing producer activation")
+    let first = exact_product(v,old,old.run)?
+    let next = exact_product(v,old,choice.run)?
+    if first.receipt != old || next.id != update.product || next.sequence <= first.sequence {
+        fail problem("Expected a later matching product ID")
+    }
+    let period = if installed {
+        let current = registered(name,head.activation)?
+        let _ = activated_snapshot(current)?
+        snapshots.previous_period(current) ?? fail problem("Missing predecessor period")
+    } else { flow.registration_period(head) ?? fail problem("Invalid registration period") }
+    let (reg,snap) = snapshots.product_replacement(prior,before,next.receipt,update,period)
+        ?? fail problem("Incompatible product replacement")
+    let activation = hash(std.json.encode(reg))
+    if !preview && activation != choice.expect { fail problem("Activation differs from preview") }
+    if !installed {
+        check_lineage(name,previous,repository()?)?
+        confirm_connection(c,reg.definition)?
+        let pin = snap.evaluator ?? fail problem("Missing retained evaluator")
+        let _ = try { planning.admission_evaluator(pin)? } catch { e => fail problem(e.message) }
+        check_upstreams(name,snap.imports)?
+        if flow.import_events(name,activation,reg.definition,snap.imports).is_none() {
+            fail problem("Expected distinct producer jobs for delivery")
+        }
+        if preview { return activation_diff(reg,snap,.Some(false),std.sys.Clock.wall().ns)? }
+        if !publish_product(reg,snap,path)? {
+            std.sys.Stdio.eprintln("Waiting for all sharing approvals for $activation")
+            return 3
+        }
+    }
+    if !choice.deliver {
+        std.sys.Stdio.write_out("${std.json.encode(pointer(path)?)}\n") ?? fail problem("Cannot write activation receipt")
+    }
+    0
+}
+
+priv fn replace_product(args: [str], path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let preview = args.len() == 8 && args[7] == "--plan"
+    let deliver = args.len() == 10 && args[9] == "--deliver"
+    if (!preview && (!(args.len() == 9 || deliver) || args[7] != "--expect" || !flow.digest(args[8]))) ||
+        !flow.digest(args[2]) || !flow.token(args[4]) || !flow.token(args[5]) || !flow.digest(args[6]) {
+        fail problem("Usage: danube replace NAME PRIOR --from-product ALIAS RUN PRODUCT (--plan | --expect ACTIVATION [--deliver])")
+    }
+    let choice = ProductChoice {
+        consumer:flow.BranchValidator { registration:args[1].clone(),activation:args[2].clone() },
+        update:snapshots.ProductUpdate { alias:args[4].clone(),product:args[6].clone() },run:args[5].clone(),
+        expect:if preview { "" } else { args[8].clone() },deliver,
+    }
+    apply_product(choice,path)?
+}
+
+priv fn apply_product(choice: ProductChoice, path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let status = install_product(choice,path)?
+    if !choice.deliver || status != 0 { return status }
+    // Drop exclusive publication ownership before the controller obtains
+    // its shared registration lock. Bind fresh writes to period zero.
+    let lock = state_lock("registration-${choice.consumer.registration}",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let reg = registered(choice.consumer.registration,choice.expect)?
+    let pin = flow.import_expect(reg.name,choice.expect,reg.definition,0,reg.connection_generation)
+    let batch: Vec<str> = ["deliver-import",reg.name.clone(),choice.expect.clone(),reg.definition.clone(),"--all","--expect",pin]
+    deliver_all_imports(batch,path)?
+}

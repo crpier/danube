@@ -1,0 +1,438 @@
+namespace controller
+
+const DATABASE: str = "danube.db"
+
+priv fn require_database_settings() needs { sql.sqlite.Sqlite } fails { BackupError, sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 ||
+        sql.sqlite.Sqlite.pragma_i64("foreign_keys")? != 1 ||
+        sql.sqlite.Sqlite.pragma_str("journal_mode")? != "wal" {
+        fail refuse("Required database settings unavailable")
+    }
+}
+
+/// Inspect the whole SQLite file family before opening any member.
+/// A dangling symlink is an existing entry, even during bootstrap.
+priv fn database_files(create: bool) needs { std.sys.Fs } fails { BackupError, std.sys.IoError } {
+    for path in [DATABASE,"danube.db-wal","danube.db-shm","danube.db-journal"] {
+        match try std.sys.Fs.lstat(path) {
+            .Err(err) => {
+                if !(err.kind is .NotFound) { fail err.clone() }
+                if !create && path == DATABASE { fail refuse("Expected a regular danube.db file; check the state directory") }
+            },
+            .Ok(stat) => {
+                if create { fail refuse("Refusing to overwrite existing state") }
+                if !statefiles.single(stat) { fail refuse("Expected a regular $path file with a single link") }
+            },
+        }
+    }
+}
+
+priv fn credential() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    let encoded = ""
+    std.enc.push_hex(mut encoded, bytes, 32)
+    encoded
+}
+
+priv struct ListenerConfig { origin: str, previews: str, metrics: str, database: std.sys.FileId }
+
+priv fn serve(web: str, checks: str, browser: ListenerConfig) -> u8
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, PassVerifier, AttemptVerifier, GitReader, ControllerTimings }
+    fails { std.sys.IoError, std.os.Errno } {
+    if !prepare_access_locks() { std.sys.Stdio.eprintln("Cannot prepare observer policy locks"); return 1 }
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let host = "127.0.0.1:$port"
+    let access = flow.Connection { port: port.to_i64(), worker: credential()?, viewer: credential()? }
+    if access.worker == access.viewer { std.sys.Stdio.eprintln("Invalid random source"); return 1 }
+    std.sys.Fs.write_atomic(flow.CONNECTION, std.json.encode(access))?
+    defer { std.sys.Fs.remove(flow.CONNECTION) ?? () }
+    // Offline maintenance and private queries also own controller.lock.
+    // Only a live HTTP server can vouch for the current connection file.
+    let .Some(serving) = statefiles.lock_file("server.lock",true) else {
+        std.sys.Stdio.eprintln("Expected a regular server.lock file with a single link")
+        return 1
+    }
+    defer std.sys.Fs.close_quiet(move serving)
+    std.sys.Fs.lock(serving, .ExclusiveNonBlocking)?
+    if !checks.is_empty() {
+        let directory = std.sys.Fs.open(checks,.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move directory)
+        let stat = std.sys.Fs.stat_fd(directory)?
+        if !(stat.kind is .Dir) || (stat.mode & 0o777u16) != 0o750u16 {
+            std.sys.Stdio.eprintln("Expected a dedicated check directory with permissions 0750")
+            return 1
+        }
+        std.sys.Fs.lock(directory,.ExclusiveNonBlocking)?
+        // Lock the new inode before publication. After a crash the old
+        // file stays unlocked even while its replacement is being staged.
+        let path = "$checks/${flow.CHECK_PORT_FILE}"
+        let previous = try std.sys.Fs.lstat(path)
+        if previous is .Err(err) && !(err.kind is .NotFound) { fail err.clone() }
+        if previous is .Ok(old) {
+            if !statefiles.single(old) || (old.mode & 0o777u16) != 0o640u16 {
+                std.sys.Stdio.eprintln("Invalid check port file")
+                return 1
+            }
+            let prior = std.sys.Fs.read_regular_bounded_nofollow(path,5)?
+            let text = prior.into_str() ?? return 1
+            if flow.check_port(text).is_none() {
+                std.sys.Stdio.eprintln("Unexpected file in check directory")
+                return 1
+            }
+        }
+        let staging = "$checks/next-${credential()?}"
+        let announcement = std.sys.Fs.open(staging,.CreateNew)?
+        defer std.sys.Fs.close_quiet(move announcement)
+        defer { std.sys.Fs.remove(staging) ?? () }
+        std.sys.Fs.lock(announcement,.ExclusiveNonBlocking)?
+        std.sys.Fs.write_all(announcement,"$port")?
+        std.sys.set_file_mode(announcement,0o640)?
+        std.sys.Fs.rename(staging,path)?
+        defer { std.sys.Fs.remove(path) ?? () }
+        return serve_listener(listener,host,web,access,browser)?
+    }
+    serve_listener(listener,host,web,access,browser)?
+}
+
+priv fn serve_listener(listener: std.os.Fd, host: str, web: str, access: flow.Connection, browser: ListenerConfig) -> u8
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, PassVerifier, AttemptVerifier, GitReader, ControllerTimings }
+    fails { std.sys.IoError } {
+    if !checkpoint_file(browser.database) { std.sys.Stdio.eprintln("Database changed during startup"); return 1 }
+    let queue = std.sync.Mutex.new(PollQueue { completions:http.OffloadQueue.new<PollResult>(http.OffloadOptions { max_in_flight:0 }) })
+    defer release_polls(move queue)
+    let requests = std.sync.Channel.new<PollJob>(POLL_LIMIT)
+    defer std.sync.Channel.close_drain<PollJob>(move requests,|move item: PollJob| { cancel_poll(move item) })
+    listen_with_polls(listener,host,web,access,browser,queue,requests)?
+}
+
+priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow.Connection, browser: ListenerConfig,
+    queue: std.sync.Mutex<PollQueue>, requests: std.sync.Channel<PollJob>) -> u8
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, PassVerifier, AttemptVerifier, GitReader, ControllerTimings }
+    fails { std.sys.IoError } {
+    let paths = std.sys.EnvMap.from([
+        ("TMPDIR",std.sys.temp_dir()),
+        ("DANUBE_EVALUATOR",planning.tool_path(.Evaluator)),
+        ("DANUBE_WASMTIME_LIB",planning.tool_path(.Wasmtime)),
+    ]) ?? return 1
+    // Each isolated evaluator can already use four compilation threads.
+    // Leave CPU and temporary storage for live reads and inline admissions.
+    let workers = std.num.min(2u64,std.num.min(std.tasks.Tasks.width(),http.WorkerPool.max_workers()))
+    if std.tasks.Tasks.carrier_limit() < 2 { std.sys.Stdio.eprintln("No thread available for Git verification"); return 1 }
+    std.sys.Stdio.write_out("http://$host/dev\n")?
+    provide {
+        std.sys.Env.Fixed(move paths),
+        http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }),
+        http.PipeLane.None, LiveReaders(browser.previews.clone()), LiveInbox, Deadlines(browser.database),
+        PollLane(queue,requests,host,access.worker),
+        Development(host.clone(), web.clone(), access.clone(),browser.origin.clone(),browser.metrics.clone()),
+    } {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+            for _ in 0..workers {
+                let task = fork { poll_worker(requests) }
+                tasks.push_linear(move task)
+            }
+            let result = try {
+                http.serve_exchange_on(listener, http.ServeOptions {
+                    max_conns: HTTP_CONNECTIONS, tick_ms: .Some(if browser.previews.is_empty() { 500 } else { 100 }),
+                    config: http.Config { max_body: GITHUB_BODY_LIMIT, idle_ms: 10000 },
+                })?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("HTTP I/O error")
+                    1u8
+                },
+                conflict => {
+                    std.sys.Stdio.eprintln("Invalid HTTP routes: ${std.text.show(conflict)}")
+                    1u8
+                },
+            }
+            requests.close()
+            for task in move tasks { task.join_ok() }
+            result
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let destination = backup_options(args.view_of())
+        let saving = destination.is_some()
+        let count = args.len()
+        let archive = archive_read(args.view_of())
+        let rehearsal = archive.is_some() && args[0] == "rehearse-restore"
+        let restoring = rehearsal || (archive.is_some() && args[0] == "restore")
+        let inspecting = archive.is_some() && args[0] == "inspect-backup"
+        let witnessing = count == 2 && args[0] == "witness" && args[1].starts_with("/")
+        let limit = 86400i64
+        if archive is .Some(opt) {
+            limit = upgrade_seconds(opt.max_age) ?? 0
+            if limit == 0 {
+                std.sys.Stdio.eprintln("Expected --max-age SECONDS (1–9223372036)")
+                return 2
+            }
+        }
+        let comparison = audit_options(args.view_of())
+        let history = comparison.is_some()
+        let delivery = args.len() == 2 && args[0] == "audit" && args[1] == "--delivery"
+        let cold = recovery_audit(args.view_of())
+        let auditing = history || delivery || cold.is_some() || (args.len() == 1 && args[0] == "audit")
+        let migration = upgrade_options(args.view_of())
+        let retaining = args.len() >= 3 && args[0] == "retention" && flow.token(args[1]) && flow.token(args[2]) &&
+            (args.len() == 3 || flow.retention_options(args.view_of()).is_some())
+        let pruning = (args.len() == 2 || (args.len() == 4 && args[2] == "--expect" && flow.digest(args[3]))) &&
+            args[0] == "prune" && flow.digest(args[1])
+        let offline = saving || restoring || retaining || pruning || auditing
+        let announcing = (count == 3 || count == 4) && args[0] == "serve" &&
+            args[count-2] == "--check-directory" && args[count-1].starts_with("/") &&
+            (count == 3 || args[1].starts_with("/"))
+        if !announcing && !offline && !inspecting && !witnessing && migration.is_none() && (args.is_empty() ||
+            (args[0] != "bootstrap" && args[0] != "serve" && args[0] != "stdio") ||
+            (args.len() != 1 && (args[0] != "serve" || args.len() != 2 || !args[1].starts_with("/")))) {
+            std.sys.Stdio.eprintln("Usage: danube-controller bootstrap|upgrade [--plan|--check-runtime] [--min-free BYTES --window SECONDS [--backup /archive SHA256 --max-age SECONDS]] (runtime also accepts --receipt /receipt SHA256 or --witness-head /directory SHA256 in place of manifest SHA256)|audit [--delivery|--history [/previous.json SHA256]|--receipt /receipt SHA256|--witness-head /directory SHA256]|serve [absolute web/dist/local path] [--check-directory /directory] | backup /new-dir [--early-resume] [--history new|/previous.json SHA256|--receipt /receipt SHA256|--witness-head /directory SHA256] | inspect-backup /archive (SHA256|--receipt /receipt SHA256|--witness-head /directory SHA256) [--max-age SECONDS] | restore /archive SHA256 [--max-age SECONDS] [--history /previous.json SHA256] | restore /archive --receipt /receipt SHA256 [--max-age SECONDS] [--witness /directory new|SHA256] | restore /archive --witness-head /directory SHA256 [--max-age SECONDS] | witness /directory | retention RUN JOB [hold|release|expire SHA256 REVISION REASON [--until UTC|--elapsed COUNT] [--recovery GENERATION]] | prune SHA256 [--expect GENERATION] (in a private state directory)")
+            std.sys.Stdio.eprintln("rehearse-restore accepts the same arguments as restore and leaves the destination fenced")
+            std.sys.Stdio.eprintln("audit --recovery SHA256 checks the restore output digest and disabled authorities before reopening service")
+            std.sys.Stdio.eprintln("backup accepts --early-resume [--pin-artifacts] or --live before history options")
+            return 2
+        }
+        let create = args[0] == "bootstrap"
+        let query: Option<flow.Query> = .None
+        if args[0] == "stdio" {
+            query = read_query()
+            if query.is_none() { std.sys.Stdio.eprintln("Invalid local controller request"); return 2 }
+        }
+        try {
+            let began = std.sys.Clock.now()
+            let source = archive ?? ArchiveRead {}
+            if destination is .Some(opt) { source = opt.source.clone() }
+            if comparison is .Some(input) { source = input.clone() }
+            if migration is .Some(options) { source = options.source.clone() }
+            // Hold the selected chain through all checks, output publication
+            // and any early release of the installation locks.
+            let reader: Option<std.os.Fd> = if witnessing { .Some(witness_lock(args[1],false)?) }
+                else if !source.head.is_empty() { .Some(witness_lock(source.head,false)?) }
+                else { .None }
+            defer close_witness(move reader)
+            if witnessing {
+                let (head,_) = witness_tip(args[1])?
+                std.sys.Stdio.write_out("${std.json.encode(head)}\n")?
+                return 0
+            }
+            if saving && !source.head.is_empty() && args[1].starts_with("${source.head}/") {
+                fail refuse("Choose a backup outside the witness directory")
+            }
+            if inspecting {
+                let trusted = backup_evidence(source)?
+                inspect_archive(args[1],trusted.manifest,std.sys.Clock.wall().ns,limit)?
+                return 0
+            }
+            if (std.sys.Fs.stat(".")?.mode & 0o077u16) != 0 {
+                std.sys.Stdio.eprintln("Use a private state directory (mode 0700)")
+                return 1
+            }
+            // CLI registrations and execution owners also touch files
+            // outside SQLite. Exclude them through the whole offline copy.
+            let directory = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move directory)
+            if offline || args[0] == "upgrade" {
+                std.sys.Fs.lock(directory, .ExclusiveNonBlocking)?
+                // Waiting collectors and idle supervisors yield the
+                // state directory but keep a shared lock on locks/. With
+                // the state directory exclusive, no new owner can start after
+                // this check. A fresh restore has no locks directory yet.
+                if std.sys.Fs.exists("locks")? {
+                    folder("locks")?
+                    let owners = std.sys.Fs.open("locks",.ReadNonBlockNoFollow)?
+                    defer std.sys.Fs.close_quiet(move owners)
+                    std.sys.Fs.lock(owners,.ExclusiveNonBlocking)?
+                }
+            }
+            if args[0] == "upgrade" && !std.sys.Fs.exists(DATABASE)? {
+                fail refuse("Upgrade requires an existing installation")
+            }
+            let first = (query is .Some(.Commit(.Submit { .. })) || query is .Some(.Route(_)) || query is .Some(.Tick(_))) &&
+                !std.sys.Fs.exists("controller.lock")?
+            if query.is_some() && !first && !std.sys.Fs.exists("controller.lock")? && !std.sys.Fs.exists(DATABASE)? {
+                std.sys.Stdio.eprintln("Local controller has no state")
+                return 1
+            }
+            let online = destination is .Some(BackupOptions { mode:.Live,.. })
+            let lock = statefiles.lock_file("controller.lock",!online) ?? fail refuse("Expected a regular controller.lock file with a single link")
+            defer std.sys.Fs.close_quiet(move lock)
+            if destination is .Some(opt) && online {
+                if std.sys.Fs.exists(".restoring")? || std.sys.Fs.exists("manifest.json")? {
+                    fail refuse("Refusing incomplete restore or backup directory")
+                }
+                database_files(false)?
+                let trusted = backup_evidence(source)?
+                let started = std.sys.Clock.wall().ns
+                let (image,observation) = provide { HostVerifier } { live_image(opt,trusted)? }
+                let manifest = backup(args[1],started,opt.mode,lock,directory,move image)?
+                print_backup(opt,trusted,observation,manifest)?
+                return 0
+            }
+            // A second local process may be reporting a sibling result.
+            // Never wait indefinitely on a long-lived viewer's database.
+            if query.is_some() {
+                let retries = 0u64
+                loop {
+                    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok() { break }
+                    if retries >= 200 {
+                        std.sys.Stdio.eprintln("State in use; set DANUBE_PORT if serving this directory")
+                        return 1
+                    }
+                    retries += 1
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                if first && !std.sys.Fs.exists(DATABASE)? { create = true }
+            } else { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? }
+            if std.sys.Fs.exists(".restoring")? || std.sys.Fs.exists("manifest.json")? {
+                fail refuse("Refusing incomplete restore or backup directory")
+            }
+            let preflight = std.sys.Clock.now()
+            let trusted = backup_evidence(source)?
+            let prior = if source.witness.is_empty() { trusted.pin.clone() } else { witness_prior(source,trusted,false)? }
+            let observation = ""
+            let tick = std.sys.Clock.now()
+            let started = std.sys.Clock.wall().ns
+            let fences = RestoreFences { active:std.Set.new(),open:std.Set.new() }
+            let capture: Option<BackupInspection> = if restoring {
+                .Some(restore(args[1],trusted.manifest,started,limit,prior,mut fences)?)
+            } else { .None }
+            let receipt: Option<flow.Recovery> = .None
+            database_files(create)?
+            let database_id: Option<std.sys.FileId> = if args[0] == "serve" { std.sys.Fs.lstat(DATABASE)?.file_id() } else { .None }
+            let checked_backup: Option<MatchedBackup> = .None
+            if migration is .Some(options) {
+                if options.minimum > 0 { let _ = require_space(options.minimum)? }
+                if !options.archive.is_empty() { checked_backup = .Some(match_backup(options,trusted.manifest,started)?) }
+            }
+            let wrapping = std.sys.Env.var("DANUBE_GIT_WRAP_KEY") ?? ""
+            let git_history = std.sys.Env.var("DANUBE_GIT_HISTORY") ?? ""
+            let code = provide { sql.sqlite.Open(DATABASE, busy_ms: 250), ProcessTimings, HostVerifier, gittransport.Sodium,
+                LocalGit(move wrapping,move git_history), RetainedPass } {
+                require_database_settings()?
+                if create { bootstrap()? }
+                if migration is .Some(options) {
+                    if options.preview || options.minimum > 0 || flow.supported_predecessor(sql.scalar<str>("SELECT format FROM installation WHERE singleton=1",[])?) {
+                        let plan = upgrade_plan(options.runtime)?
+                        if options.minimum > 0 {
+                            plan.guard = .Some(guard_upgrade(plan,options,checked_backup,trusted,started,preflight)?)
+                        }
+                        if options.preview {
+                            std.sys.Stdio.write_out("${std.json.encode(plan)}\n")?
+                            if plan.runtime is .Some(check) && check.blocked > 0 { return 3 }
+                            return 0
+                        }
+                    }
+                    upgrade()?
+                }
+                let upgraded_from = if restoring { restore_format()? } else { "" }
+                verify()?
+                verify_worker_proofs(offline)?
+                if args[0] == "serve" || query.is_some() {
+                    let _ = expire(std.time.format_rfc3339(std.sys.Clock.wall()))?
+                }
+                let checkpoint = sql.sqlite.Sqlite.wal_checkpoint_mode(.Full)?
+                if !complete_checkpoint(checkpoint) {
+                    std.sys.Stdio.eprintln("Incomplete database checkpoint")
+                    return 1
+                }
+                let (activations,outstanding) = if offline { audit(.Offline)? }
+                    else { (Activations { records:std.Map.new() },DeliveryInventory {}) }
+                if retaining { retention(args)? }
+                if pruning { prune(args)? }
+                if saving || restoring || auditing { let _ = candidate_holds("", "")? }
+                if capture is .Some(times) {
+                    if trusted.pin.is_some() {
+                        let observed = history_pin(prior,activations)?
+                        if receipt_source(source) {
+                            check_capture(observed,fences,trusted.history,!has_suite_pins(trusted))?
+                        }
+                    }
+                    receipt = .Some(finish_restore(trusted,times.capture,started,tick,limit,upgraded_from)?)
+                }
+                if cold is .Some(digest) {
+                    let state = cold_recovery(digest)?
+                    std.sys.Stdio.write_out("${std.json.encode(state)}\n")?
+                } else if delivery {
+                    std.sys.Stdio.write_out("${std.json.encode(outstanding)}\n")?
+                } else if history || (destination is .Some(opt) && opt.history) {
+                    observation = pin_text(history_pin(trusted.pin,activations)?)?
+                    if history { std.sys.Stdio.write_out(observation)? }
+                } else if auditing { std.sys.Stdio.write_out("${std.json.encode(health()?)}\n")? }
+                if query is .Some(call) {
+                    let result = reply(call)?
+                    std.sys.Stdio.write_out(std.json.encode(result))?
+                    0u8
+                } else if args[0] == "serve" {
+                    let web = if count == 2 || count == 4 { args[1].clone() } else { "" }
+                    let origin = std.sys.Env.var("DANUBE_CHECK_ORIGIN") ?? ""
+                    if !origin.is_empty() && !flow.check_origin(origin) {
+                        std.sys.Stdio.eprintln("Expected DANUBE_CHECK_ORIGIN to be a canonical HTTPS origin")
+                        return 2
+                    }
+                    let previews = std.sys.Env.var("DANUBE_BROWSER_PREVIEWS") ?? ""
+                    if !previews.is_empty() && (origin.is_empty() || !preview_root(previews)) {
+                        std.sys.Stdio.eprintln("Browser previews require a check origin and a private direct worker directory")
+                        return 2
+                    }
+                    let metrics = std.sys.Env.var("DANUBE_METRICS_FILE") ?? ""
+                    if !metrics.is_empty() && metrics_token(metrics).is_none() {
+                        std.sys.Stdio.eprintln("Expected a private metrics token file")
+                        return 2
+                    }
+                    let database = database_id ?? fail refuse("Missing database identity")
+                    serve(web,if announcing { args[count-1].clone() } else { "" },ListenerConfig { origin,previews,metrics,database })?
+                } else { 0u8 }
+            }
+            if destination is .Some(opt) {
+                let manifest = backup(args[1],started,opt.mode,lock,directory,[])?
+                print_backup(opt,trusted,observation,manifest)?
+            }
+            if receipt is .Some(result) {
+                let reopen = std.sys.Clock.now()
+                database_files(false)?
+                let state = provide { sql.sqlite.Open(DATABASE, busy_ms: 250), HostVerifier } {
+                    require_database_settings()?
+                    audit_restored(result,fences)?
+                }
+                let checked = std.sys.Clock.now()
+                let marker = std.sys.Fs.read_regular_bounded_nofollow(".restoring",64)?.into_str() ?? fail refuse("Invalid recovery marker")
+                if marker != result.manifest { fail refuse("Recovery marker changed") }
+                std.sys.Fs.sync(directory,.Stable)?
+                if !source.witness.is_empty() { let _ = witness_prior(source,trusted,true)? }
+                if rehearsal {
+                    let (elapsed_ms,reopen_ms) = recovery_intervals(began,reopen,checked,std.sys.Clock.now())?
+                    let report = Rehearsal { format:"danube-restore-rehearsal-v1",archive:capture ?? fail refuse("Missing backup inspection"),
+                        state,elapsed_ms,reopen_ms,fenced:true }
+                    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+                    return 0
+                }
+                std.sys.Fs.remove(".restoring")?
+                std.sys.Fs.sync(directory,.Stable)?
+                std.sys.Stdio.write_out(recovery_output(result))?
+            }
+            code
+        } catch {
+            BackupError { message } => { std.sys.Stdio.eprintln(message); 1u8 },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Controller I/O error; check directory access and controller ownership")
+                1u8
+            },
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("Could not allocate a controller identifier")
+                1u8
+            },
+            err => {
+                std.sys.Stdio.eprintln("Database error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

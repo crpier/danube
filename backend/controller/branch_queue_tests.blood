@@ -1,0 +1,466 @@
+namespace controller
+
+priv fn branch_tip(letter: str) -> flow.Routing {
+    let activation = std.text.repeat("c",64)
+    let subject = std.text.repeat(letter,40)
+    let event = flow.SourceEvent { id:flow.DeliveryId { registration:"app",delivery:letter.clone() },
+        activation:activation.clone(),subject:subject.clone() }
+    let graph = flow.Graph { supervised:true,branch_queue:.Some(.Latest),queue_seconds:.Some(60),
+        checkout:.Some(flow.Checkout { registration:"app",activation:activation.clone(),branch:"main",
+            definition:std.text.repeat("a",40),subject:subject.clone() }),
+        stages:[flow.Stage { label:"Check",jobs:[flow.Job { id:"unit",label:"Unit",
+            dependencies:[],phase:.Queued,recipe:activation.clone() }] }] }
+    let admission = flow.Command.Submit { key:flow.check_key(event),source:std.text.repeat(letter,64),graph }
+    flow.Routing { event,observed:subject,admission:.Some(admission) }
+}
+
+/// Exercise the positional checks without a filesystem registration.
+priv fn advance_index(prior: BranchIndex, through: i64) -> BranchIndex needs { sql.Db } fails { sql.Error } {
+    let horizon = current_horizon()?
+    if horizon.through != through { fail sql.Error.Decode }
+    let next = search_branch(prior,horizon)?
+    if next.selected is .Some(row) {
+        sql.tx { mut tx: sql.Tx =>
+            let .Some(run) = load_projection(tx,row.id)? else { fail sql.Error.Decode }
+            let _ = admission_rows(tx,run,next.selected)?
+        }?
+    }
+    next
+}
+
+priv fn indexed_branch(state: std.sync.Mutex<CheckSessions>, v: flow.BranchValidator, through: i64)
+    -> Option<BranchReceipt> needs { sql.Db } fails { sql.Error } {
+    let next = advance_index(prior_branch(state,v),through)?
+    remember_branch(state,next)
+    next.selected.clone()
+}
+
+priv fn latest_admission(v: flow.BranchValidator) -> Option<flow.ValidationSubject> needs { sql.Db } fails { sql.Error } {
+    let through = sql.scalar<i64>("SELECT coalesce(max(number),0) FROM runs",[])?
+    let index = advance_index(BranchIndex { validator:v.clone() },through)?
+    let .Some(row) = index.selected else { return .None }
+    .Some(row.subject.clone())
+}
+
+test "a verified subject supplies its revision but cannot overwrite a contradictory hint or a failed read" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let route = branch_tip("a")
+        let q = flow.ValidationSubject { registration:"app",activation:route.event.activation.clone(),commit:route.event.subject.clone() }
+        let cache: Vec<CheckedSubject> = []
+        let index = subject_index(mut cache,q)
+        assert cache[index].hint.is_none()
+        assert subject_revision(mut cache[index]) == .Some(0)
+        assert route_delivery(route,"one",START_RETRY)? is .Delivery(_)
+        let value = flow.ValidationVerdict { subject:q.clone(),definition:q.commit.clone(),state:.Pending,
+            run:.Some("one"),revision:1,source:sha("source") }
+        assert !consistent_subject(cache[index],value)
+        cache = []
+        assert subject_index(mut cache,q) == index && consistent_subject(cache[index],value)
+        let changed = value.clone()
+        changed.subject.registration = "other"
+        assert !consistent_subject(cache[index],changed)
+        cache[index].checked = true
+        cache[index].result = .Some(value)
+        assert subject_revision(mut cache[index]) == .Some(1) && cache[index].hint.is_none()
+        cache[index].hint = .Some(1)
+        cache[index].result = .None
+        assert subject_revision(mut cache[index]).is_none()
+    }
+}
+
+test "activity boundaries follow rowids across empty, sparse and exhausted histories" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let batch = BranchBatch {}
+        let empty = BranchHorizon { through:0,last:0 }
+        assert branch_horizon(mut batch) == .Some(empty)
+        assert activity_window()?.revision == 1
+        assert commit(.Start { key:"first",source:"local" },"one",START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel { key:"stop",run:"one" },"",START_RETRY)? is .Accepted { .. }
+        assert commit(.Start { key:"second",source:"local" },"two",START_RETRY)? is .Accepted { .. }
+        sql.exec_script("UPDATE runs SET number=9 WHERE id='two'; UPDATE transitions SET rowid=23 WHERE run='two'")?
+        assert branch_horizon(mut batch) == .Some(empty)
+        batch = BranchBatch {}
+        assert branch_horizon(mut batch) == .Some(BranchHorizon { through:9,last:23 })
+        assert activity_window()?.revision == 24 && recent(24)?.runs.is_empty()
+        assert run_page(flow.RunQuery { number:2 })?.runs.is_empty()
+        let older = run_page(flow.RunQuery { before:9 })?
+        assert older.runs.len() == 1 && older.runs[0].id == "one" && older.next.is_none()
+        assert run_page(flow.RunQuery { active:true,before:9 })?.runs.is_empty()
+        assert run_page(flow.RunQuery { active:true })?.runs[0].number == 9
+        sql.exec_script("UPDATE transitions SET rowid=9223372036854775807 WHERE run='two'")?
+        assert (try activity_window()) is .Err(sql.Error.Decode)
+        batch = BranchBatch {}
+        assert branch_horizon(mut batch).is_none()
+        sql.exec_script("UPDATE transitions SET rowid=23 WHERE run='two'")?
+        sql.exec_script("UPDATE runs SET number=9223372036854775807 WHERE id='two'")?
+        batch = BranchBatch {}
+        assert branch_horizon(mut batch).is_none()
+    }
+}
+
+test "local activity and history retain separate Git, trial and manual identities" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        assert commit(.Start { key:"first",source:"local" },"one",START_RETRY)? is .Accepted { .. }
+        assert route_delivery(branch_tip("a"),"two",START_RETRY)? is .Delivery(_)
+        let window = activity_window()?
+        let history = recent(0)?
+        assert window.revision == history.revision && window.runs.len() == 2 && history.runs.len() == 2
+        assert window.runs[0].pipeline_id == "git.app" && window.runs[0].source_ref == "main"
+        assert window.runs[1].pipeline_id == "two-services"
+        for i in 0..2 {
+            assert window.runs[i].id == history.runs[i].run_id
+            assert window.runs[i].pipeline_id == history.runs[i].about.pipeline_id
+        }
+        let .Some(run) = read_run("two")? else { assert false; return }
+        let copy = run.clone()
+        copy.graph.parent = "parent"
+        assert about_run(copy).pipeline_id == "git.app" && about_run(copy).trigger == "rerun"
+        copy.graph.parent = ""
+        copy.graph.checkout = .None
+        copy.graph.trial = .Some(flow.Trial { project:"river",pipeline:"app",branch:"dev",
+            connection:sha("connection"),commit:std.text.repeat("b",40) })
+        assert about_run(copy).pipeline_id == "trial.river.app"
+    }
+}
+
+test "branch followers select by original admission and refuse a missing or altered newest command" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let second = branch_tip("b")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        assert latest_admission(v)?.is_none()
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        assert latest_admission(v)? is .Some(prior) && prior.commit == first.event.subject
+        assert route_delivery(second,"two",START_RETRY)? is .Delivery(_)
+        assert route_delivery(first,"again",LIMIT_RETRY)? is .Delivery(_)
+        assert latest_admission(v)? is .Some(next) && next.commit == second.event.subject
+        sql.exec_script("UPDATE transitions SET command='{}' WHERE run='two' AND revision=1")?
+        assert (try latest_admission(v)).is_err()
+        sql.exec_script("DELETE FROM transitions WHERE run='two'")?
+        assert (try latest_admission(v)).is_err()
+    }
+}
+
+test "a branch retains structural evidence only for the selected admission" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        let index = advance_index(BranchIndex { validator:v },1)?
+        let .Some(run) = read_run("one")? else { assert false; return }
+        let check = SourceCheck { source:run.source.clone(),checkout:run.graph.checkout.clone(),worker:"",
+            image:run.graph.image.clone(),observed:flow.Workspace {},admission:sha("validator") }
+        index.materials = .Some(BranchMaterials { check,template:sha("template"),module:sha("module") })
+        index.replay = sha("steps")
+        assert commit(.Assign { key:"take",run:"one",job:"unit",revision:1 },"attempt",START_RETRY)? is .Accepted { .. }
+        let same = advance_index(index,1)?
+        assert same.materials == index.materials && same.selected == index.selected
+        assert route_delivery(branch_tip("b"),"two",START_RETRY)? is .Delivery(_)
+        let next = advance_index(same,2)?
+        assert next.selected != same.selected && next.materials.is_none() && next.replay.is_empty()
+    }
+}
+
+test "a late success and its supervised rerun cannot move a branch past a newer pending check" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let second = branch_tip("b")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        assert commit(.Assign { key:"take",run:"one",job:"unit",revision:1 },"attempt",START_RETRY)? is .Accepted { .. }
+        let digest = std.text.repeat("d",64)
+        assert commit(.Bind { key:"start",run:"one",attempt:"attempt",container:digest.clone() },"",START_RETRY)? is .Accepted { .. }
+        assert route_delivery(second,"two",START_RETRY)? is .Delivery(_)
+        let result = flow.Report { image:digest,code:0,stdout:"ok",stderr:"",memory:.Some(.NoKill) }
+        assert commit(.Report { key:"finish",run:"one",job:"unit",attempt:"attempt",result },"",START_RETRY)? is .Accepted { .. }
+        assert latest_admission(v)? is .Some(next) && next.commit == second.event.subject
+        let repeat = flow.Command.Rerun { key:"again",parent:"one",revision:4,
+            source:std.text.repeat("a",64),selected:"",supervised:true }
+        let .Some(parent) = read_run("one")? else { assert false; return }
+        let evidence = sql.tx { mut tx: sql.Tx => rerun_evidence(tx,repeat,parent)? }?
+        let .Some(proof) = evidence else { assert false; return }
+        assert commit_checked(repeat,"three",START_RETRY,.None,.None,.None,.Rerun(proof.clone()))? is .Accepted { .. }
+        assert latest_admission(v)? is .Some(still) && still.commit == second.event.subject
+        sql.exec_script("UPDATE runs SET graph='{}' WHERE id='two'")?
+        assert (try latest_admission(v)).is_err()
+    }
+}
+
+test "a warm branch index follows unseen admissions, never an older receipt or a missing winner" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        let state: std.sync.Mutex<CheckSessions> = std.sync.Mutex.new(CheckSessions {})
+        defer { let _ = std.sync.Mutex.into_inner<CheckSessions>(move state) }
+        assert commit(.Start { key:"first",source:"local" },"local",START_RETRY)? is .Accepted { .. }
+        assert indexed_branch(state,v,1)?.is_none()
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        let .Some(old) = indexed_branch(state,v,2)? else { assert false; return }
+        assert old.id == "one" && old.number == 2 && old.sequence == 2
+        assert commit(.Cancel { key:"stop",run:"local" },"",START_RETRY)? is .Accepted { .. }
+        assert indexed_branch(state,v,2)? == .Some(old.clone())
+        assert route_delivery(branch_tip("b"),"two",START_RETRY)? is .Delivery(_)
+        assert route_delivery(branch_tip("d"),"three",START_RETRY)? is .Delivery(_)
+        assert route_delivery(first,"ignored",LIMIT_RETRY)? is .Delivery(_)
+        let .Some(newest) = indexed_branch(state,v,4)? else { assert false; return }
+        assert newest.id == "three" && newest.number == 4 && newest.sequence == 6
+        assert latest_admission(v)? == .Some(newest.subject.clone())
+        assert (try indexed_branch(state,v,3)).is_err()
+        assert indexed_branch(state,v,4)? == .Some(newest.clone())
+        sql.exec_script("UPDATE transitions SET request_key='wrong' WHERE run='three' AND revision=1")?
+        assert (try indexed_branch(state,v,4)).is_err()
+        sql.exec_script("DELETE FROM transitions WHERE run='three'")?
+        assert (try indexed_branch(state,v,4)).is_err()
+    }
+}
+
+test "a branch receipt pins both coordinates even when the subject and run id are unchanged" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        let state: std.sync.Mutex<CheckSessions> = std.sync.Mutex.new(CheckSessions {})
+        defer { let _ = std.sync.Mutex.into_inner<CheckSessions>(move state) }
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        let .Some(row) = indexed_branch(state,v,1)? else { assert false; return }
+        assert same_receipt(row)?
+        assert commit(.Start { key:"second",source:"local" },"two",START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel { key:"stop",run:"two" },"",START_RETRY)? is .Accepted { .. }
+        sql.exec_script("UPDATE transitions SET rowid=5 WHERE run='two' AND revision=2; UPDATE transitions SET rowid=3 WHERE run='one'")?
+        assert !same_receipt(row)?
+        assert (try indexed_branch(state,v,2)) is .Err(sql.Error.Decode)
+        assert prior_branch(state,v).through == 1
+        sql.exec_script("UPDATE transitions SET rowid=1 WHERE run='one'; UPDATE runs SET number=4 WHERE id='two'; UPDATE runs SET number=2 WHERE id='one'")?
+        assert !same_receipt(row)?
+        // Check the previous receipt against the renumbered projection
+        // directly, before any new admission search can select it again.
+        let .Some(run) = read_run("one")? else { assert false; return }
+        sql.tx { mut tx: sql.Tx =>
+            assert (try admission_rows(tx,run,.Some(row.clone()))) is .Err(sql.Error.Decode)
+        }?
+        sql.exec_script("UPDATE runs SET number=1 WHERE id='one'")?
+        assert same_receipt(row)? && indexed_branch(state,v,4)? == .Some(row.clone())
+    }
+}
+
+test "a failed incremental scan retains the previous search boundaries until both copies agree" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        let state: std.sync.Mutex<CheckSessions> = std.sync.Mutex.new(CheckSessions {})
+        defer { let _ = std.sync.Mutex.into_inner<CheckSessions>(move state) }
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        assert indexed_branch(state,v,1)? is .Some(row) && row.id == "one"
+        assert route_delivery(branch_tip("b"),"two",START_RETRY)? is .Delivery(_)
+        let raw = sql.scalar<str>("SELECT graph FROM runs WHERE id='two'",[])?
+        sql.exec_script("UPDATE runs SET graph='{}' WHERE id='two'")?
+        assert (try indexed_branch(state,v,2)).is_err()
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE runs SET graph=$raw WHERE id='two'")?
+        }?
+        assert indexed_branch(state,v,2)? is .Some(next) && next.id == "two"
+        assert route_delivery(branch_tip("e"),"three",START_RETRY)? is .Delivery(_)
+        sql.exec_script("UPDATE transitions SET command='{}' WHERE run='three'")?
+        assert (try indexed_branch(state,v,3)).is_err()
+    }
+}
+
+test "admission hints restrict a refresh to the new range and consult both copies" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        assert commit(.Start { key:"local",source:"unrelated" },"two",START_RETRY)? is .Accepted { .. }
+        assert route_delivery(branch_tip("b"),"three",START_RETRY)? is .Delivery(_)
+        assert admission_hint(v,0,1)? && admission_hint(v,2,3)?
+        assert !admission_hint(v,1,2)? && !admission_hint(v,3,3)?
+        assert (try admission_hint(v,3,2)).is_err()
+        sql.exec_script("UPDATE runs SET graph='{}' WHERE id='one'")?
+        assert admission_hint(v,0,1)?
+        sql.exec_script("DELETE FROM transitions WHERE run='three'")?
+        assert admission_hint(v,2,3)?
+    }
+}
+
+test "queue age follows continuous waits across a retry and clears on assignment" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let graph = flow.example()
+        graph.supervised = true
+        let subject = flow.ValidationSubject { registration:"app",activation:std.text.repeat("c",64),commit:std.text.repeat("a",40) }
+        graph.checkout = .Some(flow.Checkout { registration:"app",activation:subject.activation.clone(),
+            branch:"main",definition:subject.commit.clone(),subject:subject.commit.clone() })
+        retry_fixture(graph)?
+        let time = "2026-12-23T00:00:35Z"
+        assert commit(decision("retry",.Retry),"",time)? is .Accepted { .. }
+        let value = flow.ValidationVerdict { subject,definition:std.text.repeat("a",40),state:.Pending,
+            run:.Some("r"),revision:5,source:std.text.repeat("d",64) }
+        let .Some(first) = read_run("r")? else { assert false; return }
+        let both = active_counts(first,value) ?? fail sql.Error.Decode
+        assert both.queued == 2 && oldest_queued([both.clone()])? == START_RETRY
+        assert commit(.Assign { key:"sibling",run:"r",job:"web",revision:5 },"b",time)? is .Accepted { .. }
+        assert (try oldest_queued([both])).is_err()
+        value.revision = 6
+        let .Some(next) = read_run("r")? else { assert false; return }
+        let waiting = active_counts(next,value) ?? fail sql.Error.Decode
+        assert waiting.queued == 1 && oldest_queued([waiting])? == time
+        assert commit(.Assign { key:"replacement",run:"r",job:"api",revision:6 },"c",time)? is .Accepted { .. }
+        value.revision = 7
+        let .Some(last) = read_run("r")? else { assert false; return }
+        let assigned = active_counts(last,value) ?? fail sql.Error.Decode
+        assert assigned.queued == 0 && oldest_queued([assigned])?.is_empty()
+    }
+}
+
+test "only a dedicated route reports capacity and cleanup keeps charging its original slot" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed } {
+        bootstrap()?
+        let .Fleet(empty) = workers(.Restrict,START_RETRY)? else { assert false; return }
+        let generation = empty.generation
+        let pin = std.text.repeat("b",64)
+        let image = std.text.repeat("d",64)
+        let route = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:route.event.activation.clone() }
+        let other = flow.BranchValidator { registration:"web",activation:pin.clone() }
+        let target = flow.Placement { pin:pin.clone(),image:image.clone(),slots:2,
+            enrollment:std.text.repeat("e",64),daemon:std.text.repeat("f",64) }
+        for i in 0..3 {
+            if i == 1 { target.validators = [v.clone(),other.clone()] }
+            if i == 2 {
+                target.validators = []
+                target.validation = .Some(v.clone())
+                target.pool = .Some(flow.Pool { name:"builders",limit:2 })
+            }
+            assert workers(.Allow { generation:generation.clone(),revision:2*i,target:target.clone() },START_RETRY)? is .Fleet(_)
+            assert dedicated_slots(v,pin,image)?.capacity.dedicated.is_none()
+            assert workers(.Withdraw { generation:generation.clone(),revision:2*i+1,pin:pin.clone() },START_RETRY)? is .Fleet(_)
+        }
+        target.pool = .None
+        assert workers(.Allow { generation:generation.clone(),revision:6,target },START_RETRY)? is .Fleet(_)
+        assert dedicated_slots(other,pin,image)?.capacity.dedicated.is_none()
+        assert dedicated_slots(v,pin,pin)?.capacity.dedicated.is_none()
+        let idle = DedicatedSlots { slots:2,reserved:0,cleanup:0 }
+        assert dedicated_slots(v,pin,image)?.capacity.dedicated == .Some(idle.clone())
+        let .Some(.Submit { graph,key,source }) = route.admission else { assert false; return }
+        let assigned = graph.clone()
+        assigned.worker = pin.clone()
+        assigned.image = image.clone()
+        let binding = snapshots.Registration { name:"app",branch:"main",repository:"/repo/.git",fixed:[],
+            definition:std.text.repeat("a",40),snapshot:image.clone(),previous:"",validator:flow.validator_digest(assigned) }
+        route.admission = .Some(.Submit { graph:assigned,key:key.clone(),source:source.clone() })
+        assert route_delivery(route,"one",START_RETRY)? is .Delivery(_)
+        let take = flow.Command.Assign { key:"take",run:"one",job:"unit",revision:1 }
+        assert commit(take,"attempt",START_RETRY)? is .Conflict
+        assert commit_checked(take,"attempt",START_RETRY,.Some(binding),.None,.None,.None)? is .Accepted { .. }
+        let held = dedicated_slots(v,pin,image)?
+        assert held.owners.len() == 1 && held.owners[0].run == "one" && held.owners[0].revision == 2
+        assert held.capacity.dedicated == .Some(DedicatedSlots { slots:2,reserved:1,cleanup:0 })
+        assert commit(.Cancel { key:"stop",run:"one" },"",START_RETRY)? is .Accepted { .. }
+        assert dedicated_slots(v,pin,image)?.capacity.dedicated == .Some(DedicatedSlots { slots:2,reserved:1,cleanup:1 })
+        assert cleanup(flow.Cleanup { generation:generation.clone(),pin:pin.clone(),run:"one",attempt:"attempt",container:"" })? is .Cleaned(_)
+        assert dedicated_slots(v,pin,image)?.capacity.dedicated == .Some(idle)
+        assert workers(.Withdraw { generation:generation.clone(),revision:7,pin:pin.clone() },START_RETRY)? is .Fleet(_)
+        assert dedicated_slots(v,pin,image)?.capacity.dedicated.is_none()
+    }
+}
+
+test "concurrent checks report waiting, preparation and cancellation without moving the latest completed check" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let v = flow.BranchValidator { registration:"app",activation:first.event.activation.clone() }
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        let head = advance_index(BranchIndex { validator:v.clone() },1)?
+        let .Some(selected) = head.selected else { assert false; return }
+        let value = flow.ValidationVerdict { subject:selected.subject.clone(),definition:first.event.subject.clone(),
+            state:.Pending,run:.Some("one"),revision:1,source:std.text.repeat("a",64) }
+        let jobs = active_checks(v)?
+        assert jobs.len() == 1
+        let queued = active_counts(jobs[0],value) ?? fail sql.Error.Decode
+        assert queued.queued == 1 && queued.preparing == 0 && queued.running == 0
+        assert completed_check(v,head.selected,[queued])?.is_none()
+        assert commit(.Assign { key:"take",run:"one",job:"unit",revision:1 },"attempt",START_RETRY)? is .Accepted { .. }
+        let assigned = active_checks(v)?
+        assert active_counts(assigned[0],value).is_none()
+        value.revision = 2
+        let starting = active_counts(assigned[0],value) ?? fail sql.Error.Decode
+        assert starting.queued == 0 && starting.preparing == 1 && starting.running == 0
+        let digest = std.text.repeat("e",64)
+        assert commit(.Bind { key:"launch",run:"one",attempt:"attempt",container:digest },"",START_RETRY)? is .Accepted { .. }
+        assert route_delivery(branch_tip("b"),"two",START_RETRY)? is .Delivery(_)
+        assert route_delivery(branch_tip("d"),"three",START_RETRY)? is .Delivery(_)
+        let latest = advance_index(head,3)?
+        let .Some(last) = latest.selected else { assert false; return }
+        let active = active_checks(v)?
+        assert active.len() == 2 && active[0].id == "three" && active[1].id == "one"
+        value.revision = 3
+        let running = active_counts(active[1],value) ?? fail sql.Error.Decode
+        assert running.running == 1 && !running.cancelling
+        let newest = flow.ValidationVerdict { subject:last.subject.clone(),definition:first.event.subject.clone(),
+            state:.Pending,run:.Some("three"),revision:1,source:std.text.repeat("d",64) }
+        let waiting = active_counts(active[0],newest) ?? fail sql.Error.Decode
+        assert completed_check(v,latest.selected,[waiting,running])? is .Some(done) && done.id == "two"
+        assert commit(.Cancel { key:"stop",run:"one" },"",START_RETRY)? is .Accepted { .. }
+        value.revision = 4
+        let draining = active_checks(v)?
+        assert active_counts(draining[1],value) is .Some(stop) && stop.cancelling && stop.running == 1
+        sql.exec_script("UPDATE runs SET graph='{}' WHERE id='one'")?
+        assert (try active_checks(v)).is_err()
+    }
+}
+
+test "a new branch admission cancels only a queued predecessor and keeps its receipt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = branch_tip("a")
+        let second = branch_tip("b")
+        assert route_delivery(first,"one",START_RETRY)? is .Delivery(_)
+        let stop = flow.Command.Cancel { key:"supersede-two",run:"one",replacement:"two" }
+        assert commit(stop,"",START_RETRY)? is .Conflict
+        assert route_delivery(second,"two",START_RETRY)? is .Delivery(_)
+        assert route_delivery(first,"never",LIMIT_RETRY)? is .Delivery(d) && d.run == .Some("one")
+        let .Some(old) = read_run("one")? else { assert false; return }
+        assert old.revision == 2 && old.graph.superseded_by == "two" && old.graph.queue_expired.is_empty()
+        assert flow.conclusion(old.graph) == .Some(.Cancelled)
+        audit_history(old)?
+        assert commit(.Assign { key:"late",run:"one",job:"unit",revision:1 },"attempt",START_RETRY)? is .Conflict
+        assert commit(.Assign { key:"take",run:"two",job:"unit",revision:1 },"attempt",START_RETRY)? is .Accepted { .. }
+        assert route_delivery(branch_tip("c"),"three",START_RETRY)? is .Delivery(_)
+        let .Some(running) = read_run("two")? else { assert false; return }
+        assert running.revision == 2 && !running.graph.cancelled
+        audit_history(running)?
+        let branches: std.Map<str,BranchExit> = std.Map.new()
+        audit_branch_queue(old,mut branches)?
+        audit_branch_queue(running,mut branches)?
+        let .Some(queued) = read_run("three")? else { assert false; return }
+        audit_branch_queue(queued,mut branches)?
+        assert (try audit_branch_queue(queued,mut branches)).is_err()
+        let .Some(child) = flow.rerun("one",old.graph,"",true) else { assert false; return }
+        assert child.superseded_by.is_empty() && !flow.replaces_queued(child)
+    }
+}
+
+test "failed supersession rolls back delivery and admission, and queue expiry takes precedence" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        assert route_delivery(branch_tip("a"),"one",START_RETRY)? is .Delivery(_)
+        let second = branch_tip("b")
+        assert (try route_delivery(second,"two","2026-12-22T23:59:59Z")).is_err()
+        assert read_run("two")?.is_none() && read_delivery(second.event.id)? is .Missing
+        assert route_delivery(second,"two",LIMIT_RETRY)? is .Delivery(_)
+        let .Some(old) = read_run("one")? else { assert false; return }
+        assert old.graph.superseded_by.is_empty() && old.graph.queue_expired == LIMIT_RETRY
+        audit_history(old)?
+        sql.exec_script("UPDATE transitions SET recorded='2026-12-23T00:01:01Z' WHERE run='two'")?
+        assert (try audit_history(old)).is_err()
+    }
+}

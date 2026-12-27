@@ -1,0 +1,221 @@
+namespace snapshots
+
+/// A separate activation after restore. The old pause period is in
+/// the preview digest so a resume and second pause invalidate it.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Renewal { pub generation: str, pub resumes: u64 }
+
+/// The byte order is part of the activation ID. Read the same record for
+/// the CLI, live controller decisions and checkout-free history verification.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Registration {
+    pub name: str, pub repository: str, pub branch: str, pub definition: str,
+    pub snapshot: str, pub fixed: Vec<str>, pub previous: str,
+    @std.Json(omit_empty) pub cron: str = "",
+    @std.Json(omit_empty) pub pipeline: str = "",
+    @std.Json(omit_empty) pub provider: str = "",
+    @std.Json(omit_empty) pub validator: str = "",
+    @std.Json(omit_empty) pub github: Option<GitHubRepository> = .None,
+    @std.Json(omit_empty) pub tag: Option<flow.GitTag> = .None,
+    @std.Json(omit_empty) pub remote: Option<GitRemote> = .None,
+    @std.Json(omit_empty) pub renewal: Option<Renewal> = .None,
+    @std.Json(omit_empty) pub connection: Option<RepositoryConnection> = .None,
+    @std.Json(omit_empty) pub connection_generation: str = "",
+    @std.Json(omit_empty) pub event_key: str = "",
+    @std.Json(omit_empty) pub restoration: Option<flow.EntrySuspension> = .None,
+    @std.Json(omit_empty) pub prior_period: str = "",
+    @std.Json(omit_empty) pub approval_generation: str = "",
+    @std.Json(omit_empty) pub from_trial: Option<TrialLink> = .None,
+    @std.Json(omit_empty) pub trial_review_key: str = "",
+    @std.Json(omit_empty) pub trial_review: str = "",
+    @std.Json(omit_empty) pub from_product: Option<ProductUpdate> = .None,
+    @std.Json(omit_empty) pub trial_review_team: Option<flow.TrialTeam> = .None,
+    @std.Json(omit_empty) pub trial_reviewer: Option<flow.TrialReviewer> = .None,
+    @std.Json(omit_empty) pub tracked_paths: Vec<flow.TrackedPath> = [],
+    @std.Json(omit_empty) pub trial_delegation: str = "",
+    @std.Json(omit_empty) pub from_tag_creation: Option<TagCreation> = .None,
+}
+
+pub const MAX_ACTIVATIONS: u64 = 1024
+
+pub fn registration(name: str, raw: str) -> Option<Registration> {
+    let reg = std.json.decode<Registration>(raw) ?? return .None
+    if reg.from_tag_creation is .Some(created) {
+        let period = flow.parse_period(reg.prior_period) ?? return .None
+        if period % 2 != 0 || reg.github.is_none() || reg.tag.is_none() || !flow.push_id(created.delivery) ||
+            !flow.digest(created.receipt) { return .None }
+    }
+    if reg.connection is .Some(c) && !connected_registration(reg,c) { return .None }
+    if !reg.tracked_paths.is_empty() && (reg.connection.is_none() ||
+        !flow.valid_tracked_paths(reg.tracked_paths)) { return .None }
+    if reg.from_trial is .Some(link) && !linked_registration(reg,link) { return .None }
+    if reg.from_product is .Some(update) {
+        let period = flow.parse_period(reg.prior_period) ?? return .None
+        if !connected_imports_allowed(reg) || reg.restoration.is_some() || period % 2 != 0 ||
+            !flow.token(update.alias) || !flow.digest(update.product) { return .None }
+        if update.follow is .Some(f) {
+            let consumer = flow.BranchValidator { registration:name.clone(),activation:reg.previous.clone() }
+            if !flow.digest(f.roster) || follow_policy(consumer,update.alias,period,f.roster) != f { return .None }
+        }
+    }
+    if !valid_trial_review(reg) { return .None }
+    if reg.restoration is .Some(s) && (reg.connection.is_none() || reg.renewal.is_some() ||
+        s.tip.len() != reg.definition.len() || !flow.valid_suspension(reg.previous,s)) { return .None }
+    if !reg.prior_period.is_empty() {
+        if reg.previous.is_empty() || reg.renewal.is_some() || reg.validator.is_empty() { return .None }
+        let period = flow.parse_period(reg.prior_period) ?? return .None
+        if reg.restoration is .Some(s) && period != 2*s.resumes+1 { return .None }
+    }
+    if !reg.event_key.is_empty() && (reg.connection.is_none() || !flow.reviewer_key(reg.event_key)) { return .None }
+    if !reg.connection_generation.is_empty() && (reg.connection.is_none() || !flow.digest(reg.connection_generation)) {
+        return .None
+    }
+    if !reg.approval_generation.is_empty() && (reg.connection.is_some() || reg.renewal.is_some() ||
+        !flow.digest(reg.approval_generation) || reg.validator.is_empty()) { return .None }
+    if reg.renewal is .Some(r) && (!flow.digest(r.generation) || r.resumes > 9007199254740991 ||
+        reg.previous.is_empty() || reg.validator.is_empty()) { return .None }
+    if reg.remote.is_some() && remote_ref(reg).is_none() { return .None }
+    if (pull_request(reg).is_some() || !queue_base(reg).is_empty()) && !reg.cron.is_empty() { return .None }
+    if !queue_base(reg).is_empty() && flow.queue_branch(reg.branch,"g").is_none() { return .None }
+    if reg.github is .Some(repo) && (!valid_github(repo) || reg.provider.is_empty() || reg.validator.is_empty()) {
+        return .None
+    }
+    if reg.tag is .Some(tag) {
+        if !flow.valid_git_tag(tag) || !reg.branch.is_empty() || !reg.cron.is_empty() ||
+            (reg.github is .Some(remote) && !github_tag(remote,tag)) ||
+            reg.validator.is_empty() || (reg.provider.is_empty() && reg.definition.len() != tag.commit.len()) { return .None }
+    } else if !flow.branch(reg.branch) { return .None }
+    if reg.name != name || !flow.token(name) ||
+        !reg.repository.starts_with("/") || reg.repository.len() > 4096 || reg.repository.contains("\0") ||
+        (reg.definition.len() != 40 && reg.definition.len() != 64) || !std.enc.is_lower_hex(reg.definition) ||
+        !flow.digest(reg.snapshot) || reg.fixed.len() > 64 ||
+        (!reg.pipeline.is_empty() && !flow.token(reg.pipeline)) ||
+        (!reg.provider.is_empty() && !flow.digest(reg.provider)) ||
+        (!reg.validator.is_empty() && !flow.digest(reg.validator)) ||
+        (!reg.previous.is_empty() && !flow.digest(reg.previous)) || std.json.encode(reg) != raw {
+        return .None
+    }
+    .Some(reg)
+}
+
+/// Only an immediate successor can attest to the last period of a
+/// replaced activation. Older ordinary records did not retain this fact.
+pub fn previous_period(reg: Registration) -> Option<u64> {
+    if reg.renewal is .Some(r) { return .Some(2*r.resumes+1) }
+    if reg.restoration is .Some(s) { return .Some(2*s.resumes+1) }
+    flow.parse_period(reg.prior_period)
+}
+
+/// Preserve the validator. A restoration describes only the transition
+/// from the suspended predecessor, never a later recovery renewal.
+pub fn renew(prior: Registration, decision: Renewal) -> Option<Registration> {
+    if prior.renewal is .Some(old) && old.generation == decision.generation { return .None }
+    let copy = prior.clone()
+    copy.previous = hash(std.json.encode(prior))
+    copy.restoration = .None
+    copy.prior_period = ""
+    copy.approval_generation = ""
+    copy.from_trial = .None
+    copy.from_tag_creation = .None
+    copy.trial_review = ""
+    copy.trial_reviewer = .None
+    copy.trial_delegation = ""
+    copy.renewal = .Some(decision.clone())
+    registration(prior.name,std.json.encode(copy))
+}
+
+test "connected approvals bind the prior period while old replacements retain their identities" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",40)
+    let c = RepositoryConnection { project:"catalog",repository:"/repo/.git",branch:"main",
+        initial:b.clone(),worker:"",image:ALPINE }
+    let reg = Registration { name:"repo",repository:c.repository.clone(),branch:c.branch.clone(),pipeline:"check",
+        definition:b.clone(),snapshot:a.clone(),fixed:[],previous:a.clone(),connection:.Some(c),validator:a.clone() }
+    let legacy = std.json.encode(reg)
+    assert registration("repo",legacy).is_some() && previous_period(reg).is_none() && !legacy.contains("prior_period")
+    for raw in ["00","-1","18014398509481984"] {
+        reg.prior_period = raw.clone()
+        assert registration("repo",std.json.encode(reg)).is_none()
+    }
+    reg.prior_period = "2"
+    assert registration("repo",std.json.encode(reg)).is_some() && previous_period(reg) == .Some(2)
+    let head = flow.RegistrationHead { activation:a.clone(),paused:false,resumes:.Some(1) }
+    assert flow.suspend_entry(mut head,b,b,"2026-01-02T00:00:00Z")
+    reg.restoration = head.suspension.clone()
+    assert registration("repo",std.json.encode(reg)).is_none()
+    reg.prior_period = "3"
+    assert registration("repo",std.json.encode(reg)).is_some() && previous_period(reg) == .Some(3)
+    reg.restoration = .None
+    let .Some(next) = renew(reg,Renewal { generation:a.clone(),resumes:4 }) else { assert false; return }
+    assert next.prior_period.is_empty() && previous_period(next) == .Some(9)
+    reg.previous = ""
+    assert registration("repo",std.json.encode(reg)).is_none()
+    reg.previous = a.clone()
+    reg.approval_generation = a.clone()
+    assert registration("repo",std.json.encode(reg)).is_none()
+    reg.connection = .None
+    assert registration("repo",std.json.encode(reg)).is_some()
+    let .Some(recovered) = renew(reg,Renewal { generation:std.text.repeat("c",64),resumes:1 }) else { assert false; return }
+    assert recovered.approval_generation.is_empty() && recovered.prior_period.is_empty()
+    reg.approval_generation = "wrong"
+    assert registration("repo",std.json.encode(reg)).is_none()
+}
+
+test "a retained validator renewal is bound to the predecessor, generation and pause" {
+    let prior = Registration { name:"repo",repository:"/repo/.git",branch:"main",
+        definition:std.text.repeat("e",40),snapshot:std.text.repeat("a",64),fixed:[],previous:"",
+        validator:std.text.repeat("b",64) }
+    let decision = Renewal { generation:std.text.repeat("d",64),resumes:0 }
+    let .Some(next) = renew(prior,decision) else { assert false; return }
+    assert next.previous == hash(std.json.encode(prior)) && next.snapshot == prior.snapshot
+    assert renew(next,decision).is_none()
+    decision.resumes = 1
+    let .Some(later) = renew(prior,decision) else { assert false; return }
+    assert hash(std.json.encode(next)) != hash(std.json.encode(later))
+    decision.resumes = 9007199254740992
+    assert renew(prior,decision).is_none()
+    decision.resumes = 0
+    decision.generation = ""
+    assert renew(prior,decision).is_none()
+}
+
+/// Deferred trees have no members until a Git ref is captured. Fixed
+/// directories must already account for every member in the frozen grants.
+pub fn activated_validator(reg: Registration, snap: Snapshot) -> Option<str> {
+    if reg.from_product is .Some(update) && product_input(snap,update.alias).is_none() { return .None }
+    if reg.from_trial is .Some(link) && !same_trial_source(link,snap) { return .None }
+    if requires_trial_review(reg) && (!snap.trees.is_empty() || snap.queue_seconds.is_some() ||
+        snap.branch_queue.is_some()) { return .None }
+    if reg.connection is .Some(c) {
+        if snap.worker != c.worker || snap.image != c.image || snap.evaluator.is_none() { return .None }
+        if !snap.imports.is_empty() && !connected_imports_allowed(reg) { return .None }
+        if connected_schedule(c.branch,snap.plan) != .Some(reg.cron.clone()) { return .None }
+        if tracked_paths(snap,reg.fixed) != .Some(reg.tracked_paths.clone()) { return .None }
+        for lib in snap.libraries { if !lib.commit.is_empty() || lib.publisher.is_some() { return .None } }
+    } else if snap.plan.form is .Some(form) && form.triggers.is_some() { return .None }
+    if reg.renewal.is_some() && (!flow.digest(snap.worker) || snap.evaluator.is_none() ||
+        !snap.imports.is_empty()) { return .None }
+    if pull_request(reg).is_some() && !snap.imports.is_empty() { return .None }
+    if (reg.tag.is_some() || !queue_base(reg).is_empty()) && (!snap.imports.is_empty() || snap.branch_queue.is_some()) { return .None }
+    if snap.scope != .Commit || snap.base != reg.definition || snap.checkout.is_some() || !snap.goals.is_empty() ||
+        snap.shard.is_some() || !snap.candidate.is_empty() || snap.guest.is_some() || !snap.images.is_empty() ||
+        (!snap.imports.is_empty() && (reg.validator.is_empty() || !reg.cron.is_empty())) ||
+        !inventory(snap,flow.Workspace {},true) { return .None }
+    let frozen = 0u64
+    for file in snap.files { if reg.fixed.contains(file.name) { frozen += 1 } }
+    if frozen != reg.fixed.len() { return .None }
+    for tree in snap.trees {
+        if !tree.untracked.is_empty() { return .None }
+        for path in tree.paths { if !reg.fixed.contains(path) { return .None } }
+        for file in snap.files {
+            if file.name == tree.root || tree.root.starts_with("${file.name}/") ||
+                (file.name.starts_with("${tree.root}/") && !tree.paths.contains(file.name)) { return .None }
+        }
+    }
+    let .Some(graph) = validation_graph(snap) else { return .None }
+    let digest = flow.validator_digest(graph)
+    if !reg.validator.is_empty() && digest != reg.validator { return .None }
+    .Some(digest)
+}

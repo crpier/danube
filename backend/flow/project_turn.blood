@@ -1,0 +1,57 @@
+namespace flow
+
+/// Sequence is the committed transition at which the job most recently
+/// entered Queued. A retried job therefore has a new place in the queue.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReadyJob { pub job: str, pub sequence: i64 }
+
+pub fn valid_ready_job(item: ReadyJob) -> bool {
+    token(item.job) && item.sequence > 0 && item.sequence <= 9007199254740991
+}
+
+pub fn ready_order(a: ReadyJob, b: ReadyJob) -> std.Ordering {
+    if a.sequence < b.sequence { return .Less }
+    if a.sequence > b.sequence { return .Greater }
+    a.job.cmp(b.job)
+}
+
+/// A scheduling observation for one worker. Sequence is the last
+/// assignment in this pool, even when cleanup has since finished.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProjectTurn {
+    pub pool: str, pub project: str, pub previous: str = "", pub sequence: i64 = 0,
+}
+
+pub fn valid_turn(turn: ProjectTurn) -> bool {
+    if !pool_name(turn.pool) || !pool_name(turn.project) { return false }
+    if turn.sequence == 0 { return turn.previous.is_empty() }
+    turn.sequence > 0 && turn.sequence <= 9007199254740991 && pool_name(turn.previous)
+}
+
+/// The first turn follows admission order. Later turns use lexical
+/// order after the last project served, wrapping past the last name.
+pub fn prefer_project(turn: ProjectTurn, candidate: str, current: str) -> bool {
+    if current.is_empty() { return true }
+    if turn.previous.is_empty() { return false }
+    let ahead = candidate.cmp(turn.previous) == .Greater
+    if ahead != (current.cmp(turn.previous) == .Greater) { return ahead }
+    candidate.cmp(current) == .Less
+}
+
+test "project turns wrap, preserve the first admission and exclude malformed cursors" {
+    let turn = ProjectTurn { pool:"builders",project:"app" }
+    assert valid_turn(turn)
+    assert prefer_project(turn,"web","") && !prefer_project(turn,"app","web")
+    turn.previous = "lib"
+    assert !valid_turn(turn)
+    turn.sequence = 9
+    assert valid_turn(turn)
+    assert prefer_project(turn,"web","app") && prefer_project(turn,"app","lib")
+    assert !prefer_project(turn,"lib","app") && !prefer_project(turn,"web","web")
+    turn.previous = "web"
+    assert prefer_project(turn,"app","web") && prefer_project(turn,"app","lib")
+    turn.sequence = -1
+    assert !valid_turn(turn)
+}

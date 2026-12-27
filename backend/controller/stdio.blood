@@ -1,0 +1,159 @@
+namespace controller
+
+// JSON escapes can expand the three bounded Casket log streams to 30 KiB
+// before the 10 KiB of normalized cases and inventory, IDs and signature.
+priv const REPORT_LIMIT: u64 = 49152
+
+priv fn command_limit(cmd: flow.Command) -> u64 {
+    if cmd is .Report { .. } { REPORT_LIMIT } else { 32768 }
+}
+
+pub fn read_query() -> Option<flow.Query> needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(REPORT_LIMIT + 1024) ?? return .None
+    let text = bytes.into_str() ?? return .None
+    let query = std.json.decode<flow.Query>(text) ?? return .None
+    if text.len() > 33792 && !(query is .Commit(.Report { .. })) { return .None }
+    match query {
+        .Commit(cmd) => {
+            if !flow.valid_command(cmd) || std.json.encode(cmd).len() > command_limit(cmd) { return .None }
+        },
+        .Work(id) | .Evidence(id) | .Logs(id) | .Follow(id) | .Messages(id) | .Shares(id) | .Timing(id) |
+        .Estimates(id) | .ServiceUsage(id) | .DiagnoseRun(id) => { if !flow.token(id) { return .None } },
+        .Queue(after) => { if after < 0 { return .None } },
+        .Runs(q) => { if !flow.valid_run_query(q) { return .None } },
+        .TestHistory { run,job } | .Diagnose { run,job } => { if !flow.token(run) || !flow.token(job) { return .None } },
+        .Route(route) => { if !flow.valid_routing(route) || std.json.encode(route).len() > 32768 { return .None } },
+        .Delivery(id) | .ExplainDelivery(id) => { if !flow.token(id.registration) || !flow.delivery_id(id.delivery) { return .None } },
+        .Pushes(q) => { if !flow.valid_push_query(q) { return .None } },
+        .PushHistory(q) => { if !flow.valid_push_history_query(q) { return .None } },
+        .Coverage(q) => { if !flow.tip_subject(q) { return .None } },
+        .Holds(q) => { if !flow.valid_hold_request(q) { return .None } },
+        .ExpireArtifact(q) => { if !flow.valid_expiry(q) { return .None } },
+        .PruneArtifact(q) => { if !flow.valid_prune(q) { return .None } },
+        .GitHubCheck(q) => { if !flow.check_subject(q.subject) { return .None } },
+        .GroupReports(q) | .UnknownReports(q) => { if !flow.valid_report_scan(q) { return .None } },
+        .Tick(tick) => { if !flow.valid_tick(tick) || std.json.encode(tick).len() > 32768 { return .None } },
+        .Occurrences(q) => { if !flow.valid_history_request(q) { return .None } },
+        .Trials(q) | .Previews(q) => { if !flow.valid_trial_query(q) { return .None } },
+        .Tips(q) => { if !flow.valid_tip_query(q) { return .None } },
+        .Products(q) => { if !flow.valid_product_query(q) { return .None } },
+        .Updates(q) => { if !flow.valid_update_query(q) { return .None } },
+        .SuiteTests(q) => { if !flow.valid_suite_query(q) { return .None } },
+        .Health => {},
+        .Search(q) => { if !flow.valid_log_query(q) { return .None } },
+        .Output(q) => { if !flow.valid_log_window(q) { return .None } },
+        .Tail { attempt, lines } => {
+            if !flow.token(attempt) || lines == 0 || lines > flow.MAX_TAIL { return .None }
+        },
+        .Notify(q) => { if !flow.valid_notify(q) { return .None } },
+        .Workers(q) => { if !flow.valid_workers(q) { return .None } },
+        .Budget(pin) | .Reservations(pin) => { if !flow.digest(pin) { return .None } },
+        .Pool(name) => { if !flow.pool_name(name) { return .None } },
+        .Cleanup(q) => { if !flow.valid_cleanup(q) { return .None } },
+        .Renew(q) => { if !flow.valid_lease(q) { return .None } },
+        .Probe(q) => { if !flow.valid_probe_request(q) { return .None } },
+        .GuestPreview(q) => { if !flow.valid_guest_preview(q) { return .None } },
+        .GuestBuild(q) => { if !flow.valid_guest_build(q) { return .None } },
+        .Inbox(q) => { if q.before < 0 { return .None } },
+        .Acknowledge(q) => { if !flow.valid_acknowledgment(q) { return .None } },
+        .Verdict(q) => { if !flow.valid_event(flow.validation_event(q)) { return .None } },
+    }
+    .Some(query)
+}
+
+priv fn ack(receipt: Receipt) -> flow.Ack {
+    flow.Ack { run: receipt.run.clone(), revision: receipt.revision, attempt: receipt.attempt.clone() }
+}
+
+/// Replay returns the original receipt alone. Only a new binding carries
+/// launch authority, timed from the transition committed by the writer.
+priv fn accepted_ack(cmd: flow.Command, receipt: Receipt, recorded: str, signature: str) -> flow.Ack {
+    let result = ack(receipt)
+    if cmd is .Bind { run, attempt, container, .. } {
+        result.launch = .Some(flow.Launch { run: run.clone(), attempt: attempt.clone(),
+            container: container.clone(), revision: receipt.revision, issued: recorded.clone() })
+        result.launch_signature = signature.clone()
+    }
+    result
+}
+
+pub fn reply(query: flow.Query) -> flow.Reply
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, PassVerifier, AttemptVerifier, GitReader, ControllerTimings } fails { sql.Error, std.os.Errno } {
+    match query {
+        .Commit(cmd) => {
+            let id = std.Uuid.v4()?
+            match commit_request(cmd, id.text())? {
+                .Missing => .Missing,
+                .Conflict => .Conflict,
+                .Accepted { receipt, recorded, launch_signature, .. } => .Accepted(accepted_ack(cmd,receipt,recorded,launch_signature)),
+                .Replayed(receipt) => .Replayed(ack(receipt)),
+            }
+        },
+        .Work(id) => {
+            let .Some(run) = read_run(id)? else { return .Missing }
+            .Work(work_view(run)?)
+        },
+        .Evidence(id) => evidence_work(id)?,
+        .Follow(id) => .Follow(follow_target(id)? ?? return .Missing),
+        .Logs(id) => {
+            let .Some(record) = logs(id)? else { return .Missing }
+            .Logs(complete_logs(record) ?? return .Missing)
+        },
+        .Tail { attempt, lines } => {
+            let .Some(record) = logs(attempt)? else { return .Missing }
+            .Tail(log_tail(complete_logs(record) ?? return .Missing,lines))
+        },
+        .Messages(id) => {
+            let .Some(run) = read_run(id)? else { return .Missing }
+            .Messages(flow.pipeline_log(id, run.graph))
+        },
+        .Queue(after) => .Queue(queue(after)?),
+        .Runs(q) => .Runs(run_page(q)?),
+        .Delivery(id) => read_delivery(id)?,
+        .ExplainDelivery(id) => explain_delivery(id)?,
+        .Route(route) => delivery_request(route, std.Uuid.v4()?.text())?,
+        .Tick(tick) => tick_request(tick, std.Uuid.v4()?.text())?,
+        .Occurrences(q) => .Occurrences(occurrences(q)?),
+        .Trials(q) => trial_history(q)?,
+        .Previews(q) => preview_history(q)?,
+        .Tips(q) => tip_history(q)?,
+        .Products(q) => product_history(q)?,
+        .Updates(q) => product_updates(q)?,
+        .SuiteTests(q) => suite_tests(q)?,
+        .Health => .Health(health()?),
+        .Search(q) => search(q, "operator")?,
+        .Output(q) => read_output(q,"")?,
+        .Notify(q) => live_notify(q, std.Uuid.v4()?.text())?,
+        .Workers(q) => worker_request(q)?,
+        .Budget(pin) => .Budget(live_budget(pin)?),
+        .Reservations(pin) => worker_reservations(pin)?,
+        .Pool(name) => inspect_pool(name)?,
+        .Cleanup(q) => cleanup_request(q)?,
+        .Renew(q) => renew(q)?,
+        .GuestPreview(q) => guest_preview(q)?,
+        .GuestBuild(q) => guest_build(q)?,
+        .Probe(q) => {
+            let (response,_) = probe_request(q)?
+            response
+        },
+        .Shares(id) => share_history(id)?,
+        .Timing(id) => run_timing(id)?,
+        .Estimates(id) => run_timing(id,true)?,
+        .TestHistory { run,job } => test_history(run,job)?,
+        .Diagnose { run,job } => diagnose_job(run,job)?,
+        .DiagnoseRun(id) => diagnose_run(id)?,
+        .Inbox(q) => .Inbox(inbox(q)?),
+        .Acknowledge(q) => acknowledge(q)?,
+        .Verdict(q) => verdict(q)?,
+        .Pushes(q) => .Pushes(pending_pushes(q)?),
+        .PushHistory(q) => push_history(q)?,
+        .Coverage(q) => check_coverage(q)?,
+        .Holds(q) => artifact_holds(q)?,
+        .ExpireArtifact(q) => expire_artifact(q)?,
+        .PruneArtifact(q) => prune_artifact(q)?,
+        .ServiceUsage(id) => service_usage(id)?,
+        .GitHubCheck(q) => github_check(q)?,
+        .GroupReports(q) => .GroupTurn(group_turn(q)?),
+        .UnknownReports(q) => .UnknownTurn(unknown_turn(q)?),
+    }
+}

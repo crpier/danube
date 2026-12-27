@@ -1,0 +1,70 @@
+namespace flow
+
+/// One policy per qualified route. Capture the count before preparation
+/// in the signed observations, independently of job attempt numbers.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestBoot {
+    pub qualification: str, pub prior_failures: u64,
+    @std.Json(omit_empty) pub preparations: Option<PreparationUsage> = .None,
+    @std.Json(omit_empty) pub project_preparations: Option<PreparationUsage> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BootFailures {
+    pub domain: str, pub retired: str, pub failures: u64, pub suspended: bool,
+    @std.Json(omit_empty) pub retry_at: str = "",
+}
+
+/// A retired job which reached assignment resets the streak, even if
+/// execution later failed. The caller skips cancelled boots and probes.
+pub fn boot_failures(o: ProbeOffer) -> Option<BootFailures> {
+    let .Some(policy) = o.boot_policy else { return .None }
+    if !o.attempt.is_empty() || o.retired.is_empty() || !o.cancelled.is_empty() { return .None }
+    let at = probe_time(o.retired)
+    let wait = if policy.prior_failures == 0 { 3_000_000_000i64 } else { 6_000_000_000i64 }
+    let suspended = policy.prior_failures >= 2 || at <= 0 || at > 9223372036854775807-wait
+    let retry_at = if suspended { "" } else { std.time.format_rfc3339(std.time.Timestamp { ns:at+wait }) }
+    .Some(BootFailures { domain:o.id.domain.clone(),retired:o.retired.clone(),
+        failures:policy.prior_failures+1,suspended,retry_at })
+}
+
+pub fn boot_allowed(history: BootFailures, now: i64) -> bool {
+    let resume = probe_time(history.retry_at)
+    !history.suspended && history.failures > 0 && history.failures < 3 && resume > 0 && now >= resume
+}
+
+pub fn next_boot(qualification: str, history: Option<BootFailures>, now: i64) -> Option<GuestBoot> {
+    let policy = GuestBoot { qualification:qualification.clone(),prior_failures:0 }
+    if history is .Some(h) {
+        if !boot_allowed(h,now) { return .None }
+        policy.prior_failures = h.failures
+    }
+    .Some(policy)
+}
+
+test "guest preparation delays start at verified disposal and a third failed boot suspends the route" {
+    let q = "11111111-1111-1111-1111-111111111111"
+    let id = ProbeId { domain:"22222222-2222-2222-2222-222222222222",generation:"",profile:"" }
+    let o = ProbeOffer { id,policy:1,reserved:"2026-01-01T00:00:00Z",deadline:"2026-01-01T00:00:08Z" }
+    let start = probe_time(o.reserved)
+    o.boot_policy = next_boot(q,.None,start)
+    assert boot_failures(o).is_none()
+    o.retired = "2026-01-01T00:00:12Z"
+    let t = probe_time(o.retired)
+    for i in 1..4 {
+        let .Some(h) = boot_failures(o) else { assert false; return }
+        assert h.failures == i && h.suspended == (i == 3)
+        if i == 3 {
+            assert h.retry_at.is_empty() && next_boot(q,.Some(h),9223372036854775807).is_none()
+            break
+        }
+        let at = t+i.to_i64()*3_000_000_000
+        assert next_boot(q,.Some(h.clone()),at-1).is_none()
+        o.boot_policy = next_boot(q,.Some(h),at)
+        assert o.boot_policy == .Some(GuestBoot { qualification:q.clone(),prior_failures:i })
+    }
+    o.attempt = "assigned"
+    assert boot_failures(o).is_none()
+}

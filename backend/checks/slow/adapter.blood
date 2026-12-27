@@ -1,0 +1,16 @@
+namespace slow
+
+/// Keep both independent containers alive long enough to interrupt the
+/// controller and CLI in the end-to-end recovery test.
+@export("danube_plan")
+pub fn plan(mut output: [u8]) -> i32 {
+    let check = example.check()
+    for i in 0..check.stages[0].tasks.len() {
+        let script = check.stages[0].tasks[i].script.clone()
+        check.stages[0].tasks[i].script = "sleep 4; $script"
+    }
+    let data = std.json.encode(check)
+    if data.len() > output.len { return -1 }
+    for i in 0..data.len() { output[i] = data.byte(i) }
+    data.len().to_i32()
+}

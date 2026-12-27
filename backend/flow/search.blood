@@ -1,0 +1,68 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LogStream { Stdout, Stderr, Service }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LogQuery {
+    pub run: str, pub text: str,
+    @std.Json(omit_empty) pub job: str = "",
+    @std.Json(omit_empty) pub stream: Option<LogStream> = .None,
+    @std.Json(omit_empty) pub after: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LogHit { pub job: str, pub attempt: str, pub stream: LogStream, pub line: u64, pub text: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LogPage { pub run: str, pub hits: Vec<LogHit>, pub after: Option<str> }
+
+pub fn search_offset(cursor: str) -> Option<u64> {
+    if cursor.len() > 72 { return .None }
+    let parts = std.text.split(cursor, ".")
+    if parts.len() != 2 || !digest(parts[1]) { return .None }
+    let n = std.num.parse_i64(parts[0]) ?? return .None
+    // At most 16 jobs, two reports each, both streams and a service log.
+    if n <= 0 || n > 32*(MAX_TAIL.to_i64()+1024) || n % 16 != 0 || parts[0] != "$n" { return .None }
+    .Some(n.to_u64())
+}
+
+pub fn valid_log_query(q: LogQuery) -> bool {
+    token(q.run) && valid_search_options(q)
+}
+
+pub fn valid_search_options(q: LogQuery) -> bool {
+    (q.job.is_empty() || (token(q.job) && q.job.len() <= 32)) &&
+        !q.text.is_empty() && printable(q.text, 256) && (q.after.is_empty() || search_offset(q.after).is_some())
+}
+
+pub fn matches_search(q: LogQuery, page: LogPage) -> bool {
+    if page.run != q.run || page.hits.len() > 16 || (!q.after.is_empty() && page.hits.is_empty()) { return false }
+    if page.after is .Some(cursor) {
+        let .Some(end) = search_offset(cursor) else { return false }
+        let start = search_offset(q.after) ?? 0u64
+        if page.hits.len() != 16 || end != start + 16 { return false }
+    }
+    for hit in page.hits {
+        if (!q.job.is_empty() && q.job != hit.job) || !token(hit.job) || !token(hit.attempt) ||
+            (q.stream.is_some() && q.stream != .Some(hit.stream)) || hit.line == 0 || hit.line > LOG_LINES ||
+            hit.text.len() > 2048 || hit.text.contains("\n") || !hit.text.contains(q.text) { return false }
+    }
+    true
+}
+
+test "reject malformed search continuations and line breaks" {
+    let hash = std.text.repeat("0", 64)
+    for cursor in ["0.$hash", "016.$hash", "5.$hash", "1081360.$hash", "16.$hash.", "16.abc"] {
+        assert search_offset(cursor).is_none()
+    }
+    assert search_offset("16.$hash") == .Some(16)
+    assert search_offset("1081344.$hash") == .Some(1081344)
+    for text in ["", "a\nb", "\r", "\0", std.text.repeat("a", 257)] {
+        assert !valid_log_query(LogQuery { run: "r", text: text.clone() })
+    }
+}

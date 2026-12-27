@@ -1,0 +1,130 @@
+namespace controller
+
+/// The indexed tail is sampled in the same writer as admission. A late
+/// webhook cannot retroactively explain a poll. No provider timestamps
+/// or mutable routing outcomes participate in this boundary.
+priv fn intake_cursor(tx: sql.Tx, event: flow.SourceEvent) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = event.tip else { fail sql.Error.Decode }
+    let name = event.id.registration
+    let active = event.activation
+    let generation = t.generation
+    let .Some(row) = tx.query_opt<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE registration=$name AND activation=$active AND generation=$generation ORDER BY seq DESC LIMIT 1")? else { return "" }
+    let push = verified_push(tx,row)?
+    if push.tag.is_some() || !push.event.merge_group.is_empty() { fail sql.Error.Decode }
+    push.event.id.delivery.clone()
+}
+
+priv fn intake_position(tx: sql.Tx, event: flow.SourceEvent) -> i64 needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = event.tip else { fail sql.Error.Decode }
+    let .Some(token) = t.intake else { return 0 }
+    if token.is_empty() { return 0 }
+    let name = event.id.registration
+    let .Some(p) = lookup_push(tx,flow.DeliveryId { registration:name.clone(),delivery:token.clone() })? else {
+        fail sql.Error.Decode
+    }
+    if p.event.activation != event.activation || p.generation != t.generation ||
+        p.tag.is_some() || !p.event.merge_group.is_empty() { fail sql.Error.Decode }
+    let seq = tx.scalar<i64>(sql"SELECT seq FROM github_pushes WHERE registration=$name AND delivery=$token")?
+    if seq <= 0 { fail sql.Error.Decode }
+    seq
+}
+
+priv fn tip_match(tx: sql.Tx, event: flow.SourceEvent, pull: bool) -> str needs { sql.Db } fails { sql.Error } {
+    let through = intake_position(tx,event)?
+    if through == 0 { return "" }
+    let .Some(t) = event.tip else { fail sql.Error.Decode }
+    let q = flow.ValidationSubject { registration:event.id.registration.clone(),activation:event.activation.clone(),
+        commit:event.subject.clone() }
+    let .Some(push) = matching_push(tx,q,t.generation,pull,through)? else { return "" }
+    push.event.id.delivery.clone()
+}
+
+/// IDs in this range are reserved for this exact activation. Count the
+/// range in the writer as well as on reads so a missing middle observation
+/// cannot silently advance the cursor. Offline audit verifies every link.
+priv fn tip_count(tx: sql.Tx, name: str, activation: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let lower = "tip.$activation."
+    let upper = "tip.$activation/"
+    let n = tx.scalar<i64>(sql"SELECT count(*) FROM deliveries WHERE registration=$name AND delivery>=$lower AND delivery<$upper")?
+    if n < 0 || n > SOURCE_DECISIONS { fail sql.Error.Decode }
+    if n > 0 {
+        let last = tx.scalar<str>(sql"SELECT delivery FROM deliveries WHERE registration=$name AND delivery>=$lower AND delivery<$upper ORDER BY delivery DESC LIMIT 1")?
+        if last != flow.tip_id(activation,n.to_u64()) { fail sql.Error.Decode }
+    }
+    n.to_u64()
+}
+
+priv fn tip_row(tx: sql.Tx, name: str, activation: str, number: u64) -> StoredDelivery
+    needs { sql.Db } fails { sql.Error } {
+    let id = flow.tip_id(activation,number)
+    tx.query_one<StoredDelivery>(sql"SELECT rowid AS sequence,registration,delivery,event,observed,run FROM deliveries WHERE registration=$name AND delivery=$id")?
+}
+
+/// Check the immediately preceding record without recursively loading the
+/// whole history. Each link must point strictly backwards in SQL order.
+priv fn check_tip_link(tx: sql.Tx, event: flow.SourceEvent, sequence: i64) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = event.tip else { return false }
+    // Both historical reads and new appends have the writer fields.
+    let position = intake_position(tx,event)?
+    if t.sequence == 1 { return flow.follows_tip(event,.None) }
+    let prior = tip_row(tx,event.id.registration,event.activation,t.sequence-1)?
+    if prior.sequence <= 0 || (sequence > 0 && prior.sequence >= sequence) { fail sql.Error.Decode }
+    let d = delivery_body(prior)?
+    let .Some(p) = d.event.tip else { fail sql.Error.Decode }
+    if p.intake.is_some() != t.intake.is_some() ||
+        (p.generation == t.generation && intake_position(tx,d.event)? > position) { return false }
+    flow.follows_tip(event,.Some(d.event))
+}
+
+/// Show the last observation only when it still describes this exact
+/// active head. A return to an earlier commit must be observed again.
+priv fn tracked_head(tx: sql.Tx, q: flow.ValidationSubject, generation: str, head: flow.RegistrationHead, github: bool)
+    -> Option<flow.Delivery> needs { sql.Db } fails { sql.Error } {
+    let n = tip_count(tx,q.registration,q.activation)?
+    if n == 0 { return .None }
+    let receipt = checked_delivery(tx,tip_row(tx,q.registration,q.activation,n)?)?
+    let .Some(t) = receipt.event.tip else { fail sql.Error.Decode }
+    if t.intake.is_some() != github || receipt.event.subject.len() != q.commit.len() ||
+        t.resumes > (head.resumes ?? 0) { fail sql.Error.Decode }
+    if t.generation != generation || t.resumes != (head.resumes ?? 0) || receipt.event.subject != q.commit {
+        return .None
+    }
+    .Some(receipt)
+}
+
+priv fn next_tip(tx: sql.Tx, event: flow.SourceEvent) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = event.tip else { return false }
+    if t.sequence != tip_count(tx,event.id.registration,event.activation)?+1 ||
+        t.generation != recovery_generation(tx)? { return false }
+    check_tip_link(tx,event,0)?
+}
+
+priv fn tip_history(q: flow.TipQuery) -> flow.Reply needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let head = published_head(q.registration) ?? return .Conflict
+    let (reg,period) = historical_activation(q.registration,q.activation,head) ?? return .Conflict
+    let .Some(format) = snapshots.tracking_format(reg) else { return .Conflict }
+    if (try verify_activation_generation(reg)).is_err() { return .Conflict }
+    sql.tx { mut tx: sql.Tx =>
+        let total = tip_count(tx,q.registration,q.activation)?
+        let number = total
+        if q.before != 0 {
+            if q.before > total { return flow.Reply.Conflict }
+            number = q.before-1
+        }
+        let page = flow.TipPage {}
+        while number > 0 && page.items.len() < 8 {
+            let row = tip_row(tx,q.registration,q.activation,number)?
+            let receipt = checked_delivery(tx,row)?
+            let .Some(t) = receipt.event.tip else { fail sql.Error.Decode }
+            if !snapshots.direct_delivery(format,receipt.event) || t.intake.is_some() != reg.github.is_some() ||
+                !flow.matches_tip_paths(t,reg.tracked_paths) ||
+                (reg.connection.is_some() && t.generation != reg.connection_generation) ||
+                !within_delivery_period(receipt.event,period) { fail sql.Error.Decode }
+            page.items.push(receipt)
+            number -= 1
+        }
+        if number > 0 { page.before = .Some(number+1) }
+        flow.Reply.Tips(page)
+    }?
+}

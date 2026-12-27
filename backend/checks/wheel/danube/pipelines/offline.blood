@@ -1,0 +1,16 @@
+namespace pipeline
+
+/// Consume a previously reviewed distribution without a package index.
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let install = ci.Task {
+        id: "install", label: "Install pinned wheel", runtime: .Some(.Python313Uv),
+        files: ["requirements.txt"], trees: ["vendor"],
+        testing: ci.inventory(.Json, ["installed"]),
+        script: r#"test ! -e src
+            echo '[{"name":"installed","result":"failed"}]' > "$DANUBE_REPORT"
+            HOME=/tmp uv pip install --offline --no-python-downloads --no-cache --no-index --only-binary :all: --find-links vendor --require-hashes --target /tmp/site -r requirements.txt
+            PYTHONPATH=/tmp/site python -B -c 'import river; assert river.hello() == "Hello from Danube!"; print(river.hello())'
+            echo '[{"name":"installed","result":"passed"}]' > "$DANUBE_REPORT""#,
+    }
+    plan.stages.push(ci.Stage { label: "Offline", tasks: [install] })
+}

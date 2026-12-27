@@ -1,0 +1,97 @@
+{
+  "kind": "client-cases",
+  "version": 1,
+  "description": "Independent scripted cases. Each row begins from its own given state. Responses are the fields to assert, not a general API schema.",
+  "cases": [
+    {
+      "id": "enroll",
+      "given": {"repository": "catalog", "definition": "danube/pipelines/check.blood", "enabled": false},
+      "action": "connect_checks_only",
+      "expect": {"enrollment": "connected", "runsStarted": 0, "allowedActions": ["inspect", "enable_and_run", "try_revision"]}
+    },
+    {
+      "id": "two-validators",
+      "given": {"source": "C18", "required": {"revision": "D7", "result": "failed"}, "preview": {"revision": "D8", "result": "passed"}},
+      "action": "view_check",
+      "expect": {"requiredVerdict": "failed", "trialReleaseEligible": false, "allowedActions": ["compare", "view_runs"]}
+    },
+    {
+      "id": "no-trigger",
+      "given": {"pipeline": "soak", "subscription": "manual", "delivery": "C21", "event": "push"},
+      "action": "explain_delivery",
+      "expect": {"received": true, "reason": "no_matching_subscription", "runsStarted": 0}
+    },
+    {
+      "id": "new-queue-head",
+      "given": {"tested": "G1", "current": "G2", "lateResult": "passed"},
+      "action": "view_required_check",
+      "expect": {"subject": "G2", "state": "pending", "creditedFromG1": false}
+    },
+    {
+      "id": "failed-final",
+      "given": {"run": "r184", "branch": "retry_closed", "conclusion": "failed", "reuseEligible": ["jd", "ja"]},
+      "action": "preview_linked_rerun",
+      "expect": {"reuse": ["jd", "ja"], "execute": ["jw"], "unknown": ["gp"], "newRunRequired": true, "inheritedApprovals": 0}
+    },
+    {
+      "id": "large-view",
+      "given": {"group": "acceptance", "members": 80, "pageSize": 50, "revision": 81},
+      "action": "page_members",
+      "expect": {"pages": [{"count": 50, "next": "members2"}, {"count": 30, "next": null}], "pinnedRevision": 81}
+    },
+    {
+      "id": "qa-restart",
+      "given": {"candidate": "R17", "deployment": "D42", "generation": "qa42", "accepted": 79, "required": 80, "limit": 10, "waitingCandidate": "R18"},
+      "action": "resume_after_controller_restart",
+      "expect": {"accepted": 79, "missing": [80], "sessionClaim": "held", "R18": "waiting", "canPromote": false}
+    },
+    {
+      "id": "qa-changed",
+      "given": {"candidate": "R17", "startGeneration": "qa42", "endGeneration": "qa43", "passingReports": 80},
+      "action": "inspect_evidence",
+      "expect": {"verdict": "inconclusive", "reason": "target_changed", "canPromote": false}
+    },
+    {
+      "id": "publication-gap",
+      "given": {"registry": "destination", "digest": "I", "copy": "verified", "versionTag": "verified", "channelTag": "unknown"},
+      "action": "inspect_publication",
+      "expect": {"state": "partial", "deployment": "waiting", "allowedActions": ["reconcile_channel"], "repeatCopy": false}
+    },
+    {
+      "id": "grant-narrowed",
+      "given": {"cursor": "op17", "logCursor": "log1", "newRole": "status_only"},
+      "action": "resume",
+      "expect": {"clearAffectedData": true, "refetch": true, "authorizedCursor": "s1", "logStatus": 404, "deliverOldEvents": false}
+    },
+    {
+      "id": "log-gap",
+      "given": {"attempt": "aw1", "after": "log1", "retained": false},
+      "action": "resume_logs",
+      "expect": {"status": 410, "code": "cursor_expired", "showGap": true, "logCompleteness": "incomplete", "changeVerdict": false}
+    },
+    {
+      "id": "cancel-cleanup",
+      "given": {"run": "r189", "state": "active", "controlRevision": 2, "activeAttempts": 1},
+      "action": "request_cancel",
+      "expect": {"status": 202, "state": "stopping", "cleanup": "unconfirmed", "capacityAvailable": false, "newAssignments": 0}
+    },
+    {
+      "id": "no-isolation",
+      "given": {"source": "branch", "eligibleVmPools": 0, "cooperativeWorkers": 1},
+      "action": "check_placement",
+      "expect": {"reason": "isolation_unavailable", "retryWhenCapacityFree": false, "attempts": 0}
+    },
+    {
+      "id": "context-expired",
+      "given": {"oldContext": "ctx-op", "receipt": "expired", "key": "k-retry"},
+      "action": "repeat_original_command",
+      "expect": {"status": 409, "code": "context_expired", "action": "inspect_history", "automaticResubmission": false}
+    },
+    {
+      "id": "restored",
+      "given": {"backupAt": "09:00", "lastKnownActivity": "09:20", "queuedPublication": true, "providerState": "unknown"},
+      "action": "open_recovery_console",
+      "expect": {"viewer": "recovery_operator", "mode": "isolated_recovery", "oldContextAccepted": false, "dispatch": false, "ordinarySignIn": false, "requires": ["current_policy", "worker_inventory", "provider_history"]}
+    }
+  ]
+}

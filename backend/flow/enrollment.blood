@@ -1,0 +1,71 @@
+namespace flow
+
+/// A public challenge tied to one key and one offer. The installation
+/// generation changes on restore. The next policy mutation closes the offer.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerInvite {
+    pub generation: str, pub revision: u64, pub challenge: str,
+    pub key: str, pub target: Placement,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerChallenge { pub invitation: WorkerInvite, pub issued: str }
+
+pub fn worker_pin(worker: str, daemon: str, key: str) -> str {
+    let data = "danube-worker-link-v1:$worker:$daemon:$key"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+/// A larger runtime is a different route, even with the same keys.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum EnrollmentBudget { Build, BuildArtifacts, LargeBuild, BulkBuild }
+
+pub fn block_transfer(budget: Option<EnrollmentBudget>) -> bool {
+    budget == .Some(.LargeBuild) || budget == .Some(.BulkBuild)
+}
+
+/// Pre-signing route pins are valid only when reconstructing history.
+pub fn linked_pin(prior: str, launch_key: str, budget: Option<EnrollmentBudget>) -> str {
+    if budget is .Some(profile) {
+        let name = match profile { .Build => "build", .BuildArtifacts => "build_artifacts",
+            .LargeBuild => "large_build", .BulkBuild => "bulk_build" }
+        let data = "danube-worker-link-v3:$prior:$launch_key:$name"
+        return std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+    }
+    if launch_key.is_empty() { return prior.clone() }
+    let data = "danube-worker-link-v2:$prior:$launch_key"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+pub fn valid_worker_invite(invite: WorkerInvite) -> bool {
+    let t = invite.target
+    digest(invite.generation) && invite.revision < 128 && digest(invite.challenge) &&
+        reviewer_key(invite.key) && invite.key != t.launch_key && valid_target(t) && t.signature.is_empty() &&
+        t.slots == 1 && digest(t.daemon) &&
+        t.pin == linked_pin(worker_pin(t.enrollment,t.daemon,invite.key),t.launch_key,t.link_budget)
+}
+
+pub fn worker_challenge(event: WorkerDecision) -> Option<WorkerChallenge> {
+    let .Invite { invitation } = event.change else { return .None }
+    .Some(WorkerChallenge { invitation: invitation.clone(), issued: event.at.clone() })
+}
+
+pub fn pending_worker(fleet: Fleet) -> Option<WorkerChallenge> {
+    if fleet.history.is_empty() { return .None }
+    worker_challenge(fleet.history[fleet.history.len()-1])
+}
+
+pub fn worker_packet(packet: WorkerChallenge) -> str { "${std.json.encode(packet)}\n" }
+
+/// Both hosts apply the same five-minute, half-open UTC interval.
+pub fn matches_worker(packet: WorkerChallenge, target: Placement, now: i64) -> bool {
+    let start = std.time.parse_rfc3339(packet.issued) ?? return false
+    if start.ns <= 0 || std.time.format_rfc3339(start) != packet.issued ||
+        now < start.ns || now - start.ns >= 300_000_000_000 { return false }
+    let proposed = target.clone()
+    proposed.signature = ""
+    proposed == packet.invitation.target && valid_worker_invite(packet.invitation)
+}

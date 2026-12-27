@@ -1,0 +1,36 @@
+namespace controller
+
+test "one expired decision closes the other sibling window without double expiry" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let graph = flow.example()
+        graph.stages[0].on_failure = .Some(.CancelRemaining)
+        let digest = std.text.repeat("d", 64)
+        graph.stages[1].jobs[0].recipe = digest.clone()
+        for i in 0..2 {
+            graph.stages[0].jobs[i].recipe = digest.clone()
+            graph.stages[0].jobs[i].retry = .Some(flow.Retry { seconds: 60 })
+        }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph }, "r", START_RETRY)?
+        let revision = 1i64
+        for job in ["api", "web"] {
+            let attempt = "attempt-$job"
+            let container = if job == "api" { digest.clone() } else { std.text.repeat("c", 64) }
+            let _ = commit(.Assign { key: "claim-$job", run: "r", job: job.clone(), revision }, attempt, START_RETRY)?
+            let _ = commit(.Bind { key: "bind-$job", run: "r", attempt: attempt.clone(), container }, "", START_RETRY)?
+            let result = flow.Report { image: digest.clone(), code: 1, stdout: "", stderr: "failed", memory: .Some(.NoKill) }
+            let _ = commit(.Report { key: "report-$job", run: "r", job: job.clone(), attempt: attempt.clone(), result }, "", START_RETRY)?
+            revision += 3
+        }
+        let .Some(open) = read_run("r")? else { assert false; return }
+        for job in open.graph.stages[0].jobs { assert job.phase == .AwaitingRetry }
+        assert expire(LIMIT_RETRY)?.len() == 1
+        assert expire(LIMIT_RETRY)?.is_empty()
+        let .Some(done) = read_run("r")? else { assert false; return }
+        assert done.graph.stages[0].jobs[0].phase == .Exhausted
+        assert done.graph.stages[0].jobs[1].phase == .Cancelled
+        assert done.graph.stages[1].jobs[0].phase == .Blocked
+        assert logs("attempt-web")?.is_some()
+        assert flow.conclusion(done.graph) == .Some(.Failed)
+    }
+}

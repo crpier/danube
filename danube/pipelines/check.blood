@@ -1,0 +1,33 @@
+namespace pipeline
+
+/// Check the actual workspace with the locked packages in the worker image.
+/// Only these roots and manifests may enter the job.
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    plan.stages.push(ci.Stage { label:"Backend", tasks:[ci.Task {
+        id:"core", label:"Check backend and test core", runtime:.Some(.Blood0023Locked),
+        files:["backend/workspace.blood","backend/package.lock"],
+        trees:["backend/flow","backend/controller","backend/sdk","backend/snapshots","backend/planning",
+            "backend/local","backend/example/danube","backend/guest","backend/fanout","backend/compiler/bridge",
+            "backend/evaluator","backend/checks/slow","backend/checks/observer","backend/checks/qaowner",
+            "backend/vmprobe","backend/guestdb","backend/report","backend/signatures","backend/githubapp",
+            "backend/gittransport","backend/statefiles"],
+        stdout:ci.log_only(),
+        testing:ci.inventory(.Json,["workspace","core"]), retry:ci.manual_retry(300),
+        script:r#"cd backend
+            export BLOOD_JOBS=1 BLOOD_THREADS=1 RAYON_NUM_THREADS=1
+            mkdir -p "$HOME/.cache/blood"
+            ln -s /usr/blood/std-store/k2-std "$HOME/.cache/blood/k2-std"
+            workspace=failed
+            core=skipped
+            if blood check; then
+                workspace=passed
+                core=failed
+                if blood test --engine vm --tag core; then
+                    core=passed
+                fi
+            fi
+            printf '[{"name":"workspace","result":"%s"},{"name":"core","result":"%s"}]\n' \
+                "$workspace" "$core" > "$DANUBE_REPORT"
+            test "$core" = passed"#,
+    }] })
+}

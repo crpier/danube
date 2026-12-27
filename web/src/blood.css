@@ -1,0 +1,1229 @@
+@font-face {
+  font-family: "IM Fell DW Pica";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/im-fell-dw-pica-latin-400-italic.woff2") format("woff2");
+}
+/* Liquid ink, type and paper. Keep status distinct from decorative red. */
+.blood {
+  --book: "IM Fell DW Pica", Georgia, "Liberation Serif", "Times New Roman", serif;
+  --blood-ink: var(--nav-accent);
+  --small-radius: 4px;
+  --control-radius: 6px;
+  --panel-radius: 8px;
+}
+.blood ::selection {
+  background: #ec5148;
+  color: #090909;
+}
+/* Keep the artwork fluid and the work surfaces still. */
+.blood .body {
+  background: var(--bg);
+}
+.blood aside {
+  background: var(--nav);
+  border-right: 1px solid var(--border);
+}
+.blood :is(.brand, .wordmark, h1, .stage h2, .error h3, .filter h2) {
+  font-family: var(--book);
+  font-style: italic;
+  font-weight: normal;
+}
+.blood :is(.brand, .wordmark) {
+  color: var(--blood-ink);
+  letter-spacing: -0.022em;
+}
+.blood .brand {
+  font-size: 37px;
+  line-height: 1;
+}
+.blood .wordmark {
+  font-size: 26px;
+}
+.blood .filter h2 {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 21px;
+  color: var(--blood-ink);
+}
+/* Navigation is a location, not a verdict. */
+.blood
+  aside
+  :is(.leaf[data-active], .home[data-area="current"], a[aria-current="page"]:where(:not(.brand > a))) {
+  background: var(--chosen);
+  color: var(--chosen-ink);
+  border-color: transparent;
+  box-shadow: inset 3px 0 var(--sandstone);
+  border-radius: var(--small-radius);
+}
+.blood aside .brand > a::before,
+.blood aside :is(.leaf[data-active], .home[data-area="current"], a[aria-current="page"])::before {
+  content: none;
+}
+.blood
+  aside
+  :is(.leaf[data-active], .home[data-area="current"], a[aria-current="page"]:where(:not(.brand > a))):hover {
+  box-shadow: inset 3px 0 #f1c99b;
+}
+.blood .home .icon {
+  color: var(--nav-sub);
+}
+.blood aside a[aria-current="page"] > .icon {
+  color: #ebc99f;
+}
+.blood .button {
+  background: #231b1d;
+  border-color: #494144;
+  border-radius: var(--control-radius);
+  box-shadow: none;
+}
+.blood .button:hover {
+  background: #312b2d;
+  border-color: #786966;
+}
+.blood .button.primary {
+  background: var(--primary);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
+  font-weight: 650;
+}
+.blood .button.primary:hover {
+  background: var(--primary-hover);
+}
+.blood h1 {
+  font-size: clamp(31px, 3vw, 46px);
+  line-height: 1.04;
+  letter-spacing: -0.02em;
+}
+.blood h1.pipeline-name {
+  font:
+    600 clamp(22px, 2.1vw, 33px)/1.2 "Inter Variable",
+    sans-serif;
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+.blood .run-head h1 {
+  color: #fce0df;
+}
+
+.blood .graph {
+  isolation: isolate;
+  background: radial-gradient(ellipse 48% 47% at 50% 50%, #54131099, transparent);
+}
+.blood-ink {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: -1;
+}
+.blood .stage h2 {
+  color: #fbdfdd;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 20px;
+  line-height: 1;
+  text-shadow:
+    0 1px 6px #100404,
+    0 0 3px #100404,
+    0 1px 3px #190a0a;
+}
+.blood .edges {
+  filter: drop-shadow(0 1px 1px #190d0d) drop-shadow(0 -1px 1px #190d0d);
+  stroke: var(--pass-dot);
+  stroke-width: 1.55;
+}
+.blood .edges .dashed {
+  stroke: var(--queued);
+  stroke-linecap: round;
+  stroke-dasharray: 1 6;
+}
+.blood .node {
+  background: #1b1719;
+  border: 1px solid #6f5854;
+  border-radius: var(--panel-radius);
+  box-shadow: 0 2px 6px #10070755;
+}
+.blood .node[aria-expanded="true"] {
+  background: var(--chosen);
+  border-color: var(--sandstone);
+  box-shadow: inset 3px 0 var(--sandstone);
+}
+.blood .node:hover {
+  border-color: #edd2ab;
+}
+.blood .node > span:nth-child(3) {
+  color: #e9dbda;
+}
+.blood .error h3 {
+  color: #fce0df;
+  font: 600 18px/1.3 var(--mono);
+  letter-spacing: -0.03em;
+}
+
+@media (max-width: 650px) {
+  .blood .stage h2 {
+    font-size: 18px;
+    background: none;
+    border-radius: 20px;
+    padding: 2px 1px;
+    width: fit-content;
+    max-width: 100%;
+  }
+}
+
+.blood :is(.graph, .filter) {
+  border-color: transparent;
+}
+.blood .ink-motion {
+  position: absolute;
+  right: 9px;
+  bottom: 6px;
+  display: grid;
+  place-items: center;
+  z-index: 1;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--small-radius);
+  background: var(--faint);
+  color: var(--sub);
+}
+.blood .ink-motion:hover {
+  background: var(--chosen);
+}
+@media (max-width: 650px) {
+  .blood .graph {
+    padding-bottom: 38px;
+  }
+}
+@media (forced-colors: active) {
+  .blood-ink,
+  .blood .ink-motion {
+    display: none;
+  }
+}
+
+/* A single dry brush mark is reserved for navigation hover. */
+.blood aside :is(a, summary) {
+  position: relative;
+  isolation: isolate;
+}
+.blood aside :is(a, summary):is(:hover, :focus-visible) {
+  background: transparent;
+}
+.blood aside :is(a, summary)::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  inset: 5% 2% 5% 0;
+  clip-path: url(#ink-swipe);
+  background: #493131;
+  opacity: 0;
+}
+.blood aside :is(a, summary):is(:hover, :focus-visible)::before {
+  opacity: 0.63;
+}
+.blood .tabs > a[aria-current] {
+  color: var(--ink);
+  border-color: var(--sandstone);
+}
+.blood .bar {
+  padding-block: 10px;
+  background: var(--faint);
+}
+.blood .error {
+  background: var(--rose);
+  border: 1px solid #593432;
+  border-left: 3px solid var(--red);
+  border-radius: var(--control-radius);
+}
+.blood .filter label {
+  background: var(--bg);
+  border-color: var(--border);
+  border-radius: var(--control-radius);
+}
+.blood :is(.tree b, .home b, .guide-steps span) {
+  background: #30292a;
+  color: var(--nav-sub);
+  border-radius: var(--small-radius);
+}
+.blood .specs {
+  padding-top: 10px;
+}
+
+.blood .tabs > a:focus-visible {
+  color: #ffe7de;
+}
+.blood .node:focus-visible {
+  outline-color: var(--focus);
+}
+
+@media (max-width: 760px) {
+  .blood .bar {
+    padding-inline: 12px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .blood:not(.ink-still)
+    :is(
+      .button,
+      .plain,
+      .node,
+      aside a,
+      .attention,
+      .receipt-list a,
+      .admin-cards a,
+      .sections a,
+      .admin-links a,
+      .sections button
+    ) {
+    transition:
+      background-color 0.22s,
+      border-color 0.22s,
+      box-shadow 0.22s,
+      color 0.22s;
+  }
+  .blood aside :is(a, summary)::before {
+    transition: opacity 0.2s;
+  }
+}
+.blood .run-head .title {
+  gap: 10px;
+}
+.blood .graph {
+  padding-bottom: 37px;
+}
+.blood .specs dt,
+.blood .meta,
+.blood .error code {
+  color: #d6bfba;
+}
+.blood aside nav {
+  mask-image: linear-gradient(black calc(100% - 24px), transparent calc(100% - 6px));
+  padding-bottom: 24px;
+  scroll-padding-bottom: 24px;
+}
+.blood aside .tree-line a {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  padding: 7px 12px;
+  color: var(--nav-ink);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.blood .tree-line button:hover {
+  background: var(--chosen);
+}
+.blood
+  :is(.browse, .resources, .controls)
+  :is(select, input:not([type="checkbox"], [type="radio"], .query input)),
+.blood .query {
+  background: var(--faint);
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+}
+.blood .line[data-level="error"] code {
+  color: var(--red);
+}
+.blood .line[data-level="error"]:not([data-selected]) {
+  background: #291718;
+}
+.blood .terminal {
+  border-radius: var(--panel-radius);
+  background: var(--terminal);
+}
+.blood :is(.attention, .panel, .settings, .metrics article, .wait-row, .callout:not(.bad)) {
+  border-color: var(--border);
+  border-radius: var(--panel-radius);
+  background: var(--faint);
+}
+.blood .attention.incident {
+  border-left: 3px solid var(--red);
+}
+.blood .attention:hover {
+  border-color: #9c8472;
+}
+.blood .columns:first-child {
+  background: var(--faint);
+  color: var(--sub);
+}
+.blood .browse h2:not(.identity) {
+  font: italic 24px/1.2 var(--book);
+  color: #f4d9d4;
+}
+.blood :is(.resources, .browse) p {
+  color: #cebcb8;
+}
+@media (max-width: 650px) {
+  .blood .run-head {
+    padding-block: 8px 10px;
+  }
+  .blood .run-head .title {
+    gap: 6px;
+  }
+  .blood .run-head .title .button {
+    margin-left: 0;
+    min-height: 32px;
+    padding: 5px 10px;
+  }
+  .blood .meta {
+    gap: 5px 10px;
+    margin-top: 6px;
+  }
+  .blood .graph {
+    gap: 9px;
+    padding-block: 12px 40px;
+  }
+  .blood .nodes {
+    gap: 5px;
+  }
+  .blood .node {
+    min-height: 40px;
+    padding-block: 7px;
+  }
+  .blood .bar {
+    padding: 7px 16px;
+  }
+  .blood .inspector .error {
+    margin-block: 10px;
+  }
+  .blood .stage h2 {
+    height: 23px;
+  }
+}
+@media (max-width: 650px) {
+  .blood .run-head .title {
+    display: grid;
+    grid-template-columns: fit-content(53%) minmax(0, 1fr);
+    justify-items: start;
+  }
+  .blood .run-head .title > .badge {
+    max-width: 100%;
+  }
+  .blood .run-head .title .button {
+    max-width: 100%;
+  }
+  .blood .graph {
+    padding-bottom: 54px;
+  }
+  .blood .error code {
+    display: block;
+    margin: 4px 0 0;
+  }
+}
+
+.blood .browse .count {
+  font:
+    600 13px/1.5 "Inter Variable",
+    sans-serif;
+  vertical-align: middle;
+  background: var(--chosen);
+  border-radius: var(--small-radius);
+  color: var(--ink);
+  padding: 2px 7px;
+}
+.blood aside .brand {
+  padding-block: 17px;
+}
+.blood aside .filter {
+  margin-top: 11px;
+  padding-top: 12px;
+}
+.blood aside .home {
+  padding-block: 8px;
+}
+.blood aside summary {
+  padding-block: 7px;
+}
+.blood .server {
+  padding-block: 12px;
+}
+@media (max-width: 650px) {
+  .blood .run-head .title > button:first-of-type {
+    justify-self: end;
+  }
+}
+
+/* The current recedes into a braided ribbon outside the run graph. */
+.blood main {
+  position: relative;
+  isolation: isolate;
+}
+.blood .blood-ink[data-ribbon] {
+  height: clamp(138px, 17vw, 224px);
+  opacity: 0.88;
+  mask-image: linear-gradient(100deg, transparent 11%, #0004 27%, black 55%);
+}
+.blood :is(header, .page) > .ink-motion {
+  position: static;
+  flex: none;
+  color: #f29582;
+  background: #40141399;
+}
+.blood .page > .ink-motion {
+  float: right;
+  margin-left: 8px;
+}
+.blood :is(header, .page) > .ink-motion:hover {
+  background: #761e16;
+  color: white;
+}
+/* Section tabs and data panels share a quiet baseline. */
+.blood :is(.sections, .admin .admin-links) {
+  gap: 6px 12px;
+  border-color: var(--border);
+}
+.blood :is(.sections a, .admin .admin-links a, .resources .sections button) {
+  padding: 8px 11px;
+  color: var(--sub);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+}
+.blood :is(.sections a, .admin .admin-links a, .resources .sections button):hover {
+  background: var(--faint);
+  color: var(--ink);
+}
+.blood
+  :is(.sections a, .admin .admin-links a, .resources .sections button):is(
+    [aria-current="page"],
+    [data-section="current"],
+    [aria-pressed="true"]
+  ) {
+  color: var(--ink);
+  border-bottom-color: var(--sandstone);
+  background: transparent;
+}
+.blood .delivery :is(.milestones, .versions, .observations, .review-facts),
+.blood .admin .admin-cards a,
+.blood .resources .receipt-list a {
+  position: relative;
+  isolation: isolate;
+  border: 1px solid var(--border);
+  background: var(--faint);
+  border-radius: var(--panel-radius);
+}
+.blood .delivery .delivery-alert {
+  padding: 17px 19px;
+  border: 1px solid var(--border);
+  border-left: 3px solid currentColor;
+  border-radius: var(--control-radius);
+  background: var(--faint);
+}
+.blood .delivery .delivery-alert:is(.approved, .verified) {
+  color: var(--green);
+}
+.blood .delivery .delivery-alert:is(.blocked, .rejected, .expired, .superseded) {
+  color: var(--red);
+}
+
+.blood .delivery .delivery-alert strong {
+  font-size: 16px;
+}
+.blood .delivery .review-facts {
+  padding: 20px;
+  align-self: start;
+}
+
+.blood .delivery h3,
+.blood .resources .side-facts > h3,
+.blood .resources .panel > h3,
+.blood .metrics h2,
+.blood .guide h2 {
+  font: italic 25px/1.18 var(--book);
+  color: #f8d7ce;
+}
+.blood .delivery h3 small {
+  font:
+    500 12px/1.5 "Inter Variable",
+    sans-serif;
+}
+.blood .delivery .rank {
+  background: var(--chosen);
+  color: var(--ink);
+  border-radius: var(--small-radius);
+  border: 0;
+}
+.blood .versions .column-labels {
+  background: #21191b;
+  color: var(--sub);
+}
+.blood .resources .receipt-list a {
+  margin-block: 5px;
+}
+.blood .page :is(.receipt-list, .admin-cards) a:hover {
+  background: #221f20;
+  border-color: #655958;
+}
+.blood .resources .receipt-list a[aria-current="page"] {
+  background: var(--chosen);
+  box-shadow: inset 3px 0 var(--sandstone);
+}
+.blood
+  :is(.delivery, .admin, .guide, .signed-login, .signed-workspace, dialog)
+  :is(input:not([type="checkbox"], [type="radio"]), select, textarea, pre),
+.blood dialog {
+  border-color: var(--border);
+  border-radius: var(--control-radius);
+  background: var(--bg);
+  color: var(--ink);
+}
+.blood dialog {
+  border-radius: 10px;
+  background: var(--faint);
+  box-shadow: 0 16px 55px #0006;
+}
+.blood .meters > div > div {
+  border-radius: 2px;
+  background: var(--border);
+}
+.blood .meters span {
+  background: var(--running);
+  border-radius: 2px;
+}
+.blood .metrics {
+  margin-bottom: 20px;
+}
+/* A whole-surface wash indicates a link, never a read-only row. */
+.blood .page .results a.result:hover {
+  background-color: #8d231526;
+}
+@media (max-width: 650px) {
+  .blood .blood-ink[data-ribbon] {
+    height: 122px;
+    opacity: 0.63;
+    mask-image: linear-gradient(105deg, transparent 20%, #0004 55%, black);
+  }
+  .blood :is(header, .page) > .ink-motion {
+    width: 24px;
+    height: 26px;
+  }
+  .blood header {
+    gap: 4px;
+  }
+  .blood .delivery .review-facts {
+    padding: 16px 12px;
+  }
+  .blood .delivery .delivery-alert {
+    padding: 17px 16px;
+  }
+}
+
+/* The spotlight is independent of the surface underneath it. */
+.blood .page :is(.panel, .metrics article, .wait-row, .attention) {
+  position: relative;
+  isolation: isolate;
+}
+
+.blood main:has(.admin) .blood-ink[data-ribbon] {
+  mask-image: linear-gradient(180deg, black 28%, #0002 70%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .blood:not(.ink-still)
+    .page
+    :is(
+      .panel,
+      .metrics article,
+      .wait-row,
+      .attention,
+      .receipt-list a,
+      .admin-cards a,
+      .review-facts,
+      .versions,
+      .observations,
+      .milestones
+    )::after {
+    content: "";
+    position: absolute;
+    inset: 1px;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background: radial-gradient(
+      ellipse 200px 104px at var(--ink-x, 0px) var(--ink-y, 0px),
+      #eec7a415,
+      #e6a67409 53%,
+      transparent
+    );
+    opacity: 0;
+    transition: opacity 0.32s ease-out;
+  }
+  .blood:not(.ink-still) .page [data-reflection]:hover::after {
+    opacity: 1;
+  }
+  .blood:not(.ink-still) .page .results a.result {
+    transition: background-color 0.3s;
+  }
+}
+
+/* Flat status marks: ivory, brass, slate and vermilion. */
+@media (forced-colors: none) {
+  .blood .dot.check {
+    background: var(--pass-dot);
+    color: var(--pass-mark);
+  }
+  .blood .dot.check .icon {
+    width: 90%;
+    height: 90%;
+  }
+  @supports (d: path("M0 0L1 1")) {
+    .blood .dot.check path {
+      d: path("M2 12 Q4 10 6 11 L9 14 Q14 6 22 3 Q15 10 10 20 Q9 21 8 20 Z");
+      stroke-width: 0.9;
+      fill: currentColor;
+    }
+  }
+  .blood .dot.close {
+    color: #fff;
+    background: var(--fail-dot);
+  }
+  .blood .dot.close .icon {
+    width: 86%;
+    height: 86%;
+  }
+  .blood .dot.close path {
+    d: path("M5 6 Q10 9 18 19 M18 5 Q12 11 6 18");
+    stroke-width: 3;
+  }
+  .blood .dot.warn {
+    color: var(--warn-dot);
+    background: var(--cream);
+    box-shadow: inset 0 0 0 1px var(--warn-dot);
+  }
+  .blood .dot.warn .icon {
+    stroke-width: 3.3;
+  }
+  .blood .dot.active {
+    color: var(--running);
+  }
+  .blood .dot.active .icon {
+    width: 100%;
+    height: 100%;
+  }
+  @supports (d: path("M0 0L1 1")) {
+    .blood .dot.active path {
+      d: path("M20 9 C23 16 17 23 10 22 C3 21 0 14 3 8 Q6 2 13 2 Q4 6 6 14 C9 21 18 18 20 9Z");
+      fill: currentColor;
+      stroke-width: 0.7;
+    }
+  }
+  .blood .dot.clock .icon {
+    width: 94%;
+    height: 94%;
+    stroke-width: 2.1;
+  }
+  .blood .dot.wait {
+    color: var(--queued);
+  }
+  .blood .badge {
+    border-radius: var(--small-radius);
+  }
+  .blood .badge.active {
+    background: #1c2a32;
+    color: var(--running);
+  }
+  .blood .badge:is(.clock, .wait) {
+    background: #282427;
+    color: var(--queued);
+  }
+  .blood .edges .dashed {
+    stroke-width: 2;
+  }
+  /* History uses the three pigments of the filled Danube mark. */
+  .blood .traces {
+    --sand: var(--sandstone);
+    --river: #9d0011;
+    background: transparent;
+  }
+  .blood .trace-heading {
+    font: italic 400 21px/1.3 var(--book);
+    letter-spacing: normal;
+    text-transform: none;
+    color: var(--sand);
+    background: none;
+    border: 0;
+  }
+  .blood .page .traces .trace-row {
+    border: 0;
+    border-top: 1px solid var(--border);
+    background: transparent;
+  }
+  .blood .trace-meta b {
+    color: var(--link);
+    font: 600 14px/1.3 var(--mono);
+  }
+  .blood .trace-meta small,
+  .blood .trace-time {
+    color: #b4c3cd;
+  }
+  .blood .traces .trace-row .trace-field {
+    background: none;
+    border: 0;
+  }
+  .blood .trace-job {
+    position: relative;
+    isolation: isolate;
+  }
+  .blood .trace-job::before {
+    content: "";
+    position: absolute;
+    inset: -1px -12px -1px -7px;
+    z-index: -1;
+    border-radius: var(--control-radius);
+    background: #1a1b1e;
+    border: 1px solid #36383b;
+  }
+  .blood .trace-field > svg {
+    stroke: var(--sand);
+    stroke-width: 1.55;
+  }
+  .blood .trace-field .channel-bed {
+    stroke: var(--river);
+    stroke-width: 5;
+  }
+  .blood .trace-field .channel-bank {
+    stroke: #d23e2c;
+    stroke-width: 0.7;
+    fill: var(--river);
+    opacity: 0.86;
+  }
+  .blood .trace-field .channel-inner {
+    fill: #560915;
+    stroke: #e85536;
+    stroke-width: 0.65;
+  }
+  .blood .trace-field .channel-strand {
+    stroke: #ff7454;
+    stroke-width: 0.85;
+  }
+  .blood .trace-field .channel-line {
+    stroke-width: 1;
+    stroke: #efb283;
+  }
+  .blood .trace-field .channel-foam {
+    stroke: #ffd3ac;
+    stroke-width: 1.55;
+    stroke-dasharray: 1 5 2 17 23 136;
+    opacity: 0.72;
+  }
+  .blood .trace-field .channel-glint {
+    stroke: #ffe9ce;
+    stroke-width: 2.6;
+    stroke-dasharray: 1 13 8 162;
+    stroke-dashoffset: -45;
+    opacity: 0.76;
+  }
+  .blood .trace-field path.pending {
+    stroke: #92a7b3;
+    stroke-dasharray: 1 5;
+  }
+  .blood .page .traces .trace-row {
+    position: relative;
+    isolation: isolate;
+  }
+  .blood .page .traces .trace-row::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: -1;
+    border-radius: inherit;
+    opacity: 0;
+    background: #ffffff09;
+  }
+  .blood .page .traces .trace-row:is(:hover, :focus-visible)::before {
+    opacity: 1;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .blood:not(.ink-still) .trace-row::before {
+      transition: opacity 0.32s;
+    }
+    .blood:not(.ink-still) .trace-row .channel-bank {
+      transition:
+        opacity 0.32s,
+        fill 0.32s;
+    }
+  }
+  .blood .trace-row:is(:hover, :focus-visible) .channel-bank {
+    fill: #ba131a;
+    opacity: 1;
+  }
+  @container (max-width:720px) {
+    .blood .trace-job::before {
+      display: none;
+    }
+    .blood .trace-heading {
+      font-size: 15px;
+    }
+    .blood .trace-job .trace-status {
+      background: #151516;
+      box-shadow: 0 0 0 3px #151516;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .blood .trace-field :is(.channel-glint, .channel-foam) {
+      animation: trace-flow var(--drift) linear var(--phase) infinite;
+    }
+    .blood .trace-field .channel-foam {
+      animation-duration: calc(var(--drift) * 1.38);
+    }
+    .blood.ink-still .trace-field :is(.channel-glint, .channel-foam) {
+      animation-play-state: paused;
+    }
+  }
+  @keyframes trace-flow {
+    from {
+      stroke-dashoffset: -45;
+    }
+    to {
+      stroke-dashoffset: -229;
+    }
+  }
+  .blood .trace-status:hover::after {
+    background: var(--pass-dot);
+    border-radius: var(--small-radius);
+  }
+  .blood .terminal {
+    color: var(--ink);
+  }
+  .blood .line :is(time, span) {
+    color: var(--sub);
+  }
+  .blood footer .stale {
+    color: var(--amber);
+  }
+  .blood footer button:not(.stale) .icon {
+    color: var(--nav-accent);
+  }
+  .blood .notice {
+    background: var(--cream);
+    border-radius: var(--control-radius);
+  }
+  .blood .guide-steps [aria-current] span {
+    background: var(--chosen);
+    color: var(--chosen-ink);
+  }
+}
+@keyframes ink-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .blood:not(.ink-still) .dot.active .icon {
+    animation: ink-turn 2.4s cubic-bezier(0.39, 0.21, 0.65, 0.82) infinite;
+  }
+}
+
+@media (forced-colors: active) {
+  .blood
+    .trace-field
+    :is(.channel-bank, .channel-bed, .channel-glint, .channel-foam, .channel-strand, .channel-inner) {
+    display: none;
+  }
+}
+
+/* Precision type and controls on top of the artwork. */
+.blood .app {
+  font-variant-numeric: tabular-nums;
+}
+.blood :is(.button, .plain, .tree-line a, .home, .sections a, .leaf):focus-visible {
+  outline: 2px solid var(--sandstone);
+  outline-offset: 2px;
+}
+.blood :is(.button, .plain)[disabled] {
+  cursor: not-allowed;
+}
+.blood :is(.tree-line a, .tree-line button, .leaf, .home, .plain) {
+  border-radius: var(--control-radius);
+}
+.blood :is(.badge, .button, .home, .leaf, .tree-line, .sections a) .icon {
+  align-self: center;
+}
+.blood .review-facts dd:not(.requester),
+.blood .audit-line time {
+  font: 500 11.5px/1.6 var(--mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+.blood .delivery .milestones b {
+  font-size: 12px;
+}
+.blood .delivery .milestones [data-phase="done"] b {
+  color: var(--green);
+}
+.blood .delivery-title h2 {
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
+.blood .delivery-title .delivery-meta code {
+  color: var(--link);
+}
+.blood .blood-ink[data-art="quiet"] {
+  height: 142px;
+  opacity: 0.34;
+  mask-image: linear-gradient(100deg, transparent 30%, black 78%);
+}
+.blood main:has([data-still]) .blood-ink[data-ribbon] {
+  display: none;
+}
+/* A broader reach of the same river, clear of the Overview filters. */
+.blood main .blood-ink[data-ribbon][data-art="overview"] {
+  top: 0;
+  height: clamp(182px, 21vw, 258px);
+  opacity: 0.9;
+  mask-image: linear-gradient(100deg, transparent 15%, #0003 29%, black 49%, black 72%, #0005 93%);
+}
+.blood main:has([data-still])::before {
+  content: "";
+  position: absolute;
+  top: 65px;
+  right: 8%;
+  width: 35%;
+  height: 1px;
+  background: var(--crimson);
+  opacity: 0.48;
+  z-index: -1;
+}
+@media (max-width: 650px) {
+  .blood main .blood-ink[data-ribbon][data-art="overview"] {
+    top: 0;
+    height: 148px;
+    opacity: 0.7;
+    mask-image: linear-gradient(100deg, transparent 24%, #0004 46%, black 70%);
+  }
+}
+@keyframes downstream {
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+@keyframes reveal-run {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .blood:not(.ink-still) .edges .edge-pulse {
+    display: block;
+    vector-effect: none;
+    stroke: var(--running);
+    stroke-width: 3;
+    stroke-linecap: round;
+    stroke-dasharray: 7 93;
+    animation: downstream 3.8s linear infinite;
+  }
+  .blood:not(.ink-still) :is(.milestones .step-marker, .milestones b, .delivery-alert, .badge, .dot) {
+    transition:
+      background-color 0.28s,
+      color 0.28s,
+      border-color 0.28s;
+  }
+  .blood:not(.ink-still) .tree-line:has([aria-expanded="true"]) ~ .leaf {
+    animation: reveal-run 0.18s ease-out;
+  }
+}
+/* The graph carries live decisions: quiet the water below the routes. */
+.blood .graph .blood-ink {
+  opacity: 0.17;
+  filter: saturate(0.88);
+}
+.blood .graph .edges {
+  filter: drop-shadow(0 1px 2px #090606) drop-shadow(0 -1px 2px #090606);
+}
+.blood .graph .node {
+  background: #171315;
+  border-color: #785d59;
+}
+.blood .graph .node:hover {
+  border-color: #f1d9be;
+}
+.blood .graph .node[aria-expanded="true"] {
+  background: #292021;
+  box-shadow:
+    inset 3px 0 var(--sandstone),
+    inset 0 0 0 1px var(--sandstone);
+  border-color: var(--sandstone);
+}
+@media (min-width: 861px) {
+  .blood .graph {
+    margin-inline: 24px;
+  }
+}
+
+.blood .browse .button.start-pipeline {
+  margin-top: 7px;
+  padding-inline: 16px;
+}
+.blood .browse .button.start-pipeline,
+.blood .button.primary[data-operation="retry"]:enabled {
+  background: var(--sandstone);
+  color: #170f0b;
+  font-weight: 650;
+  border-color: transparent;
+}
+.blood .browse .button.start-pipeline:hover,
+.blood .button.primary[data-operation="retry"]:enabled:hover {
+  background: #e2bf97;
+}
+.blood .trace-field .channel-bank {
+  stroke: #190b0e;
+  stroke-width: 2;
+  paint-order: stroke;
+}
+.blood .trace-field .channel-line.in-flight {
+  stroke: var(--running);
+  stroke-width: 1.75;
+}
+.blood .trace-field .in-flight + g .channel-glint {
+  stroke: #ddf4ff;
+  opacity: 0.95;
+}
+.blood .trace-field .settled-stream {
+  opacity: 0.7;
+}
+.blood .browse .attention {
+  border-left: 3px solid var(--sandstone);
+}
+.blood .browse .attention.incident {
+  border-left-color: #b2494e;
+}
+.blood .browse .attention:is(:hover, :focus-visible) {
+  background: #21191a;
+}
+@media (min-width: 861px) {
+  .blood .directory .columns + .columns {
+    padding-block: 8px;
+  }
+  .blood .directory .compact {
+    min-height: 28px;
+  }
+  .blood .directory .outcomes {
+    gap: 0;
+  }
+  .blood .directory .outcomes a {
+    width: 24px;
+    min-height: 30px;
+  }
+  .blood .directory .outcomes .dot {
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+  }
+  .blood .directory .outcomes .icon {
+    width: 11px;
+    height: 11px;
+  }
+  .blood .directory .outcomes a:is(:hover, :focus-visible) {
+    background: #483937;
+  }
+}
+.blood main .blood-ink:is([data-art="current"], [data-art="confluence"], [data-art="delta"]) {
+  mask-image: linear-gradient(100deg, transparent 19%, #0001 29%, #000a 48%, black 65%);
+}
+.blood .review-facts .reviewer {
+  font-size: 14px;
+  padding-block: 9px;
+}
+.blood .review-facts .reviewer:has(.warn) b {
+  color: var(--amber);
+}
+.blood .review-facts dl {
+  padding-top: 16px;
+  border-top: 1px solid #49393b;
+  font-size: 12px;
+  color: var(--sub);
+}
+@media (max-width: 650px) {
+  .blood main .blood-ink[data-ribbon] {
+    opacity: 0.47;
+  }
+  .blood header .plain {
+    padding: 4px;
+    min-width: 28px;
+    min-height: 32px;
+  }
+  .blood header .tools .button {
+    font-size: 12px;
+    padding: 5px 7px;
+  }
+  .blood main .page {
+    padding-bottom: calc(42px + env(safe-area-inset-bottom));
+  }
+}
+
+.blood .directory .outcomes .dot:is(.check, .close, .warn) {
+  background: color-mix(in srgb, currentColor 14%, var(--faint));
+  border: 1px solid color-mix(in srgb, currentColor 42%, transparent);
+}
+.blood .directory .outcomes .dot.check {
+  color: var(--pass-dot);
+}
+.blood .directory .outcomes .dot.close {
+  color: var(--red);
+}
+.blood .directory .outcomes .dot.warn {
+  color: var(--amber);
+}
+.blood .traces .trace-stage .trace-job {
+  justify-self: center;
+}
+.blood .edges .river-link .bank {
+  fill: #a50920;
+  stroke: #e23c3c;
+  stroke-width: 1;
+}
+.blood .edges .river-link .inner {
+  fill: #740816;
+  stroke: #f04d36;
+  stroke-width: 1;
+}
+.blood .edges .river-link .strand {
+  stroke: #ff8461;
+  stroke-width: 1;
+}
+.blood .edges .river-link .channel-line {
+  stroke: #ffbe8e;
+  stroke-width: 1.3;
+}
+.blood .edges .river-link .glint {
+  stroke: #ffecd0;
+  stroke-width: 2;
+  stroke-dasharray: 3 16 22 143;
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .blood .river-link .glint {
+    animation: trace-flow var(--drift) linear var(--phase) infinite;
+  }
+  .blood.ink-still .river-link .glint {
+    animation-play-state: paused;
+  }
+}
+@media (max-width: 650px) {
+  .blood main .blood-ink[data-art] {
+    mask-image: linear-gradient(105deg, transparent 39%, #0001 59%, black 89%);
+  }
+}
+/* Keep the wide header current clear of the title and tab controls. */
+@media (min-width: 1000px) {
+  .blood main .blood-ink:is([data-art="current"], [data-art="delta"]) {
+    inset: auto 0 auto auto;
+    top: 44px;
+    width: 86%;
+    height: 130px;
+    opacity: 0.76;
+    mask-image: linear-gradient(90deg, transparent 15%, #0007 38%, black 58%);
+  }
+  .blood main .blood-ink[data-art="delta"] {
+    top: 68px;
+  }
+}

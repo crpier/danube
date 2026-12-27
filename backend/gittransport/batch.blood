@@ -1,0 +1,23 @@
+namespace gittransport
+
+/// Queue commands until flush: the request itself can exceed a pipe, so
+/// Git must finish reading before writing any blob data. The caller checks
+/// the complete frame sequence; blobs may contain arbitrary bytes.
+pub fn read_batch(repository: str, request: str, limit: u64, modes: bool = false)
+    -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let format = if modes { "--batch-command=%(objectmode) %(objecttype) %(objectsize) %(objectname)" }
+        else { "--batch-command" }
+    let cmd = local_read(repository,["cat-file","--buffer",format])
+    let child = std.sys.spawn_stdin(cmd) ?? return .None
+    if (try child.write_all("${request}flush\n")).is_err() { child.abort(); return .None }
+    child.close_stdin()
+    let reply = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_some(mut reply) ?? { child.abort(); return .None }
+        if n == 0 { break }
+        if reply.len() > limit { child.abort(); return .None }
+    }
+    let exit = child.close_exit() ?? return .None
+    if !(exit is .Code { code:0 }) { return .None }
+    .Some(reply)
+}

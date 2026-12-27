@@ -1,0 +1,662 @@
+namespace local
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Assignment {
+    pub job: str, pub attempt: str, pub name: str, pub script: str,
+    pub args: Vec<str>, pub recover: bool, pub source: str, pub container: str,
+    pub files: Vec<str>, pub exporting: bool,
+    @std.Json(omit_empty) pub testing: Option<flow.Testing> = .None,
+    @std.Json(omit_empty) pub service: Option<ci.Service> = .None,
+    @std.Json(omit_empty) task: Option<ci.Task> = .None,
+    @std.Json(omit_empty) header: str = "",
+    @std.Json(omit_empty) shard: Option<flow.Shard> = .None,
+    @std.Json(omit_empty) project: Option<bool> = .None,
+}
+
+/// Only validated project assignments stage their source outside argv.
+/// Products are always the suffix, in recipe order.
+priv fn staged_count(a: Assignment) -> u64 {
+    if a.project == .Some(true) && a.task is .Some(task) && task.mounts.len() <= a.files.len()/2 {
+        return a.files.len()/2-task.mounts.len()
+    }
+    0
+}
+
+/// Only trusted cooperative scripts. No mounts from the host, credentials,
+/// network or pull. Reject truncated output instead of accepting a partial
+/// stdout value as a downstream input.
+const SUPERVISE: str = r#"
+command_seconds=$1
+scratch_kib=$2
+stderr_limit=$3
+artifact_limit=$4
+stdout_limit=$5
+stream=$6
+shift 6
+case "$0" in
+    workspace) grep -q "^tmpfs /tmp tmpfs rw,nosuid,nodev,.*size=3145728k," /proc/mounts ;;
+    supervisor) grep -q "^tmpfs /tmp tmpfs rw,nosuid,nodev,noexec,.*size=${scratch_kib}k," /proc/mounts ;;
+    *) exit 125 ;;
+esac ||
+    { echo 'Missing private scratch' >&2; exit 125; }
+awk '
+    $1 == "Uid:" && $2 == 65534 && $3 == 65534 && $4 == 65534 && $5 == 65534 { uid=1 }
+    $1 == "Gid:" && $2 == 65534 && $3 == 65534 && $4 == 65534 && $5 == 65534 { gid=1 }
+    $1 == "NoNewPrivs:" && $2 == 1 { nnp=1 }
+    $1 == "Seccomp:" && $2 == 2 { sec=1 }
+    $1 ~ /^Cap(Inh|Prm|Eff|Bnd|Amb):$/ && $2 ~ /^0+$/ { caps++ }
+    END { exit !(uid && gid && nnp && sec && caps == 5) }
+' /proc/self/status || { echo 'Missing required process isolation' >&2; exit 125; }
+mkdir /tmp/work && cd /tmp/work || exit 125
+exporting=$1
+testing=$2
+outputs=$3
+count=$4
+index=$5
+shift 5
+if [ "$index" -gt 0 ]; then cp -R /source/. . || exit 125; fi
+unpack_files() {
+    IFS= read -r magic || return 1
+    case "$2" in
+        */*) test "$magic" = danube-tree-v1 || return 1 ;;
+        *) test "$magic" = danube-files-v1 || return 1 ;;
+    esac
+    for member in $2; do
+        kind=file
+        if [ "$magic" = danube-tree-v1 ]; then
+            IFS=: read -r name kind size digest || return 1
+        else
+            IFS=: read -r name size digest || return 1
+        fi
+        test "$name" = "$member" || return 1
+        case "$member" in
+            */) test "$kind:$size" = directory:0 &&
+                test "$digest" = "$(printf '' | sha256sum | cut -d ' ' -f 1)" &&
+                mkdir -p "$1/$member" || return 1
+                continue ;;
+        esac
+        case "$size" in ''|*[!0-9]*) return 1;; esac
+        test "$size" -le "$artifact_limit" || return 1
+        case "$member" in */*) mkdir -p "$1/${member%/*}" || return 1;; esac
+        head -c "$size" > "$1/$member" || return 1
+        test "$(wc -c < "$1/$member")" = "$size" || return 1
+        test "$(sha256sum "$1/$member" | cut -d ' ' -f 1)" = "$digest" || return 1
+        case "$kind" in
+            file) ;;
+            executable) chmod 700 "$1/$member" || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+    test "$(wc -c)" = 0
+}
+while [ "$count" -gt 0 ]; do
+    mkdir -p "$(dirname "$1")" || exit 125
+    case "$2" in
+        @*) cat "/input$index" > "$1" || exit 125
+            test "$(sha256sum "$1" | cut -d ' ' -f 1)" = "${2#@}" ||
+                { echo 'Build input digest mismatch' >&2; exit 125; } ;;
+        *) printf '%s' "$2" | base64 -d > "$1" || exit 125 ;;
+    esac
+    if [ -n "$3" ]; then
+        mv "$1" /tmp/input-set && mkdir "$1" &&
+            unpack_files "$1" "$3" < /tmp/input-set && rm /tmp/input-set ||
+            { echo 'Invalid artifact file set' >&2; exit 125; }
+    fi
+    shift 3
+    index=$((index + 1))
+    count=$((count - 1))
+done
+if [ -n "$outputs" ]; then mkdir /tmp/outputs || exit 125; fi
+service=$1
+shift
+# BusyBox execs the target of timeout. Send the alarm to a waiting
+# supervisor so only a fired watchdog reports a deadline. An ordinary
+# exit 137, service loss or cgroup kill is not a timeout. Keep KILL as
+# a backstop if the supervisor itself cannot run its signal handler.
+timed_command() {
+    exec timeout -s USR1 -k 1 "$command_seconds" /bin/sh -c '
+        stop() {
+            trap "" USR1 TERM
+            if [ -n "$child" ]; then
+                kill -KILL "$child" 2>/dev/null
+                wait "$child" 2>/dev/null
+            fi
+            if [ "$1" = deadline ]; then
+                echo "Command timed out after $0 seconds" >&2
+            fi
+            exit 137
+        }
+        trap "stop deadline" USR1
+        trap "stop service" TERM
+        /bin/sh -eu -c "$@" &
+        child=$!
+        wait "$child"
+        exit $?
+    ' "$command_seconds" "$@"
+}
+if [ "$stream" = live ]; then
+    test "$service:$exporting:$testing:$outputs" = "-:no:no:" || exit 125
+    timed_command "$@"
+fi
+command_exit=-
+status=125
+if [ "$service" != - ]; then
+    setup=$1
+    start=$2
+    probe=$3
+    probes=$4
+    shift 4
+    : >/tmp/service
+    if [ -n "$setup" ] && ! timeout -s KILL 3 /bin/sh -eu -c "$setup" >>/tmp/service 2>&1; then
+        state=setup_failed
+    else
+        /bin/sh -eu -c "$start" </dev/null >>/tmp/service 2>&1 &
+        pid=$!
+        state=not_ready
+        while [ "$probes" -gt 0 ]; do
+            kill -0 "$pid" 2>/dev/null || { state=exited; break; }
+            if timeout -s KILL 1 /bin/sh -eu -c "$probe" </dev/null >/dev/null 2>&1; then
+                state=ready
+                break
+            fi
+            probes=$((probes - 1))
+            sleep 0.1
+        done
+        kill -0 "$pid" 2>/dev/null || state=exited
+    fi
+fi
+: >/tmp/stdout
+: >/tmp/stderr
+if [ "$service" = - ] || [ "$state" = ready ]; then
+    if [ -n "$outputs" ]; then export DANUBE_ARTIFACT=/tmp/outputs
+    elif [ "$exporting" = yes ]; then export DANUBE_ARTIFACT=/tmp/product; fi
+    if [ "$testing" = yes ]; then export DANUBE_REPORT=/tmp/report; fi
+    timed_command "$@" > /tmp/stdout 2> /tmp/stderr &
+    client=$!
+    if [ "$service" != - ]; then
+        while kill -0 "$client" 2>/dev/null; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                state=exited
+                kill -TERM "$client" 2>/dev/null
+                break
+            fi
+            sleep 0.1
+        done
+    fi
+    wait "$client"
+    status=$?
+    command_exit=$status
+fi
+if [ "$service" != - ]; then
+    if [ -n "$pid" ]; then
+        kill -TERM "$pid" 2>/dev/null || state=exited
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    fi
+    printf 'service:%s:%s:' "$state" "$command_exit"
+    head -c 1024 /tmp/service | base64 -w 0
+    printf '\n'
+    if [ "$state" != ready ]; then
+        echo "Service $service: $state" >>/tmp/stderr
+        status=125
+    fi
+fi
+if [ "$testing" = yes ]; then
+    if [ -L /tmp/report ]; then
+        echo invalid
+    elif [ ! -e /tmp/report ]; then
+        echo missing
+    elif [ ! -f /tmp/report ] || [ "$(wc -c </tmp/report)" -gt 16384 ]; then
+        echo invalid
+    else
+        printf 'data:'
+        base64 -w 0 /tmp/report || exit 125
+        printf '\n'
+    fi
+fi
+err=$(wc -c </tmp/stderr) || exit 125
+out=$(wc -c </tmp/stdout) || exit 125
+if [ "$err" -gt "$stderr_limit" ] && [ "$stderr_limit" -gt 2048 ]; then
+    echo "Command stderr exceeded $stderr_limit bytes" >&2
+    exit 125
+fi
+if [ "$out" -gt "$stdout_limit" ] && [ "$stdout_limit" -gt 2048 ]; then
+    echo "Command stdout exceeded $stdout_limit bytes" >&2
+    exit 125
+fi
+if [ "$out" -gt "$stdout_limit" ] || [ "$err" -gt "$stderr_limit" ]; then
+    echo 'Command output exceeded 2048 bytes' >&2
+    exit 125
+fi
+if [ "$((out + err))" -gt "$((stderr_limit + 2048))" ]; then
+    echo "Combined command output exceeded $((stderr_limit + 2048)) bytes" >&2
+    exit 125
+fi
+output_path() {
+    rest=${1%/}
+    file=/tmp/outputs
+    while [ "${rest#*/}" != "$rest" ]; do
+        file=$file/${rest%%/*}
+        test ! -L "$file" && test -d "$file" || return 1
+        rest=${rest#*/}
+    done
+    file=$file/$rest
+    test ! -L "$file" || return 1
+    case "$1" in
+        */) test -d "$file" && test -r "$file" && test -x "$file" || return 1
+            for child in "$file"/* "$file"/.[!.]* "$file"/..?*; do
+                test ! -e "$child" && test ! -L "$child" || return 1
+            done ;;
+        *) test -f "$file" && test "$(stat -c %h "$file")" = 1 || return 1 ;;
+    esac
+}
+if [ "$status" = 0 ] && [ "$exporting" = yes ]; then
+    if [ -n "$outputs" ]; then
+        test -d /tmp/outputs && test ! -L /tmp/outputs && test ! -e /tmp/product && test ! -L /tmp/product ||
+            { echo 'Invalid artifact output directory' >&2; exit 125; }
+        case "$outputs" in */*) magic=danube-tree-v1;; *) magic=danube-files-v1;; esac
+        ( set -C; printf '%s\n' "$magic" > /tmp/product ) || exit 125
+        for member in $outputs; do
+            if ! output_path "$member"; then
+                echo "Missing or invalid artifact file: $member" >&2
+                exit 125
+            fi
+            case "$member" in
+                */) digest=$(printf '' | sha256sum | cut -d ' ' -f 1)
+                    printf '%s:directory:0:%s\n' "$member" "$digest" >> /tmp/product || exit 125
+                    continue ;;
+            esac
+            size=$(wc -c < "$file") || exit 125
+            test "$size" -le "$artifact_limit" || { echo 'Artifact file set too large' >&2; exit 125; }
+            digest=$(sha256sum "$file" | cut -d ' ' -f 1)
+            test "${#digest}" = 64 || exit 125
+            if [ "$magic" = danube-tree-v1 ]; then
+                mode=$(stat -c %a "$file") || exit 125
+                kind=file
+                if [ "$((0$mode & 0111))" != 0 ]; then kind=executable; fi
+                printf '%s:%s:%s:%s\n' "$member" "$kind" "$size" "$digest" >> /tmp/product || exit 125
+            else
+                printf '%s:%s:%s\n' "$member" "$size" "$digest" >> /tmp/product || exit 125
+            fi
+            if [ "$(($(wc -c < /tmp/product) + size))" -gt "$artifact_limit" ]; then
+                echo 'Artifact file set too large' >&2
+                exit 125
+            fi
+            cat "$file" >> /tmp/product || exit 125
+        done
+    fi
+    if [ ! -f /tmp/product ] || [ -L /tmp/product ] || [ "$(wc -c </tmp/product)" -gt "$artifact_limit" ]; then
+        echo "Expected a regular artifact of at most $artifact_limit bytes" >&2
+        exit 125
+    fi
+    sha256sum /tmp/product | cut -d ' ' -f 1 || exit 125
+    base64 -w 0 /tmp/product || exit 125
+    printf '\n'
+fi
+cat /tmp/stdout
+cat /tmp/stderr >&2
+exit "$status"
+"#
+
+priv fn stdout_limit(a: Assignment, profile: NativeLimits) -> u64 {
+    if a.task is .Some(ci.Task { stdout:.Some(.Log), .. }) { profile.stderr_bytes } else { 2048 }
+}
+
+priv fn supervision(a: Assignment, profile: NativeLimits, live: bool, workspace: bool = false) -> Vec<str> {
+    let staged = staged_count(a)
+    let args: Vec<str> = ["-c", SUPERVISE, if workspace { "workspace" } else { "supervisor" },
+        "${profile.command_seconds}", "${profile.scratch_mib * 1024}",
+        "${profile.stderr_bytes}", "${profile.artifact_bytes}", "${stdout_limit(a,profile)}",
+        if live { "live" } else { "sealed" },
+        if a.exporting { "yes" } else { "no" }, if a.testing.is_some() { "yes" } else { "no" },
+        match a.task { .Some(task) => std.text.join(task.artifact_files," "), .None => "" }, "${a.files.len()/2-staged}", "$staged",
+    ]
+    for i in staged..(a.files.len()/2) {
+        let path = a.files[i*2]
+        args.push(path.clone())
+        args.push(a.files[i*2+1].clone())
+        let members = ""
+        if a.task is .Some(task) {
+            for mount in task.mounts {
+                if mount.path == path { members = std.text.join(mount.members," ") }
+            }
+        }
+        args.push(members)
+    }
+    if a.service is .Some(spec) {
+        args.push(spec.name.clone())
+        args.push(spec.setup.clone())
+        args.push(spec.command.clone())
+        args.push(spec.ready.clone())
+        args.push("${spec.probes}")
+    } else { args.push("-") }
+    args.push(a.script.clone())
+    args.push(a.job.clone())
+    for arg in a.args { args.push(arg.clone()) }
+    args
+}
+
+@derive(Copy, Eq)
+priv enum TransferMode { NoImports, LocalImports, RegisteredImports }
+
+/// A lost create reply may put a second transfer long after assignment.
+/// Registered imports additionally require stable registration and roster
+/// pointers until the worker has received the workspace.
+priv fn prepare_workspace(target: Target, run: str, a: Assignment, mode: TransferMode) -> Answer
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, Channel } fails { Problem } {
+    if mode != .RegisteredImports { return transfer_assignment(target,run,a,mode)? }
+    let sources = state_lock("source-policy",false)?
+    defer std.sys.Fs.close_quiet(move sources)
+    let roster = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move roster)
+    transfer_assignment(target,run,a,mode)?
+}
+
+priv fn check_input_transfer(target: Target, run: str, a: Assignment, mode: TransferMode)
+    needs { Channel } fails { Problem } {
+    let current = read_work(run)?
+    if current.source_issue.is_some() { fail problem("Retained source unavailable before workspace transfer") }
+    if current.archived.is_some() || current.imports_blocked || current.withdrawn || current.graph.cancelled ||
+        current.graph.imports.is_empty() != (mode == .NoImports) ||
+        (mode != .NoImports && current.graph.checkout.is_some() != (mode == .RegisteredImports)) ||
+        current.source != a.source || current.graph.worker != identity(target) ||
+        current.graph.image != target_image(target) {
+        if mode == .NoImports { fail problem("Workspace transfer unavailable") }
+        if mode == .RegisteredImports { fail problem("Registered input transfer unavailable") }
+        fail problem("Artifact input transfer unavailable")
+    }
+    let .Some(job) = flow.producer(current.graph,a.job,current.graph.stages.len()) else { fail problem("Unknown transfer recipient") }
+    let .Running { attempt } = job.phase else { fail problem("Assignment ended before input transfer") }
+    if !job.container.is_empty() || attempt != a.attempt {
+        fail problem("Assignment changed before input transfer")
+    }
+}
+
+priv fn transfer_assignment(target: Target, run: str, a: Assignment, mode: TransferMode) -> Answer
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, Channel } fails { Problem } {
+    check_input_transfer(target,run,a,mode)?
+    if target is .Local { root, image, budget } {
+        let store = if budget.is_some() && has_products(a) { artifacts(false)? } else { "" }
+        return .Prepared(prepare_container(root,run,a,"",image,2,false,budget,.Store(store))?)
+    }
+    let products: Vec<str> = []
+    if has_products(a) {
+        let store = artifacts(false)?
+        let layout = input_layout(a,.Retained(store.clone()),transfer_limit(target))?
+        if layout.total > TRANSFER_BLOCK {
+            if !(target is .Linked { budget, .. } && flow.block_transfer(budget)) { fail problem("Invalid worker input route") }
+            return send_input_blocks(target,run,a,mode,store,layout)?
+        }
+        for file in layout.files {
+            let data = checked_object(store,file.digest,file.bytes)?
+            if data.len() != file.bytes { fail problem("Worker input size changed") }
+            products.push(std.enc.base64_str(data.view_of(),.Standard))
+        }
+    }
+    exchange(target,.Prepare { run: run.clone(), assignment: a.clone(), products })?
+}
+
+/// Reconstruct both fresh and recovered preparation evidence from the
+/// retained objects. The driver journal contains only the digest references.
+priv fn assignment_products(a: Assignment, task: ci.Task, target: Target) -> Vec<VerifiedMount> needs { Channel, std.sys.Fs } fails { Problem } {
+    if !has_products(a) { return [] }
+    let origin = InputOrigin.Retained(artifacts(false)?)
+    let layout = input_layout(a,origin,transfer_limit(target))?
+    let (products,_) = inspect_mounts(a,task,origin,layout)?
+    products
+}
+
+priv fn launch(target: Target, run: str, a: Assignment, mode: TransferMode) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Channel } fails { Problem } {
+    if !a.container.is_empty() { fail problem("Refusing to launch a bound attempt") }
+    let intent = preparing(target, run, a)?
+    let id = if intent.container.is_empty() {
+        let answer = prepare_workspace(target,run,a,mode)?
+        let .Prepared(created) = answer else { fail problem("Missing worker preparation") }
+        if !flow.digest(created) { fail problem("Invalid worker container ID") }
+        intent.container = created.clone()
+        // A direct driver has no further worker exchange before the
+        // durable pre-bind record below. Until then its request digest
+        // identifies the published preparation after a crash.
+        if !(target is .Local { .. }) { record_intent(intent)? }
+        created
+    } else {
+        let bound = Binding { run: run.clone(), source: a.source.clone(), attempt: a.attempt.clone(), container: intent.container.clone() }
+        let .Located { container, state } = exchange(target, .Locate { bound, request: intent.request.clone() })?
+            else { fail problem("Missing prepared container") }
+        if container != intent.container || state != "created" { fail problem("Uncertain preparation; refusing to repeat work") }
+        container
+    }
+    if !flow.digest(id) { fail problem("Invalid worker container ID") }
+    let binding = Binding { run: run.clone(), source: a.source.clone(), attempt: a.attempt.clone(), container: id.clone() }
+    // A create has no executing process. Only the first accepted bind
+    // grants permission to issue start. Replayed receipts never do.
+    let proof: Option<flow.PreparationProof> = if target is .Linked { .. } {
+        let .Some(task) = a.task else { fail problem("Missing linked recipe") }
+        let .Signed(signature) = exchange(target,.Prove(binding.clone()))? else { fail problem("Missing preparation proof") }
+        let inputs = observed_inputs(a,task,assignment_products(a,task,target)?)?
+        .Some(flow.PreparationProof { request: intent.request.clone(), signature: signature.clone(), inputs })
+    } else { .None }
+    let bind = flow.Command.Bind {
+        run: run.clone(), key: "bind-${a.attempt}", attempt: a.attempt.clone(), container: id.clone(),
+        proof,
+    }
+    intent.before_start = true
+    record_intent(intent)?
+    let start = launch_clock()
+    let response = Channel.call(.Commit(bind))
+        ?? fail problem("Uncertain launch authorization; inspect the prepared container $id")
+    if response is .Conflict {
+        remove_unbound(target,binding)?
+        clear_intent(a.attempt)?
+        fail problem("Launch authorization refused")
+    }
+    let .Accepted(receipt) = response else { fail problem("Launch authorization unavailable; refusing to repeat start") }
+    if receipt.run != run || receipt.attempt != .Some(a.attempt.clone()) { fail problem("Launch receipt mismatch") }
+    let .Some(lease) = receipt.launch else { fail problem("Missing launch authorization; check controller version") }
+    if lease.revision != receipt.revision { fail problem("Launch revision mismatch") }
+    require_launch(lease,binding,start)?
+    // Persist the point of no return *before* any local or remote start.
+    intent.before_start = false
+    record_intent(intent)?
+    let .Ok = dispatch_start(target,lease,binding,start,receipt.launch_signature)? else { fail problem("Uncertain worker start") }
+    id
+}
+
+/// A report can commit just before a worker crash. Only remove an exited
+/// container matching that exact recorded run, attempt, source and image.
+priv fn reconcile(target: Target, work: flow.Work) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, Channel } fails { Problem } {
+    let .Inventory(listing) = exchange(target, .List { run: work.id.clone(), source: work.source.clone() })?
+        else { fail problem("Missing worker inventory") }
+    let rows = std.text.lines(listing)
+    for stage in work.graph.stages {
+        for job in stage.jobs {
+            if job.interrupted is .Some(lost) { clear_intent(lost.attempt)? }
+            if job.failure is .Some(first) && first.report.image == target_image(target) {
+                remove_exited(target, work, rows, first.attempt, first.container)?
+                clear_intent(first.attempt)?
+            }
+            if job.phase is .Finished { attempt, .. } && job.report is .Some(result) && result.image == target_image(target) {
+                remove_exited(target, work, rows, attempt, job.container)?
+                clear_intent(attempt)?
+            }
+            if job.phase is .Finished { attempt, outcome: .Cancelled } && job.report.is_none() {
+                if job.container.is_empty() { discard_unbound(target, work, attempt)? }
+                else { clear_intent(attempt)? }
+            }
+        }
+    }
+}
+
+priv fn remove_exited(target: Target, work: flow.Work, rows: [str], attempt: str, container: str)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, Channel } fails { Problem } {
+    let b = binding(work, attempt, container)
+    if load_intent(target, b)? is .Some(value) {
+        match exchange(target, .Locate { bound: b.clone(), request: value.request.clone() })? {
+            .Absent => return,
+            .Located { container: id, state } => {
+                if id != container || state != "exited" { fail problem("Unexpected container after report") }
+                remove(target, b, false)?
+                return
+            },
+            _ => fail problem("Missing Casket cleanup inventory"),
+        }
+    }
+    let name = "danube-${work.id}-$attempt"
+    for row in rows {
+        if row.ends_with(" $name") {
+            if row != "$container $name" { fail problem("Container identity changed before cleanup") }
+            remove(target, binding(work, attempt, container), false)?
+        }
+    }
+}
+
+priv struct SealedLogs { stdout: str = "", stderr: str = "" }
+
+priv enum FinishedProduct { Inline(Vec<u8>), Direct, Blocks(Vec<str>) }
+priv struct Finished {
+    container: str, report: flow.Report, product: FinishedProduct, raw: str,
+}
+
+priv fn retain_logs(done: Received) needs { std.sys.Fs, Channel } fails { Problem } {
+    if !done.report.stdout_log.is_empty() {
+        publish(objects(true)?,done.report.stdout_log,std.bytes.of_str(done.logs.stdout),flow.LOG_OBJECT_LIMIT)?
+    }
+    if !done.report.stderr_log.is_empty() {
+        publish(objects(true)?,done.report.stderr_log,std.bytes.of_str(done.logs.stderr),flow.LOG_OBJECT_LIMIT)?
+    }
+}
+
+priv fn collect(root: str, id: str, exporting: bool, testing: bool, service: str, pin: str) -> Finished
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let output = wait_native(root,id)?
+    let prepared = sandbox(root,id)?
+    let profile = worker_limits(prepared.budget,prepared.image)
+    let code = output.code
+    let memory = output.memory
+    let observed = service_result(service, code, mut output.stdout)?
+    let raw = ""
+    if testing {
+        raw = "missing"
+        if (try std.text.split_once(output.stdout, "\n")) is .Ok(header) {
+            raw = header.before.clone()
+            output.stdout = header.after.clone()
+        }
+    }
+    let product = FinishedProduct.Inline([])
+    let artifact: Option<flow.Artifact> = .None
+    if output.product is .Some(file) {
+        if !exporting || !prepared.assignment.exporting { fail problem("Unexpected stored worker product") }
+        output.stdout = std.text.strip_prefix(output.stdout,"${file.digest}\n\n") ?? fail problem("Missing stored product header")
+        // Plain direct shell assignments omit the optional task record.
+        // A declared file set always retains its recipe.
+        let members: Vec<str> = match prepared.assignment.task {
+            .Some(task) => task.artifact_files.clone(), .None => [],
+        }
+        let dir = "$root/attempts/$id"
+        let direct = prepared.budget == .Some(.LargeBuild) || prepared.budget == .Some(.BulkBuild)
+        let hashes = InputHashes { running:std.crypto.Sha256.new(),collect:!direct && file.bytes > TRANSFER_BLOCK }
+        if !inspect_product(.Retained(dir.clone()),file,members,mut hashes)? {
+            code = 125
+            output.stderr = "Artifact file set changed during collection"
+        } else {
+            artifact = .Some(file.clone())
+            if direct { product = .Direct }
+            else if hashes.collect {
+                if hashes.offset%TRANSFER_BLOCK != 0 { hashes.blocks.push(std.enc.hex_32(hashes.running.finish())) }
+                product = .Blocks(hashes.blocks.clone())
+            } else { product = .Inline(captured_bytes(dir,file)?) }
+        }
+    } else if exporting && code == 0 {
+        let header = std.text.split_once(output.stdout, "\n") ?? fail problem("Missing artifact header")
+        let body = std.text.split_once(header.after, "\n") ?? fail problem("Missing artifact bytes")
+        // A surviving shell may have emitted a product despite a killed
+        // child. Strip the envelope but never send those bytes to the driver.
+        if memory == .NoKill {
+            if !flow.digest(header.before) || body.before.len() > ((profile.artifact_bytes+2)/3)*4 { fail problem("Invalid artifact header") }
+            let data = std.enc.base64_decode_vec(body.before, .Standard) ?? fail problem("Invalid artifact encoding")
+            if data.len() > profile.artifact_bytes || hash(data) != header.before { fail problem("Artifact transfer mismatch") }
+            artifact = .Some(flow.Artifact { digest: header.before.clone(), bytes: data.len() })
+            // A writer that outlived the command may have changed a file
+            // during collection. Fail this attempt before issuing a receipt.
+            if prepared.assignment.task is .Some(task) && !task.artifact_files.is_empty() &&
+                flow.file_members(task.artifact_files,data).is_none() {
+                code = 125
+                artifact = .None
+                output.stderr = "Artifact file set changed during collection"
+            } else { product = .Inline(data) }
+        }
+        output.stdout = body.after.clone()
+    }
+    let lines = if profile.stderr_bytes == flow.BULK_LOG_LIMIT { flow.LOG_LINES } else { flow.BUILD_LOG_LINES }
+    let invalid = if output.stdout.contains("\0") || output.stderr.contains("\0") { "binary" }
+        else if output.stdout.len() > stdout_limit(prepared.assignment,profile) || output.stderr.len() > profile.stderr_bytes ||
+        !flow.log_sizes(output.stdout.len(),output.stderr.len(),profile.stderr_bytes) { "size" }
+        else if output.stdout.len() > 2048 && flow.log_preview(output.stdout,lines).is_none() { "stdout" }
+        else if output.stderr.len() > 2048 && flow.log_preview(output.stderr,lines).is_none() { "stderr" }
+        else { "" }
+    if !invalid.is_empty() {
+        code = 125
+        artifact = .None
+        product = .Inline([])
+        if invalid != "stderr" { output.stdout = "" }
+        output.stderr = if invalid == "size" { "Command output exceeded worker limits" }
+            else if invalid == "binary" { "Invalid command output: expected UTF-8 without NUL" }
+            else { "Invalid command $invalid: expected at most $lines lines of up to 2048 bytes each" }
+    }
+    Finished {
+        container: id.clone(),
+        report: flow.Report { image: pin.clone(), code: code, stdout: output.stdout, stderr: output.stderr,
+            artifact, service: observed, memory: .Some(memory), native:output.native, execution: output.execution, scratch: output.scratch },
+        product, raw,
+    }
+}
+
+/// Recovery for a cancelled run whose original local worker disconnected.
+/// No guest, scripts, checkout or start command is involved. A created
+/// container can be removed without --force; a running one must exit.
+pub fn drain(args: [str]) -> u8
+    needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, Channel } fails { Problem } {
+    if args.len() != 2 || !flow.token(args[1]) { fail problem("Usage: danube drain RUN") }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let run = args[1]
+    let owner = exclusive("run-$run")?
+    defer std.sys.Fs.close_quiet(move owner)
+    let work = read_work(run)?
+    if work.archived.is_some() { fail problem("Cannot drain a run from before restore") }
+    if !work.graph.cancelled { fail problem("Drain requires a cancelled run") }
+    let target = destination()?
+    if identity(target) != work.graph.worker { fail problem("Worker identity changed since admission") }
+    if !image_matches(work.graph.image, target_image(target)) { fail problem("Image changed since admission") }
+    probe(target, true)?
+    reconcile(target, work)?
+    let _ = release_retired(target,work)?
+    for stage in work.graph.stages {
+        for job in stage.jobs {
+            let .Running { attempt } = job.phase else { continue }
+            let bound = binding(work, attempt, job.container)
+            if !retire_prepared(target, work, bound)? {
+                let done = result(target, Collection { bound: bound.clone(), job: job.id.clone(),
+                    exporting: !job.artifact.is_empty(), testing: job.testing.clone(), service: job.service.clone() })?
+                done.report.tests = parse_tests(job.testing, done.raw, std.sys.Env.var("DANUBE_BACKEND") ?? "")?
+                retain_logs(done)?
+                // Preserve signed evidence in the command. Cancellation
+                // strips any product before the graph or custody can use it.
+                if done.report.signature.is_empty() || !flow.passed(done.report) { done.report.artifact = .None }
+                let receipt = send(.Report {
+                    key: "result-$attempt", run: run.clone(), job: job.id.clone(), attempt: attempt.clone(),
+                    result: done.report.clone(),
+                })?
+                if receipt.run != run || receipt.attempt != .Some(attempt.clone()) { fail problem("Completion mismatch") }
+                remove(target, bound, false)?
+                release_slot(target,work,attempt,bound.container)?
+                clear_intent(attempt)?
+            }
+        }
+    }
+    let final = read_work(run)?
+    if flow.conclusion(final.graph).is_none() { fail problem("Run is still stopping") }
+    std.sys.Stdio.eprintln("No authorized attempts remain")
+    0
+}

@@ -1,0 +1,329 @@
+/* The two work themes use the same surface hierarchy and interaction cues. */
+:root:not(.blood) {
+  & .app {
+    font-variant-numeric: tabular-nums;
+  }
+  & .app main {
+    background: var(--canvas);
+  }
+  &
+    :is(
+      header,
+      .run-head,
+      .inspector,
+      .table,
+      .panel,
+      .metrics article,
+      .wait-row,
+      .versions,
+      .observations,
+      .delivery .milestones,
+      .review-facts
+    ) {
+    background-color: var(--surface);
+  }
+  & .page h2 {
+    font-size: 18px;
+    letter-spacing: -0.025em;
+  }
+  & .page > h1,
+  & .scope h1 {
+    font-weight: 680;
+    letter-spacing: -0.035em;
+  }
+  & .delivery .delivery-title h2 {
+    font-size: 22px;
+  }
+  & .delivery h3 {
+    font-size: 17px;
+    font-weight: 625;
+  }
+  & .button {
+    box-shadow: none;
+    background: var(--raised);
+    border-radius: 6px;
+  }
+  & .button:enabled:hover,
+  & a.button:hover {
+    border-color: var(--accent);
+    background: var(--tint);
+  }
+  & .button:is(.primary, .start-pipeline) {
+    background: var(--primary);
+    color: var(--primary-ink);
+    border-color: var(--primary-border);
+    font-weight: 660;
+  }
+  & .button:is(.primary, .start-pipeline):enabled:hover {
+    background: var(--primary-hover);
+  }
+  & .button.start-pipeline {
+    margin-top: 8px;
+    padding-inline: 16px;
+  }
+  & .run-head .title {
+    gap: 10px;
+  }
+  & .tree-line a {
+    flex: 1;
+    min-width: 0;
+    padding-inline: 9px;
+    overflow-wrap: anywhere;
+  }
+  & aside :is(.leaf[data-active], .home[data-area="current"], a[aria-current="page"]:not(.brand a)) {
+    box-shadow: inset 3px 0 var(--nav-accent);
+    background: color-mix(in srgb, var(--nav-accent) 15%, var(--nav));
+    color: var(--chosen-ink);
+  }
+  & .filter label:focus-within {
+    outline: 2px solid var(--focus);
+  }
+  & .delivery .review-facts {
+    align-self: start;
+    padding: 18px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+  }
+  & .reviewer:has(.warn) b {
+    color: var(--amber);
+  }
+  & .review-facts dd:not(.requester),
+  & .audit-line time {
+    font: 500 11.5px/1.6 var(--mono);
+  }
+  & .delivery-title .delivery-meta {
+    margin: 0;
+    color: var(--sub);
+    font-size: 13px;
+  }
+  & .delivery-title .delivery-meta code {
+    color: var(--link);
+    font-weight: 580;
+  }
+  & .delivery .delivery-alert,
+  & .browse .attention,
+  & .inspector .error {
+    border: 1px solid var(--border);
+    border-left: 3px solid currentColor;
+    border-radius: 7px;
+  }
+  & .inspector .error {
+    border-left-color: var(--red);
+  }
+  & .delivery-alert strong {
+    font-size: 16px;
+  }
+  & .browse .attention {
+    background: color-mix(in srgb, var(--cream) 65%, var(--surface));
+    padding-block: 12px;
+  }
+  & .browse .attention.incident {
+    background: color-mix(in srgb, var(--rose) 65%, var(--surface));
+  }
+  & .browse .attention:hover {
+    border-color: currentColor;
+  }
+  & .directory .columns + .columns {
+    padding-block: 9px;
+  }
+  & .directory .compact {
+    min-height: 28px;
+  }
+  & .directory .outcomes {
+    gap: 0;
+  }
+  & .directory .outcomes a {
+    width: 24px;
+  }
+  & .outcomes a:hover {
+    background: var(--tint);
+  }
+  & .directory .columns:not(:first-child):hover {
+    background: var(--faint);
+  }
+  & .graph {
+    background-color: var(--graph-surface);
+  }
+  & .traces .trace-row .trace-field {
+    background-color: var(--graph-surface);
+    min-height: 90px;
+    padding-block: 8px;
+  }
+  & .traces .trace-field > .trace-stage {
+    gap: 10px;
+  }
+  & .traces .trace-row .trace-meta {
+    padding-block: 8px;
+  }
+  & .traces .trace-row .trace-job:not(:has(.trace-progress)) {
+    min-height: 33px;
+  }
+  & .traces .trace-row:is(:hover, :focus-visible) :is(.trace-field, .trace-meta) {
+    background-color: var(--tint);
+  }
+  & .leaf span:last-child,
+  & .idle,
+  & .server small,
+  & footer time {
+    font-size: 12px;
+  }
+  & .tree .leaf {
+    border-radius: 6px;
+    border-left: 0;
+  }
+  & .tree .tree-line:has(a[aria-current="page"]) {
+    background: color-mix(in srgb, var(--nav-accent) 15%, var(--nav));
+    border-radius: 6px;
+    box-shadow: inset 3px 0 var(--nav-accent);
+  }
+  & aside .tree .tree-line a[aria-current="page"] {
+    box-shadow: none;
+    background: transparent;
+  }
+  & .review-facts dl {
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+    column-gap: 8px;
+  }
+  & .publication-ref {
+    text-wrap: balance;
+  }
+  & .publication-ref span {
+    display: inline-block;
+  }
+  @container (min-width:540px) {
+    & .pipeline-heading:has(.start-pipeline) {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      column-gap: 16px;
+    }
+    & .pipeline-heading:has(.start-pipeline) .resources {
+      display: contents;
+    }
+    & .pipeline-heading .button.start-pipeline {
+      margin-top: 0;
+      grid-area: 1/2;
+    }
+    & .pipeline-heading .resources > :not(.start-pipeline) {
+      grid-column: 1/-1;
+    }
+  }
+  & .node {
+    background: var(--raised);
+    border-radius: 8px;
+    border-color: color-mix(in srgb, var(--border) 80%, var(--sub));
+    box-shadow: none;
+  }
+  & .node:hover {
+    border-color: var(--accent);
+  }
+  & .node[aria-expanded="true"] {
+    border-color: var(--accent);
+    box-shadow:
+      inset 3px 0 var(--accent),
+      0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  & .edges,
+  & .trace-field > svg {
+    stroke-width: 2;
+    stroke: var(--green);
+    stroke-linecap: round;
+  }
+  & :is(.edges, .trace-field) path.in-flight {
+    stroke: var(--running);
+    stroke-width: 2.5;
+  }
+  & :is(.edges, .trace-field) path.edge-failure {
+    stroke: var(--red);
+  }
+  & :is(.edges, .trace-field) path.edge-attention {
+    stroke: var(--amber);
+  }
+  & :is(.edges, .trace-field) path.pending {
+    stroke: var(--pending);
+    stroke-dasharray: 3 5;
+    opacity: 1;
+    stroke-width: 1.55;
+  }
+  & .dot.wait {
+    color: var(--pending);
+  }
+  & .trace-job {
+    justify-self: center;
+    position: relative;
+    isolation: isolate;
+  }
+  & .trace-job::before {
+    content: "";
+    position: absolute;
+    inset: -1px -8px;
+    z-index: -1;
+    background: var(--raised);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  & .trace-job:is([data-state="executing"], [data-state="dispatched"])::before {
+    border-color: color-mix(in srgb, var(--running) 52%, var(--border));
+  }
+  & .trace-heading,
+  & .stage h2 {
+    letter-spacing: 0.055em;
+    font-size: 12px;
+  }
+  & .tabs a:hover,
+  & .sections a:hover {
+    border-color: var(--sub);
+  }
+  & .tabs a[aria-current],
+  & .sections a[aria-current="page"] {
+    border-color: var(--accent);
+    font-weight: 660;
+  }
+  @container (max-width:720px) {
+    & .trace-job::before {
+      display: none;
+    }
+  }
+  @media (max-width: 650px) {
+    & .page h1 {
+      font-size: 25px;
+    }
+    & .delivery .delivery-title h2 {
+      font-size: 19px;
+    }
+    & .delivery .review-facts {
+      padding: 14px;
+    }
+    & .delivery-title .button {
+      margin-left: 0;
+    }
+    & .app header {
+      gap: 4px;
+    }
+    & .app header .plain {
+      width: 30px;
+    }
+  }
+}
+
+:root:not(.blood):not(.night) {
+  --graph-surface: #edf2f5;
+  & .button:is(.primary, .start-pipeline) {
+    border-color: transparent;
+    background: var(--primary);
+  }
+  & .button:is(.primary, .start-pipeline):enabled:hover {
+    border-color: var(--primary-border);
+    background: var(--primary-hover);
+  }
+}
+:root.night {
+  --graph-surface: #192126;
+  & .columns + .columns,
+  & .traces .trace-row,
+  & .observations article + article,
+  & .versions > div + div,
+  & .trace-field {
+    border-color: color-mix(in srgb, var(--border) 76%, var(--surface));
+  }
+}

@@ -1,0 +1,80 @@
+namespace vmprobe
+
+priv fn pinned_protocol(id: str) -> str { "danube-probe-pinned-v1:$id" }
+
+/// The guest obtains the policy from its immutable initrd, independently
+/// of the host's policy from the signed bundle. Compare every pin.
+priv fn program_bytes(q: Challenge, program: flow.GuestProgram) -> Option<Vec<u8>> {
+    let .Some(image) = q.scratch else { return .None }
+    if !flow.valid_program(program) || image != program.image { return .None }
+    let app = payload_bytes(q.input) ?? return .None
+    let expected = program.artifact
+    if app.len() != expected.bytes || sha(app.view_of()) != expected.digest { return .None }
+    .Some(app)
+}
+
+priv fn stage_program(data: [u8]) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open("/seed/app",.CreateNew) ?? return false
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file,data) ?? return false
+    std.sys.set_file_mode(file,0o755) ?? return false
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/seed/app",32768) ?? return false
+    std.bytes.eq(bytes.view_of(),data)
+}
+
+/// Read both pipes before waiting for exit. An approved executable can
+/// still be defective. Never accumulate unbounded output in the agent.
+priv fn check_output(cmd: std.sys.Command, expected: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? return false
+    child.close_stdin()
+    let started = std.sys.Clock.now()
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    loop {
+        let out = try child.read_stdout_within(mut stdout,0)
+        let err = try child.read_stderr_within(mut stderr,0)
+        if stdout.len() > expected.len() || !stderr.is_empty() || std.sys.Clock.now()-started >= cmd.timeout_ns ||
+            (out is .Err(a) && !(a.kind is .TimedOut)) || (err is .Err(b) && !(b.kind is .TimedOut)) {
+            child.abort()
+            return false
+        }
+        if out is .Ok(0) && err is .Ok(0) {
+            let status = try child.wait_within(5_000_000)
+            if status.is_err() { child.abort(); return false }
+            if status is .Ok(.Some(_)) { break }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let result = child.close() ?? return false
+    !result.timed_out && result.status is .Code { code:0 } && result.stdout.is_empty() &&
+        result.stderr.is_empty() && std.bytes.eq(stdout.view_of(),std.bytes.of_str(expected))
+}
+
+priv fn smoke(q: Challenge, program: flow.GuestProgram) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let .Some(app) = program_bytes(q,program) else { return 31 }
+    if !stage_program(app) { return 32 }
+    let cmd = std.sys.command("/casket")
+    cmd.args = ["run","/scratch.json","/work/result"]
+    cmd.env = .Some(["PATH=/bin:/usr/bin"])
+    cmd.cwd = "/work"
+    cmd.timeout_ns = 3_000_000_000
+    let output = "${program.line}\n"
+    if !check_output(cmd,output) { return 34 }
+    let r = Response { boot:q.boot.clone(),artifact:q.nonce.clone(),stdout:output.clone(),digest:sha("${q.nonce}$output") }
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 35
+    0
+}
+
+test "a data grant cannot run a fixture and a scratch grant cannot accept arbitrary bytes" {
+    let q = Challenge { boot:"one",nonce:sha("probe"),input:"AP8K" }
+    let program = flow.smoke_program(.None)
+    assert challenge(std.json.encode(q),"one",program).is_some()
+    assert program_bytes(q,program).is_none()
+    let result = Response { boot:q.boot.clone(),artifact:q.nonce.clone(),stdout:"scratch\n",digest:sha("${q.nonce}scratch\n") }
+    assert answer_for(std.json.encode(result),q,program).is_none()
+    q.scratch = .Some(flow.guest_image())
+    assert challenge(std.json.encode(q),"one",program).is_none()
+    q.input = std.enc.base64_str(std.bytes.of_str(std.text.repeat("A",688)),.Standard)
+    assert challenge(std.json.encode(q),"one",program).is_none()
+    assert answer_for(std.json.encode(result),q,program).is_none()
+}

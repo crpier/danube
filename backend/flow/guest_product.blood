@@ -1,0 +1,78 @@
+namespace flow
+
+/// Static uv from the same verified Python distribution as native builds.
+pub const WHEEL_TOOL: str = "65d1b99a123b3b1d5e2adaf160748fb5b39ac44baab7ddba2fe56b7d935cc36f"
+
+/// This transport envelope exists only between the host scope and the
+/// observer. Persist only the verified receipt in the signed journal.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestOutput { pub observation: GuestObservation, pub data: str }
+
+pub fn wheel_digest(nonce: str, source: str, file: Artifact) -> str {
+    guest_hash("danube-guest-wheel-v1:$nonce:$source:${file.digest}:${file.bytes}")
+}
+
+pub fn wheel_evidence(nonce: str, source: str, members: Vec<str>, file: Artifact) -> str {
+    if members.is_empty() { return wheel_digest(nonce,source,file) }
+    guest_hash("danube-guest-wheel-files-v1:$nonce:$source:${std.json.encode(members)}:${file.digest}:${file.bytes}")
+}
+
+priv fn valid_guest_product(file: Artifact) -> bool {
+    file.bytes > 0 && file.bytes <= 32768 && digest(file.digest)
+}
+
+pub fn guest_output(id: ProbeId, attempt: str, product: Option<Artifact>, output: str) -> bool {
+    if !wheel_service(id.service) { return product.is_none() && expected_probe(id,attempt) == output }
+    let .Some(entry) = id.input else { return false }
+    let .Some(file) = product else { return false }
+    guest_material(entry,id.service) && valid_guest_product(file) &&
+        output == wheel_evidence(guest_hash(attempt),entry.artifact.digest,entry.members,file)
+}
+
+pub fn guest_product(data: str, file: Artifact) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > 43692 || !valid_guest_product(file) { return .None }
+    let bytes = std.enc.base64_decode_vec(data,.Standard) ?? return .None
+    if bytes.len() != file.bytes || std.enc.base64_str(bytes,.Standard) != data ||
+        std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != file.digest { return .None }
+    .Some(bytes)
+}
+
+test "guest build evidence binds source, attempt, product bytes and length" {
+    let file = Artifact { digest:guest_hash("abc"),bytes:3 }
+    assert guest_product("YWJj",file).is_some() && guest_product("YWJi",file).is_none()
+    let entry = Import { alias:"probe",run:"parent",job:"pack",source:guest_hash("source"),
+        attempt:"one",slot:"module",artifact:guest_fixture() }
+    let id = ProbeId { generation:guest_hash("fleet"),profile:guest_hash("profile"),domain:"guest",
+        service:.Some(.Wheel),input:.Some(entry.clone()) }
+    let output = wheel_digest(guest_hash("two"),entry.artifact.digest,file)
+    assert guest_output(id,"two",.Some(file.clone()),output)
+    assert !guest_output(id,"two",.None,entry.artifact.digest)
+    assert !guest_output(id,"one",.Some(file.clone()),output)
+    let other = entry.clone()
+    other.artifact.digest = guest_hash("different")
+    id.input = .Some(other)
+    assert !guest_output(id,"two",.Some(file.clone()),output)
+    id.input = .Some(entry)
+    id.service = .Some(.Sqlite)
+    assert !guest_output(id,"two",.Some(file.clone()),output)
+    id.service = .Some(.Wheel)
+    file.bytes = 4
+    assert guest_product("YWJj",file).is_none() && !guest_output(id,"two",.Some(file.clone()),output)
+    file.bytes = 32769
+    assert !valid_guest_product(file)
+}
+
+test "a wheel measurement binds the exact module list even when the file digest is unchanged" {
+    let entry = Import { alias:"probe",run:"parent",job:"pack",source:guest_hash("source"),
+        attempt:"one",slot:"module",artifact:guest_fixture(),members:["__init__.py","a.py"] }
+    let id = ProbeId { generation:guest_hash("fleet"),profile:guest_hash("profile"),domain:"guest",
+        service:.Some(.WheelFiles),input:.Some(entry.clone()) }
+    let file = Artifact { digest:guest_hash("wheel"),bytes:5 }
+    let output = wheel_evidence(guest_hash("two"),entry.artifact.digest,entry.members,file)
+    assert guest_output(id,"two",.Some(file.clone()),output)
+    assert !guest_output(id,"two",.Some(file.clone()),wheel_digest(guest_hash("two"),entry.artifact.digest,file))
+    entry.members[1] = "b.py"
+    id.input = .Some(entry)
+    assert !guest_output(id,"two",.Some(file.clone()),output)
+}

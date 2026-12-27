@@ -1,0 +1,58 @@
+namespace controller
+
+/// Only the direct parent's own executed jobs can supply reusable results.
+/// Verify that parent's original command stream and signed evidence again
+/// before granting a new run any of its output.
+@derive(Eq)
+priv struct CheckedRerun {
+    command: str, parent: flow.Graph, next: flow.Graph, proofs: Vec<HostProof>,
+    imports: CheckedImports,
+}
+
+/// Strip reuse and the lineage link from a full restart to compare its
+/// entire first pass with the original snapshot, even for a selective rerun.
+priv fn first_pass(run: Run) -> Option<flow.Graph> {
+    let .Some(initial) = flow.rerun(run.id,run.graph,"",true) else { return .None }
+    initial.parent = ""
+    .Some(initial)
+}
+
+priv fn rerun_evidence(tx: sql.Tx, cmd: flow.Command, run: Run) -> Option<CheckedRerun>
+    needs { sql.Db } fails { sql.Error } {
+    let .Rerun { parent, revision, source, selected, supervised, .. } = cmd else { return .None }
+    if run.id != parent || run.revision != revision || run.source != source || !flow.needs_snapshot(run.graph) ||
+        (run.graph.checkout.is_some() && !run.graph.imports.is_empty()) { return .None }
+    let .Some(next) = flow.rerun(parent,run.graph,selected,supervised) else { return .None }
+    let history = replay_run(tx,run,false)?
+    let .Some(imports) = import_evidence(tx,next)? else { return .None }
+    .Some(CheckedRerun { command:std.json.encode(cmd),parent:run.graph.clone(),next,proofs:history.proofs,imports })
+}
+
+priv fn rerun_inputs(graph: flow.Graph) -> bool needs { std.sys.Fs } {
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if !(job.phase is .Reused { .. }) || job.artifact.is_empty() { continue }
+            let .Some(report) = job.report else { return false }
+            let .Some(file) = report.artifact else { return false }
+            if !valid_product(file,job.artifact_files) { return false }
+        }
+    }
+    true
+}
+
+priv fn rerun_request(cmd: flow.Command, fresh: str)
+    -> Decision needs { sql.Db, std.sys.Fs, std.sys.Clock, PassVerifier, AttemptVerifier, ControllerTimings } fails { sql.Error } {
+    let .Rerun { key, parent, source, .. } = cmd else { return .Conflict }
+    if !flow.valid_command(cmd) { return .Conflict }
+    let prior = sql.tx { mut tx: sql.Tx => prior_decision(tx,key,std.json.encode(cmd))? }?
+    if prior is .Some(decision) { return decision.clone() }
+    let .Some(run) = read_run(parent)? else { return .Missing }
+    let proof = sql.tx { mut tx: sql.Tx => rerun_evidence(tx,cmd,run)? }?
+    let .Some(checked) = proof else { return .Conflict }
+    let .Some(initial) = first_pass(run) else { return .Conflict }
+    if (initial.checkout.is_some() && !registered_source(source,initial)) ||
+        !local_admission(source,initial) || !rerun_inputs(checked.next) ||
+        !check_origins(checked.imports) { return replay_or_refuse(cmd)? }
+    verify_attempts(checked.proofs)?
+    timed_commit(cmd,fresh,.None,.Rerun(checked.clone()))?
+}

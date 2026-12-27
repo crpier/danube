@@ -1,0 +1,20 @@
+[Unit]
+Description=Danube development controller (loopback only)
+ConditionPathExists=%h/.local/state/danube/danube.db
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/state/danube
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_STATE=%h/.local/state/danube DANUBE_PORT=auto
+Environment=DANUBE_BACKEND=%h/.local/opt/danube DANUBE_EVALUATOR=%h/.local/opt/danube/danube-evaluate
+EnvironmentFile=-%h/.config/danube/evaluator.env
+UnsetEnvironment=DANUBE_NATIVE_DIR DANUBE_WORKER_DIR DANUBE_LINK_DIR DANUBE_ENROLLMENT
+ExecStart=%h/.local/opt/danube/danube-controller serve %h/.local/opt/danube/web
+ExecStartPost=%h/.local/opt/danube/danube doctor --wait
+TimeoutStartSec=30
+
+[Install]
+WantedBy=default.target

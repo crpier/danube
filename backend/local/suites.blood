@@ -1,0 +1,385 @@
+namespace local
+
+/// One private pointer per test target. Advance it only after publishing
+/// the immutable record. The target lock spans a single shard and cleanup.
+@derive(std.Json)
+priv struct SuiteView { revision: str, record: flow.SuiteRecord }
+
+priv fn suite_plan(plan: ci.Plan) -> bool {
+    plan.stages.len() == 1 && plan.stages[0].tasks.len() == 1 && plan.stages[0].tasks[0].shard.is_some()
+}
+
+priv fn write_suite(path: str, record: flow.SuiteRecord) -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    if !flow.valid_suite(record) { fail problem("Invalid acceptance session") }
+    let raw = std.json.encode(record)
+    let revision = hash(raw)
+    publish(objects(false)?, revision, raw)?
+    // Readers in the controller hold this lock through the SQL decision.
+    // The driver's longer-lived suite lock also spans the command itself.
+    let gate = exclusive("qa-${record.suite.target}")?
+    defer std.sys.Fs.close_quiet(move gate)
+    std.sys.Fs.write_durable(path, revision, .Stable) ?? fail problem("Cannot commit acceptance session")
+    revision
+}
+
+priv fn check_suite_signature(record: flow.SuiteRecord, packet: str, signature: str)
+    needs { Channel, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let temp = verification_dir()?
+    defer { std.sys.Fs.remove_tree(temp) ?? () }
+    let signer = signatures.Signer { id:"observer",key:record.suite.observer.clone() }
+    if !signatures.verify(temp,.SuiteTarget,signer,packet,signature) {
+        fail problem("Invalid acceptance target signature")
+    }
+}
+
+priv fn read_suite(target: str, revision: str) -> flow.SuiteRecord
+    needs { Channel, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let bytes = checked_object(objects(false)?, revision)?
+    let raw = bytes.into_str() ?? fail problem("Invalid suite encoding")
+    let record = std.json.decode<flow.SuiteRecord>(raw) ?? fail problem("Invalid suite record")
+    if record.suite.target != target || !flow.valid_suite(record) || std.json.encode(record) != raw {
+        fail problem("Invalid suite binding")
+    }
+    if !record.claim.is_empty() { check_suite_signature(record,flow.suite_packet(record,.Claim),record.claim)? }
+    if record.release is .Some(proof) { check_suite_signature(record,flow.suite_packet(record,proof.action),proof.signature)? }
+    record
+}
+
+priv fn suite_view(revision: str, record: flow.SuiteRecord) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    let view = SuiteView { revision: revision.clone(), record: record.clone() }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write suite receipt")
+    if record.state == .Closing { return 3 }
+    if record.pending || record.state == .Active || record.state == .Passed { 0 } else { 1 }
+}
+
+/// Reserve room for the new session before publishing any objects. Every
+/// predecessor must still be a terminal record for this same target.
+priv fn suite_replacement(target: str, previous: str)
+    needs { Channel, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let id = previous.clone()
+    for _ in 1..flow.MAX_SUITES_PER_TARGET {
+        let current = read_suite(target,id)?
+        if flow.suite_reserved(current) { fail problem("Target still reserved; finish cleanup of the current suite") }
+        if current.suite.previous.is_empty() { return }
+        id = current.suite.previous.clone()
+    }
+    fail problem("Suite history limit reached for this target")
+}
+
+priv fn open_suite(args: [str], snap: snapshots.Snapshot, source: str, pipeline: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } fails { Problem } {
+    let target = args[2]
+    let generation = args[4]
+    let count = std.num.parse_i64(args[5]) ?? 0i64
+    let lifetime = std.num.parse_i64(args[6]) ?? 0i64
+    if !flow.token(target) || !flow.token(generation) || count < 1 || count > 80 || lifetime < 1 || lifetime > 86400 {
+        fail problem("Expected suite target, generation, 1–80 shards and 1–86400 seconds")
+    }
+    if !suite_plan(snap.plan) || snap.shard.is_some() || !flow.matches_candidate(snap.imports, snap.candidate) {
+        fail problem("Expected one static ci.shard() test mounting the entire candidate")
+    }
+    let state = Channel.storage()?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let lock = exclusive("suite-$target")?
+    defer std.sys.Fs.close_quiet(move lock)
+    private_dir("$state/suites", true)?
+    let path = "$state/suites/$target"
+    let previous = ""
+    if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect suite") {
+        previous = read_file(path, 64)?
+        if args[3] != previous { fail problem("Stale suite revision") }
+        suite_replacement(target,previous)?
+    } else if args[3] != "new" { fail problem("Expected new suite target") }
+    let observer = if args.len() > 8 && args[7] == "--observer-key" {
+        if !args[8].starts_with("/") { fail problem("Expected absolute observer public key path") }
+        signatures.public_key(args[8]) ?? fail problem("Expected observer Ed25519 public key")
+    } else { "" }
+    let retry = snap.plan.stages[0].tasks[0].retry
+    if retry.is_some() && observer.is_empty() { fail problem("Shard retries require --observer-key") }
+    let _ = retain(snap, source, pipeline)?
+    let nonce = std.Uuid.v4() ?? fail problem("Cannot allocate suite identity")
+    let now = std.sys.Clock.wall()
+    let suite = flow.Suite {
+        target: target.clone(), generation: generation.clone(), count: count.to_u64(),
+        template: source.clone(), candidate: snap.candidate.clone(), nonce: nonce.text(), previous, observer, retry,
+        opened: std.time.format_rfc3339(now), expires: review_deadline(now.ns, lifetime.to_u64())?,
+    }
+    let record = flow.SuiteRecord { suite: suite.clone(), session: flow.suite_id(suite), state: .Active }
+    suite_view(write_suite(path, record)?, record)?
+}
+
+priv fn suite_template(record: flow.SuiteRecord) -> snapshots.Snapshot needs { Channel, std.sys.Fs } fails { Problem } {
+    let snap = read_snapshot(record.suite.template)?
+    if !snapshots.suite_template(record,snap) { fail problem("Suite template mismatch") }
+    let _ = read_candidate(snap.candidate)?
+    snap
+}
+
+priv fn verify_suite(record: flow.SuiteRecord, template: snapshots.Snapshot) needs { Channel, std.sys.Fs } fails { Problem } {
+    for entry in template.imports { let _ = imported_bytes(template.imports, entry.alias)? }
+    for i in 0..record.results.len() {
+        let proof = record.results[i]
+        let work = read_evidence(proof.run)?
+        let _ = checked_object(objects(false)?,work.source,snapshots.SNAPSHOT_BYTES)?
+        if !snapshots.matches_shard(record,template,i,work) {
+            fail problem("Incomplete or changed suite evidence")
+        }
+    }
+}
+
+priv fn concrete_graph(snap: snapshots.Snapshot) -> flow.Graph fails { Problem } {
+    let .Some(graph) = snapshots.concrete_graph(snap) else { fail problem("Invalid plan") }
+    graph
+}
+
+/// The pending marker precedes admission. If the reply was lost, replay
+/// the identical submission even when invalidating: the resulting run is
+/// retained, never supervised, and may be cancelled without starting it.
+priv fn submit_shard(record: flow.SuiteRecord, snap: snapshots.Snapshot) -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    let .Some(shard) = snap.shard else { fail problem("Missing shard identity") }
+    let .Some(graph) = snapshots.submission(snap,.Retained) else { fail problem("Invalid shard plan") }
+    let raw = std.json.encode(snap)
+    let source = hash(raw)
+    publish(objects(false)?,source,raw,snapshots.SNAPSHOT_BYTES)?
+    if shard != flow.shard_at(record,record.results.len()) { fail problem("Unexpected pending shard") }
+    let key = flow.shard_key(shard)
+    let ack = send(.Submit { key, source, graph })?
+    if !flow.token(ack.run) || ack.revision != 1 || ack.attempt.is_some() { fail problem("Invalid shard admission") }
+    ack.run
+}
+
+priv fn cancel_shard(target: Target, work: flow.Work)
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    if flow.conclusion(work.graph).is_none() && !work.graph.cancelled {
+        let _ = cancel_run(["cancel", work.id.clone()])?
+    }
+    if work.graph.cancelled || flow.conclusion(work.graph).is_none() {
+        let _ = drain(["drain", work.id.clone()])?
+    } else {
+        let lock = exclusive("run-${work.id}")?
+        defer std.sys.Fs.close_quiet(move lock)
+        reconcile(target, work)?
+    }
+}
+
+priv fn advance_suite(path: str, mut record: flow.SuiteRecord, invalidate: bool, maintenance: std.os.Fd)
+    needs { ImageExport, Channel, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { Problem } {
+    if (invalidate && (record.state == .Passed || record.state == .Closing)) ||
+        (record.state == .Active && (invalidate || !flow.suite_live(record.suite, std.sys.Clock.wall().ns))) {
+        record.state = if invalidate { .Invalidated } else { .Expired }
+        let _ = write_suite(path, record)?
+    }
+    if record.state != .Active && !record.pending {
+        if record.state == .Passed || record.state == .Closing { verify_suite(record, suite_template(record)?)? }
+        return
+    }
+    if record.state == .Active && !record.suite.observer.is_empty() && record.claim.is_empty() {
+        fail problem("Waiting for signed acceptance target claim")
+    }
+    if record.pending {
+        // A pre-upgrade driver may have written a pending marker before
+        // the controller-side pointer lock existed.
+        let gate = state_lock("qa-${record.suite.target}",false)?
+        std.sys.Fs.close_quiet(move gate)
+    }
+    let snap = suite_template(record)?
+    let index = record.results.len()
+    snap.shard = .Some(flow.shard_at(record, index))
+    let target = destination()?
+    if identity(target) != snap.worker || target_image(target) != snap.image { fail problem("Suite worker or image changed") }
+    probe(target,record.pending,snap.trees)?
+    if !record.pending {
+        for entry in snap.imports { let _ = imported_bytes(snap.imports, entry.alias)? }
+        record.pending = true
+        let _ = write_suite(path, record)?
+    }
+    if record.run.is_empty() {
+        record.run = submit_shard(record, snap)?
+        let _ = write_suite(path, record)?
+    }
+    let work = read_work(record.run)?
+    if work.source != hash(std.json.encode(snap)) || work.graph.shard != snap.shard || !work.graph.parent.is_empty() || work.graph.supervised ||
+        !work.graph.retained || work.graph.candidate != record.suite.candidate { fail problem("Shard identity mismatch") }
+    if record.state == .Active && !flow.suite_live(record.suite, std.sys.Clock.wall().ns) {
+        record.state = .Expired
+        let _ = write_suite(path, record)?
+    }
+    if record.state != .Active || work.graph.cancelled {
+        cancel_shard(target, work)?
+        if record.state == .Active { record.state = .Failed }
+        record.pending = false
+        let _ = write_suite(path, record)?
+        return
+    }
+    let session = Session { target, run: work.id.clone(), source: work.source.clone(),
+        pipeline: "${objects(false)?}/${snap.module}", mode: .Suite }
+    if drive(session, move snap, true, maintenance)? == 3 { return }
+    let done = read_evidence(record.run)?
+    if flow.conclusion(done.graph).is_none() { fail problem("Unfinished acceptance shard") }
+    record.pending = false
+    if !flow.suite_live(record.suite, std.sys.Clock.wall().ns) { record.state = .Expired }
+    else if flow.shard_evidence(record, index, done) is .Some(evidence) {
+        record.results.push(evidence.clone())
+        record.run = ""
+        if record.results.len() == record.suite.count {
+            record.state = if record.suite.observer.is_empty() { .Passed } else { .Closing }
+            verify_suite(record, suite_template(record)?)?
+        }
+    } else { record.state = .Failed }
+    let _ = write_suite(path, record)?
+    std.sys.Stdio.eprintln("Suite ${record.session}: ${record.results.len()}/${record.suite.count} accepted")
+}
+
+/// Approval requeues exactly the failed ordinal. The driver resumes
+/// separately, so a dropped reply cannot implicitly launch a second job.
+priv fn suite_retry(record: flow.SuiteRecord, request: bool, signature: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if record.state != .Active || !record.pending || record.run.is_empty() || record.claim.is_empty() ||
+        record.suite.retry.is_none() { fail problem("No pending observed shard retry") }
+    let snap = suite_template(record)?
+    verify_suite(record,snap)?
+    snap.shard = .Some(flow.shard_at(record,record.results.len()))
+    let work = read_evidence(record.run)?
+    if work.source != hash(std.json.encode(snap)) || work.graph.shard != snap.shard { fail problem("Shard identity mismatch") }
+    let packet = flow.shard_retry_packet(record.suite,record.run,work.source,work.graph)
+        ?? fail problem("No qualifying shard failure")
+    let job = work.graph.stages[0].jobs[0]
+    let .Some(first) = job.failure else { fail problem("No shard failure") }
+    let now = std.sys.Clock.wall()
+    if request || first.choice.is_none() {
+        if job.phase != .AwaitingRetry || !flow.suite_live(record.suite,now.ns) ||
+            flow.due(first,std.time.format_rfc3339(now)) { fail problem("Shard retry unavailable or expired") }
+    }
+    if request {
+        std.sys.Stdio.write_out(packet) ?? fail problem("Cannot print shard retry request")
+        return 0
+    }
+    check_suite_signature(record,packet,signature)?
+    let ack = send(.Decide {
+        key:"qa-retry-${first.attempt}",run:record.run.clone(),job:job.id.clone(),attempt:first.attempt.clone(),
+        decision:first.decision,choice:.Retry,qa:.Some(flow.ShardApproval { suite:record.suite.clone(),signature:signature.clone() }),
+    })?
+    if ack.run != record.run || ack.revision != first.decision+1 || ack.attempt != .Some(first.attempt.clone()) {
+        fail problem("Shard retry decision mismatch")
+    }
+    std.sys.Stdio.write_out("${std.json.encode(ack)}\n") ?? fail problem("Cannot write shard decision")
+    0
+}
+
+/// The request is public evidence only. A cooperating observer must check
+/// the actual resource and its history independently before signing.
+priv fn suite_attestation(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let lock = exclusive("suite-${args[2]}")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let revision = read_file(path,64)?
+    let record = read_suite(args[2],revision)?
+    if record.session != args[3] { fail problem("Stale suite session") }
+    let request = args[1] == "request"
+    let signature = if request { "" } else { read_file(args[5],1024)? }
+    if args[4] == "retry" { return suite_retry(record,request,signature)? }
+    let action: flow.SuiteAction = match args[4] {
+        "claim" => .Claim, "confirm" => .Confirm, "discard" => .Discard,
+        _ => fail problem("Expected claim, retry, confirm or discard"),
+    }
+    if !request && !signature.is_empty() && ((action == .Claim && record.claim == signature) ||
+        record.release == .Some(flow.SuiteRelease { action,signature:signature.clone() })) {
+        let _ = suite_view(revision,record)?
+        return 0
+    }
+    if action != .Discard { verify_suite(record,suite_template(record)?)? }
+    if !flow.suite_action_allowed(record,action,std.sys.Clock.wall().ns) {
+        fail problem("Acceptance target action unavailable; check session state, cleanup and deadline")
+    }
+    if request {
+        std.sys.Stdio.write_out(flow.suite_packet(record,action)) ?? fail problem("Cannot print acceptance request")
+        return 0
+    }
+    check_suite_signature(record,flow.suite_packet(record,action),signature)?
+    let .Some(next) = flow.attest_suite(record,action,signature,std.sys.Clock.wall().ns)
+        else { fail problem("Acceptance target action expired") }
+    let _ = suite_view(write_suite(path,next)?,next)?
+    0
+}
+
+/// Export only a checked accepted ordinal. Never imply that the owner
+/// observed the target, or grant any right to sign, by reading this file.
+priv fn suite_sample(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let target = args[2]
+    let session = args[3]
+    let ordinal = args[4]
+    let lock = exclusive("suite-$target")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let record = read_suite(target,read_file(path,64)?)?
+    let n = std.num.parse_u64(ordinal) ?? 0u64
+    if record.session != session || n == 0 || "$n" != ordinal || n > record.results.len() ||
+        record.claim.is_empty() || record.suite.retry.is_some() ||
+        (record.state != .Active && record.state != .Closing) {
+        fail problem("Expected an accepted ordinal in the current observed suite without retries")
+    }
+    let template = suite_template(record)?
+    for entry in template.imports { let _ = imported_bytes(template.imports,entry.alias)? }
+    let proof = record.results[n-1]
+    let work = read_evidence(proof.run)?
+    let _ = checked_object(objects(false)?,work.source,snapshots.SNAPSHOT_BYTES)?
+    if !snapshots.matches_shard(record,template,n-1,work) { fail problem("Incomplete or changed suite evidence") }
+    let sample = flow.ShardSample { shard:flow.shard_at(record,n-1),proof:proof.clone(),job:work.graph.stages[0].jobs[0].clone() }
+    let prefix = record.clone()
+    prefix.state = .Active
+    prefix.pending = false
+    prefix.run = ""
+    prefix.results = record.results.slice(0,n-1)
+    if flow.observed_shard(prefix,template.imports,sample).is_none() { fail problem("Unsupported acceptance sample") }
+    std.sys.Stdio.write_out("${std.json.encode(sample)}\n") ?? fail problem("Cannot print acceptance sample")
+    0
+}
+
+priv fn suite_command(args: [str]) -> u8
+    needs { ImageExport, Channel, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { Problem } {
+    let usage = "Usage: danube suite open TARGET new|REVISION GENERATION COUNT SECONDS [--observer-key FILE] --candidate ID ... | show|tests TARGET [REVISION] | sample TARGET SESSION ORDINAL | run TARGET SESSION GENERATION [--once] | invalidate TARGET SESSION | request TARGET SESSION claim|retry|confirm|discard | attest TARGET SESSION claim|retry|confirm|discard SIGNATURE"
+    if args.len() < 3 || !flow.token(args[2]) { fail problem(usage) }
+    let target = args[2]
+    let state = Channel.storage()?
+    private_dir(state, false)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    private_dir("$state/suites", false)?
+    let path = "$state/suites/$target"
+    if args[1] == "sample" && args.len() == 5 { return suite_sample(args,path)? }
+    if (args[1] == "request" && args.len() == 5) || (args[1] == "attest" && args.len() == 6) {
+        return suite_attestation(args,path)?
+    }
+    if (args[1] == "show" || args[1] == "tests") && args.len() <= 4 {
+        let revision = if args.len() == 4 { args[3].clone() } else { read_file(path, 64)? }
+        let record = read_suite(target, revision)?
+        let template = suite_template(record)?
+        if args[1] == "tests" { return suite_tests(revision,record,template)? }
+        verify_suite(record,template)?
+        let _ = suite_view(revision, record)?
+        return 0
+    }
+    let invalidate = args[1] == "invalidate" && args.len() == 4
+    let once = args.len() == 6 && args[5] == "--once"
+    if !invalidate && (args[1] != "run" || (args.len() != 5 && !once)) { fail problem(usage) }
+    loop {
+        let lock = exclusive("suite-$target")?
+        defer std.sys.Fs.close_quiet(move lock)
+        let record = read_suite(target, read_file(path, 64)?)?
+        if record.session != args[3] { fail problem("Stale suite session") }
+        if !invalidate && args[4] != record.suite.generation {
+            if record.state == .Active || record.state == .Passed || record.state == .Closing {
+                advance_suite(path, mut record, true, maintenance)?
+            }
+            fail problem("Generation mismatch; refusing further admission")
+        }
+        advance_suite(path, mut record, invalidate, maintenance)?
+        if once || invalidate || record.state != .Active || record.pending {
+            let code = suite_view(read_file(path, 64)?, record)?
+            return if invalidate { 0u8 } else if record.pending { 3u8 } else { code }
+        }
+    }
+}

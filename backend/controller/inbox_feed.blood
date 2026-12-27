@@ -1,0 +1,94 @@
+namespace controller
+
+/// One private first page for the local operator. Older pages are direct
+/// reads. Acknowledging an item changes this page without a run revision.
+priv const INBOX_TOPIC: str = "operator/inbox"
+
+priv service InboxFeed {
+    fn follow(conn: http.ConnId) -> http.Outcome;
+    fn refresh(periodic: bool);
+}
+
+@derive(Copy,sql.Row)
+priv struct InboxSequence { seq: i64 }
+
+priv struct InboxPosition {
+    rows: Vec<i64> = [], cursor: str = "", tick: u64 = 0,
+}
+
+/// Entries get a new sequence on every change of causes. Acknowledging
+/// removes the sequence from this index. Include the pagination sentinel.
+/// This hint can skip work, never confirm freshness.
+priv fn unread_window() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<InboxSequence>("SELECT seq FROM inbox WHERE unread=1 ORDER BY seq DESC LIMIT 17",[])?
+    let result: Vec<i64> = []
+    for row in rows { result.push(row.seq) }
+    result
+}
+
+priv fn inbox_snapshot() -> (http.SseFrame,str) needs { sql.Db } fails { sql.Error } {
+    let data = std.json.encode(inbox(flow.InboxRequest {})?)
+    let digest = sha(std.bytes.of_str("danube-inbox-v1:$data"))
+    (http.SseFrame { event:"inbox.snapshot",data },"inbox.$digest")
+}
+
+priv fn inbox_current(position: str) -> http.SseFrame needs { std.sys.Clock } {
+    let view = CurrentView { cursor:position.clone(),confirmed_at:utc(std.sys.Clock.wall().ns) }
+    http.SseFrame { event:"view.current",data:std.json.encode(view) }
+}
+
+priv fn remember_inbox(state: std.sync.Mutex<InboxPosition>, rows: [i64], position: str, tick: u64) {
+    std.sync.Mutex.with<InboxPosition,()>(state,|mut last: InboxPosition| {
+        last.rows = []
+        for row in rows { last.rows.push(row) }
+        last.cursor = position.clone()
+        last.tick = tick
+    })
+}
+
+/// The reactor runs the subscription, read and publication serially.
+/// A partial broadcast requires a complete replacement even if the
+/// unread page changes back to its previous contents in the meantime.
+priv layer LiveInbox: InboxFeed needs { sql.Db, http.SseHub, std.sys.Clock } {
+    let state: std.sync.Mutex<InboxPosition> = std.sync.Mutex.new(InboxPosition {})
+
+    fn follow(conn: http.ConnId) -> http.Outcome {
+        let unavailable = http.Outcome.Reply(http.Response.status(503))
+        let rows = unread_window() ?? return unavailable
+        let (snapshot,position) = inbox_snapshot() ?? return unavailable
+        let first = http.SseHub.subscriber_count(INBOX_TOPIC) == 0
+        if !http.SseHub.subscribe(conn,INBOX_TOPIC) { return unavailable }
+        if !http.SseHub.push_to(conn,snapshot) || !http.SseHub.push_to(conn,inbox_current(position)) {
+            http.SseHub.unsubscribe_all(conn)
+            return unavailable
+        }
+        if first { remember_inbox(state,rows,position,std.sys.Clock.now()) }
+        local_stream()
+    }
+
+    fn refresh(periodic: bool) {
+        let count = http.SseHub.subscriber_count(INBOX_TOPIC)
+        if count == 0 { return }
+        let tick = std.sys.Clock.now()
+        let last = std.sync.Mutex.with<InboxPosition,InboxPosition>(state,|mut value: InboxPosition| -> InboxPosition {
+            value.clone()
+        })
+        let due = last.cursor.is_empty() || confirmation_due(last.tick,tick)
+        if periodic && !due { return }
+        let rows = unread_window() ?? return
+        if !due && rows == last.rows { return }
+        let (snapshot,position) = inbox_snapshot() ?? return
+        // A change to the seventeenth row alone does not confirm the
+        // displayed page. Keep the existing confirmation deadline.
+        if !due && position == last.cursor {
+            remember_inbox(state,rows,position,last.tick)
+            return
+        }
+        if (position != last.cursor && http.SseHub.publish(INBOX_TOPIC,snapshot) != count) ||
+            http.SseHub.publish(INBOX_TOPIC,inbox_current(position)) != count {
+            remember_inbox(state,[],"",tick)
+            return
+        }
+        remember_inbox(state,rows,position,tick)
+    }
+}

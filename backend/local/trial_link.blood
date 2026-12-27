@@ -1,0 +1,201 @@
+namespace local
+
+priv struct TrialReviewInput {
+    request: bool = false, file: str = "", prospective_tip: str = "", person: str = "",
+    delegation: str = "", signature: str = "",
+}
+
+/// Caller holds the roster reader. No observation can authorize a
+/// replacement in a different recovery generation.
+priv fn trial_directory() -> flow.RosterRecord
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let head = roster_head()?
+    let record = read_roster(head.revision)?
+    if !head.suspension.is_empty() || record.guard.is_none() ||
+        !flow.live_trial_team(record,std.sys.Clock.wall().ns) { fail problem("Expected a live guarded trial review directory") }
+    record
+}
+
+priv fn review_policy(name: str, org: str, team: str) -> flow.TrialTeam
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let lock = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    flow.trial_team(trial_directory()?,name,flow.OrganizationId { name:org.clone() },flow.TeamId { name:team.clone() })
+        ?? fail problem("Expected a managed trial review team in the registration's organization")
+}
+
+priv fn team_review(reg: snapshots.Registration, person: str) -> flow.TrialReviewer
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let team = reg.trial_review_team ?? fail problem("No trial review team on the previous activation")
+    if !flow.token(person) { fail problem("Expected --reviewer PERSON for a trial review team") }
+    let lock = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let record = trial_directory()?
+    if record.generation != reg.connection_generation { fail problem("Trial review generation mismatch") }
+    flow.trial_reviewer(record,reg.name,team,flow.PersonId { name:person.clone() })
+        ?? fail problem("Ineligible trial reviewer")
+}
+
+/// Staging and compilation can outlive a membership or the observation.
+/// Hold both policy locks through the pointer write and sample time last.
+priv fn publish_team_activation(path: str, reg: snapshots.Registration, head: flow.RegistrationHead)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let team = reg.trial_review_team ?? fail problem("Missing trial team")
+    let c = reg.connection ?? fail problem("Missing trial connection")
+    let roster = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move roster)
+    let record = trial_directory()?
+    if record.generation != reg.connection_generation ||
+        flow.trial_team(record,reg.name,team.organization,team.team) != reg.trial_review_team {
+        fail problem("Trial review team changed")
+    }
+    if reg.trial_reviewer is .Some(who) &&
+        flow.trial_reviewer(record,reg.name,team,who.signer.person) != reg.trial_reviewer {
+        fail problem("Trial review roster changed")
+    }
+    let policy = exclusive("source-policy")?
+    defer std.sys.Fs.close_quiet(move policy)
+    confirm_connection(c,reg.definition)?
+    if !flow.live_trial_team(record,std.sys.Clock.wall().ns) { fail problem("Trial review expired") }
+    let data = write_pointer(path,head)?
+    std.sys.Stdio.write_out("$data\n") ?? fail problem("Cannot write registration receipt")
+}
+
+priv fn retained_team_review(reg: snapshots.Registration, who: flow.TrialReviewer)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let team = reg.trial_review_team ?? fail problem("Missing trial review team")
+    let lock = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let id = roster_head()?.revision
+    while !id.is_empty() {
+        let record = read_roster(id)?
+        if id == who.roster {
+            if record.generation != reg.connection_generation ||
+                flow.trial_reviewer(record,reg.name,team,who.signer.person) != reg.trial_reviewer {
+                fail problem("Invalid historical trial reviewer")
+            }
+            return
+        }
+        id = record.previous.clone()
+    }
+    fail problem("Missing trial review roster")
+}
+
+/// The reviewer has no controller credential. Reconstruct the exact
+/// packet locally on both preview and confirmation, before publication.
+priv fn check_trial_review(mut reg: snapshots.Registration, snap: snapshots.Snapshot, review: TrialReviewInput)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    if reg.trial_review_team.is_some() || !review.person.is_empty() {
+        reg.trial_reviewer = .Some(team_review(reg,review.person)?)
+    }
+    if !snapshots.requires_trial_review(reg) {
+        if review.request || !review.file.is_empty() { fail problem("No trial review key on the previous activation") }
+        return
+    }
+    if review.request { return }
+    if !review.delegation.is_empty() {
+        reg.trial_delegation = review.delegation.clone()
+        reg.trial_review = review.signature.clone()
+    } else {
+        if review.file.is_empty() { fail problem("Use --request-review then --review /absolute/signature") }
+        reg.trial_review = read_file(review.file,1024)?
+    }
+    verify_trial_review(reg,snap)?
+}
+
+priv fn verify_trial_review(reg: snapshots.Registration, snap: snapshots.Snapshot)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let packet = snapshots.trial_review_packet(reg,snap) ?? fail problem("Invalid trial review packet")
+    let dir = verification_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let key = snapshots.trial_signing_key(reg) ?? fail problem("Invalid trial reviewer")
+    let signer = signatures.Signer { id:"reviewer",key }
+    if !signatures.verify(dir,.TrialReview,signer,packet,reg.trial_review) { fail problem("Invalid trial review signature") }
+}
+
+/// A review key is selected by the predecessor, including the case
+/// where a damaged successor omits both key and signature.
+priv fn retained_trial_review(reg: snapshots.Registration, snap: snapshots.Snapshot)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    if reg.from_trial.is_none() || reg.previous.is_empty() { return }
+    let prior = registered(reg.name,reg.previous)?
+    if !snapshots.same_trial_policy(prior,reg) { fail problem("Trial review policy differs from predecessor") }
+    if reg.trial_reviewer is .Some(who) { retained_team_review(reg,who)? }
+    if snapshots.requires_trial_review(reg) { verify_trial_review(reg,snap)? }
+}
+
+/// Use the controller's replayed trial history, including worker proofs,
+/// even for a run outside the ordinary history page. The caller holds
+/// maintenance ownership across this check and activation publication.
+priv fn reviewed_trial(c: snapshots.RepositoryConnection, id: str, mut args: Vec<str>)
+    -> snapshots.TrialLink needs { Channel, std.sys.Fs } fails { Problem } {
+    if before_first_submission()? { fail problem("No admitted trial to review") }
+    let work = read_work(id)?
+    let .Some(t) = work.graph.trial else { fail problem("Expected a branch trial") }
+    let query = flow.TrialQuery { project:c.project.clone(),pipeline:t.pipeline.clone(),run:id.clone() }
+    let .Trials(page) = Channel.call(.Trials(query))? else { fail problem("Cannot verify activation trial") }
+    if t.branch == c.branch || !t.parameters.is_empty() { fail problem("Expected a side branch trial using default parameters") }
+    let .Some(link) = snapshots.successful_trial(c,id,page) else {
+        fail problem("Expected a successful trial in this recovery generation")
+    }
+    if work.source != link.source || work.revision != link.revision || link.trial != t || t.generation != current_generation()? {
+        fail problem("Trial evidence changed during review")
+    }
+    let snap = retained(work)?
+    if !snap.trees.is_empty() || snap.queue_seconds.is_some() ||
+        snapshots.connected_schedule(c.branch,snap.plan) != .Some("") {
+        fail problem("Use explicit activation for directory inputs, queue policy or schedules")
+    }
+    args.push("--pipeline")
+    args.push(t.pipeline.clone())
+    for lib in snap.libraries {
+        args.push("--library")
+        args.push(if lib.pinned { "${lib.name}@${lib.digest}" } else { lib.name.clone() })
+    }
+    for file in snap.files {
+        args.push("--input")
+        args.push(file.name.clone())
+    }
+    link.clone()
+}
+
+priv fn check_trial_template(reg: snapshots.Registration, snap: snapshots.Snapshot, paused: bool, via: str = "")
+    needs { Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let .Some(link) = reg.from_trial else { return }
+    if !snapshots.same_trial_source(link,snap) { fail problem("Integrated definition or inputs differ from trial") }
+    if reg.previous.is_empty() { return }
+    let prior = registered(reg.name,reg.previous)?
+    if paused || !snapshots.trial_replacement(prior,activated_snapshot(prior)?,reg,snap) {
+        fail problem("Use explicit replacement for a paused registration or policy change")
+    }
+    let .Some(history) = gittransport.entry_history(prior,reg.definition,via) else {
+        fail problem("Cannot verify integration branch continuity")
+    }
+    if !history.interrupted.is_empty() { fail problem("Use explicit replacement for an interrupted entry") }
+}
+
+/// Recover a lost reply only for the exact, still-current signed
+/// replacement. Never rewrite a pointer or undo a subsequent pause.
+priv fn installed_trial(path: str, target: flow.BranchValidator, previous: str,
+    link: snapshots.TrialLink, review: TrialReviewInput) -> bool
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    let name = target.registration
+    let lock = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let head = pointer(path)?
+    if head.activation == previous {
+        if head.paused { fail problem("Registration is paused") }
+        return false
+    }
+    if head.activation != target.activation { fail problem("Stale activation") }
+    let reg = registered(name,target.activation)?
+    let person = match reg.trial_reviewer { .Some(who) => who.signer.person.name.clone(), .None => "" }
+    if reg.previous != previous || reg.from_trial != .Some(link.clone()) || reg.definition != link.trial.commit ||
+        !snapshots.requires_trial_review(reg) || person != review.person || reg.trial_review != read_file(review.file,1024)? {
+        fail problem("Installed activation differs from signed trial")
+    }
+    let snap = activated_snapshot(reg)?
+    retained_trial_review(reg,snap)?
+    std.sys.Stdio.write_out("${std.json.encode(head)}\n") ?? fail problem("Cannot write registration receipt")
+    true
+}

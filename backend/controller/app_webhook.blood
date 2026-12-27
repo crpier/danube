@@ -1,0 +1,101 @@
+namespace controller
+
+/// Private, operator-installed subscriptions. The URL and secret filename
+/// pin the exact bytes. No repository discovery or wildcard activations.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AppBinding { app: i64, generation: str, subscriptions: Vec<flow.BranchValidator> }
+
+@derive(Copy,std.Json)
+priv struct HookInstallation { id: i64 }
+
+@derive(std.Json)
+priv struct AppContext { installation: HookInstallation, repository: githubapp.PushRepo }
+
+@derive(std.Json)
+priv struct AppPing { hook_id: i64, hook: RepositoryHook }
+
+priv enum AppRequest { Ping(AppPing), Delivery { context: AppContext, event: HookEvent } }
+
+priv fn app_binding(binding: str) -> Option<AppBinding> needs { std.sys.Fs } {
+    if !flow.digest(binding) { return .None }
+    let path = "github-hook-$binding.json"
+    let raw = statefiles.private_text(path,4096) ?? return .None
+    if sha(raw) != binding { return .None }
+    let route = std.json.decode<AppBinding>(raw) ?? return .None
+    if route.app <= 0 || (!route.generation.is_empty() && !flow.digest(route.generation)) ||
+        route.subscriptions.is_empty() || route.subscriptions.len() > 16 { return .None }
+    let prior = ""
+    for sub in route.subscriptions {
+        if !flow.token(sub.registration) || !flow.digest(sub.activation) ||
+            prior.cmp(sub.registration) != .Less { return .None }
+        prior = sub.registration.clone()
+    }
+    .Some(route)
+}
+
+priv fn close_hook_readers(move readers: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    Vec.drain_with<std.os.Fd>(move readers, |move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+}
+
+/// A busy, paused or superseded subscription must never silently shrink
+/// the committed set. Keep every registration reader through the commit,
+/// including the registration-level fence used for tag replacement.
+priv fn app_webhook(req: http.Request, binding: str, kind: str, delivery: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, sql.Db, AttemptVerifier } fails { sql.Error } {
+    let route = app_binding(binding) ?? return http.Response.status(409)
+    let request = if kind == "ping" {
+        let ping = req.json<AppPing>() ?? return http.Response.status(400)
+        AppRequest.Ping(ping)
+    } else {
+        let context = req.json<AppContext>() ?? return http.Response.status(400)
+        if context.installation.id <= 0 || context.repository.id <= 0 { return http.Response.status(400) }
+        let body = hook_body(req,kind) ?? return http.Response.status(400)
+        let event = HookEvent { delivery:delivery.clone(),body,digest:sha(req.body_bytes()),received:utc(std.sys.Clock.wall().ns) }
+        AppRequest.Delivery { context,event }
+    }
+    let readers = Vec.new_linear<std.os.Fd>()
+    defer close_hook_readers(move readers)
+    let records: Vec<flow.Push> = []
+    for sub in route.subscriptions {
+        let reader = registration_reader(sub.registration) ?? return http.Response.status(409)
+        readers.push_linear(move reader)
+        let (head,reg) = current_registration(sub.registration,sub.activation) ?? return http.Response.status(409)
+        let .Some(repo) = reg.github else { return http.Response.status(409) }
+        let .Some(c) = repo.connection else { return http.Response.status(409) }
+        if head.paused || c.app != route.app || reg.branch.starts_with("gh-readonly-queue/") {
+            return http.Response.status(409)
+        }
+        if request is .Ping(ping) {
+            if !hook_enabled(ping.hook_id,ping.hook,hook_subscription(repo)) { return http.Response.status(409) }
+            continue
+        }
+        let .Delivery { context,event } = request else { return http.Response.status(400) }
+        if repo.id != context.repository.id {
+            if repo.name == context.repository.full_name { return http.Response.status(409) }
+            continue
+        }
+        if c.installation != context.installation.id || repo.name != context.repository.full_name {
+            return http.Response.status(409)
+        }
+        if hook_subscription(repo) != kind { continue }
+        let result = hook_push(event,sub.activation,reg,repo) ?? return http.Response.status(409)
+        if result is .Some(push) {
+            if !flow.valid_push(push) { return http.Response.status(400) }
+            records.push(push.clone())
+        }
+    }
+    if records.is_empty() {
+        // A ping or unrelated event skips the intake writer. Never report
+        // a working route for credentials from a different installation.
+        let generation = sql.tx { mut tx: sql.Tx => recovery_generation(tx)? }?
+        if generation != route.generation { return http.Response.status(409) }
+        return http.Response.status(204)
+    }
+    let hook = flow.AppIntake { app:route.app,binding:binding.clone(),count:records.len() }
+    for record in mut records {
+        record.generation = route.generation.clone()
+        record.hook = .Some(hook.clone())
+    }
+    intake_response(receive_app(records)?)
+}

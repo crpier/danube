@@ -1,0 +1,440 @@
+namespace local
+
+// The route binds both signing keys. No unsigned start fallback.
+priv const LINK_COMMAND: str = "danube-link-v5"
+
+/// A restricted authorized_keys entry independently binds the public
+/// key, worker enrollment and Native runtime to one route.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkRoute {
+    worker: str, key: str, daemon: str, launch_key: str,
+    @std.Json(omit_empty) budget: Option<flow.EnrollmentBudget> = .None,
+}
+
+/// Cap the frame before decoding. After decoding check that only a
+/// preparation with products used the extended allowance.
+priv fn preparation_limit(budget: Option<flow.EnrollmentBudget>) -> u64 {
+    match budget {
+        .Some(.LargeBuild) => LARGE_PREPARE_LIMIT,
+        .Some(.BuildArtifacts) | .Some(.BulkBuild) => PREPARE_LIMIT,
+        .None | .Some(.Build) => 1048576,
+    }
+}
+
+priv fn link_request_limit(route: LinkRoute) -> u64 { preparation_limit(route.budget) }
+
+priv fn link_frame_limit(route: LinkRoute) -> u64 {
+    link_request_limit(route) + (if route.budget.is_some() { PROJECT_FRAME_BYTES } else { 0u64 })
+}
+
+priv fn link_request(route: LinkRoute, text: str) -> Request fails { Problem } {
+    let req = std.json.decode<Request>(text) ?? fail problem("Invalid worker operation")
+    if (req.op is .WitnessParts(_) || req.op is .ResultBlock { .. } || input_operation(req.op)) && !flow.block_transfer(route.budget) {
+        fail problem("Worker blocks require a large build link")
+    }
+    if route.budget == .Some(.BulkBuild) && req.op is .Witness(Collection { exporting:true, .. }) {
+        fail problem("Bulk build products require block collection")
+    }
+    if req.worker != route.worker || req.version != WORKER_VERSION || !supported_image(req.image) ||
+        !valid_request_size(req.op,text.len(),link_request_limit(route),flow.block_transfer(route.budget)) {
+        fail problem("Invalid linked request")
+    }
+    req
+}
+
+/// Only a signed collection carries escaped stderr, binary output and tests.
+priv fn link_reply_limit(route: LinkRoute, op: Operation) -> u64 {
+    if route.budget == .Some(.BulkBuild) && (op is .WitnessParts(_) || op is .Witness(_)) {
+        return BULK_COLLECT_LIMIT
+    }
+    if flow.block_transfer(route.budget) {
+        if op is .WitnessParts(_) { return COLLECT_LIMIT }
+        if op is .ResultBlock { .. } { return BLOCK_FRAME_LIMIT }
+    }
+    if !(op is .Witness(_)) { return 131072 }
+    match route.budget {
+        .None => 131072, .Some(.Build) => 1048576, .Some(.BuildArtifacts) => COLLECT_LIMIT,
+        .Some(.LargeBuild) => LARGE_COLLECT_LIMIT, .Some(.BulkBuild) => COLLECT_LIMIT,
+    }
+}
+
+priv fn link_pin(route: LinkRoute) -> str fails { Problem } {
+    if !flow.digest(route.worker) || !flow.digest(route.daemon) || !flow.reviewer_key(route.key) ||
+        !flow.reviewer_key(route.launch_key) || route.launch_key == route.key {
+        fail problem("Invalid worker link identity")
+    }
+    flow.linked_pin(flow.worker_pin(route.worker,route.daemon,route.key),route.launch_key,route.budget)
+}
+
+priv fn link_route(dir: str) -> LinkRoute needs { std.sys.Fs } fails { Problem } {
+    private_dir(dir,false)?
+    if dir.len() > 94 { fail problem("Worker link directory path too long") }
+    let route = std.json.decode<LinkRoute>(read_file("$dir/route.json",512)?) ?? fail problem("Invalid worker link route")
+    let _ = link_pin(route)?
+    route
+}
+
+/// Each side sends one line and waits for exactly one reply. Reject
+/// unsolicited frames, including a second line in the same read.
+priv fn complete_line(bytes: std.bytes.Bytes, start: u64, limit: u64) -> bool fails { Problem } {
+    let view = bytes.view_of()
+    if view.len() > limit + 1 { fail problem("Worker link frame too large") }
+    for i in start..view.len() {
+        if view[i] == 10 {
+            if i == 0 || i != view.len()-1 { fail problem("Unexpected worker link frame") }
+            return true
+        }
+        if view[i] < 32 { fail problem("Invalid worker link frame") }
+    }
+    false
+}
+
+priv fn line_text(move data: std.bytes.Bytes) -> str fails { Problem } {
+    let text = data.into_str() ?? fail problem("Invalid worker link encoding")
+    std.text.strip_suffix(text,"\n") ?? fail problem("Incomplete worker link frame")
+}
+
+priv fn link_read(fd: i32, limit: u64, seconds: u64) -> str needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + seconds * 1000000000
+    loop {
+        let start = bytes.view_of().len()
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail problem("Worker link timeout") }
+        let n = std.sys.read_fd_within(fd,"link",mut bytes,deadline-now,false) ?? fail problem("Worker link unavailable")
+        if n == 0 { fail problem("Worker link closed") }
+        if complete_line(bytes,start,limit)? { return line_text(move bytes)? }
+    }
+}
+
+priv fn link_call(dir: str, pin: str, request: str, limit: u64) -> str needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+    let socket = std.os.unix_connect_nonblocking("$dir/link.sock") ?? fail problem("Worker not connected")
+    defer std.os.close_quiet(move socket)
+    let fd = socket.borrow().raw_fd()
+    if link_read(fd,96,5)? != "$LINK_COMMAND:$pin" { fail problem("Worker link changed") }
+    let line = "$request\n"
+    let sent = 0u64
+    let deadline = std.sys.Clock.now() + 5000000000
+    while sent < line.len() {
+        if std.sys.Clock.now() >= deadline { fail problem("Worker link write timed out") }
+        let n = std.os.send(socket,line[sent..line.len()]) catch {
+            e => {
+                if e.code != std.os.EAGAIN { fail problem("Worker link write failed") }
+                let fds = std.os.poll_batch(fd,std.os.POLLOUT)
+                let _ = std.os.Libc.poll(mut fds,std.ffi.CNfds.from_u64(1),100) ?? fail problem("Worker link interrupted")
+                0u64
+            },
+        }
+        sent += n
+    }
+    link_read(fd,limit,45)?
+}
+
+/// Keep the OS socket capability at the entry point. Jobs, the evaluator
+/// and the controller database process never inherit the connection.
+priv fn link_exchange(dir: str, pin: str, request: str) -> Answer needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = ["link-call",dir.clone(),pin.clone()]
+    cmd.env = .Some([])
+    cmd.cwd = "/"
+    cmd.timeout_ns = 56000000000
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem("Worker link unavailable")
+    if (try child.write_all(request)).is_err() {
+        child.abort()
+        fail problem("Worker link interrupted")
+    }
+    let out = child.close() ?? fail problem("Worker link unavailable")
+    if out.timed_out || !(out.status is .Code { code: 0 }) { fail problem("Worker not connected or link interrupted") }
+    let raw = out.stdout
+    if raw == "refused" { fail problem("Linked worker refused operation") }
+    let response = std.json.decode<Response>(raw) ?? fail problem("Invalid linked worker response")
+    if response.request != hash(request) { fail problem("Linked worker response mismatch") }
+    response.answer
+}
+
+/// One SSH connection serializes one enrolled slot. The two locks at
+/// opposite ends prevent a replacement session racing delayed operations
+/// on an earlier one. Nothing waits on disk for a future worker to execute.
+priv fn link_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let lock = statefiles.lock_file("$dir/link.lock",true) ?? fail problem("Cannot open worker link lock")
+    if (try std.sys.Fs.lock(lock,.ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move lock)
+        fail problem("Worker link already owned")
+    }
+    move lock
+}
+
+priv fn relay_one(listener: std.os.Fd, dir: str, route: LinkRoute, pin: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let socket = std.os.unix_accept(listener) ?? fail problem("Worker link accept failed")
+    defer std.os.close_quiet(move socket)
+    if link_pin(link_route(dir)?)? != pin { fail problem("Worker link changed") }
+    if (try std.os.send_all(socket,"$LINK_COMMAND:$pin\n")).is_err() { return }
+    let request = link_read(socket.borrow().raw_fd(),link_frame_limit(route),5) ?? return
+    let req = link_request(route,request) ?? return
+    if link_pin(link_route(dir)?)? != pin { fail problem("Worker link changed") }
+    let ticket = std.Uuid.v4() ?? fail problem("Cannot identify worker request")
+    let prefix = "${ticket.text()}:"
+    std.sys.Stdio.write_out("$prefix$request\n") ?? fail problem("Worker disconnected")
+    let line = link_read(0,link_reply_limit(route,req.op)+37,45)?
+    let raw = std.text.strip_prefix(line,prefix) ?? fail problem("Worker reply does not match request")
+    if raw != "refused" {
+        let response = std.json.decode<Response>(raw) ?? fail problem("Invalid worker reply")
+        if response.request != hash(request) { fail problem("Wrong worker reply") }
+        if response.answer is .Available(info) && (info.daemon != route.daemon || info.slots != 1 ||
+            info.budget != route.budget) {
+            fail problem("Worker link capacity changed")
+        }
+    }
+    // The local driver can die while Casket is processing the request.
+    // Consume the reply once; a new driver reconciles the recorded attempt.
+    if (try std.os.send_all(socket,"$raw\n")).is_err() { return }
+}
+
+priv fn serve_link(dir: str, route: LinkRoute, pin: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { Problem } {
+    if link_read(0,64,5)? != pin { fail problem("Worker link handshake refused") }
+    let owner = link_lock(dir)?
+    defer std.sys.Fs.close_quiet(move owner)
+    let path = "$dir/link.sock"
+    if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect worker socket") {
+        let stat = std.os.lstat(path) ?? fail problem("Cannot inspect worker socket")
+        if (std.sys.stat_mode(stat) & 0o170000u16) != 0o140000u16 { fail problem("Expected a worker socket") }
+        std.sys.Fs.remove(path) ?? fail problem("Cannot retire old worker socket")
+    }
+    let listener = std.os.unix_listen(path,4) ?? fail problem("Cannot listen for local driver")
+    defer std.os.close_quiet(move listener)
+    defer { std.sys.Fs.remove(path) ?? std.sys.Stdio.eprintln("Could not remove worker socket") }
+    std.sys.Stdio.write_out("ready:$pin\n") ?? fail problem("Worker disconnected")
+    loop {
+        let fds = std.os.poll_batch_fd(listener.borrow(),std.os.POLLIN)
+        fds.items[1] = std.os.poll_batch(0,std.os.POLLIN).items[0]
+        let ready = std.os.Libc.poll(mut fds,std.ffi.CNfds.from_u64(2),5000) catch {
+            e => { if e.code == std.os.EINTR { continue }; fail problem("Worker link poll failed") },
+        }
+        if fds.items[1].revents != 0 { return }
+        if ready > 0 { relay_one(listener,dir,route,pin)? }
+        else {
+            if link_pin(link_route(dir)?)? != pin { fail problem("Worker link changed") }
+            std.sys.Stdio.write_out("ping\n") ?? fail problem("Worker disconnected")
+            if link_read(0,4,10)? != "pong" { fail problem("Worker heartbeat failed") }
+        }
+    }
+}
+
+priv fn link_command(args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } fails { Problem } {
+    if args.len() < 2 { fail problem("Expected a private worker link directory") }
+    let dir = args[1]
+    let route = link_route(dir)?
+    let pin = link_pin(route)?
+    if args[0] == "link-pin" && args.len() == 2 {
+        std.sys.Stdio.write_out("$pin\n") ?? fail problem("Cannot write worker pin")
+        return 0
+    }
+    if args.len() != 3 || args[2] != pin { fail problem("Worker link pin mismatch") }
+    if args[0] == "link-serve" && std.sys.Env.var("SSH_ORIGINAL_COMMAND") == .Some(LINK_COMMAND) {
+        serve_link(dir,route,pin)?
+    } else if args[0] == "link-call" {
+        let input = std.sys.Stdio.read_all_bytes(link_frame_limit(route)) ?? fail problem("Invalid worker input")
+        let request = input.into_str() ?? fail problem("Invalid worker encoding")
+        let req = link_request(route,request)?
+        let raw = link_call(dir,pin,request,link_reply_limit(route,req.op))?
+        std.sys.Stdio.write_out(raw) ?? fail problem("Worker link interrupted")
+    } else { fail problem("Expected a restricted SSH worker link") }
+    0
+}
+
+priv fn ssh_frame(mut child: std.sys.IoChild, limit: u64, message: str) -> str needs { std.sys.Clock } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20000000000
+    loop {
+        let start = bytes.view_of().len()
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail problem(message) }
+        let n = child.read_stdout_within(mut bytes,deadline-now) ?? fail problem(message)
+        if n == 0 { fail problem(message) }
+        if complete_line(bytes,start,limit)? { return line_text(move bytes)? }
+    }
+}
+
+/// Only this process can use the dedicated link key. Sign a canonical
+/// placement challenge after checking the actual idle Casket inventory.
+priv struct LinkHost { root: str, dir: str, client: str, route: LinkRoute, backend: str }
+
+priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockSource>, mut inputs: Option<InputTransfer>) -> Answer
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if input_operation(req.op) {
+        source = .None
+        return input_operation_reply(host,req,mut inputs)?
+    }
+    if !(req.op is .Probe || req.op is .TimedProbe || req.op is .List { .. } || req.op is .Locate { .. }) { inputs = .None }
+    if req.op is .ResultBlock { transfer,index } {
+        let .Some(active) = source else { fail problem("No worker result transfer") }
+        return result_block(host,req,active,transfer,index)?
+    }
+    if req.op is .WitnessParts(q) {
+        source = .None
+        if !flow.block_transfer(host.route.budget) || !q.exporting { fail problem("Invalid worker result transfer") }
+        return witness_result(host,req,q,mut source)?
+    }
+    if req.op is .Remove { .. } || req.op is .Prepare { .. } { source = .None }
+    if req.op is .Certify(record) { return certify_retirement(host,req,record)? }
+    if req.op is .Watch(bound) { return worker_lease(host,req,bound,.None)? }
+    if req.op is .Extend { bound,grant } { return worker_lease(host,req,bound,.Some(grant.clone()))? }
+    if req.op is .Prepare { assignment, .. } && assignment.task.is_none() { fail problem("Missing worker recipe") }
+    if req.op is .Prove(bound) { return prove_preparation(host,req,bound)? }
+    if req.op is .Witness(q) { source = .None; return witness_result(host,req,q,mut source)? }
+    if req.op is .Collect { .. } || req.op is .CollectService { .. } { fail problem("Expected signed collection") }
+    if req.op is .Start { .. } { return enrolled_start(host.root,host.dir,req,.Some(host.route.clone()))? }
+    let .Enroll(packet) = req.op else { return enrolled_operation(host.root,host.dir,req)? }
+    let invite = packet.invitation
+    let t = invite.target
+    if req.version != WORKER_VERSION || req.image != t.image || req.worker != t.enrollment ||
+        invite.key != host.route.key || t.pin != link_pin(host.route)? ||
+        !flow.matches_worker(packet,t,std.sys.Clock.wall().ns) { fail problem("Invalid worker invitation") }
+    let lock = worker_lock(host.dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (current,daemon) = authorize_worker(host.dir,host.root,req)?
+    if current.state != .Ready || current.slots != 1 || daemon != t.daemon || current.launch_key != t.launch_key ||
+        current.budget != t.link_budget ||
+        available_slots(host.dir,host.root,current)? != 1 { fail problem("Worker unavailable for enrollment") }
+    let result = link_signature(host, .Worker, flow.worker_packet(packet))?
+    if !flow.matches_worker(packet,t,std.sys.Clock.wall().ns) { fail problem("Expired worker invitation") }
+    result
+}
+
+priv fn link_signature(host: LinkHost, purpose: signatures.Purpose, packet: str) -> Answer
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    .Signed(signatures.sign(host.client,purpose,packet) ?? fail problem("Worker signing refused"))
+}
+
+priv fn linked_session(mut child: std.sys.IoChild, host: LinkHost)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let route = host.route
+    let pin = link_pin(route)?
+    child.write_all("$pin\n") ?? fail problem("Worker handshake failed")
+    if ssh_frame(mut child,70,"Worker link interrupted")? != "ready:$pin" { fail problem("Wrong controller route") }
+    std.sys.Stdio.eprintln("Connected: $pin")
+    let source: Option<BlockSource> = .None
+    let inputs: Option<InputTransfer> = .None
+    loop {
+        let line = ssh_frame(mut child,link_frame_limit(route)+37,"Worker link interrupted")?
+        let current = enrollment(host.dir)?
+        if current.id != route.worker || current.slots != 1 || current.daemon != route.daemon ||
+            current.launch_key != route.launch_key || current.budget != route.budget || current.state == .Revoked { return }
+        if line == "ping" {
+            child.write_all("pong\n") ?? fail problem("Worker heartbeat failed")
+            continue
+        }
+        let pair = std.text.split_once(line,":") ?? fail problem("Invalid linked request")
+        if pair.before.len() != 36 || !flow.token(pair.before) {
+            fail problem("Invalid linked request")
+        }
+        let req = link_request(route,pair.after)?
+        let reply = match (try linked_operation(host,req,mut source,mut inputs)) {
+            .Ok(answer) => std.json.encode(Response { request: hash(pair.after), answer }),
+            .Err(_) => "refused",
+        }
+        if reply.len() > link_reply_limit(route,req.op) { fail problem("Oversized worker answer") }
+        child.write_all("${pair.before}:$reply\n") ?? fail problem("Worker reply interrupted")
+    }
+}
+
+/// Run on the Casket host. Only this process holds the outbound client
+/// key. A reconnect always requires a fresh authenticated SSH connection.
+priv fn connect_worker(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Problem } {
+    if args.len() != 4 { fail problem("Usage: danube connect NATIVE_DIR ENROLLMENT_DIR CONTROLLER_DIR") }
+    let dir = args[2]
+    let client = args[3]
+    private_dir(dir,false)?
+    let lock = link_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let current = enrollment(dir)?
+    if current.slots != 1 || current.launch_key.is_empty() || current.state == .Revoked { fail problem("Expected a live enrollment with a pinned controller key") }
+    let (endpoint,record,_) = ssh_endpoint(client,"danube-controller")?
+    if endpoint.worker != current.id { fail problem("Wrong controller configuration for this worker") }
+    let fields = std.text.split(std.text.trim(read_file("$client/identity.pub",512)?)," ")
+    if fields.len() < 2 || fields[0] != "ssh-ed25519" { fail problem("Expected a worker public key") }
+    let route = LinkRoute { worker: current.id.clone(), daemon: current.daemon.clone(), key: fields[1].clone(),
+        launch_key: current.launch_key.clone(), budget: current.budget }
+    let _ = link_pin(route)?
+    let probe = Request { version: WORKER_VERSION, image: current.image.clone(), worker: current.id.clone(), op: .Probe }
+    let _ = enrolled_operation(args[1],dir,probe)?
+    let host = hash(record)
+    std.sys.Fs.write_atomic("$client/host-$host",record) ?? fail problem("Cannot freeze controller host key")
+    let cmd = ssh_command(client,endpoint,host,"danube-controller",LINK_COMMAND)
+    cmd.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd,options) ?? fail problem("Cannot start OpenSSH")
+    let host_config = LinkHost { root: args[1].clone(), dir: dir.clone(), client: client.clone(), route,
+        backend: std.sys.Env.var("DANUBE_BACKEND") ?? "" }
+    let result = try linked_session(mut child,host_config)
+    child.abort()
+    if result is .Err(err) { fail err }
+    0
+}
+
+test "worker link frames are bounded, nonempty and never pipelined" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str_range("req",0,3)
+    assert !complete_line(bytes,0,3)?
+    bytes.push_byte(10)
+    assert complete_line(bytes,3,3)?
+    assert (try complete_line(bytes,0,2)).is_err()
+    bytes.push_str_range("x\n",0,2)
+    assert (try complete_line(bytes,0,32)).is_err()
+}
+
+test "only authorized product requests and signed result frames get larger link limits" {
+    let route = LinkRoute { worker:"worker",key:"key",daemon:"daemon",launch_key:"launch" }
+    let a = Assignment { name:"danube-run-a",attempt:"a",job:"pack",source:IMAGE,script:"true",
+        args:[""],files:["dist/file","@$IMAGE"],container:"",recover:false,exporting:false }
+    let op = Operation.Prepare { run:"run",assignment:a.clone(),products:["AA=="] }
+    let plain = Operation.Prepare { run:"run",assignment:a }
+    let bound = Binding { run:"run",attempt:"a",source:IMAGE,container:IMAGE }
+    let result = Operation.Witness(Collection { bound,job:"pack",exporting:true,testing:.None,service:"" })
+    let part = Operation.ResultBlock { transfer:IMAGE,index:0 }
+    let upload = Operation.InputBlock { transfer:IMAGE,index:0,content:"AA==" }
+    let push = std.json.encode(Request { version:WORKER_VERSION,image:IMAGE,worker:"worker",op:upload.clone() })
+    let fetch = std.json.encode(Request { version:WORKER_VERSION,image:IMAGE,worker:"worker",op:part.clone() })
+    assert link_request_limit(route) == 1048576 && link_reply_limit(route,result) == 131072
+    route.budget = .Some(.Build)
+    assert link_request_limit(route) == 1048576 && link_reply_limit(route,result) == 1048576
+    let request = std.json.encode(Request { version:WORKER_VERSION,image:IMAGE,worker:"worker",op:op.clone() })
+    assert (try link_request(route,request)).is_err()
+    route.budget = .Some(.BuildArtifacts)
+    assert (try link_request(route,push)).is_err()
+    assert !valid_request_size(upload,1048577,PREPARE_LIMIT)
+    assert (try link_request(route,fetch)).is_err()
+    assert link_reply_limit(route,part) == 131072
+    assert link_request_limit(route) == PREPARE_LIMIT && link_reply_limit(route,result) == COLLECT_LIMIT
+    assert link_reply_limit(route,op) == 131072 && link_reply_limit(route,.Probe) == 131072
+    assert link_request(route,request)?.op is .Prepare { .. }
+    assert valid_request_size(op,PREPARE_LIMIT,PREPARE_LIMIT) && !valid_request_size(op,PREPARE_LIMIT+1,PREPARE_LIMIT)
+    assert !valid_request_size(op,1,1048576) && !valid_request_size(plain,1048577,PREPARE_LIMIT)
+    assert !valid_request_size(result,1048577,PREPARE_LIMIT) && valid_request_size(plain,1048576,1048576)
+    route.budget = .Some(.LargeBuild)
+    assert link_request(route,push)?.op is .InputBlock { index:0, .. }
+    assert valid_request_size(upload,1399128,LARGE_PREPARE_LIMIT,true)
+    assert !valid_request_size(upload,1399129,LARGE_PREPARE_LIMIT,true)
+    assert link_request(route,fetch)?.op is .ResultBlock { index:0, .. }
+    assert link_reply_limit(route,part) < 1400000
+    assert link_request_limit(route) == LARGE_PREPARE_LIMIT && link_reply_limit(route,result) == LARGE_COLLECT_LIMIT
+    assert valid_request_size(op,LARGE_PREPARE_LIMIT,link_request_limit(route))
+    assert !valid_request_size(op,LARGE_PREPARE_LIMIT+1,link_request_limit(route))
+    assert !valid_request_size(plain,1048577,link_request_limit(route)) && link_reply_limit(route,op) == 131072
+    let legacy = std.json.encode(Request { version:WORKER_VERSION,image:IMAGE,worker:"worker",op:result.clone() })
+    assert link_request(route,legacy)?.op is .Witness(_)
+    route.budget = .Some(.BulkBuild)
+    assert (try link_request(route,legacy)).is_err()
+    assert link_request_limit(route) == PREPARE_LIMIT && link_reply_limit(route,result) == BULK_COLLECT_LIMIT
+    let .Witness(q) = result else { assert false; return }
+    assert link_reply_limit(route,.WitnessParts(q.clone())) == BULK_COLLECT_LIMIT
+    assert link_request(route,push)?.op is .InputBlock { index:0, .. }
+    assert link_request(route,fetch)?.op is .ResultBlock { index:0, .. }
+    assert link_reply_limit(route,part) == BLOCK_FRAME_LIMIT
+}

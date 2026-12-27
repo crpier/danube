@@ -1,0 +1,183 @@
+namespace local
+
+@derive(std.Json)
+priv struct SigningContext {
+    candidate: str, component: flow.Import, activation: str, commit: str,
+    key: str, statement_sha256: str, level: flow.BuildLevel = .Unqualified,
+    @std.Json(omit_empty) members: Vec<flow.FileMember> = [],
+}
+
+/// Ship only the chosen component's bytes. The other receipts are
+/// necessary to reproduce the complete candidate identity offline.
+priv fn export_provenance(name: str, value: flow.Candidate, packet: str, move bytes: std.bytes.Bytes)
+    needs { ImageExport, Channel, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dest = tree_destination(name)?
+    let receipt = SelectionReceipt { candidate:flow.candidate_id(value),components:value.components.clone() }
+    let raw = "${std.json.encode(receipt)}\n"
+    let entries = [
+        flow.FileMember { name:"artifact.bin",offset:0,bytes:bytes.len(),digest:hash(bytes.view_of()) },
+        flow.FileMember { name:"candidate.json",offset:bytes.len(),bytes:raw.len(),digest:hash(raw) },
+        flow.FileMember { name:"statement.json",offset:bytes.len()+raw.len(),bytes:packet.len(),digest:hash(packet) },
+    ]
+    bytes.push_str(raw)
+    bytes.push_str(packet)
+    export_tree(dest,entries,bytes.view_of(),false)?
+}
+
+priv fn signing_text(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = statefiles.private_bytes(path,limit) ?? fail problem("Expected a bounded private file: $path")
+    bytes.into_str() ?? fail problem("Invalid signing file encoding")
+}
+
+/// Read only the exported files and public key for preview. The signature
+/// covers the original in-toto bytes, never the surrounding preview JSON.
+priv fn sign_provenance(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let preview = args.len() == 9 && args[8] == "--plan"
+    let signing = args.len() == 12 && args[8] == "--expect" && flow.digest(args[9]) &&
+        args[10] == "--key" && args[11].starts_with("/")
+    if (!preview && !signing) || !flow.digest(args[2]) || !flow.token(args[3]) || !flow.digest(args[4]) ||
+        !args[6].starts_with("/") || !args[7].starts_with("/") {
+        fail problem("Usage: danube provenance sign CANDIDATE ALIAS ACTIVATION COMMIT /export /service.pub --plan|--expect DIGEST --key /private/service")
+    }
+    let dir = args[6]
+    let before = std.sys.Fs.lstat(dir) ?? fail problem("Missing signing directory")
+    if !(before.kind is .Dir) || (before.mode & 0o077u16) != 0 ||
+        (std.sys.Fs.resolve(dir) ?? "") != dir { fail problem("Expected a canonical private signing directory") }
+    let raw = signing_text("$dir/candidate.json",32768)?
+    let receipt = std.json.decode<SelectionReceipt>(raw) ?? fail problem("Invalid candidate receipt")
+    let candidate = flow.candidate(receipt.components) ?? fail problem("Invalid component receipts")
+    if receipt.candidate != args[2] || flow.candidate_id(candidate) != args[2] ||
+        receipt.components != candidate.components || raw != "${std.json.encode(receipt)}\n" {
+        fail problem("Candidate differs from the pinned selection")
+    }
+    let entry = for item in candidate.components { if item.alias == args[3] { break item.clone() } }
+        else { fail problem("Unknown component") }
+    let packet = signing_text("$dir/statement.json",flow.PROVENANCE_LIMIT)?
+    let artifact = statefiles.private_bytes("$dir/artifact.bin",entry.artifact.bytes) ?? fail problem("Cannot read private artifact")
+    if before != (std.sys.Fs.lstat(dir) ?? fail problem("Missing signing directory")) ||
+        !snapshots.checked_statement(packet,entry,args[4],args[5],artifact.view_of()) {
+        fail problem("Expected a canonical local statement matching the component, Git pins and artifact")
+    }
+    let key = signatures.public_key(args[7]) ?? fail problem("Expected an Ed25519 service public key")
+    let context = SigningContext { candidate:args[2].clone(),component:entry,activation:args[4].clone(),
+        commit:args[5].clone(),key:key.clone(),statement_sha256:hash(packet) }
+    if !context.component.members.is_empty() {
+        context.members = flow.file_members(context.component.members,artifact.view_of())
+            ?? fail problem("Invalid artifact member inventory")
+    }
+    let text = std.json.encode(context)
+    let digest = hash("danube-reviewed-local-provenance-v1\n$text\n")
+    if preview {
+        let body = "{\"digest\":\"$digest\",\"context\":$text,\"statement\":${packet[0..packet.len()-1]}}\n"
+        std.sys.Stdio.write_out(body) ?? fail problem("Cannot print signing preview")
+        return 0
+    }
+    if args[9] != digest { fail problem("Provenance differs from preview") }
+    let signature = signatures.sign_local_provenance(args[11],key,packet) ?? fail problem("Expected matching service signing key")
+    std.sys.Stdio.write_out(signature) ?? fail problem("Cannot write provenance signature")
+    0
+}
+
+priv fn statement(entry: flow.Import, work: flow.Work) -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    let .Some(c) = work.graph.checkout else { fail problem("Missing Git checkout") }
+    let snap = retained(work)?
+    let reg = registered(c.registration, c.activation)?
+    let origin = snapshots.BuildOrigin {
+        repository:reg.repository,pipeline:reg.pipeline,validator:reg.validator,fixed:reg.fixed,
+    }
+    try { snapshots.statement(entry,work,snap,origin)? } catch { e => fail problem(e.message) }
+}
+
+priv fn verify_statement(dir: str, packet: str, proof: flow.Attestation)
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let signer = signatures.Signer { id: proof.signer.clone(), key: proof.key.clone() }
+    if hash(packet) != proof.digest || !signatures.verify(dir, .Provenance, signer, packet, proof.signature) {
+        fail problem("Invalid local provenance signature or digest")
+    }
+}
+
+/// Reconstruct statements from local custody on every review, including
+/// historical verification. The signer grants are checked in roster replay.
+priv fn reviewed_statements(dir: str, value: flow.Candidate, proofs: [flow.Attestation]) -> Vec<str>
+    needs { Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let packets: Vec<str> = []
+    if proofs.is_empty() { return packets }
+    if proofs.len() != value.components.len() { fail problem("Incomplete provenance") }
+    for i in 0..proofs.len() {
+        let entry = value.components[i]
+        if entry.alias != proofs[i].alias { fail problem("Unexpected provenance component") }
+        let packet = statement(entry, read_evidence(entry.run)?)?
+        verify_statement(dir, packet, proofs[i])?
+        packets.push(packet)
+    }
+    packets
+}
+
+priv fn verification_dir() -> str needs { Channel, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate verifier directory")
+    // Restore excludes transient locks. A historical read can be the first
+    // command on the restored installation, before any driver took a lock.
+    let locks = "${Channel.storage()?}/locks"
+    private_dir(locks,true)?
+    let dir = "$locks/verify-${id.text()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail problem("Cannot create verifier directory")
+    dir
+}
+
+priv fn provenance_command(args: [str]) -> u8
+    needs { ImageExport, Channel, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let export = args.len() == 6 && args[1] == "export" && args[4] == "--out-dir"
+    let verify = (args.len() == 9 || (args.len() == 11 && args[9] == "--minimum")) &&
+        args[1] == "verify" && flow.digest(args[4]) && flow.token(args[5])
+    if (!verify && !export && (args.len() != 4 || args[1] != "statement")) || !flow.digest(args[2]) || !flow.token(args[3]) {
+        fail problem("Usage: danube provenance statement CANDIDATE ALIAS | export CANDIDATE ALIAS --out-dir NAME | verify CANDIDATE ALIAS ROSTER SERVICE STATEMENT SIGNATURE ARTIFACT [--minimum unqualified|l2|l3]")
+    }
+    let minimum: flow.BuildLevel = if args.len() == 11 {
+        match args[10] {
+            "unqualified" => .Unqualified, "l2" => .L2, "l3" => .L3,
+            _ => fail problem("Expected minimum unqualified, l2 or l3"),
+        }
+    } else { .Unqualified }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let lock = state_lock("source-policy", false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let candidate = read_candidate(args[2])?
+    let entry = for item in candidate.components { if item.alias == args[3] { break item.clone() } }
+        else { fail problem("Unknown component") }
+    let work = read_evidence(entry.run)?
+    let .Some(source) = flow.component_source(entry, work) else { fail problem("Expected a direct Git validation producer") }
+    if !current_sources([source])? { fail problem("Expected current successful Git validation") }
+    let bytes = product(work, entry.job, entry.slot)?
+    let packet = statement(entry, work)?
+    if export {
+        export_provenance(args[5],candidate,packet,move bytes)?
+        return 0
+    }
+    if !verify {
+        std.sys.Stdio.write_out(packet) ?? fail problem("Cannot write provenance statement")
+        return 0
+    }
+    if read_file(args[6], flow.PROVENANCE_LIMIT)? != packet { fail problem("Provenance statement differs from original build") }
+    let delivered = std.sys.Fs.read_regular_bounded_nofollow(args[8], flow.ARTIFACT_LIMIT) ?? fail problem("Cannot read artifact")
+    if !delivered.view_of().eq(bytes.view_of()) { fail problem("Delivered artifact differs from original build") }
+    let guard = state_lock("roster", false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    require_roster(args[4])?
+    let record = read_roster(args[4])?
+    let .Some(key) = flow.signing_key(record.roster, args[5]) else { fail problem("Expected active signing service") }
+    let proof = flow.Attestation {
+        alias: entry.alias.clone(), signer: args[5].clone(), key, digest: hash(packet), signature: read_file(args[7], 1024)?,
+    }
+    let scratch = verification_dir()?
+    defer { std.sys.Fs.remove_tree(scratch) ?? () }
+    verify_statement(scratch, packet, proof)?
+    if !flow.local_build_allowed(minimum) {
+        fail problem("Builder ${flow.LOCAL_BUILDER} is unqualified; target requires ${std.json.encode(minimum)}")
+    }
+    let .Some(end) = flow.roster_deadline(record.roster) else { fail problem("Invalid roster time") }
+    let now = std.sys.Clock.wall().ns
+    if now < review_time(record.installed)? || now >= end { fail problem("Stale signing roster") }
+    std.sys.Stdio.write_out("${std.json.encode(proof)}\n") ?? fail problem("Cannot write attestation")
+    0
+}

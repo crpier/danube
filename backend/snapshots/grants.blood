@@ -1,0 +1,227 @@
+namespace snapshots
+
+pub const ALPINE: str = "c83674e1999044d33d751661371b873539f47e5b5c5ca3320c7e0377acca6238"
+pub const PYTHON: str = "62ac3f2f48ceaee3c4216d5d73b805ec647abdc5de07afbf0f7bca0f7369a71d"
+pub const BLOOD: str = "ccf564fbfa956c8eb26c9e60c7d78b6bfe99ce1ab5f46c7f61604a8842cf0168"
+pub const BLOOD_LOCKED: str = "28d18ca63c2fb13679b5db1c5ef7dfa361282d3a767d0e3dbd2bf7d305e058b1"
+
+pub const BLOOD_NATIVE: str = "f52240dfaea0eb16b3b4dbf5e254737b5c7680cd860bedaeeca0a689a0930e8b"
+pub const WORKSPACE: str = "82fd393519955f029895df9abc89a28877aed9ec3d444436b5e375eef92ea61e"
+pub const BLOOD_RESTRICTED: str = "263f06212cdb8543670198841873457c6410d01c2785ca6fe9ec79d8b4293ce4"
+pub const BLOOD_KVM: str = "c5b4d819d7376977ba3bad2ef0b7142de81bf6b6069696fa538bbfe1a48d3c91"
+
+pub const BLOOD_STATIC: str = "b6d9ef4f73f5e068a9c8de7eae506df1a258a3b2788754e314b0408d7add4ccc"
+
+pub fn native_compiler(id: str) -> bool { id == BLOOD_NATIVE || id == BLOOD_STATIC }
+
+pub fn blood_image(id: str) -> bool { id == BLOOD || id == BLOOD_LOCKED || native_compiler(id) }
+
+pub fn test_image(id: str) -> bool { id == BLOOD_KVM || id == BLOOD_RESTRICTED }
+
+pub fn bulk_image(id: str) -> bool { test_image(id) || id == WORKSPACE }
+
+pub fn namespace_image(id: str) -> bool { id == WORKSPACE || id == BLOOD_RESTRICTED }
+
+pub fn supported_image(id: str) -> bool { id == WORKSPACE || id == ALPINE || id == PYTHON || blood_image(id) || test_image(id) }
+
+pub fn runtime_image(runtime: ci.Runtime) -> str {
+    match runtime {
+        .Alpine322 => ALPINE, .Python313Uv => PYTHON,
+        .Blood0023 => BLOOD, .Blood0023Locked => BLOOD_LOCKED, .Blood0023Native => BLOOD_NATIVE,
+        .Workspace0023 => WORKSPACE, .Blood0023Restricted => BLOOD_RESTRICTED, .Blood0023Kvm => BLOOD_KVM, .Blood0023Static => BLOOD_STATIC,
+    }
+}
+
+test "a compiler and a compiler with a package cache are different grants" {
+    let task = ci.Task { id:"build",label:"Build",script:"blood check",runtime:.Some(.Blood0023Locked) }
+    let plan = ci.Plan { stages:[ci.Stage { label:"Build",tasks:[task] }] }
+    check_runtime(plan,BLOOD_LOCKED)?
+    assert (try check_runtime(plan,BLOOD)).is_err()
+    assert (try check_runtime(plan,BLOOD_NATIVE)).is_err()
+    plan.stages[0].tasks[0].runtime = .Some(.Blood0023Native)
+    check_runtime(plan,BLOOD_NATIVE)?
+    assert (try check_runtime(plan,BLOOD_STATIC)).is_err()
+    plan.stages[0].tasks[0].runtime = .Some(.Blood0023Static)
+    check_runtime(plan,BLOOD_STATIC)?
+    assert (try check_runtime(plan,BLOOD_NATIVE)).is_err()
+    assert (try check_runtime(plan,BLOOD_LOCKED)).is_err()
+    plan.stages[0].tasks[0].runtime = .Some(.Blood0023)
+    check_runtime(plan,BLOOD)?
+    assert (try check_runtime(plan,BLOOD_LOCKED)).is_err()
+}
+
+pub struct Denied { pub message: str }
+priv fn denied(message: str) -> Denied { Denied { message:message.clone() } }
+
+/// Native tests run on a separately selected development worker.
+/// Only sources enter, and only logs and a required test report can leave.
+pub fn native_test(task: ci.Task, id: str) -> bool {
+    test_image(id) && task.runtime is .Some(rt) && runtime_image(rt) == id && task.stdout == .Some(.Log) &&
+        task.testing is .Some(flow.Testing { role:.Required, .. }) &&
+        task.input.is_empty() && task.dependencies.is_empty() && task.mounts.is_empty() &&
+        task.service.is_none() && task.guest_service.is_none() && task.shard.is_none() &&
+        task.scratch.is_none() && task.artifact.is_empty() && task.artifact_files.is_empty()
+}
+
+/// The mixed toolchain can execute staged code and consume earlier artifacts.
+/// No implicit placements, imports, service sidecars or scratch launchers.
+pub fn workspace_task(task: ci.Task) -> bool {
+    if task.runtime != .Some(.Workspace0023) || task.scratch.is_some() || task.service.is_some() ||
+        task.guest_service.is_some() || task.shard.is_some() || task.stdout != .Some(.Log) ||
+        !task.input.is_empty() || !task.dependencies.is_empty() || task.trees.is_empty() { return false }
+    for mount in task.mounts { if mount.producer.is_empty() { return false } }
+    true
+}
+
+pub fn check_runtime(plan: ci.Plan, id: str) fails { Denied } {
+    if !supported_image(id) { fail denied("Unsupported image") }
+    for stage in plan.stages {
+        for task in stage.tasks {
+            if task.guest_service.is_some() { fail denied("Guest tasks require an approved --guest route") }
+            if id == WORKSPACE && !workspace_task(task) {
+                fail denied("Workspace0023 requires an explicit log-only project task without imports or services")
+            }
+            if test_image(id) && !native_test(task,id) {
+                fail denied("Native test image requires a source-only test with explicit runtime, log-only stdout and required report")
+            }
+            if task.runtime is .Some(required) {
+                let expected = runtime_image(required)
+                if expected != id { fail denied("Runtime mismatch for ${task.id}: requires DANUBE_IMAGE=$expected") }
+            }
+        }
+    }
+}
+
+test "a test VM needs an explicit recipe and cannot export or consume products" {
+    let task = ci.Task { id:"native",label:"Test",script:"true",stdout:ci.log_only(),testing:ci.json_tests(.Required) }
+    let plan = ci.Plan { stages:[ci.Stage { label:"Test",tasks:[task.clone()] }] }
+    assert (try check_runtime(plan,BLOOD_KVM)).is_err()
+    assert (try check_runtime(plan,BLOOD_RESTRICTED)).is_err()
+    plan.stages[0].tasks[0].runtime = .Some(.Blood0023Restricted)
+    check_runtime(plan,BLOOD_RESTRICTED)?
+    assert (try check_runtime(plan,BLOOD_KVM)).is_err()
+    assert (try check_runtime(plan,BLOOD_NATIVE)).is_err()
+    task.runtime = .Some(.Blood0023Kvm)
+    plan.stages[0].tasks[0] = task.clone()
+    check_runtime(plan,BLOOD_KVM)?
+    assert (try check_runtime(plan,BLOOD_RESTRICTED)).is_err()
+    assert (try check_runtime(plan,BLOOD_NATIVE)).is_err()
+    task.artifact = "binary"
+    assert !native_test(task,BLOOD_KVM)
+    task.artifact = ""
+    task.mounts = [ci.materialize(ci.imported("library"),"dist/lib")]
+    assert !native_test(task,BLOOD_KVM)
+    task.mounts = []
+    task.testing = ci.json_tests(.Diagnostic)
+    assert !native_test(task,BLOOD_KVM)
+}
+
+/// A grant expands once. Replays, resumes and worker preparation only
+/// consult this inventory and the snapshot's original file contents.
+pub fn workspace_paths(task: ci.Task, trees: [Tree]) -> Vec<str> fails { Denied } {
+    for path in ci.sources(task) {
+        if binary_path(trees,path) { fail denied("Binary inputs require a directory grant: $path") }
+    }
+    let names = task.files.clone()
+    for root in task.trees {
+        let found = false
+        for tree in trees {
+            if tree.root != root { continue }
+            if found || tree.paths.is_empty() { fail denied("Invalid directory inventory") }
+            found = true
+            let last = ""
+            for path in tree.paths {
+                if !ci.file_path(path) || !path.starts_with("$root/") || path.cmp(last) != .Greater {
+                    fail denied("Invalid directory member")
+                }
+                names.push(path.clone())
+                last = path.clone()
+            }
+        }
+        if !found { fail denied("Missing directory grant: $root") }
+    }
+    let limit = workspace_limit(task,trees)
+    if limit == 0 { fail denied("Too many workspace destinations") }
+    if names.len() + mounted_files(task) > limit { fail denied("At most $limit workspace files including artifacts") }
+    names
+}
+
+priv fn mounted_files(task: ci.Task) -> u64 {
+    let count = 0u64
+    for mount in task.mounts {
+        count += if mount.members.is_empty() { 1u64 } else { mount.members.len() }
+    }
+    count
+}
+
+test "each file in an artifact set counts toward the workspace limit" {
+    let mount = ci.materialize_files(ci.imported_files("pkg",["a","b","c","d","e","f","g","h"]),"dist")
+    let job = ci.Task { id:"verify",label:"Verify",script:"true" }
+    for i in 0..8 {
+        let next = mount.clone()
+        next.path = "dist$i"
+        job.mounts.push(next)
+    }
+    assert workspace_paths(job,[])?.is_empty()
+    job.files = ["extra"]
+    assert (try workspace_paths(job,[])).is_err()
+}
+
+pub fn captured_paths(task: ci.Task, trees: [Tree]) -> Vec<str> fails { Denied } {
+    let names = workspace_paths(task, trees)?
+    if !task.input.is_empty() && !(for path in names { if path == task.input { break true } } else { false }) {
+        names.push(task.input.clone())
+    }
+    names
+}
+
+/// A producer's declared file set is part of the grant. An import may
+/// neither reinterpret a blob as a set nor silently drop a required file.
+pub fn matches_mounts(plan: ci.Plan, entries: [flow.Import]) -> bool {
+    for stage in plan.stages {
+        for task in stage.tasks {
+            for mount in task.mounts {
+                if !mount.producer.is_empty() { continue }
+                let matched = for entry in entries {
+                    if mount.name == entry.alias { break mount.members == entry.members }
+                } else { false }
+                if !matched { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn denied_pass(plan: ci.Plan, snap: Snapshot) -> Option<flow.ReplayFailure> {
+    if plan.form != snap.plan.form || plan.parameters != snap.plan.parameters { return .Some(.InvalidProposal) }
+    if !matches_mounts(plan,snap.imports) { return .Some(.InputDenied) }
+    if snap.guest is .Some(route) {
+        let .Some(g) = submission(snap,.Supervised) else { return .Some(.RuntimeDenied) }
+        if plan != snap.plan || !flow.guest_graph(g) || !snap.files.is_empty() || !snap.trees.is_empty() ||
+            plan.stages[0].tasks[0].runtime.is_some() ||
+            plan.stages[0].tasks[0].guest_service != route.service { return .Some(.RuntimeDenied) }
+    } else if (try check_runtime(plan,snap.image)).is_err() { return .Some(.RuntimeDenied) }
+    for stage in plan.stages {
+        for task in stage.tasks {
+            let .Ok(paths) = try captured_paths(task,snap.trees) else { return .Some(.InputDenied) }
+            for name in paths {
+                let found = for file in snap.files { if file.name == name { break true } } else { false }
+                if !found { return .Some(.InputDenied) }
+            }
+        }
+    }
+    .None
+}
+
+test "workspace execution is explicit and never substitutes for a test image" {
+    let task = ci.Task { id:"ci",label:"CI",script:"true",trees:["src"],stdout:ci.log_only() }
+    let plan = ci.Plan { stages:[ci.Stage { label:"CI",tasks:[task] }] }
+    assert (try check_runtime(plan,WORKSPACE)).is_err()
+    plan.stages[0].tasks[0].runtime = .Some(.Workspace0023)
+    check_runtime(plan,WORKSPACE)?
+    for pin in [BLOOD_KVM,BLOOD_RESTRICTED,BLOOD_NATIVE,ALPINE] {
+        assert (try check_runtime(plan,pin)).is_err()
+    }
+    plan.stages[0].tasks[0].mounts = [ci.materialize(ci.imported("external"),"package")]
+    assert (try check_runtime(plan,WORKSPACE)).is_err()
+}

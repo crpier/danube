@@ -1,0 +1,90 @@
+namespace controller
+
+/// Fresh proof for one claim or read-only reconciliation. An empty
+/// event authorizes a subscription or an idle turn only.
+@derive(Eq)
+priv struct NoticeApproval {
+    scope: flow.NoticeScope, id: str = "", run: str = "", revision: i64 = 0, source: str = "",
+}
+
+priv fn approved_scope(approval: Option<NoticeApproval>) -> Option<flow.NoticeScope> {
+    .Some(approval?.scope.clone())
+}
+
+priv fn recipient_scope(route: flow.NoticeRouting, destination: str) -> Option<flow.NoticeScope> {
+    let pair = route.split?
+    if pair.failure.destination == destination { return pair.failure.scope.clone() }
+    if pair.retry.destination == destination { return pair.retry.scope.clone() }
+    .None
+}
+
+priv fn next_notice(tx: sql.Tx, destination: str, now: i64) -> Option<NoticeRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<NoticeRow>(sql"SELECT seq,id,run,purpose,revision,route,destination,state,attempts,due FROM notices WHERE destination=$destination AND due>0 AND due<=$now ORDER BY seq LIMIT 1")?
+}
+
+priv fn approved_notice(tx: sql.Tx, approval: Option<NoticeApproval>, item: flow.Notice) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(proof) = approval else { return item.route.scope.is_none() }
+    if item.route.scope != .Some(proof.scope.clone()) || item.event.id != proof.id || item.event.run != proof.run {
+        return false
+    }
+    let .Some(run) = load(tx,proof.run)? else { fail sql.Error.Decode }
+    run.revision == proof.revision && run.source == proof.source
+}
+
+priv fn candidate_notice(tx: sql.Tx, q: flow.Notify, now: i64) -> Option<NoticeRow> needs { sql.Db } fails { sql.Error } {
+    match q {
+        .Inspect { id,.. } => read_notice(tx,id)?,
+        .Claim { destination,.. } => {
+            let settings = notice_settings(tx)?
+            let retry = flow.for_purpose(settings.route,.Retry).destination == destination
+            let resume = if retry { settings.retry_resume } else { settings.resume }
+            if resume > now { return .None }
+            next_notice(tx,destination,now)?
+        },
+        _ => .None,
+    }
+}
+
+/// The scope is selected by operator configuration. The run graph
+/// filters enqueueing, but only replay of the actual original admission
+/// can authorize disclosure. Keep source-policy stable through the writer.
+priv fn live_notify(q: flow.Notify, fresh: str) -> flow.Reply
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let selected: Option<flow.NoticeScope> = match q {
+        .Subscribe { scope,.. } => .Some(scope.clone()),
+        .Claim { destination,.. } | .Inspect { destination,.. } => {
+            let route = sql.tx { mut tx: sql.Tx => notice_route(tx)? }?
+            recipient_scope(route,destination)
+        },
+        _ => .None,
+    }
+    let .Some(scope) = selected else {
+        return provide { LiveTime } { write_notice(q,fresh)? }
+    }
+    if !flow.valid_notice_scope(scope) || !prepare_access_locks() { return .Conflict }
+    let guard = source_reader("source-policy") ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move guard)
+    let v = scope.validator
+    let (head,reg) = current_registration(v.registration,v.activation) ?? return .Conflict
+    if flow.reading_period(head,v.activation) != .Some(scope.resumes) || !ordinary_branch(reg) { return .Conflict }
+    if q is .Subscribe { .. } {
+        let snap = verify_template(reg.snapshot) ?? return .Conflict
+        if !snap.imports.is_empty() || snapshots.activated_validator(reg,snap).is_none() { return .Conflict }
+    }
+    let approval = NoticeApproval { scope:scope.clone() }
+    let now = std.sys.Clock.wall().ns
+    let row = sql.tx { mut tx: sql.Tx => candidate_notice(tx,q,now)? }?
+    if row is .Some(candidate) {
+        let .Some(origin) = read_run(candidate.run)? else { fail sql.Error.Decode }
+        let .Some(subject) = flow.notice_subject(origin.graph,scope) else { return .Conflict }
+        let .Verdict(result) = published_verdict(subject)? else { return .Conflict }
+        if result.run != .Some(origin.id.clone()) || result.revision != origin.revision ||
+            result.source != origin.source { return .Conflict }
+        approval.id = candidate.id.clone()
+        approval.run = origin.id.clone()
+        approval.revision = origin.revision
+        approval.source = origin.source.clone()
+    }
+    provide { LiveTime } { write_notice(q,fresh,.Some(approval))? }
+}

@@ -1,0 +1,106 @@
+namespace gittransport
+
+/// Independent of the encrypted credential and the state backup. Every
+/// change retires the previous selection, even if publishing state fails.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum ReadAction { Install, Rewrap, Remove }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReadChange {
+    pub action: ReadAction, pub revision: str, pub at: i64, pub previous: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReadHistory {
+    pub activation: str, pub directory: str, pub entries: Vec<ReadChange> = [], pub head: str = "",
+}
+
+pub fn new_history(dir: str, id: str) -> ReadHistory {
+    ReadHistory { activation:id.clone(),directory:location(dir) }
+}
+
+pub fn history_path(state: str, dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if id.len() != 64 || !std.enc.is_lower_hex(id) || !dir.starts_with("/") { return .None }
+    let root = std.sys.Fs.resolve(state) ?? return .None
+    let stat = std.sys.Fs.lstat(dir) ?? return .None
+    if !(stat.kind is .Dir) || (stat.mode & 0o7777u16) != 0o700u16 ||
+        (std.sys.Fs.resolve(dir) ?? return .None) != dir || dir == root ||
+        dir.starts_with("$root/") || root.starts_with("$dir/") { return .None }
+    .Some("$dir/git-read-$id.json")
+}
+
+priv fn change_digest(id: str, directory: str, change: ReadChange) -> str {
+    let text = "danube-git-read-history-v1:$id:$directory:${std.json.encode(change)}\n"
+    std.enc.hex_32(std.crypto.sha256(text))
+}
+
+pub fn active_read(log: ReadHistory) -> str {
+    if log.entries.is_empty() { return "" }
+    let last = log.entries[log.entries.len()-1]
+    if last.action == .Remove { "" } else { last.revision.clone() }
+}
+
+/// The last slot is reserved for withdrawal. A prior digest is a witness
+/// to the complete prefix up to that change; later appends preserve it.
+priv fn valid_history(log: ReadHistory, id: str, witness: str) -> bool {
+    if id != log.activation || log.entries.is_empty() || log.entries.len() > 4096 { return false }
+    let head = ""
+    let active = ""
+    let found = witness.is_empty()
+    let seen = Set.new<str>()
+    for row in log.entries {
+        if row.previous != head || row.at <= 0 || row.revision.len() != 64 ||
+            !std.enc.is_lower_hex(row.revision) { return false }
+        if row.action == .Remove {
+            if row.revision != active { return false }
+            active = ""
+        } else {
+            if (row.action == .Rewrap && active.is_empty()) || !seen.insert(row.revision.clone()) { return false }
+            active = row.revision.clone()
+        }
+        head = change_digest(id,log.directory,row)
+        if head == witness { found = true }
+    }
+    found && head == log.head && (log.entries.len() < 4096 || active.is_empty())
+}
+
+pub fn read_history(path: str, id: str, witness: str = "") -> Option<ReadHistory> needs { std.sys.Fs } {
+    let bytes = statefiles.private_bytes(path,1048576) ?? return .None
+    let raw = bytes.into_str() ?? return .None
+    let log = std.json.decode<ReadHistory>(raw) ?? return .None
+    // A copy in another directory cannot witness or retire the original.
+    let dir = std.path.parent(path) ?? return .None
+    if log.directory != location(dir) || !valid_history(log,id,witness) || std.json.encode(log) != raw { return .None }
+    .Some(log)
+}
+
+pub fn extend_history(move log: ReadHistory, action: ReadAction, revision: str, at: i64) -> Option<ReadHistory> {
+    let row = ReadChange { action,revision:revision.clone(),at,previous:log.head.clone() }
+    log.head = change_digest(log.activation,log.directory,row)
+    log.entries.push(row)
+    if !valid_history(log,log.activation,"") { return .None }
+    .Some(log)
+}
+
+test "a Git credential history witnesses each prefix and never selects a retired revision again" {
+    let id = std.text.repeat("d",64)
+    let initial = new_history("/private/history",id)
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",64)
+    assert extend_history(initial.clone(),.Rewrap,a,1).is_none()
+    let first = extend_history(initial,.Install,a,1) ?? { assert false; return }
+    assert active_read(first) == a
+    let next = extend_history(first.clone(),.Rewrap,b,2) ?? { assert false; return }
+    assert valid_history(next,id,first.head) && !valid_history(first,id,next.head)
+    assert !valid_history(next,a,"") && active_read(next) == b
+    assert extend_history(next.clone(),.Remove,a,3).is_none()
+    let disabled = extend_history(next,.Remove,b,3) ?? { assert false; return }
+    assert active_read(disabled).is_empty()
+    assert extend_history(disabled.clone(),.Install,a,4).is_none()
+    assert extend_history(disabled.clone(),.Install,b,4).is_none()
+    disabled.entries[0].at += 1
+    assert !valid_history(disabled,id,"")
+}

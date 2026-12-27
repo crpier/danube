@@ -1,0 +1,75 @@
+namespace controller
+
+test "retained object checks are advisory, scoped to one page and never block collection" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, UnsignedFixtures } {
+        bootstrap()?
+        let page = work_page()?
+        let graph = flow.Graph { supervised:true, stages:[flow.Stage { label:"Build",
+            jobs:[flow.Job { id:"build",label:"Build",dependencies:[],phase:.Queued }] }] }
+        let work = flow.Work { id:"one",revision:1,source:"a",graph }
+        assert page_source(mut page,work) == .Some(.Snapshot)
+        page.sources[0].issue = .Some(.Library)
+        work.id = "two"
+        assert page_source(mut page,work) == .Some(.Library)
+        assert retained_issue(work.source,work.graph) == .Some(.Snapshot)
+        work.source = "b"
+        assert page_source(mut page,work) == .Some(.Snapshot)
+        work.source = "a"
+        work.graph.stages[0].jobs[0].phase = .Running { attempt:"attempt" }
+        assert page_source(mut page,work) == .Some(.Snapshot)
+        work.graph.stages[0].jobs[0].container = std.text.repeat("c",64)
+        assert page_source(mut page,work).is_none()
+        assert page.sources.len() == 3
+        work.graph.stages[0].jobs.push(flow.Job { id:"later",label:"Later",dependencies:[],phase:.Queued })
+        work.source_issue = page_source(mut page,work)
+        assert work.source_issue == .Some(.Snapshot) && flow.queue_state(work) == .Bound
+    }
+}
+
+test "advisory budget observations last for one queue page" {
+    provide { sql.sqlite.Memory, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Live, UnsignedFixtures } {
+        bootstrap()?
+        let .Fleet(empty) = workers(.Restrict,START_RETRY)? else { assert false; return }
+        let pin = std.text.repeat("c",64)
+        let page = work_page()?
+        assert page_budget(mut page,pin)?.free == 0
+        assert page_budget(mut page,pin)?.free == 0
+        assert page.budgets.len() == 1
+        let other = std.text.repeat("d",64)
+        assert page_budget(mut page,other)?.free == 0
+        assert page.budgets.len() == 2
+        let target = flow.Placement { pin:pin.clone(),image:other,slots:1,
+            enrollment:std.text.repeat("b",64),daemon:std.text.repeat("a",64) }
+        assert workers(.Allow { generation:empty.generation.clone(),revision:0,target },START_RETRY)? is .Fleet(_)
+        let fresh = work_page()?
+        assert fresh.budgets.is_empty()
+        assert page_budget(mut fresh,pin)?.free == 1
+    }
+}
+
+test "guest queue observations distinguish source, graph and preparation state" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, std.sys.Clock.Live, UnsignedFixtures } {
+        bootstrap()?
+        let page = work_page()?
+        let scope = flow.ProbeScope { observer:"observer",host_boot:"host" }
+        let route = flow.GuestRoute { qualification:"domain",profile:"profile",scope }
+        let graph = flow.Graph { stages:[],guest:.Some(route) }
+        let work = flow.Work { id:"one",revision:1,source:"a",graph }
+        assert page_inputs(mut page,work)? == .Available
+        assert page.guests.len() == 1
+        page.guests[0].state = .SnapshotBlocked
+        work.id = "two"
+        assert page_inputs(mut page,work)? == .SnapshotBlocked
+        work.budget = .Some(flow.Budget { generation:"g",slots:1,free:0,
+            preparing:.Some(flow.GuestPreparation { run:"two",domain:"d",reserved:"a",deadline:"b",fenced:false }) })
+        assert page_inputs(mut page,work)? == .Available
+        assert page.guests.len() == 1
+        work.budget = .None
+        work.source = "b"
+        assert page_inputs(mut page,work)? == .Available
+        work.source = "a"
+        work.graph.worker = "changed"
+        assert page_inputs(mut page,work)? == .Available
+        assert page.guests.len() == 3
+    }
+}

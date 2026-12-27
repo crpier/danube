@@ -1,0 +1,62 @@
+namespace controller
+
+/// Execution state can progress and later dynamic passes can append
+/// stages. Neither may change a recipe, input grant or first observation.
+priv fn keeps_admission(first: flow.Graph, graph: flow.Graph) -> bool {
+    if first.worker != graph.worker || first.image != graph.image || first.checkout != graph.checkout ||
+        first.queue_seconds != graph.queue_seconds || first.branch_queue != graph.branch_queue ||
+        first.guest != graph.guest || first.imports != graph.imports || first.candidate != graph.candidate ||
+        first.shard != graph.shard || first.trial != graph.trial || !flow.prefix(first,graph) { return false }
+    if first.passes.is_empty() {
+        return graph.passes.is_empty() && first.stages.len() == graph.stages.len() && first.messages == graph.messages
+    }
+    !graph.passes.is_empty() && first.passes[0] == graph.passes[0]
+}
+
+/// Check retained material without evaluating Wasm or consulting a
+/// checkout. The immutable first pass also covers a subsequently expanded
+/// graph. Reruns may change execution mode and reuse prior results.
+priv fn retained_issue(source: str, graph: flow.Graph) -> Option<flow.SourceIssue>
+    needs { std.sys.Fs, AttemptVerifier } {
+    if !flow.needs_snapshot(graph) || graph.guest.is_some() { return .None }
+    if (try folder("objects")).is_err() { return .Some(.Snapshot) }
+    let snap = captured_inputs(source) ?? return .Some(.Snapshot)
+    if (try object(snap.module)).is_err() { return .Some(.Module) }
+    if !library_signatures(snap.libraries) { return .Some(.Library) }
+    if !graph.candidate.is_empty() && (try object(graph.candidate)).is_err() { return .Some(.Candidate) }
+    if snapshots.denied_pass(snap.plan,snap).is_some() || !snapshots.matches_inventory(snap,flow.Workspace {}) {
+        return .Some(.Plan)
+    }
+    let mode: snapshots.Execution = if graph.supervised || !graph.parent.is_empty() { .Supervised } else { .Retained }
+    let .Some(first) = snapshots.submission(snap,mode) else { return .Some(.Plan) }
+    if !keeps_admission(first,graph) { return .Some(.Plan) }
+    if graph.checkout.is_some() || graph.trial.is_some() {
+        let check = SourceCheck { source:source.clone(),checkout:graph.checkout.clone(),worker:graph.worker.clone(),
+            image:graph.image.clone(),observed:flow.Workspace {},admission:flow.validator_digest(first),trial:graph.trial.clone() }
+        if !matches_bindings(check,snap) { return .Some(.Activation) }
+    }
+    .None
+}
+
+/// Identical ready graphs can share the result of reading the same
+/// retained objects on this page. Never use a page for a fresh decision.
+priv struct ObservedSource { source: str, graph: flow.Graph, issue: Option<flow.SourceIssue> }
+
+priv fn page_source(mut page: WorkPage, work: flow.Work) -> Option<flow.SourceIssue>
+    needs { std.sys.Fs, AttemptVerifier } {
+    if work.graph.guest.is_some() || !flow.needs_snapshot(work.graph) || flow.conclusion(work.graph).is_some() { return .None }
+    if work.withdrawn || work.imports_blocked { return .None }
+    if !pending_assignment(work) {
+        // An accepted discovery result can trigger replay before the
+        // other jobs in its stage finish. No extra job need be queued yet.
+        if !work.graph.supervised || work.graph.cancelled { return .None }
+        let .Some(id) = flow.waiting(work.graph) else { return .None }
+        if flow.evidence(work.graph,id).is_none() { return .None }
+    }
+    for row in page.sources {
+        if row.source == work.source && row.graph == work.graph { return row.issue }
+    }
+    let issue = retained_issue(work.source,work.graph)
+    page.sources.push(ObservedSource { source:work.source.clone(),graph:work.graph.clone(),issue })
+    issue
+}

@@ -1,0 +1,58 @@
+namespace example
+
+/// The shell only copies and validates names. Blood uses the resulting data
+/// to construct the next stage. Nothing from the file becomes shell source.
+pub fn components(mut plan: ci.Plan) needs { ci.Results, ci.Logging } fails { ci.ReadError } {
+    ci.log(mut plan, .Info, "components", "Reading component names", [])
+    let discover = ci.Task {
+        id: "discover", label: "Read components", input: "components",
+        script: r#"printf '%s' "$1" | awk '
+          !/^[a-z][a-z0-9-]*$/ || length > 24 || seen[$0]++ || NR > 8 { bad=1 }
+          { print }
+          END { if (bad || !NR) exit 1 }
+        ' || { echo 'Expected 1 to 8 distinct component names' >&2; exit 1; }"#,
+    }
+    plan.stages.push(ci.Stage { label: "Discover", tasks: [discover.clone()] })
+    let names = ci.value(mut plan, ci.stdout(discover))?
+    let checks: Vec<ci.Task> = []
+    let outputs: Vec<ci.Output<ci.Text>> = []
+    for name in std.text.lines(names) {
+        let task = ci.Task {
+            id: "check-$name", label: "Check $name", dependencies: ci.inputs([ci.stdout(discover)]),
+            script: r#"name=${0#check-}; printf '%s' "$2" | grep -Fxq "$name"; printf '%s' "$name""#,
+        }
+        outputs.push(ci.stdout(task))
+        checks.push(task)
+    }
+    if checks.is_empty() || checks.len() > 8 { fail ci.ReadError.Diverged }
+    ci.log(mut plan, .Info, "components", "Planning checks", [ci.field("count", "${checks.len()}")])
+    plan.stages.push(ci.Stage { label: "Check", tasks: checks })
+    let first = ci.value(mut plan, outputs[0])?
+    ci.log(mut plan, .Debug, "components", "Planning verification", [ci.field("first", first)])
+    let verify = ci.Task {
+        id: "verify", label: "Verify starting with $first", dependencies: ci.inputs(outputs),
+        script: r#"shift; printf 'Verified: %s\n' "$*""#,
+    }
+    plan.stages.push(ci.Stage { label: "Verify", tasks: [verify] })
+}
+
+test "discovery replays exactly the requested outputs in declaration order" {
+    let initial = ci.Plan { stages: [] }
+    provide { ci.Playback([]), ci.Capture } {
+        assert (try components(mut initial)) is .Err(ci.ReadError.Pending)
+    }
+    assert initial.waiting == .Some("discover")
+    assert initial.messages.len() == 1
+    assert initial.stages.len() == 1
+    let second = ci.Plan { stages: [] }
+    provide { ci.Playback([ci.Answer { job: "discover", stdout: "web\napi\n" }]), ci.Capture } {
+        assert (try components(mut second)) is .Err(ci.ReadError.Pending)
+    }
+    assert second.waiting == .Some("check-web")
+    assert second.messages.len() == 2 && second.messages[0] == initial.messages[0]
+    assert second.stages[1].tasks.len() == 2
+    let wrong = ci.Plan { stages: [] }
+    provide { ci.Playback([ci.Answer { job: "check-api", stdout: "api" }]), ci.Silent } {
+        assert (try components(mut wrong)) is .Err(ci.ReadError.Diverged)
+    }
+}

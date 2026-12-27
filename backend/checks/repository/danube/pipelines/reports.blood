@@ -1,0 +1,26 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let suite = ci.Task {
+        id: "suite", label: "Unit tests", testing: ci.junit(.Required), retry: ci.manual_retry(300),
+        artifact: "payload",
+        script: r#"echo 'ordinary output'
+            echo 'unverified' > "$DANUBE_ARTIFACT"
+            echo '<testsuite tests="3" failures="1" skipped="1">
+                <testcase name="passes"/>
+                <testcase name="formats" classname="Version" file="src/version.blood" line="42">
+                  <failure message="Expected 2 &amp; got 1">private stack trace</failure>
+                </testcase>
+                <testcase name="later"><skipped/></testcase>
+            </testsuite>' > "$DANUBE_REPORT""#,
+    }
+    let advisory = ci.Task {
+        id: "advisory", label: "Advisory", testing: ci.json_tests(.Diagnostic),
+        script: r#"echo '[{"name":"pending","result":"failed"}]' > "$DANUBE_REPORT""#,
+    }
+    let consumer = ci.Task {
+        id: "consumer", label: "Consumer", dependencies: ci.inputs([ci.stdout(suite)]), script: "exit 1",
+    }
+    plan.stages.push(ci.Stage { label: "Check", tasks: [suite, advisory] })
+    plan.stages.push(ci.Stage { label: "Verify", tasks: [consumer] })
+}

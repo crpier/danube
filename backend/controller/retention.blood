@@ -1,0 +1,201 @@
+namespace controller
+
+/// The controller owns both the state directory and database.
+/// A pending admission, reader or backup cannot overlap this inventory.
+/// Every stored candidate pins its exact receipts, including before its
+/// first test and after a review closes.
+priv fn candidate_holds(id: str, name: str) -> Vec<str>
+    needs { std.sys.Fs, sql.Db } fails { BackupError, sql.Error } {
+    let pins: Vec<str> = []
+    let entries = listing("objects")?
+    if entries.len() > 8192 { fail refuse("Too many retained objects") }
+    for item in entries {
+        if item.name == "artifacts" { continue }
+        let data = object(item.name,snapshots.SNAPSHOT_BYTES)?
+        if data.len() > 1048576 { continue }
+        let text = data.into_str() ?? continue
+        let candidate = std.json.decode<flow.Candidate>(text) ?? continue
+        if !flow.matches_candidate(candidate.components, item.name) { fail refuse("Invalid candidate identity") }
+        for entry in candidate.components {
+            let .Some(run) = read_run(entry.run)? else { fail refuse("Missing candidate run") }
+            if flow.receipt_for(entry.alias, run.id, run.source, run.graph, entry.job) != .Some(entry.clone()) ||
+                expired_jobs(run)?.contains(entry.job) { fail refuse("Invalid candidate receipt") }
+            if entry.run == id && entry.job == name { pins.push(item.name.clone()) }
+        }
+    }
+    pins.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    pins
+}
+
+@derive(std.Json)
+priv struct RetentionView { receipt: Custody, candidates: Vec<str> }
+
+@derive(Copy, Eq)
+priv enum CustodyDecision { Apply, Replay, Stale }
+
+priv fn custody_decision(record: Custody, expected: u64, action: Disposition, reason: str,
+    until: str = "", elapsed: Option<u64> = .None) -> CustodyDecision {
+    if expected == record.revision { return .Apply }
+    if record.revision > 0 && expected == record.revision-1 &&
+        record.history[expected].action == action && record.history[expected].reason == reason &&
+        record.history[expected].until == until && record.history[expected].elapsed == elapsed { return .Replay }
+    .Stale
+}
+
+/// Both live holds and offline maintenance compare the complete history
+/// and immutable producer identity inside the serialized writer.
+priv fn append_custody(tx: sql.Tx, mut record: Custody, action: Disposition, reason: str,
+    until: str = "", elapsed: Option<u64> = .None)
+    -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let change = ChangeOfCustody { action,reason:reason.clone(),recorded:std.time.format_rfc3339(std.sys.Clock.wall()),
+        until:until.clone(),elapsed }
+    let prior = std.json.encode(record.history)
+    if !apply_change(mut record,change) { return false }
+    let updated = std.json.encode(record.history)
+    if updated.len() > 262144 { fail sql.Error.Decode }
+    let id = record.run
+    let name = record.job
+    let attempt = record.attempt
+    let digest = record.artifact.digest
+    let n = tx.exec(sql"UPDATE custody SET history=$updated WHERE run=$id AND job=$name AND attempt=$attempt AND digest=$digest AND history=$prior")?
+    if n != 1 { fail sql.Error.Decode }
+    let row = CustodyRow { run:id.clone(),job:name.clone(),attempt:attempt.clone(),digest:digest.clone(),history:prior }
+    let before = custody_checksum(row)
+    row.history = updated
+    let after = custody_checksum(row)
+    if tx.exec(sql"UPDATE custody_heads SET checksum=$after WHERE attempt=$attempt AND checksum=$before")? != 1 {
+        fail sql.Error.Decode
+    }
+    true
+}
+
+priv fn hold_view(record: Custody, generation: str) -> flow.ArtifactHolds {
+    flow.ArtifactHolds { run:record.run.clone(),job:record.job.clone(),attempt:record.attempt.clone(),
+        artifact:record.artifact.clone(),revision:record.revision,expired:record.expired,
+        holds:record.holds.clone(),generation:generation.clone(),deadlines:record.deadlines.clone(),elapsed:record.elapsed }
+}
+
+/// No scan of the mutable candidate directory here: adding or removing
+/// a named hold cannot expire a receipt or remove a candidate pin.
+priv fn artifact_holds(q: flow.HoldRequest) -> flow.Reply
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    if !flow.valid_hold_request(q) { return .Conflict }
+    let .Some(run) = read_run(q.run)? else { return .Missing }
+    let .Some(job) = flow.producer(run.graph,q.job,run.graph.stages.len()) else { return .Missing }
+    if !(job.phase is .Finished { outcome:.Succeeded, .. }) || job.artifact.is_empty() { return .Conflict }
+    let evidence = sql.tx { mut tx: sql.Tx =>
+        let history = replay_run(tx,run,false)?
+        (disposition(tx,run.id,run.graph,job)?,recovery_generation(tx)?,history.proofs)
+    }?
+    let (record,generation,proofs) = evidence
+    verify_attempts(proofs)?
+    if q.change is .Some(change) {
+        if change.generation != generation || change.digest != record.artifact.digest { return .Conflict }
+        let action = match change.action { .Add => Disposition.Hold, .Remove => Disposition.Release }
+        let decision = custody_decision(record,change.revision,action,change.reason,change.until)
+        if decision == .Stale { return .Conflict }
+        if decision == .Apply {
+            if record.expired || !valid_product(record.artifact,job.artifact_files) { return .Conflict }
+            let applied = sql.tx_write { mut tx: sql.Tx =>
+                if recovery_generation(tx)? != generation { return false }
+                append_custody(tx,mut record,action,change.reason,change.until)?
+            }?
+            if !applied { return .Conflict }
+        }
+    }
+    let view = hold_view(record,generation)
+    if !flow.valid_holds(q,view) { fail sql.Error.Decode }
+    .Holds(view)
+}
+
+priv fn retention(args: [str]) needs { std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Stdio }
+    fails { BackupError, sql.Error } {
+    let id = args[1]
+    let name = args[2]
+    let .Some(run) = read_run(id)? else { fail refuse("Missing producer") }
+    let .Some(job) = flow.producer(run.graph, name, run.graph.stages.len()) else { fail refuse("Missing job") }
+    if !(job.phase is .Finished { outcome: .Succeeded, .. }) || job.artifact.is_empty() {
+        fail refuse("Select a directly executed artifact producer")
+    }
+    let pins = candidate_holds(id, name)?
+    let record = sql.tx { mut tx: sql.Tx => disposition(tx, id, run.graph, job)? }?
+    if args.len() > 3 {
+        let .Some(opts) = flow.retention_options(args) else { fail refuse("Invalid retention options") }
+        let restored = recovery()?
+        if restored is .Some(r) {
+            if opts.generation != r.generation { fail refuse("Expected --recovery GENERATION from audit") }
+        } else if !opts.generation.is_empty() { fail refuse("Unexpected recovery generation") }
+        let action = match args[3] {
+            "hold" => Disposition.Hold, "release" => Disposition.Release, "expire" => Disposition.Expire,
+            _ => fail refuse("Expected hold, release or expire"),
+        }
+        if args[4] != record.artifact.digest || !flow.token(args[6]) { fail refuse("Wrong digest or invalid reason") }
+        let expected = std.num.parse_u64(args[5]) ?? fail refuse("Invalid custody revision")
+        let decision = custody_decision(record,expected,action,args[6],opts.until,opts.elapsed)
+        if decision == .Stale { fail refuse("Stale custody revision") }
+        if decision == .Apply {
+            if action == .Expire && !pins.is_empty() { fail refuse("Artifact held by a candidate") }
+            let applied = sql.tx_write { mut tx: sql.Tx =>
+                append_custody(tx,mut record,action,args[6],opts.until,opts.elapsed)?
+            }?
+            if !applied { fail refuse("Artifact expired, held or invalid hold change") }
+        }
+    }
+    let view = RetentionView { receipt: record, candidates: pins }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail refuse("Cannot write retention status")
+}
+
+/// Recompute the complete set of producers under exclusive ownership. A
+/// repeated delete after a new upload will see a different generation even
+/// if that later upload has also expired. Never collect untracked staging.
+priv fn prune_digest(q: flow.PruneRequest, activity: Option<i64>) -> flow.PrunePlan
+    needs { std.sys.Fs, sql.Db } fails { BackupError, sql.Error } {
+    if !flow.valid_prune(q) { fail refuse("Invalid prune request") }
+    let digest = q.digest
+    let _ = candidate_holds("", "")?
+    let rows = sql.query_as<CustodyRow>(
+        "SELECT run,job,attempt,digest,history FROM custody WHERE digest=? ORDER BY run,job LIMIT 4097", [sql.text(digest)])?
+    if rows.is_empty() || rows.len() > 4096 { fail refuse("Expected 1 to 4096 known producers") }
+    let plan = flow.PrunePlan {
+        digest: digest.clone(), generation: sha("danube-prune-v1:$digest"), references: rows.len(), live: 0, present: false,
+    }
+    if recovery()? is .Some(r) { plan.generation = sha("${plan.generation}:${r.generation}") }
+    if activity is .Some(revision) {
+        plan.generation = sha("danube-live-prune-v1:$revision:${plan.generation}")
+    }
+    for row in rows {
+        let events = std.json.decode<Vec<ChangeOfCustody>>(row.history) ?? fail sql.Error.Decode
+        if events.is_empty() || events[events.len() - 1].action != .Expire { plan.live += 1 }
+        plan.generation = sha("${plan.generation}:${row.run}:${row.job}:${row.attempt}:${sha(row.history)}")
+    }
+    let path = "objects/artifacts/$digest"
+    folder("objects/artifacts")?
+    let verified: Option<std.sys.Stat> = .None
+    for item in listing("objects/artifacts")? {
+        if item.name != digest { continue }
+        let (stat,_) = stored_inventory(digest,false)?
+        verified = .Some(stat)
+        plan.present = true
+    }
+    if q.expect is .Some(expected) {
+        if plan.generation != expected { fail refuse("Stale prune generation") }
+        if plan.live != 0 { fail refuse("Artifact has live references") }
+        let dir = std.sys.Fs.open("objects/artifacts", .ReadNonBlockNoFollow) ?? fail refuse("Cannot open artifact directory")
+        defer std.sys.Fs.close_quiet(move dir)
+        if plan.present {
+            let named = std.sys.Fs.lstat(path) ?? fail refuse("Cannot inspect expired artifact")
+            if verified != .Some(named) { fail refuse("Expired artifact changed before removal") }
+            std.sys.Fs.remove(path) ?? fail refuse("Cannot remove expired artifact")
+            plan.present = false
+        }
+        std.sys.Fs.sync(dir, .Stable) ?? fail refuse("Recheck artifact deletion")
+    }
+    if !flow.valid_prune_plan(q,plan) { fail refuse("Inconsistent prune inventory") }
+    plan
+}
+
+priv fn prune(args: [str]) needs { std.sys.Fs, sql.Db, std.sys.Stdio } fails { BackupError, sql.Error } {
+    let q = flow.PruneRequest { digest:args[1].clone(),expect:if args.len() == 4 { .Some(args[3].clone()) } else { .None } }
+    let plan = prune_digest(q,.None)?
+    std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail refuse("Cannot write prune status")
+}

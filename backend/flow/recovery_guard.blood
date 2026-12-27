@@ -1,0 +1,109 @@
+namespace flow
+
+/// These keys only countersign initial setup and resumption. They cannot
+/// identify a member, a login, a service or a release reviewer.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Custodian { pub person: PersonId, pub key: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RecoveryGuard { pub first: Custodian, pub second: Custodian }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RecoveryRequest {
+    pub installation: InstallationId, pub guard: RecoveryGuard,
+    pub previous: str, pub suspension: str, pub generation: str,
+    pub proposed: str, pub reason: str, pub nonce: str, pub issued: str, pub expires: str,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RecoveryApproval { pub request: RecoveryRequest, pub first: str, pub second: str }
+
+pub service RecoveryWitness {
+    fn directory(revision: str) -> Option<RosterRecord>;
+    fn accepts(who: Custodian, packet: str, signature: str) -> bool;
+    fn membership(request: MembershipRequest, signature: str) -> bool;
+    fn authorized_login(invitation: LoginInvitation, signature: str) -> bool;
+}
+
+pub fn verified_recovery(proof: RecoveryApproval) -> bool needs { RecoveryWitness } {
+    let packet = recovery_packet(proof.request)
+    RecoveryWitness.accepts(proof.request.guard.first,packet,proof.first) &&
+        RecoveryWitness.accepts(proof.request.guard.second,packet,proof.second)
+}
+
+/// Read canonical, content-addressed records back to the independently
+/// pinned setup. Checking just the latest record would let a later routine
+/// observation hide a missing or invalid resumption.
+pub fn recovery_history(root: str, revision: str, current: RosterRecord) -> bool needs { RecoveryWitness } {
+    if !digest(root) || current.guard.is_none() { return false }
+    let id = revision.clone()
+    let record = current.clone()
+    loop {
+        if record.unlock is .Some(proof) && !verified_recovery(proof) { return false }
+        if record.enrollment is .Some(proof) && record.roster.login_policy.is_some() &&
+            !RecoveryWitness.authorized_login(proof.invitation,proof.authorization) { return false }
+        if record.previous.is_empty() { return id == root && record.number == 1 }
+        let .Some(prior) = RecoveryWitness.directory(record.previous) else { return false }
+        if !roster_successor(prior,record) || !verified_memberships(prior,record) { return false }
+        id = record.previous.clone()
+        record = prior
+    }
+}
+
+pub fn recovery_packet(q: RecoveryRequest) -> str { "danube-directory-recovery-v1\n${std.json.encode(q)}\n" }
+
+priv fn valid_guard(guard: RecoveryGuard) -> bool {
+    let a = guard.first
+    let b = guard.second
+    token(a.person.name) && token(b.person.name) && a.person != b.person &&
+        reviewer_key(a.key) && reviewer_key(b.key) && a.key != b.key
+}
+
+pub fn live_recovery_request(q: RecoveryRequest, now: i64) -> bool {
+    let start = std.time.parse_rfc3339(q.issued) ?? return false
+    let end = std.time.parse_rfc3339(q.expires) ?? return false
+    if start.ns < 0 || now < start.ns || now >= end.ns || end.ns-start.ns > 300_000_000_000 ||
+        std.time.format_rfc3339(start) != q.issued || std.time.format_rfc3339(end) != q.expires { return false }
+    if q.previous.is_empty() {
+        if !q.suspension.is_empty() || !q.generation.is_empty() { return false }
+    } else if !digest(q.previous) || !digest(q.suspension) ||
+        (!q.generation.is_empty() && !digest(q.generation)) { return false }
+    token(q.reason) && digest(q.installation.id) && digest(q.nonce) && digest(q.proposed) && valid_guard(q.guard)
+}
+
+priv fn independent_custodian(who: Custodian, roster: Roster) -> bool {
+    for m in roster.members {
+        if who.person.name == m.id || who.key == m.key { return false }
+        for login in m.logins { if who.key == login.key { return false } }
+        if m.job_service is .Some(service) && service.retired.contains(who.key) { return false }
+    }
+    true
+}
+
+pub fn recovery_proposal(q: RecoveryRequest, roster: Roster, now: i64) -> bool {
+    let .Some(end) = roster_deadline(roster) else { return false }
+    let issued = std.time.parse_rfc3339(q.issued) ?? return false
+    live_recovery_request(q,now) && issued.ns >= end-86_400_000_000_000 && now < end &&
+        independent_custodian(q.guard.first,roster) && independent_custodian(q.guard.second,roster) &&
+        q.proposed == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(roster))))
+}
+
+priv fn guarded_roster(record: RosterRecord, at: i64) -> bool {
+    let .Some(guard) = record.guard else { return record.unlock.is_none() }
+    if record.retired_logins.contains(guard.first.key) || record.retired_logins.contains(guard.second.key) { return false }
+    if record.retired_services.contains(guard.first.key) || record.retired_services.contains(guard.second.key) { return false }
+    if record.installation.is_none() || !valid_guard(guard) || !independent_custodian(guard.first,record.roster) ||
+        !independent_custodian(guard.second,record.roster) { return false }
+    if record.number != 1 && !record.reset { return record.unlock.is_none() }
+    let .Some(proof) = record.unlock else { return false }
+    let q = proof.request
+    record.enrollment.is_none() && record.installation == .Some(q.installation.clone()) &&
+        guard == q.guard && record.previous == q.previous && record.generation == q.generation &&
+        record.reset == !q.suspension.is_empty() && recovery_proposal(q,record.roster,at) &&
+        !proof.first.is_empty() && !proof.second.is_empty() && proof.first != proof.second &&
+        proof.first.len() <= 1024 && proof.second.len() <= 1024
+}

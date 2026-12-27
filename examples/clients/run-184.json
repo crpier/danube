@@ -1,0 +1,240 @@
+{
+  "kind": "client-scenario",
+  "version": 1,
+  "description": "Hosted two-service run. Each event replaces whole visible entities by id. Commands and reconnect cases branch from the indicated snapshot or event. All identifiers, cursors, contexts and artifact labels are illustrative.",
+  "base": "/api/v1/orgs/o1",
+  "clock": "2026-12-20T14:31:00Z",
+  "timeline": [
+    {"at": "2026-12-20T14:31:00Z", "operator": "op14", "observer": "s1"},
+    {"at": "2026-12-20T14:31:02Z", "operator": "op15"},
+    {"at": "2026-12-20T14:31:50Z", "operator": "op16", "logs": "log1"},
+    {"at": "2026-12-20T14:32:00Z", "operator": "op17", "logs": "log2"},
+    {"at": "2026-12-20T14:34:00Z", "command": "retry", "operator": "op18"},
+    {"at": "2026-12-20T14:34:03Z", "operator": "op19"},
+    {"at": "2026-12-20T14:35:00Z", "operator": "op20", "observer": "s2"},
+    {"at": "2026-12-20T14:36:00Z", "command": "review", "operator": "op21"},
+    {"at": "2026-12-20T14:36:10Z", "operator": "op22"},
+    {"at": "2026-12-20T14:38:00Z", "operator": "op23", "observer": "s3"}
+  ],
+  "operatorDetails": {
+    "at": "op17",
+    "run": {"id": "r184", "pipeline": "validate-and-promote", "definition": "D7", "trigger": "push", "ref": "refs/heads/main", "sourceRevision": "91bd7f2", "startedAt": "2026-12-20T14:31:00Z"},
+    "attempt": {"id": "aw1", "jobId": "jw", "worker": "worker-2", "input": "source-184", "image": "test-runner-I4", "startedAt": "2026-12-20T14:31:18Z", "finishedAt": "2026-12-20T14:32:00Z", "outputReceipts": []},
+    "tests": [{"id": "t7", "attemptId": "aw1", "name": "checkout returns success", "result": "failed", "logRecord": "l2", "file": "checkout.spec.ts", "line": 73, "message": "Expected 200, got 503"}]
+  },
+  "operator": {
+    "viewer": "operator",
+    "snapshot": {
+      "runId": "r184",
+      "number": 184,
+      "revision": 14,
+      "cursor": "op14",
+      "entities": [
+        {"kind": "run", "id": "r184", "state": "active", "sourceCheck": "pending", "warnings": []},
+        {"kind": "job", "id": "jd", "label": "discover", "state": "executing"},
+        {"kind": "group", "id": "gb", "label": "build", "membership": "pending"},
+        {"kind": "gate", "id": "gp", "label": "production", "state": "waiting", "waitingFor": ["gb"]}
+      ]
+    },
+    "events": [
+      {
+        "type": "run.changed", "baseRevision": 14, "revision": 15, "cursor": "op15",
+        "upsert": [
+          {"kind": "job", "id": "jd", "label": "discover", "state": "finished", "conclusion": "succeeded"},
+          {"kind": "group", "id": "gb", "label": "build", "membership": "complete", "members": ["ja", "jw"]},
+          {"kind": "job", "id": "ja", "label": "build[api]", "state": "queued"},
+          {"kind": "job", "id": "jw", "label": "build[web]", "state": "queued"}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 15, "revision": 16, "cursor": "op16",
+        "upsert": [
+          {"kind": "job", "id": "ja", "label": "build[api]", "state": "finished", "conclusion": "succeeded", "artifactId": "api-v1"},
+          {"kind": "job", "id": "jw", "label": "build[web]", "state": "executing", "attempts": ["aw1"]},
+          {"kind": "attempt", "id": "aw1", "number": 1, "state": "running"},
+          {"kind": "gate", "id": "gp", "label": "production", "state": "waiting", "waitingFor": ["jw"]}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 16, "revision": 17, "cursor": "op17",
+        "upsert": [
+          {"kind": "attempt", "id": "aw1", "number": 1, "state": "finished", "outcome": "failed", "reason": {"code": "process_exit", "exitCode": 1}},
+          {"kind": "job", "id": "jw", "label": "build[web]", "state": "awaiting_retry", "attempts": ["aw1"], "decisionRevision": 3, "retryDeadline": "2026-12-20T14:42:00Z", "allowedActions": ["read_logs", "read_tests", "retry_attempt", "finish_as_failed"]}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 17, "revision": 18, "cursor": "op18",
+        "upsert": [
+          {"kind": "job", "id": "jw", "label": "build[web]", "state": "queued", "attempts": ["aw1"], "reservedAttemptNumber": 2, "decisionRevision": 4, "allowedActions": ["read_logs", "read_tests"]}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 18, "revision": 19, "cursor": "op19",
+        "upsert": [
+          {"kind": "job", "id": "jw", "label": "build[web]", "state": "executing", "attempts": ["aw1", "aw2"]},
+          {"kind": "attempt", "id": "aw2", "number": 2, "state": "running"}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 19, "revision": 20, "cursor": "op20",
+        "upsert": [
+          {"kind": "attempt", "id": "aw2", "number": 2, "state": "finished", "outcome": "succeeded"},
+          {"kind": "job", "id": "jw", "label": "build[web]", "state": "finished", "conclusion": "succeeded", "attempts": ["aw1", "aw2"], "artifactId": "web-v2"},
+          {"kind": "run", "id": "r184", "state": "active", "sourceCheck": "passed", "warnings": ["recovered_attempt"]},
+          {"kind": "gate", "id": "gp", "label": "production", "state": "awaiting_approval", "approvalId": "p8", "artifactIds": ["api-v1", "web-v2"]}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 20, "revision": 21, "cursor": "op21",
+        "upsert": [
+          {"kind": "gate", "id": "gp", "label": "production", "state": "approved", "approvalId": "p8", "artifactIds": ["api-v1", "web-v2"]}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 21, "revision": 22, "cursor": "op22",
+        "upsert": [
+          {"kind": "gate", "id": "gp", "label": "production", "state": "dispatched", "approvalId": "p8", "operationId": "d9", "artifactIds": ["api-v1", "web-v2"]}
+        ]
+      },
+      {
+        "type": "run.changed", "baseRevision": 22, "revision": 23, "cursor": "op23",
+        "upsert": [
+          {"kind": "gate", "id": "gp", "label": "production", "state": "verified", "approvalId": "p8", "operationId": "d9", "artifactIds": ["api-v1", "web-v2"]},
+          {"kind": "run", "id": "r184", "state": "finished", "conclusion": "succeeded", "sourceCheck": "passed", "warnings": ["recovered_attempt"]}
+        ]
+      }
+    ],
+    "finalSnapshot": {
+      "runId": "r184",
+      "number": 184,
+      "revision": 23,
+      "cursor": "op23",
+      "entities": [
+        {"kind": "run", "id": "r184", "state": "finished", "conclusion": "succeeded", "sourceCheck": "passed", "warnings": ["recovered_attempt"]},
+        {"kind": "job", "id": "jd", "label": "discover", "state": "finished", "conclusion": "succeeded"},
+        {"kind": "group", "id": "gb", "label": "build", "membership": "complete", "members": ["ja", "jw"]},
+        {"kind": "gate", "id": "gp", "label": "production", "state": "verified", "approvalId": "p8", "operationId": "d9", "artifactIds": ["api-v1", "web-v2"]},
+        {"kind": "job", "id": "ja", "label": "build[api]", "state": "finished", "conclusion": "succeeded", "artifactId": "api-v1"},
+        {"kind": "job", "id": "jw", "label": "build[web]", "state": "finished", "conclusion": "succeeded", "attempts": ["aw1", "aw2"], "artifactId": "web-v2"},
+        {"kind": "attempt", "id": "aw1", "number": 1, "state": "finished", "outcome": "failed", "reason": {"code": "process_exit", "exitCode": 1}},
+        {"kind": "attempt", "id": "aw2", "number": 2, "state": "finished", "outcome": "succeeded"}
+      ]
+    }
+  },
+  "diagnosisAtOp17": {
+    "runId": "r184", "jobId": "jw", "attemptId": "aw1",
+    "jobLabel": "build[web]", "jobState": "awaiting_retry", "attemptNumber": 1, "attemptOutcome": "failed", "sourceCheck": "pending",
+    "decisionRevision": 3, "retryDeadline": "2026-12-20T14:42:00Z",
+    "failure": {"code": "process_exit", "exitCode": 1},
+    "evidence": [{"kind": "test", "id": "t7", "message": "Expected 200, got 503", "file": "checkout.spec.ts", "line": 73}],
+    "logCompleteness": "complete", "waitingConsumers": ["gp"], "truncated": false,
+    "allowedActions": ["read_logs", "read_tests", "retry_attempt", "finish_as_failed"]
+  },
+  "logPages": [
+    {"attemptId": "aw1", "after": null, "records": [{"id": "l1", "stream": "stdout", "text": "Running checkout.spec"}], "next": "log1", "state": "streaming"},
+    {"attemptId": "aw1", "after": "log1", "records": [{"id": "l2", "stream": "stderr", "text": "Expected 200, got 503"}], "next": "log2", "state": "complete"}
+  ],
+  "retry": {
+    "at": "op17", "now": "2026-12-20T14:34:00Z", "viewer": "operator",
+    "method": "POST", "path": "/jobs/jw/retry",
+    "headers": {"Idempotency-Key": "\"k-retry\""},
+    "body": {"context": "ctx-op", "expectedDecisionRevision": 3},
+    "response": {"status": 202, "body": {"commandId": "cmd7", "result": "retry_queued", "jobId": "jw", "decisionRevision": 4, "reservedAttemptNumber": 2}},
+    "lostReply": {"repeatAt": "op19", "sameResponse": true, "additionalReservations": 0}
+  },
+  "finishFailed": {
+    "at": "op17", "now": "2026-12-20T14:33:00Z", "viewer": "operator",
+    "method": "POST", "path": "/jobs/jw/finish-failed",
+    "headers": {"Idempotency-Key": "\"k-finish\""},
+    "body": {"context": "ctx-op", "expectedDecisionRevision": 3},
+    "response": {"status": 200, "body": {"commandId": "cmd11", "result": "failure_committed", "jobId": "jw", "decisionRevision": 4}},
+    "lostReply": {"repeatAt": "failed18", "sameResponse": true, "additionalDecisions": 0}
+  },
+  "failureBranch": {
+    "from": {"operator": "op17", "observer": "s1"},
+    "triggers": [
+      {"at": "2026-12-20T14:33:00Z", "command": "finishFailed", "historyReason": "operator_closed"},
+      {"at": "2026-12-20T14:42:00Z", "timeout": "retryDeadline", "historyReason": "window_expired"}
+    ],
+    "operator": {
+      "type": "run.changed", "baseRevision": 17, "revision": 18, "cursor": "failed18",
+      "upsert": [
+        {"kind": "job", "id": "jw", "label": "build[web]", "state": "finished", "conclusion": "failed", "attempts": ["aw1"], "decisionRevision": 4, "allowedActions": ["read_logs", "read_tests"]},
+        {"kind": "gate", "id": "gp", "label": "production", "state": "blocked", "blockedBy": ["jw"]},
+        {"kind": "run", "id": "r184", "state": "finished", "conclusion": "failed", "sourceCheck": "failed", "warnings": [], "allowedActions": ["preview_linked_rerun"]}
+      ]
+    },
+    "observer": {
+      "type": "run.changed", "baseRevision": 1, "revision": 2, "cursor": "failed2",
+      "upsert": [{"kind": "run", "id": "r184", "state": "finished", "conclusion": "failed", "sourceCheck": "failed"}]
+    }
+  },
+  "alternatives": [
+    {"at": "op18", "change": "new key, same expected decision revision", "status": 409, "code": "stale_decision", "currentDecisionRevision": 4},
+    {"at": "op18", "change": "same key, expected decision revision changed to 4", "status": 409, "code": "key_reused"},
+    {"at": "op17", "change": "first submission at 2026-12-20T14:42:00Z", "status": 409, "code": "retry_closed", "sourceCheck": "failed", "production": "blocked"},
+    {"at": "op17", "change": "read-only developer submits a retry with own context", "status": 403, "code": "action_denied"},
+    {"at": "op20", "change": "stream resumes from op17 with retained history", "status": 200, "cursors": ["op18", "op19", "op20"]},
+    {"at": "op20", "change": "op17 cursor expired", "status": 410, "code": "cursor_expired", "refetchRevision": 20},
+    {"at": "op20", "change": "operator loses run visibility", "stream": "close_and_clear", "snapshotStatus": 404, "code": "not_found"},
+    {"at": "op20", "change": "review binding superseded before submission", "status": 409, "code": "review_superseded", "dispatch": false}
+  ],
+  "review": {
+    "at": "op20", "viewer": "reviewer", "humanConfirmation": "verified_for_binding_b8",
+    "summary": {"id": "p8", "revision": 2, "bindingId": "b8", "target": "production", "artifactIds": ["api-v1", "web-v2"], "slot": "release", "state": "awaiting_approval"},
+    "packet": {
+      "action": "deployment.start", "requester": "dev", "bindingId": "b8",
+      "source": {"runId": "r184", "revision": "91bd7f2", "definition": "D7"},
+      "target": "production", "expectedGeneration": "prod12", "config": "cfg4", "policy": "policy3",
+      "comparison": [
+        {"component": "api", "current": "api-v0", "proposed": "api-v1", "tests": "passed", "provenance": "verified"},
+        {"component": "web", "current": "web-v1", "proposed": "web-v2", "tests": "passed", "provenance": "verified", "warnings": ["recovered_attempt"]}
+      ],
+      "order": ["api", "web"], "intermediateCompatibility": "verified",
+      "slots": [{"id": "release", "eligibleVia": "team:release-managers", "state": "open"}],
+      "votes": [], "allowedActions": ["approve", "reject"], "requiresHumanConfirmation": true,
+      "openedAt": "2026-12-20T14:35:00Z", "deadline": "2026-12-21T14:35:00Z"
+    },
+    "method": "POST", "path": "/approvals/p8/votes",
+    "headers": {"Idempotency-Key": "\"k-vote\""},
+    "body": {"context": "ctx-review", "expectedRevision": 2, "bindingId": "b8", "slot": "release", "decision": "approve"},
+    "response": {"status": 200, "body": {"commandId": "cmd8", "result": "vote_recorded", "approvalId": "p8", "revision": 3, "state": "approved"}},
+    "lostReply": {"repeatAt": "op21", "sameResponse": true, "additionalVotes": 0}
+  },
+  "reject": {
+    "at": "op20", "now": "2026-12-20T14:36:00Z", "viewer": "reviewer", "humanConfirmation": "verified_for_binding_b8",
+    "method": "POST", "path": "/approvals/p8/votes",
+    "headers": {"Idempotency-Key": "\"k-reject\""},
+    "body": {"context": "ctx-review", "expectedRevision": 2, "bindingId": "b8", "slot": "release", "decision": "reject", "reason": "Hold for compatibility review"},
+    "response": {"status": 200, "body": {"commandId": "cmd12", "result": "vote_recorded", "approvalId": "p8", "revision": 3, "state": "rejected"}},
+    "lostReply": {"repeatAt": "rejected21", "sameResponse": true, "additionalVotes": 0}
+  },
+  "rejectionBranch": {
+    "from": {"operator": "op20", "observer": "s2"},
+    "triggers": [{"at": "2026-12-20T14:36:00Z", "command": "reject", "historyReason": "review_rejected"}],
+    "operator": {
+      "type": "run.changed", "baseRevision": 20, "revision": 21, "cursor": "rejected21",
+      "upsert": [
+        {"kind": "gate", "id": "gp", "label": "production", "state": "rejected", "approvalId": "p8", "artifactIds": ["api-v1", "web-v2"]},
+        {"kind": "run", "id": "r184", "state": "finished", "conclusion": "failed", "sourceCheck": "passed", "warnings": ["recovered_attempt"]}
+      ]
+    },
+    "observer": {
+      "type": "run.changed", "baseRevision": 2, "revision": 3, "cursor": "rejected3",
+      "upsert": [{"kind": "run", "id": "r184", "state": "finished", "conclusion": "failed", "sourceCheck": "passed"}]
+    }
+  },
+  "readOnlyDeveloperAtFailure": {
+    "diagnosisSameAs": "diagnosisAtOp17",
+    "replaceAllowedActions": ["read_logs", "read_tests"]
+  },
+  "observer": {
+    "viewer": "status_only",
+    "snapshot": {"runId": "r184", "number": 184, "revision": 1, "cursor": "s1", "entities": [{"kind": "run", "id": "r184", "state": "active", "sourceCheck": "pending"}]},
+    "events": [
+      {"type": "run.changed", "baseRevision": 1, "revision": 2, "cursor": "s2", "upsert": [{"kind": "run", "id": "r184", "state": "active", "sourceCheck": "passed"}]},
+      {"type": "run.changed", "baseRevision": 2, "revision": 3, "cursor": "s3", "upsert": [{"kind": "run", "id": "r184", "state": "finished", "conclusion": "succeeded", "sourceCheck": "passed"}]}
+    ],
+    "finalSnapshot": {"runId": "r184", "number": 184, "revision": 3, "cursor": "s3", "entities": [{"kind": "run", "id": "r184", "state": "finished", "conclusion": "succeeded", "sourceCheck": "passed"}]}
+  }
+}

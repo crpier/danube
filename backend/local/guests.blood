@@ -1,0 +1,309 @@
+namespace local
+
+/// Private worker-side qualification. No controller connection or worker
+/// approval is obtained here. Only a fixed probe can boot the signed pair.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuestInstall {
+    bundle: flow.GuestBundle, signature: str, directory: str, probe: flow.GuestObservation,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuestState {
+    key: str, serial: u64 = 0, revoked: bool = false,
+    @std.Json(omit_empty) installed: Option<GuestInstall> = .None,
+    @std.Json(omit_empty) gate: Option<GuestGate> = .None,
+    @std.Json(omit_empty) held: str = "",
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuestGate { revision: u64 = 1, draining: bool = false }
+
+/// Keep administration possible during a slow boot. The slot lock spans
+/// the whole probe, whereas this lock serializes changes with each of the
+/// two transitions that grant new authority.
+priv fn guest_gate_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let lock = statefiles.lock_file("$dir/policy.lock",true) ?? fail problem("Cannot open guest policy lock")
+    if (try std.sys.Fs.lock(lock,.ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move lock)
+        fail problem("Guest policy busy")
+    }
+    move lock
+}
+
+priv fn change_gate(g: GuestGate, revision: str, drain: bool) -> Option<GuestGate> {
+    if revision != "${g.revision}" || g.revision == 0 || g.revision >= 9007199254740991 ||
+        g.draining == drain { return .None }
+    .Some(GuestGate { revision:g.revision+1,draining:drain })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuestFile { state: GuestState, checksum: str }
+
+priv fn save_guest(dir: str, state: GuestState) needs { std.sys.Fs } fails { Problem } {
+    let file = GuestFile { state:state.clone(), checksum:hash(std.json.encode(state)) }
+    std.sys.Fs.write_durable("$dir/guest.json",std.json.encode(file),.Stable) ?? fail problem("Cannot persist guest policy")
+}
+
+priv fn valid_probe(probe: flow.GuestObservation) -> bool {
+    probe.mode == "exchange" && flow.digest(probe.digest) &&
+        flow.token(probe.domain) && flow.token(probe.boot) && probe.boot != probe.domain &&
+        probe.ready_ms <= probe.retired_ms && probe.retired_ms < 30000
+}
+
+priv fn guest_state(dir: str) -> GuestState needs { std.sys.Fs } fails { Problem } {
+    let raw = read_file("$dir/guest.json",4096)?
+    let file = std.json.decode<GuestFile>(raw) ?? fail problem("Invalid guest policy")
+    let state = file.state
+    if std.json.encode(file) != raw || file.checksum != hash(std.json.encode(state)) ||
+        !flow.reviewer_key(state.key) { fail problem("Invalid guest policy") }
+    if state.installed is .Some(i) {
+        if !flow.valid_guest(i.bundle) || state.serial != i.bundle.serial || !valid_probe(i.probe) || i.probe.usage.is_some() || i.probe.product.is_some() ||
+            !flow.token(i.directory) || !i.directory.starts_with("bundle-") { fail problem("Invalid guest installation") }
+    } else if state.serial != 0 || state.revoked || !state.held.is_empty() { fail problem("Missing guest installation") }
+    if !state.held.is_empty() && !flow.probe_uuid(state.held) { fail problem("Invalid guest slot") }
+    // Older policies predate drain. Their first local revision is one.
+    if state.gate.is_none() { state.gate = .Some(GuestGate {}) }
+    let .Some(g) = state.gate else { fail problem("Missing guest policy revision") }
+    if g.revision == 0 || g.revision > 9007199254740991 { fail problem("Invalid guest policy revision") }
+    state.clone()
+}
+
+priv fn guest_part(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,33554432) ?? fail problem("Cannot read guest input: $path")
+    if data.is_empty() { fail problem("Empty guest input: $path") }
+    data
+}
+
+priv fn guest_parts(dir: str, expected: flow.GuestBundle, stage: Option<str>) needs { std.sys.Fs } fails { Problem } {
+    for name in ["kernel","initrd"] {
+        let data = guest_part("$dir/$name")?
+        let digest = hash(data.view_of())
+        let matches = if name == "kernel" { expected.kernel == digest } else { expected.initrd == digest }
+        if !matches { fail problem("Guest $name digest mismatch") }
+        if stage is .Some(dest) {
+            std.sys.Fs.write_durable("$dest/$name",data.view_of(),.Stable) ?? fail problem("Cannot stage guest $name")
+        }
+    }
+}
+
+priv fn verify_guest_packet(dir: str, purpose: signatures.Purpose, signer: signatures.Signer, packet: str, signature: str)
+    -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate guest verifier")
+    let temp = "$dir/verify-${id.text()}"
+    std.sys.Fs.create_dir_mode(temp,0o700) ?? fail problem("Cannot create guest verifier")
+    defer { std.sys.Fs.remove_tree(temp) ?? () }
+    signatures.verify(temp,purpose,signer,packet,signature)
+}
+
+priv fn guest_signature(dir: str, key: str, bundle: flow.GuestBundle, signature: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let signer = signatures.Signer { id:"publisher",key:key.clone() }
+    if !verify_guest_packet(dir,.Guest,signer,flow.guest_packet(bundle),signature)? {
+        fail problem("Invalid guest publisher signature")
+    }
+}
+
+priv fn guest_slice() -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let slice = system_tool("systemctl",["--user","show","--property=ControlGroup","--value","app.slice"])?
+    let group = std.text.trim(slice.stdout)
+    if !(slice.status is .Code { code:0 }) || !group.starts_with("/") || !group.ends_with("/app.slice") {
+        fail problem("Cannot locate user application slice")
+    }
+    group
+}
+
+priv fn guest_scope(domain: str) -> std.sys.Command
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let backend = std.sys.Env.var("DANUBE_BACKEND") ?? ""
+    if !backend.starts_with("/") { fail problem("Set DANUBE_BACKEND to the trusted installation") }
+    // The full lab already runs in a bounded scope in a private namespace.
+    // In both cases the host agent verifies membership and kernel counters.
+    let nested = kernel_text("/proc/self/cgroup")? == "0::/\n" &&
+        (std.sys.Fs.exists("/limits/cgroup.procs") ?? false)
+    if !domain.is_empty() && (nested || !flow.probe_uuid(domain)) { fail problem("Expected a fresh guest scope") }
+    let cmd = std.sys.command(if nested { "/usr/bin/bwrap" } else { "/usr/bin/systemd-run" })
+    let limits = "/limits"
+    cmd.env = .Some([])
+    if !nested {
+        let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate qualification scope")
+        let unit = if domain.is_empty() { "danube-guest-${uuid.text()}.scope" } else { "danube-probe-$domain.scope" }
+        let group = guest_slice()?
+        limits = "/sys/fs/cgroup$group/$unit"
+        cmd.env = .Some(user_manager_env()?)
+        cmd.args = ["--user","--quiet","--scope","--collect","--slice=app.slice","--unit=$unit",
+            "-p","RuntimeMaxSec=32s","-p","TimeoutStopSec=2s","-p","MemoryMax=1G","-p","MemorySwapMax=0",
+            "-p","CPUQuota=150%","-p","TasksMax=128","/usr/bin/bwrap"]
+    }
+    for arg in [
+        "--die-with-parent","--unshare-all","--new-session","--cap-drop","ALL",
+    ] { cmd.args.push(arg.clone()) }
+    let prefix = std.sys.Env.var("DANUBE_VM_PREFIX") ?? ""
+    if !prefix.is_empty() {
+        if !prefix.starts_with("/") || nested { fail problem("Expected an absolute trusted guest tool directory") }
+        for arg in ["--overlay-src","/usr","--overlay-src",prefix,"--ro-overlay","/usr"] { cmd.args.push(arg.clone()) }
+    } else {
+        for arg in ["--ro-bind","/usr","/usr"] { cmd.args.push(arg.clone()) }
+    }
+    for arg in [
+        "--symlink","usr/lib","/lib","--symlink","usr/lib","/lib64","--symlink","usr/bin","/bin",
+        "--ro-bind","/etc/passwd","/etc/passwd","--ro-bind","/etc/group","/etc/group",
+        "--ro-bind","/etc/nsswitch.conf","/etc/nsswitch.conf",
+        "--ro-bind",limits,"/limits","--proc","/proc","--dev","/dev","--clearenv",
+        "--ro-bind","$backend/danube-vm-probe","/agent",
+    ] { cmd.args.push(arg.clone()) }
+    cmd.cwd = "/"
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+/// Bind exactly the two already verified files into a throwaway session.
+/// The publisher cannot supply a host program, XML, command line or path.
+priv fn guest_launcher(dir: str, domain: str) -> std.sys.Command
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let cmd = guest_scope(domain)?
+    for arg in [
+        "--ro-bind","/sys","/sys","--dev-bind","/dev/kvm","/dev/kvm",
+        "--dir","/run","--dir","/var","--size","67108864","--tmpfs","/tmp","--perms","0700","--dir","/tmp/probe",
+        "--ro-bind","$dir/kernel","/kernel","--ro-bind","$dir/initrd","/tmp/probe/initrd","--chdir","/tmp/probe",
+        "--setenv","PATH","/usr/bin","--setenv","HOME","/tmp/probe","--setenv","XDG_RUNTIME_DIR","/tmp/probe/run",
+        "--setenv","LIBVIRT_AUTOSTART","0","--setenv","LC_ALL","C","--","/agent",
+    ] { cmd.args.push(arg.clone()) }
+    cmd.args.push(if domain.is_empty() { "qualify" } else { "scoped" })
+    cmd
+}
+
+priv fn qualify_guest(dir: str, bundle: flow.GuestBundle) -> flow.GuestObservation
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let cmd = guest_launcher(dir,"")?
+    if bundle.program is .Some(p) { cmd.args.push(flow.program_id(p)) }
+    if !bundle.wheel.is_empty() { cmd.args.push("--wheel") }
+    if !bundle.wheel_files.is_empty() { cmd.args.push("--wheel-files") }
+    let out = std.sys.Process.run_status(cmd) ?? fail problem("Cannot start isolated guest qualification")
+    if out.timed_out || !(out.status is .Code { code:0 }) || out.stdout.len() > 512 {
+        fail problem("Guest qualification failed: ${out.stderr}")
+    }
+    let probe = std.json.decode<flow.GuestObservation>(out.stdout) ?? fail problem("Missing guest qualification")
+    if !valid_probe(probe) || probe.usage.is_some() || probe.product.is_some() ||
+        "${std.json.encode(probe)}\n" != out.stdout { fail problem("Invalid guest qualification") }
+    probe
+}
+
+priv fn install_guest(dir: str, source: str, mut state: GuestState)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let raw = read_file("$source/manifest.json",1024)?
+    let bundle = std.json.decode<flow.GuestBundle>(raw) ?? fail problem("Invalid guest manifest")
+    if raw != flow.guest_packet(bundle) || !flow.guest_live(bundle,std.sys.Clock.wall().ns) {
+        fail problem("Expected a current canonical guest manifest")
+    }
+    if bundle.serial <= state.serial { fail problem("Expected a newer guest serial") }
+    let signature = read_file("$source/manifest.json.sig",1024)?
+    guest_signature(dir,state.key,bundle,signature)?
+    let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate guest directory")
+    let name = "bundle-${uuid.text()}"
+    let staged = "$dir/$name"
+    std.sys.Fs.create_dir_mode(staged,0o700) ?? fail problem("Cannot create guest directory")
+    let publishing = false
+    defer { if !publishing { std.sys.Fs.remove_tree(staged) ?? () } }
+    guest_parts(source,bundle,.Some(staged.clone()))?
+    sync_native(staged)?
+    sync_native(dir)?
+    guest_parts(staged,bundle,.None)?
+    let probe = qualify_guest(staged,bundle)?
+    guest_parts(staged,bundle,.None)?
+    if !flow.guest_live(bundle,std.sys.Clock.wall().ns) { fail problem("Guest expired during qualification") }
+    state.serial = bundle.serial
+    state.revoked = false
+    state.installed = .Some(GuestInstall { bundle,signature,directory:name,probe })
+    // A lost durable-write reply may already have switched the pointer.
+    publishing = true
+    save_guest(dir,state)?
+}
+
+priv fn guest_command(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube guest limits | manifest BUNDLE SERIAL ISSUED EXPIRES [--program PIN | --wheel | --wheel-files] | init DIR PUBLISHER.pub | install DIR CURRENT_SERIAL BUNDLE | drain|enable DIR SERIAL REVISION | revoke DIR CURRENT_SERIAL | status DIR"
+    if args == ["guest","limits"] {
+        let cmd = guest_scope("")?
+        for arg in ["--","/agent","limits"] { cmd.args.push(arg.clone()) }
+        let out = std.sys.Process.run_status(cmd) ?? fail problem("Cannot start guest scope")
+        if out.timed_out || !(out.status is .Code { code:0 }) || out.stdout != flow.guest_limits_packet() {
+            fail problem("Guest resource check failed: ${out.stderr}")
+        }
+        std.sys.Stdio.write_out(out.stdout) ?? fail problem("Cannot write guest limits")
+        return 0
+    }
+    if args.len() < 3 || !args[2].starts_with("/") { fail problem(usage) }
+    let dir = args[2]
+    if args[1] == "manifest" && (args.len() == 6 || (args.len() == 8 && args[6] == "--program") ||
+        (args.len() == 7 && (args[6] == "--wheel" || args[6] == "--wheel-files"))) {
+        let serial = std.num.parse_u64(args[3]) ?? fail problem(usage)
+        let kernel = guest_part("$dir/kernel")?
+        let initrd = guest_part("$dir/initrd")?
+        let bundle = flow.GuestBundle { protocol:"danube-vm-probe-v1",platform:"linux/amd64",serial,
+            issued:args[4].clone(),expires:args[5].clone(),kernel:hash(kernel.view_of()),initrd:hash(initrd.view_of()) }
+        if args.len() == 7 {
+            if args[6] == "--wheel-files" { bundle.wheel_files = flow.WHEEL_TOOL }
+            else { bundle.wheel = flow.WHEEL_TOOL }
+        }
+        if args.len() == 8 {
+            bundle.program = flow.decode_program(read_file(args[7],512)?)
+            if bundle.program.is_none() { fail problem("Expected a canonical guest program pin") }
+        }
+        if args[3] != "$serial" || !flow.valid_guest(bundle) { fail problem("Invalid guest serial or validity interval") }
+        std.sys.Stdio.write_out(flow.guest_packet(bundle)) ?? fail problem("Cannot write guest manifest")
+        return 0
+    }
+    if args[1] == "init" && args.len() == 4 {
+        let key = signatures.public_key(args[3]) ?? fail problem("Expected publisher Ed25519 public key")
+        std.sys.Fs.create_dir_mode(dir,0o700) ?? fail problem("Expected a new private guest directory")
+        save_guest(dir,GuestState { key,gate:.Some(GuestGate {}) })?
+    }
+    private_dir(dir,false)?
+    let guard = guest_gate_lock(dir)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let state = guest_state(dir)?
+    if args[1] == "install" && args.len() == 5 && args[4].starts_with("/") {
+        let lock = std.sys.Fs.open(dir,.ReadNonBlockNoFollow) ?? fail problem("Missing guest directory")
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock,.ExclusiveNonBlocking) ?? fail problem("Guest slot busy")
+        if args[3] != "${state.serial}" { fail problem("Stale guest serial") }
+        if !state.held.is_empty() { fail problem("Recover held guest ${state.held} before installation") }
+        install_guest(dir,args[4],mut state)?
+    } else if (args[1] == "drain" || args[1] == "enable") && args.len() == 5 {
+        if args[3] != "${state.serial}" || state.serial == 0 || state.revoked { fail problem("Expected current active guest serial") }
+        let .Some(g) = state.gate else { fail problem("Missing guest policy revision") }
+        state.gate = change_gate(g,args[4],args[1] == "drain")
+        if state.gate.is_none() { fail problem("Stale revision or invalid guest availability change") }
+        save_guest(dir,state)?
+    } else if args[1] == "revoke" && args.len() == 4 {
+        if args[3] != "${state.serial}" || state.serial == 0 { fail problem("Expected current installed serial") }
+        state.revoked = true
+        save_guest(dir,state)?
+    } else if args[1] == "status" && args.len() == 3 {
+        if !state.revoked && state.installed is .Some(i) {
+            let path = "$dir/${i.directory}"
+            private_dir(path,false)?
+            guest_signature(dir,state.key,i.bundle,i.signature)?
+            guest_parts(path,i.bundle,.None)?
+            if !flow.guest_live(i.bundle,std.sys.Clock.wall().ns) { fail problem("Guest bundle outside validity interval") }
+        }
+    } else if args[1] != "init" || args.len() != 4 { fail problem(usage) }
+    std.sys.Stdio.write_out("${std.json.encode(state)}\n") ?? fail problem("Cannot write guest policy")
+    0
+}
+
+test "guest drain is revision fenced and enabling cannot restore a previous offer" {
+    let initial = GuestGate {}
+    assert change_gate(initial,"01",true).is_none()
+    assert change_gate(initial,"1",false).is_none()
+    let .Some(held) = change_gate(initial,"1",true) else { assert false; return }
+    assert held.draining && held.revision == 2
+    assert change_gate(held,"1",false).is_none()
+    assert change_gate(held,"2",true).is_none()
+    let .Some(again) = change_gate(held,"2",false) else { assert false; return }
+    assert !again.draining && again.revision == 3 && again != initial
+}

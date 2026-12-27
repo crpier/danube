@@ -1,0 +1,50 @@
+namespace pipeline
+
+/// Every edge transfers a controller-accepted product. No checkout, package
+/// manager network, deployment credential or host build directory is mounted.
+priv fn task(id: str, label: str, product: str) -> ci.Task {
+    ci.Task { id:id.clone(),label:label.clone(),runtime:.Some(.Workspace0023),
+        trees:["backend/ci"],script:"sh backend/ci/run.sh $id",artifact:product.clone(),
+        testing:ci.inventory(.Json,[id.clone()]),stdout:ci.log_only() }
+}
+
+priv fn backend(id: str, package: str) -> ci.Task {
+    let t = task(id,if id == "native" { "Check, lint and native tests" } else { "Build $id" },id)
+    t.files = ["backend/workspace.blood","backend/package.lock"]
+    t.trees = ["backend/ci","backend/flow","backend/controller","backend/sdk","backend/snapshots","backend/planning",
+        "backend/local","backend/example/danube","backend/guest","backend/fanout","backend/compiler",
+        "backend/evaluator","backend/checks/slow","backend/checks/observer","backend/checks/qaowner",
+        "backend/vmprobe","backend/guestdb","backend/report","backend/signatures","backend/githubapp",
+        "backend/gittransport","backend/statefiles"]
+    if !package.is_empty() { t.script.push(" $package") }
+    t
+}
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let suite = backend("native","")
+    let cli = backend("danube","local")
+    let server = backend("danube-controller","controller")
+    let evaluator = backend("danube-evaluate","evaluator")
+    let report = backend("danube-report","report")
+    let web = task("frontend","Typecheck, build and test SolidJS","web")
+    web.files = ["web/package.json","web/tsconfig.json","web/vite.config.mjs","web/index.html","examples/approvals.json"]
+    web.trees = ["backend/ci","web/src","web/checks","web/scenario","web/public","examples/clients","spec/contracts"]
+    let browser = task("browser","Chromium workflows and layouts","browser")
+    browser.trees.push("web/checks")
+    browser.files = ["web/package.json","web/vite.config.mjs"]
+    browser.mounts = [ci.materialize(ci.artifact(web),"web.tar.gz")]
+    let bundle = task("package","Assemble installation candidate","candidate")
+    bundle.trees = ["backend/ci","backend/units","backend/ingress","backend/sdk","backend/flow","backend/compiler","web/src","web/checks"]
+    bundle.files = ["backend/Makefile","backend/package.lock",
+        "backend/checks/repository/version","backend/checks/repository/danube/pipelines/check.blood"]
+    bundle.mounts = [ci.materialize(ci.artifact(suite),"native.log"),ci.materialize(ci.artifact(browser),"browser.log"),
+        ci.materialize(ci.artifact(web),"web.tar.gz"),ci.materialize(ci.artifact(cli),"danube.gz"),
+        ci.materialize(ci.artifact(server),"danube-controller.gz"),ci.materialize(ci.artifact(evaluator),"danube-evaluate.gz"),
+        ci.materialize(ci.artifact(report),"danube-report.gz")]
+    let verify = task("verify","Verify archive, startup and recovery","danube-linux-x64")
+    verify.mounts = [ci.materialize(ci.artifact(bundle),"candidate.tar.gz")]
+    plan.stages.push(ci.Stage { label:"Build and test",tasks:[suite,web,cli,server,evaluator,report] })
+    plan.stages.push(ci.Stage { label:"Browser",tasks:[browser] })
+    plan.stages.push(ci.Stage { label:"Package",tasks:[bundle] })
+    plan.stages.push(ci.Stage { label:"Integration",tasks:[verify] })
+}

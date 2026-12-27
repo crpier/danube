@@ -1,0 +1,191 @@
+namespace controller
+
+priv const GITHUB_BODY_LIMIT: u64 = 262144
+
+@derive(std.Json)
+priv struct RepositoryHook { id: i64, active: bool, events: Vec<str> }
+
+@derive(std.Json)
+priv struct GitHubPing { repository: githubapp.PushRepo, hook_id: i64, hook: RepositoryHook }
+
+priv fn hook_enabled(id: i64, hook: RepositoryHook, subscription: str) -> bool {
+    if id < 1 || hook.id != id || !hook.active { return false }
+    for event in hook.events { if event == subscription || event == "*" { return true } }
+    false
+}
+
+@derive(std.Json)
+priv struct GitHubPush {
+    @std.Json(rename:"ref") reference: str,
+    repository: githubapp.PushRepo, before: str, after: str, created: bool, deleted: bool, forced: bool,
+}
+
+@derive(std.Json)
+priv struct PullDelivery {
+    repository: githubapp.PushRepo, number: i64, action: str, pull_request: githubapp.GitHubPull,
+}
+
+@derive(std.Json)
+priv struct MergeGroup { base_sha: str, base_ref: str, head_sha: str, head_ref: str }
+
+@derive(std.Json)
+priv struct MergeDelivery { repository: githubapp.PushRepo, action: str, merge_group: MergeGroup }
+
+priv fn group_name(branch: str, base: str, value: MergeGroup) -> Option<str> {
+    if value.base_ref != "refs/heads/$branch" || value.base_sha != base ||
+        !flow.github_sha(value.head_sha) || value.head_sha == base { return .None }
+    let group = std.text.strip_prefix(value.head_ref,"refs/heads/gh-readonly-queue/$branch/") ?? return .None
+    let queue = flow.queue_branch(branch,group) ?? return .None
+    if value.head_ref != "refs/heads/$queue" { return .None }
+    .Some(group.clone())
+}
+
+priv fn intake_response(result: Intake) -> http.Response {
+    match result {
+        .Received => http.Response.status(202), .Duplicate => http.Response.status(200),
+        .Conflict => http.Response.status(409), .Full => http.Response.status(503),
+    }
+}
+
+/// One private key per activation or reviewed App binding. Never include a key or a signature
+/// in an archive, registration, log, receipt or worker environment.
+priv fn authentic_webhook(path: str, signature: str, body: [u8]) -> bool needs { std.sys.Fs } {
+    let supplied = std.text.strip_prefix(signature,"sha256=") ?? return false
+    if !flow.digest(supplied) { return false }
+    let raw = statefiles.private_text(path,65) ?? return false
+    defer std.text.zeroize(mut raw)
+    let key = std.text.strip_suffix(raw,"\n") ?? raw.clone()
+    defer std.text.zeroize(mut key)
+    if !flow.digest(key) { return false }
+    let expected = std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(key),body))
+    std.crypto.ct_eq(supplied,expected)
+}
+
+/// Request.header selects the first occurrence. Reject ambiguous fields
+/// before interpreting either authentication or routing metadata.
+priv fn push_headers(req: http.Request) -> bool {
+    let offset = req.head.headers.off.to_u64()
+    let headers = http.text(req.rx.view_of(),offset,offset+req.head.headers.len.to_u64()) ?? return false
+    let lines = std.text.lines(headers)
+    for field in ["host","x-github-delivery","x-github-event","x-hub-signature-256","content-type"] {
+        let count = 0u64
+        for line in lines {
+            let pair = std.text.split_once(line,":") ?? continue
+            if std.text.eq_ignore_ascii_case(pair.before,field) { count += 1 }
+        }
+        if count != 1 { return false }
+    }
+    req.trailers.len == 0 && req.header("content-encoding").is_none() && req.header("authorization").is_none()
+}
+
+/// No Git, remote API, evaluator or job work in the acknowledgement path.
+priv fn github_webhook(req: http.Request, app: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, sql.Db, AttemptVerifier } fails { sql.Error } {
+    if !push_headers(req) { return http.Response.status(400) }
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let delivery = req.header("x-github-delivery") ?? ""
+    let kind = req.header("x-github-event") ?? ""
+    if !flow.github_delivery(delivery) ||
+        (kind != "push" && kind != "ping" && kind != "pull_request" && kind != "merge_group") {
+        return http.Response.status(400)
+    }
+    let signature = req.header("x-hub-signature-256") ?? ""
+    let name = req.param(0) ?? return http.Response.status(400)
+    if app {
+        if !flow.digest(name) { return http.Response.status(400) }
+        if !authentic_webhook("github-hook-$name.key",signature,req.body_bytes()) { return http.Response.status(401) }
+        return app_webhook(req,name,kind,delivery)?
+    }
+    let activation = req.param(1) ?? return http.Response.status(400)
+    if !flow.token(name) || !flow.digest(activation) { return http.Response.status(400) }
+    if !authentic_webhook("github-$activation.key",signature,req.body_bytes()) {
+        return http.Response.status(401)
+    }
+    let reader = registration_reader(name) ?? return http.Response.status(409)
+    defer std.sys.Fs.close_quiet(move reader)
+    let (head,reg) = current_registration(name,activation) ?? return http.Response.status(409)
+    let .Some(repository) = reg.github else { return http.Response.status(409) }
+    if head.paused { return http.Response.status(409) }
+    if reg.branch.starts_with("gh-readonly-queue/") { return http.Response.status(409) }
+    let subscription = hook_subscription(repository)
+    // Setup can verify the route, secret and subscription. It never
+    // authorizes an activation or consumes space in the delivery journal.
+    if kind == "ping" {
+        let ping = req.json<GitHubPing>() ?? return http.Response.status(400)
+        if !hook_enabled(ping.hook_id,ping.hook,subscription) ||
+            ping.repository.id != repository.id || ping.repository.full_name != repository.name {
+            return http.Response.status(409)
+        }
+        return http.Response.status(204)
+    }
+    if kind != subscription { return http.Response.status(204) }
+    let body = hook_body(req,kind) ?? return http.Response.status(400)
+    let event = HookEvent { delivery,body,digest:sha(req.body_bytes()),received:utc(std.sys.Clock.wall().ns) }
+    let result = hook_push(event,activation,reg,repository) ?? return http.Response.status(409)
+    let .Some(record) = result else { return http.Response.status(204) }
+    if !flow.valid_push(record) { return http.Response.status(400) }
+    intake_response(receive_push(record)?)
+}
+
+priv fn hook_subscription(repository: snapshots.GitHubRepository) -> str {
+    if repository.pull_request.is_some() { "pull_request" }
+    else if !repository.queue_base.is_empty() { "merge_group" } else { "push" }
+}
+
+priv enum HookBody { Group(MergeDelivery), Pull(PullDelivery), Push(GitHubPush) }
+priv struct HookEvent { delivery: str, body: HookBody, digest: str, received: str }
+@derive(Copy)
+priv struct HookConflict {}
+
+priv fn hook_body(req: http.Request, kind: str) -> Option<HookBody> {
+    match kind {
+        "merge_group" => .Some(.Group(req.json<MergeDelivery>() ?? return .None)),
+        "pull_request" => .Some(.Pull(req.json<PullDelivery>() ?? return .None)),
+        "push" => .Some(.Push(req.json<GitHubPush>() ?? return .None)),
+        _ => .None,
+    }
+}
+
+/// Both entry points apply exactly the same repository and ref checks.
+/// A different subscribed ref is ignored; inconsistent evidence fails.
+priv fn hook_push(hook: HookEvent, activation: str, reg: snapshots.Registration, repository: snapshots.GitHubRepository)
+    -> Option<flow.Push> fails { HookConflict } {
+    let id = flow.DeliveryId { registration:reg.name.clone(),delivery:"github-${hook.delivery}" }
+    if hook.body is .Group(payload) {
+        if payload.repository.id != repository.id || payload.repository.full_name != repository.name {
+            fail HookConflict {}
+        }
+        if payload.action != "checks_requested" || payload.merge_group.base_ref != "refs/heads/${reg.branch}" {
+            return .None
+        }
+        let merge_group = group_name(reg.branch,repository.queue_base,payload.merge_group) ?? fail HookConflict {}
+        let event = flow.SourceEvent { id,activation:activation.clone(),subject:payload.merge_group.head_sha.clone(),merge_group }
+        return .Some(flow.Push { event,payload:hook.digest.clone(),before:"",
+            received:hook.received.clone(),created:false,forced:false })
+    }
+    if hook.body is .Pull(payload) {
+        let .Some(expected) = repository.pull_request else { fail HookConflict {} }
+        if payload.repository.id != repository.id || payload.repository.full_name != repository.name ||
+            payload.number != payload.pull_request.number { fail HookConflict {} }
+        if payload.number != expected.number { return .None }
+        let .Some(action) = githubapp.pull_action(payload.action) else { return .None }
+        let subject = payload.pull_request.head.sha.clone()
+        if !githubapp.matches_pull(repository,expected,reg.branch,subject,payload.pull_request) { fail HookConflict {} }
+        let event = flow.SourceEvent { id,activation:activation.clone(),subject }
+        return .Some(flow.Push { event,payload:hook.digest.clone(),before:"",
+            received:hook.received.clone(),created:false,forced:false,pull_action:.Some(action) })
+    }
+    let .Push(push) = hook.body else { fail HookConflict {} }
+    if push.repository.id != repository.id || push.repository.full_name != repository.name {
+        fail HookConflict {}
+    }
+    let notice: Option<flow.TagNotice> = .None
+    if reg.tag is .Some(tag) {
+        if push.reference != tag.reference { return .None }
+        let action: flow.TagAction = if push.deleted { .Deleted } else if push.created { .Created } else { .Updated }
+        notice = .Some(flow.TagNotice { reference:tag.reference.clone(),action })
+    } else if push.reference != "refs/heads/${reg.branch}" || push.deleted { return .None }
+    let event = flow.SourceEvent { id,activation:activation.clone(),subject:push.after.clone() }
+    .Some(flow.Push { event,payload:hook.digest.clone(),before:push.before.clone(),
+        received:hook.received.clone(),created:push.created,forced:push.forced,tag:notice })
+}

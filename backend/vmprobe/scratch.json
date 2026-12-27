@@ -1,0 +1,12 @@
+{
+  "roots": [
+    { "name": "app", "kind": "read", "source": "/seed/app", "at": "/app" },
+    { "name": "work", "kind": "empty", "at": "/tmp" }
+  ],
+  "cwd": { "root": "work" },
+  "argv": [{ "root": "app" }],
+  "env": [
+    { "name": "PATH", "value": { "text": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" } }
+  ],
+  "network": "off"
+}

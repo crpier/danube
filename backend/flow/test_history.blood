@@ -1,0 +1,133 @@
+namespace flow
+
+/// `unreported` follows the approved inventory. The other two lists
+/// reference zero-based positions in the original normalized report.
+@derive(Eq,Show,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InventoryDiff {
+    pub unreported: Vec<str> = [], pub duplicates: Vec<u64> = [], pub unexpected: Vec<u64> = [],
+}
+
+priv fn inventory_diff(t: Tests) -> Option<InventoryDiff> {
+    let .Some(names) = t.policy.inventory else { return .None }
+    if t.coverage == .Complete { return .None }
+    let diff = InventoryDiff {}
+    let seen: std.Set<str> = std.Set.new()
+    for i in 0..t.cases.len() {
+        let name = t.cases[i].name
+        if !names.contains(name) { diff.unexpected.push(i) }
+        if !seen.insert_str_view(name) { diff.duplicates.push(i) }
+    }
+    for name in names {
+        if !seen.contains(name) { diff.unreported.push(name.clone()) }
+    }
+    .Some(diff)
+}
+
+/// Keep normalized cases in report order. Duplicate names are separate
+/// occurrences, and a process failure is independent of test coverage.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TestAttempt {
+    pub attempt: str, pub code: u8, pub passed: bool, pub coverage: Coverage, pub cases: Vec<Case>,
+    @std.Json(omit_empty) pub memory: Option<MemoryState> = .None,
+    @std.Json(omit_empty) pub service: Option<ServiceState> = .None,
+    @std.Json(omit_empty) pub choice: Option<Choice> = .None,
+    @std.Json(omit_empty) pub inventory_diff: Option<InventoryDiff> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TestRun {
+    pub run: str, pub source: str, pub revision: i64, pub started: str, pub phase: Phase,
+    pub attempts: Vec<TestAttempt> = [],
+    @std.Json(omit_empty) pub parent: str = "",
+    @std.Json(omit_empty) pub commit: str = "",
+    @std.Json(omit_empty) pub interrupted: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TestHistory {
+    pub job: str, pub recipe: str, pub policy: Testing, pub current: TestRun,
+    pub archived: bool, pub previous: Vec<TestRun> = [], pub truncated: bool = false,
+}
+
+priv fn test_attempt(id: str, report: Report, policy: Testing, choice: Option<Choice>) -> Option<TestAttempt> {
+    let .Some(t) = report.tests else { return .None }
+    if !token(id) || t.policy != policy || !valid_tests(t) { return .None }
+    .Some(TestAttempt { attempt:id.clone(),code:report.code,passed:passed(report),
+        service:match report.service { .Some(s) => .Some(s.state), .None => .None },
+        coverage:t.coverage,cases:t.cases.clone(),memory:report.memory,choice,inventory_diff:inventory_diff(t) })
+}
+
+pub fn matches_test_attempt(entry: TestAttempt, policy: Testing) -> bool {
+    let t = Tests { policy:policy.clone(),coverage:entry.coverage,cases:entry.cases.clone() }
+    if !token(entry.attempt) || !valid_tests(t) || entry.inventory_diff != inventory_diff(t) { return false }
+    let ok = entry.code == 0 && entry.memory != .Some(.OutOfMemory) && (entry.service ?? .Ready) == .Ready &&
+        (policy.role == .Diagnostic || passing(t))
+    entry.passed == ok
+}
+
+pub fn matches_test_attempts(history: TestRun, policy: Testing) -> bool {
+    if history.attempts.len() > 2 || history.revision < 1 || history.revision > 64 || !token(history.run) { return false }
+    for entry in history.attempts { if !matches_test_attempt(entry,policy) { return false } }
+    true
+}
+
+test "inventory explanations preserve both unexpected duplicates and all absent names in policy order" {
+    let policy = Testing { role:.Required,format:.Json,inventory:.Some(["b","a","c"]) }
+    let t = Tests { policy:policy.clone(),coverage:.Partial,cases:[
+        Case { name:"extra",result:.Passed },Case { name:"extra",result:.Failed },
+        Case { name:"c",result:.Skipped },Case { name:"c",result:.Passed }] }
+    let diff = InventoryDiff { unreported:["b","a"],duplicates:[1,3],unexpected:[0,1] }
+    assert valid_tests(t) && inventory_diff(t) == .Some(diff.clone())
+    let row = TestAttempt { attempt:"one",code:0,coverage:.Partial,cases:t.cases.clone(),passed:false }
+    assert !matches_test_attempt(row,policy)
+    row.inventory_diff = .Some(diff)
+    assert matches_test_attempt(row,policy)
+    t.cases = []
+    t.coverage = .Invalid
+    assert inventory_diff(t) == .Some(InventoryDiff { unreported:["b","a","c"] })
+    t.coverage = .Missing
+    assert inventory_diff(t) == .Some(InventoryDiff { unreported:["b","a","c"] })
+}
+
+/// An interrupted preparation and a reused result are never executions.
+/// The first failure remains in order even if its retry is still queued.
+pub fn test_run(id: str, work: Job, source: str, revision: i64, started: str) -> Option<TestRun> {
+    let .Some(policy) = work.testing else { return .None }
+    let row = TestRun { run:id.clone(),source:source.clone(),revision,started:started.clone(),phase:work.phase.clone() }
+    if work.interrupted is .Some(i) { row.interrupted = i.attempt.clone() }
+    if work.failure is .Some(f) { row.attempts.push(test_attempt(f.attempt,f.report,policy,f.choice) ?? return .None) }
+    if work.phase is .Finished { attempt,.. } && work.report is .Some(report) {
+        row.attempts.push(test_attempt(attempt,report,policy,.None) ?? return .None)
+    }
+    .Some(row)
+}
+
+test "test history preserves duplicate names and separates retry, interruption and reuse" {
+    let policy = Testing { role:.Required,format:.Json }
+    let tests = Tests { policy:policy.clone(),coverage:.Complete,cases:[
+        Case { name:"same",result:.Failed },Case { name:"same",result:.Passed }] }
+    let report = Report { code:0,image:"",stdout:"",stderr:"",tests:.Some(tests.clone()) }
+    let job = Job { id:"unit",label:"Unit",dependencies:[],testing:.Some(policy.clone()),phase:.AwaitingRetry,
+        failure:.Some(Failure { attempt:"one",container:"",started:"",finished:"",decision:4,
+            deadline:"",choice:.Some(.Retry),report:report.clone() }) }
+    job.phase = .Finished { attempt:"two",outcome:.Succeeded }
+    tests.cases[0].result = .Passed
+    report.tests = .Some(tests)
+    job.report = .Some(report)
+    let .Some(run) = test_run("r",job,"s",8,"at") else { assert false; return }
+    assert run.attempts.len() == 2 && !run.attempts[0].passed && run.attempts[1].passed
+    assert run.attempts[0].cases.len() == 2 && run.attempts[0].choice == .Some(.Retry)
+    job.failure = .None
+    job.phase = .Reused { attempt:"two" }
+    let .Some(reuse) = test_run("linked",job,"s",1,"at") else { assert false; return }
+    assert reuse.attempts.is_empty()
+    job.phase = .Queued
+    job.report = .None
+    job.interrupted = .Some(Interrupted { attempt:"lost",container:"",started:"",finished:"" })
+    let .Some(wait) = test_run("new",job,"s",4,"at") else { assert false; return }
+    assert wait.attempts.is_empty() && wait.interrupted == "lost"
+}

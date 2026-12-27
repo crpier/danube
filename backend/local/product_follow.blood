@@ -1,0 +1,121 @@
+namespace local
+
+@derive(std.Json)
+priv struct FollowPlan {
+    policy: str, roster: str, expires: str, period: str, definition: str,
+    grant: flow.ArtifactShare, exporter: flow.TeamSigner, importer: flow.TeamSigner,
+}
+
+/// Return the opening observation's deadline, even when the new grant
+/// would remain usable for longer. Called under the publication roster lock.
+priv fn follow_deadline(reg: snapshots.Registration, grants: [flow.ArtifactShare], record: flow.RosterRecord)
+    -> Option<i64> needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    let .Some(update) = reg.from_product else { fail problem("Missing product selection") }
+    let .Some(f) = update.follow else { return .None }
+    let prior = registered(reg.name,reg.previous)?
+    let old = snapshots.product_input(activated_snapshot(prior)?,update.alias) ?? fail problem("Missing import")
+    let consumer = flow.BranchValidator { registration:reg.name.clone(),activation:reg.previous.clone() }
+    let opening = read_roster(f.roster)?
+    check_share_signatures(opening)?
+    let first = flow.follow_grant(opening,consumer,old) ?? fail problem("Missing signed predecessor grant")
+    let next = flow.follow_successor(opening,first,record) ?? fail problem("Missing signed successor grant")
+    if grants.len() != 1 || next.producer != grants[0].producer || next.input != grants[0].input ||
+        next.consumer != grants[0].consumer { fail problem("Unexpected subscription grant") }
+    .Some(flow.roster_deadline(opening.roster) ?? fail problem("Missing subscription expiry"))
+}
+
+/// Recover only our direct, policy-bound successor. Its digest and both
+/// products are checked again by install_product, including after a pause.
+priv fn followed_product(consumer: flow.BranchValidator, head: flow.RegistrationHead,
+    alias: str, follow: snapshots.ProductFollow) -> ProductChoice needs { Channel, std.sys.Fs } fails { Problem } {
+    let reg = registered(consumer.registration,head.activation)?
+    let .Some(update) = reg.from_product else { fail problem("Stale subscription") }
+    if reg.previous != consumer.activation || update.alias != alias || update.follow != .Some(follow.clone()) {
+        fail problem("Stale subscription")
+    }
+    let input = snapshots.product_input(activated_snapshot(reg)?,alias) ?? fail problem("Missing import")
+    ProductChoice { consumer:consumer.clone(),update:update.clone(),run:input.run,expect:head.activation.clone(),deliver:true }
+}
+
+/// A subscription is a single operator authorization for the two named
+/// signers to select a later product in the next roster. Never search
+/// older or newer observations on a miss.
+priv fn select_follow(args: [str], path: str) -> Option<ProductChoice>
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let consumer = flow.BranchValidator { registration:args[1].clone(),activation:args[2].clone() }
+    let alias = args[4]
+    let roster = args[6]
+    let lock = state_lock("registration-${consumer.registration}",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let head = pointer(path)?
+    if head.activation != consumer.activation {
+        if args[7] != "--expect" { fail problem("Stale subscription") }
+        let binding = snapshots.ProductFollow { roster:roster.clone(),policy:args[8].clone() }
+        return .Some(followed_product(consumer,head,alias,binding)?)
+    }
+    if head.paused { fail problem("Registration is paused") }
+    let period = flow.registration_period(head) ?? fail problem("Invalid registration period")
+    let follow = snapshots.follow_policy(consumer,alias,period,roster)
+    if args[7] == "--expect" && args[8] != follow.policy { fail problem("Subscription differs from preview") }
+    let prior = registered(consumer.registration,consumer.activation)?
+    let .Some(c) = prior.connection else { fail problem("Expected a connected consumer") }
+    let before = activated_snapshot(prior)?
+    if before.imports.len() != 1 || !snapshots.connected_imports_allowed(prior) ||
+        prior.connection_generation != current_generation()? { fail problem("Expected one current connected import") }
+    let old = snapshots.product_input(before,alias) ?? fail problem("Unknown registered import")
+    confirm_connection(c,prior.definition)?
+    let reader = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let current = roster_head()?
+    if !current.suspension.is_empty() { fail problem("Suspended directory") }
+    let opening = read_roster(roster)?
+    if opening.generation != prior.connection_generation { fail problem("Stale subscription roster") }
+    let first = flow.follow_grant(opening,consumer,old) ?? fail problem("Expected a grant signed by two project teams")
+    let request = flow.approved_request(opening,first) ?? fail problem("Missing approved request")
+    check_share_signatures(opening)?
+    let end = flow.roster_deadline(opening.roster) ?? fail problem("Invalid roster deadline")
+    let now = std.sys.Clock.wall()
+    let required = flow.ArtifactShare { producer:first.producer.clone(),consumer:consumer.clone(),input:old.clone() }
+    if !flow.authorized_shares(opening,std.time.format_rfc3339(now),[required]) {
+        fail problem("Product subscription expired or unavailable")
+    }
+    if args[7] == "--expect" {
+        if current.revision == roster { return .None }
+        let record = read_roster(current.revision)?
+        let grant = flow.follow_successor(opening,first,record) ?? fail problem("Expected a single signed handover in the next roster")
+        check_share_signatures(record)?
+        let next = exact_product(grant.producer,old,grant.input.run)?
+        if next.receipt != grant.input { fail problem("Unexpected signed product") }
+        let update = snapshots.ProductUpdate { alias:alias.clone(),product:next.id,follow:.Some(follow) }
+        return .Some(ProductChoice { consumer,update,run:grant.input.run,expect:grant.consumer.activation,deliver:true })
+    }
+    if current.revision != roster { fail problem("Stale subscription roster") }
+    if args[7] == "--propose" {
+        let update = snapshots.ProductUpdate { alias:alias.clone(),product:args[9].clone(),follow:.Some(follow) }
+        return .Some(ProductChoice { consumer,update,run:args[8].clone() })
+    }
+    let item = exact_product(first.producer,old,old.run)?
+    if item.receipt != old { fail problem("Unexpected subscription origin") }
+    let preview = FollowPlan { policy:follow.policy,roster:roster.clone(),period:"$period",definition:prior.definition,
+        expires:std.time.format_rfc3339(std.time.Timestamp { ns:end }),grant:request.grant,
+        exporter:request.exporter,importer:request.importer }
+    std.sys.Stdio.write_out("${std.json.encode(preview)}\n") ?? fail problem("Cannot write subscription")
+    .None
+}
+
+priv fn follow_product(args: [str], path: str) -> u8
+    needs { Channel, RemoteGit, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let plan = args.len() == 8 && args[7] == "--plan"
+    let preview = args.len() == 10 && args[7] == "--propose" && flow.token(args[8]) && flow.digest(args[9])
+    let confirm = args.len() == 9 && args[7] == "--expect" && flow.digest(args[8])
+    if !(plan || preview || confirm) || !flow.digest(args[2]) || !flow.token(args[4]) ||
+        args[5] != "--roster" || !flow.digest(args[6]) {
+        fail problem("Usage: danube replace NAME PRIOR --follow-product ALIAS --roster REVISION (--plan | --propose RUN PRODUCT | --expect POLICY)")
+    }
+    let .Some(choice) = select_follow(args,path)? else {
+        if plan { return 0 }
+        std.sys.Stdio.eprintln("Waiting for the signed product handover")
+        return 3
+    }
+    apply_product(choice,path)?
+}

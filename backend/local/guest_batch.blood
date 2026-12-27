@@ -1,0 +1,156 @@
+namespace local
+
+priv fn guest_problem(issue: flow.GuestIssue) -> Problem {
+    problem(match issue {
+        .Profile => "Guest profile unavailable; check the qualified manifest, publisher and signature",
+        .Observer => "Guest observer unavailable; check the qualified public key",
+        .Validity => "Guest profile outside its validity interval; check the clock and bundle",
+        .HistoryFull => "Guest observation history full; no new preparation can be recorded",
+        .Snapshot => "Guest snapshot unavailable; check the retained job, module and image",
+    })
+}
+
+priv fn propose_guest(run: str) -> (str,flow.ProbeId) needs { Channel, std.sys.Random } fails { Problem } {
+    if !flow.probe_uuid(run) { fail problem("Expected a guest run UUID") }
+    let w = read_work(run)?
+    if w.revision == 1 && w.guest_issue is .Some(issue) { fail guest_problem(issue) }
+    if w.revision == 1 && flow.queue_state(w) == .PreparationLimit {
+        fail problem("Guest preparation limit reached; inspect workers budget for the retry time")
+    }
+    if w.revision == 1 && flow.queue_state(w) == .BootSuspended {
+        fail problem("Guest boots suspended; withdraw the route and qualify a replacement")
+    }
+    if w.revision == 1 && flow.queue_state(w) == .BootBackoff {
+        fail problem("Guest boot backoff; inspect workers budget for the retry time")
+    }
+    if w.revision != 1 || w.archived.is_some() || flow.queue_state(w) != .Ready { fail problem("Expected a ready guest job") }
+    let t = guest_target(w.graph.worker)?
+    let .Some(b) = w.budget else { fail problem("Expected a restricted guest worker") }
+    let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate guest domain")
+    let request = flow.GuestRequest { generation:b.generation.clone(),domain:uuid.text(),run:w.id.clone(),
+        source:w.source.clone(),queue_deadline:w.queue_deadline.clone() }
+    let .Some(id) = flow.guest_grant(t,request,w.graph) else { fail problem("Invalid guest job") }
+    (t.pin.clone(),id)
+}
+
+/// Stop at the first page's high-water mark, even as more work arrives.
+/// The route may have only one slot; its rolling budget counts starts
+/// across the whole list, while the slot is released between jobs.
+priv fn ready_guests(pin: str, maximum: u64) -> Vec<str> needs { Channel } fails { Problem } {
+    let target = guest_target(pin)?
+    let .Some(route) = target.guest else { fail problem("Expected a guest route") }
+    let .Budget(b) = Channel.call(.Budget(pin.clone()))? else { fail problem("Missing guest budget") }
+    let .Some(capacity) = b.guest else { fail problem("Missing guest capacity") }
+    if capacity.issue is .Some(issue) { fail guest_problem(issue) }
+    let limit = maximum
+    if capacity.remaining < limit { limit = capacity.remaining }
+    limit = batch_headroom(route.preparations,b.preparations,limit)?
+    limit = batch_headroom(route.project_preparations,b.project_preparations,limit)?
+    let runs: Vec<str> = []
+    let pages = QueueScan {}
+    while !pages.done {
+        for item in next_page(mut pages)? {
+            if item.worker != pin || item.image != target.image || item.state != .Ready { continue }
+            runs.push(item.run.clone())
+            if runs.len() == limit { return runs }
+        }
+    }
+    if runs.is_empty() { fail problem("No ready jobs on this guest route; inspect danube queue") }
+    runs
+}
+
+priv fn batch_headroom(policy: Option<flow.PreparationLimit>, usage: Option<flow.PreparationUsage>, maximum: u64)
+    -> u64 fails { Problem } {
+    let .Some(limit) = policy else { return maximum }
+    let .Some(u) = usage else { fail problem("Missing guest preparation usage") }
+    if u.limit != limit || u.used >= limit.count {
+        fail problem("Guest preparation limit reached; inspect workers budget for the retry time")
+    }
+    if limit.count-u.used < maximum { limit.count-u.used } else { maximum }
+}
+
+/// Propose a finite list for independent installation. Each selection is
+/// rechecked by run ID; a stale selection cannot change the approved route.
+priv fn propose_batch(args: [str]) -> u8
+    needs { Channel, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let usage = "Expected guest batch SECONDS RUN ... | --ready PIN MAX (1-300 seconds, 1-8 unique runs on one guest route)"
+    if args.len() < 4 || args.len() > 11 { fail problem(usage) }
+    let seconds = std.num.parse_i64(args[2]) ?? fail problem(usage)
+    if seconds < 1 || seconds > 300 || args[2] != "$seconds" { fail problem(usage) }
+    let grants: Vec<flow.ProbeId> = []
+    let pin = ""
+    let runs: Vec<str> = []
+    if args[3] == "--ready" {
+        if args.len() != 6 || !flow.digest(args[4]) { fail problem(usage) }
+        let maximum = std.num.parse_u64(args[5]) ?? fail problem(usage)
+        if maximum < 1 || maximum > 8 || args[5] != "$maximum" { fail problem(usage) }
+        pin = args[4].clone()
+        runs = ready_guests(pin,maximum)?
+    } else {
+        for i in 3..args.len() { runs.push(args[i].clone()) }
+    }
+    for run in runs {
+        let (worker,id) = propose_guest(run)?
+        if pin.is_empty() { pin = worker.clone() }
+        if worker != pin { fail problem(usage) }
+        grants.push(id)
+    }
+    let .Budget(budget) = Channel.call(.Budget(pin.clone()))? else { fail problem("Missing guest budget") }
+    let .Some(capacity) = budget.guest else { fail problem("Missing guest capacity") }
+    if capacity.issue is .Some(issue) { fail guest_problem(issue) }
+    if grants.len() > capacity.remaining { fail problem("Guest batch exceeds remaining observation history") }
+    let now = std.sys.Clock.wall()
+    for grant in grants {
+        if !flow.preparing_allowed(grant,now.ns) { fail problem("Guest queue deadline passed during selection") }
+    }
+    let delta = seconds*1_000_000_000
+    if now.ns <= 0 || now.ns > 9223372036854775807-delta { fail problem("Invalid guest batch clock") }
+    let batch = flow.GuestBatch { pin,grants,issued:std.time.format_rfc3339(now),
+        expires:std.time.format_rfc3339(std.time.Timestamp { ns:now.ns+delta }) }
+    let raw = "${std.json.encode(batch)}\n"
+    if flow.batch_ids(raw).is_none() { fail problem(usage) }
+    std.sys.Stdio.write_out(raw) ?? fail problem("Cannot report guest batch")
+    0
+}
+
+priv fn guest_batch(dir: str) -> Vec<flow.ProbeId> needs { std.sys.Fs } fails { Problem } {
+    flow.batch_ids(read_file("$dir/guest-batch.json",16384)?) ?? fail problem("Invalid guest batch")
+}
+
+/// The caller owns the worker directory lock. Recovery consumes the
+/// entire turn, even if the run is still queued after a failed boot.
+priv fn supervise_guests(dir: str, serial: str) -> u8
+    needs { Channel, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let state = guest_state(dir)?
+    if serial != "${state.serial}" { fail problem("Expected current guest serial") }
+    let ids = guest_batch(dir)?
+    let closed: Vec<flow.ProbeOffer> = []
+    let held = inspect_guest("")?
+    let domain = state.held.clone()
+    if held is .Some(o) {
+        if !ids.contains(o.id) || (!domain.is_empty() && domain != o.id.domain) {
+            fail problem("Guest slot held outside this batch")
+        }
+        domain = o.id.domain.clone()
+    }
+    if !domain.is_empty() {
+        if !ids.contains(read_guest(dir,domain)?.id) { fail problem("Recover held guest $domain separately") }
+        closed.push(retire_guest(dir,domain)?)
+    } else {
+        for id in ids {
+            let .Some(job) = id.work else { fail problem("Missing guest batch job") }
+            if inspect_guest(id.domain)? is .Some(previous) {
+                if previous.id != id || previous.retired.is_empty() { fail problem("Conflicting guest domain") }
+                continue
+            }
+            let work = read_work(job.run)?
+            if flow.conclusion(work.graph).is_some() { continue }
+            if !flow.batch_live(id,std.sys.Clock.wall().ns) { fail problem("Guest batch expired or not yet valid") }
+            if work.revision != 1 || work.archived.is_some() || flow.queue_state(work) != .Ready ||
+                work.source != job.source { fail problem("Guest batch job unavailable; inspect danube queue") }
+            closed.push(start_guest(dir,serial,.Some(id.clone()))?)
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(closed)}\n") ?? fail problem("Cannot report guest retirements")
+    0
+}

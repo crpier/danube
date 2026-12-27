@@ -1,0 +1,280 @@
+namespace controller
+
+priv fn notify(q: flow.Notify, fresh: str, now: i64) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    provide { RecordedTime(utc(now)) } { write_notice(q,fresh)? }
+}
+
+priv fn enable_notifications() -> str needs { sql.Db } fails { sql.Error } {
+    bootstrap()?
+    let dest = std.text.repeat("e", 64)
+    let enable = flow.Notify.Configure { previous: "new", destination: dest.clone() }
+    assert notify(enable, "first", 2)? is .Notices(_)
+    assert notify(enable, "second", 2)? is .Conflict
+    dest
+}
+
+test "expiry suppresses a delayed reminder and opens one final failure notification" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed, UnsignedFixtures } {
+        let dest = enable_notifications()?
+        let claim = flow.Notify.Claim { destination: dest.clone(), revision: "first" }
+        open_retry()?
+        let now = instant(START_RETRY)?
+        let .Notices(before) = notify(claim, "", now)? else { assert false; return }
+        assert before.expires == .Some(LIMIT_RETRY) && before.items[0].state == .Unknown
+        let event = before.items[0].event
+        let later = flow.Notify.Record { id: event.id.clone(), attempt: 1, result: .Retry, delay: 59 }
+        assert notify(later, "", now)? is .Notices(_)
+        let delayed = sql.tx { mut tx: sql.Tx => notice_backlog(tx)? }?
+        assert delayed.scheduled == 1 && delayed.pending == 0 && delayed.unknown == 0
+        assert notify(later, "", now)? is .Conflict
+        let .Notices(empty) = notify(claim, "", now)? else { assert false; return }
+        assert empty.items.is_empty()
+        let .Notices(stale) = notify(claim,"",instant(LIMIT_RETRY)?)? else { assert false; return }
+        assert stale.items.is_empty()
+        assert expire(LIMIT_RETRY)?.len() == 1
+        let .Notices(page) = notify(claim, "", now + 121000000000)? else { assert false; return }
+        assert page.items.len() == 1 && page.items[0].event.purpose == .Failure
+        let .Notices(status) = notify(.Status { before: 0 }, "", now)? else { assert false; return }
+        assert status.items.len() == 2 && status.items[1].state == .Suppressed
+        assert status.items[1].event == event
+        let lost = sql.tx { mut tx: sql.Tx => notice_backlog(tx)? }?
+        assert lost.scheduled == 0 && lost.pending == 0 && lost.unknown == 1
+        assert lost.first_unknown == .Some(page.items[0].event.clone())
+        verify()?
+    }
+}
+
+test "a receiver pause reaching the last decision suppresses the reminder but protects the route" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        let dest = enable_notifications()?
+        let claim = flow.Notify.Claim { destination:dest.clone(),revision:"first" }
+        open_retry()?
+        let now = instant(START_RETRY)?
+        let .Notices(sent) = notify(claim,"",now)? else { assert false; return }
+        let again = flow.Notify.Record { id:sent.items[0].event.id.clone(),attempt:1,result:.Retry,delay:60 }
+        let .Notices(page) = notify(again,"",now)? else { assert false; return }
+        assert page.items[0].state == .Suppressed && page.items[0].next.is_none()
+        assert page.paused_until == .Some(LIMIT_RETRY)
+        assert commit(decision("finish",.Finish),"",START_RETRY)? is .Accepted { .. }
+        let .Notices(quiet) = notify(claim,"",instant(LIMIT_RETRY)?-1)? else { assert false; return }
+        assert quiet.items.is_empty()
+        let .Notices(ready) = notify(claim,"",instant(LIMIT_RETRY)?)? else { assert false; return }
+        assert ready.items.len() == 1 && ready.items[0].event.purpose == .Failure
+        verify()?
+    }
+}
+
+test "an uncertain send survives closure but its delayed response cannot reopen the reminder" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        let dest = enable_notifications()?
+        open_retry()?
+        let now = instant(START_RETRY)?
+        let claim = flow.Notify.Claim { destination: dest.clone(), revision: "first" }
+        let .Notices(page) = notify(claim, "", now)? else { assert false; return }
+        let event = page.items[0].event
+        assert commit(decision("replace", .Retry), "", START_RETRY)? is .Accepted { .. }
+        let inspect = flow.Notify.Inspect { id: event.id.clone(), destination: dest.clone() }
+        assert notify(inspect, "", now)? is .Notices(_)
+        let result = flow.Notify.Record { id: event.id.clone(), attempt: 1, result: .Retry, delay: 1 }
+        let .Notices(done) = notify(result, "", now)? else { assert false; return }
+        assert done.items[0].state == .Suppressed
+        assert notify(inspect, "", now)? is .Conflict
+        verify()?
+    }
+}
+
+test "independent recipients retain pending sends, their own rate limits and branch revisions" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        let retry = enable_notifications()?
+        let failure = std.text.repeat("b",64)
+        let now = instant(START_RETRY)?
+        open_retry()?
+        let split = flow.Notify.Route { previous:"first",purpose:.Failure,destination:failure.clone() }
+        assert notify(split,"second",now)? is .Notices(_)
+        assert notify(split,"third",now)? is .Conflict
+        let send = flow.Notify.Claim { destination:failure.clone(),revision:"second" }
+        let .Notices(empty) = notify(send,"",now)? else { assert false; return }
+        assert empty.items.is_empty()
+        assert notify(.Claim { destination:retry.clone(),revision:"first" },"",now)? is .Conflict
+        let .Notices(claimed) = notify(.Claim { destination:retry.clone(),revision:"second" },"",now)?
+            else { assert false; return }
+        let item = claimed.items[0]
+        assert item.route.revision == "first" && item.event.purpose == .Retry && item.state == .Unknown
+        assert notify(.Suppress { id:item.event.id.clone() },"",now)? is .Conflict
+        let later = flow.Notify.Record { id:item.event.id.clone(),attempt:1,result:.Retry,delay:40 }
+        let .Notices(delayed) = notify(later,"",now)? else { assert false; return }
+        assert delayed.paused_until.is_none() && delayed.retry_paused_until == .Some(utc(now+40000000000))
+        let suppress = flow.Notify.Suppress { id:item.event.id.clone() }
+        let .Notices(skipped) = notify(suppress,"",now)? else { assert false; return }
+        assert skipped.items[0].state == .Suppressed && skipped.items[0].attempts == 1
+        assert skipped.items[0].next.is_none() && skipped.retry_paused_until == delayed.retry_paused_until
+        assert notify(suppress,"",now)? is .Notices(_)
+        assert commit(decision("finish",.Finish),"",START_RETRY)? is .Accepted { .. }
+        let .Notices(sent) = notify(send,"",now)? else { assert false; return }
+        assert sent.items[0].event.purpose == .Failure && sent.items[0].route.destination == failure
+        let decline = flow.Notify.Record { id:sent.items[0].event.id.clone(),attempt:1,result:.Retry,delay:5 }
+        let .Notices(both) = notify(decline,"",now)? else { assert false; return }
+        assert both.paused_until == .Some(utc(now+5000000000)) && both.retry_paused_until == skipped.retry_paused_until
+        let .Notices(due) = notify(send,"",now+5000000000)? else { assert false; return }
+        assert due.items[0].attempts == 2 && due.items[0].event == sent.items[0].event
+        verify()?
+        sql.exec_script("UPDATE notice_route SET resume=0")?
+        assert (try verify()).is_err()
+    }
+}
+
+test "late refusals never move to a new recipient and reconciliation stays scoped by purpose" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        let dest = enable_notifications()?
+        let second = std.text.repeat("b",64)
+        let now = instant(START_RETRY)?
+        open_retry()?
+        let claim = flow.Notify.Claim { destination:dest.clone(),revision:"first" }
+        let .Notices(before) = notify(claim,"",now)? else { assert false; return }
+        let id = before.items[0].event.id
+        let change = flow.Notify.Route { previous:"first",purpose:.Retry,destination:second.clone() }
+        assert notify(change,"second",now)? is .Notices(_)
+        assert notify(.Inspect { destination:dest.clone(),id:id.clone() },"",now)? is .Conflict
+        assert notify(.Inspect { destination:second.clone(),id:id.clone() },"",now)? is .Conflict
+        let late = flow.Notify.Record { id:id.clone(),attempt:1,result:.Retry,delay:1 }
+        let .Notices(done) = notify(late,"",now)? else { assert false; return }
+        assert done.items[0].state == .Suppressed && done.paused_until.is_none() && done.retry_paused_until.is_none()
+        let .Notices(next) = notify(.Claim { destination:second.clone(),revision:"second" },"",now+1000000000)?
+            else { assert false; return }
+        assert next.items.is_empty()
+        verify()?
+    }
+}
+
+test "a branch claim needs fresh proof of its exact event, source, run revision and reading period" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let now = instant(START_RETRY)?
+        let graph = flow.example()
+        graph.supervised = true
+        let v = flow.BranchValidator { registration:"verify",activation:std.text.repeat("c",64) }
+        graph.checkout = .Some(flow.Checkout { registration:v.registration.clone(),activation:v.activation.clone(),
+            branch:"main",definition:std.text.repeat("a",40),subject:std.text.repeat("b",40) })
+        let scope = flow.NoticeScope { validator:v.clone(),resumes:2 }
+        let dest = std.text.repeat("a",64)
+        let edit = flow.Notify.Subscribe { previous:"new",purpose:.Retry,destination:dest.clone(),scope:scope.clone() }
+        let proof = NoticeApproval { scope:scope.clone() }
+        let claim = flow.Notify.Claim { destination:dest.clone(),revision:"one" }
+        provide { RecordedTime(utc(now)) } {
+            assert write_notice(edit,"one")? is .Conflict
+            assert write_notice(edit,"one",.Some(proof.clone()))? is .Notices(_)
+        }
+        retry_fixture(graph)?
+        let .Notices(page) = notify(.Status { before:0 },"",now)? else { assert false; return }
+        assert page.items.len() == 1 && page.items[0].route.scope == .Some(scope.clone())
+        let item = page.items[0]
+        let plain = flow.NoticeRoute { revision:"one",destination:dest.clone() }
+        assert flow.notice_id(plain,"r",.Retry,4) != item.event.id
+        proof.id = item.event.id.clone()
+        proof.run = "r"
+        proof.revision = 4
+        proof.source = std.text.repeat("d",64)
+        provide { RecordedTime(utc(now)) } {
+            assert write_notice(claim,"")? is .Conflict
+            for i in 0..5 {
+                let bad = proof.clone()
+                match i {
+                    0 => bad.id = std.text.repeat("b",64),
+                    1 => bad.scope.resumes += 1,
+                    2 => bad.run = "other",
+                    3 => bad.revision -= 1,
+                    _ => bad.source = std.text.repeat("c",64),
+                }
+                assert write_notice(claim,"",.Some(bad))? is .Conflict
+            }
+            let .Notices(sent) = write_notice(claim,"",.Some(proof.clone()))? else { assert false; return }
+            assert sent.items[0].attempts == 1
+            let lookup = flow.Notify.Inspect { destination:dest.clone(),id:proof.id.clone() }
+            assert write_notice(lookup,"")? is .Conflict
+            assert write_notice(lookup,"",.Some(proof.clone()))? is .Notices(_)
+            assert write_notice(.Configure { previous:"one",destination:"" },"two")? is .Notices(_)
+            assert write_notice(.Configure { previous:"two",destination:dest.clone() },"three")? is .Notices(_)
+            assert write_notice(lookup,"")? is .Conflict
+        }
+    }
+}
+
+test "sealed recipient validity gates the writer, including idle claims and late reconciliation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let now = instant(START_RETRY)?
+        let end = now+2_000_000_000
+        let dest = sha("receiver")
+        let key = flow.NoticeCredential { version:sha("version"),issued:START_RETRY,until:utc(end),generation:"",previous:"new" }
+        let other = key.clone()
+        other.generation = sha("another controller generation")
+        let wrong = flow.Notify.Route { previous:"new",purpose:.Retry,destination:dest.clone(),credential:.Some(other) }
+        assert notify(wrong,"one",now)? is .Conflict
+        let edit = flow.Notify.Route { previous:"new",purpose:.Retry,destination:dest.clone(),credential:.Some(key.clone()) }
+        assert notify(edit,"one",now-1)? is .Conflict
+        assert notify(edit,"one",end)? is .Conflict
+        assert notify(edit,"one",now)? is .Notices(_)
+        let claim = flow.Notify.Claim { destination:dest.clone(),revision:"one" }
+        assert notify(claim,"",end)? is .Conflict
+        open_retry()?
+        assert notify(claim,"",now-1)? is .Conflict
+        assert notify(claim,"",end)? is .Conflict
+        let .Notices(sent) = notify(claim,"",now)? else { assert false; return }
+        let item = sent.items[0]
+        assert item.route.credential == .Some(key.clone()) && item.attempts == 1
+        let altered = item.clone()
+        altered.route.credential = .None
+        assert !flow.valid_notice(altered)
+        let lookup = flow.Notify.Inspect { id:item.event.id.clone(),destination:dest.clone() }
+        assert notify(lookup,"",end-1)? is .Notices(_)
+        assert notify(lookup,"",end)? is .Conflict
+        let refused = flow.Notify.Record { id:item.event.id.clone(),attempt:1,result:.Retry,delay:2 }
+        let .Notices(done) = notify(refused,"",now)? else { assert false; return }
+        assert done.items[0].state == .Suppressed && done.retry_paused_until.is_none()
+        verify()?
+    }
+}
+
+test "a decision after credential expiry records suppression without blocking the run" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        let now = instant(START_RETRY)?
+        let key = flow.NoticeCredential { version:sha("version"),issued:utc(now-1000),until:START_RETRY,generation:"",previous:"new" }
+        let edit = flow.Notify.Route { previous:"new",purpose:.Retry,destination:sha("receiver"),credential:.Some(key) }
+        assert notify(edit,"one",now-1)? is .Notices(_)
+        open_retry()?
+        let .Notices(page) = notify(.Status { before:0 },"",now)? else { assert false; return }
+        assert page.items.len() == 1 && page.items[0].state == .Suppressed && page.items[0].attempts == 0
+        verify()?
+        sql.exec_script("UPDATE notices SET state='pending',due=1")?
+        assert (try verify()).is_err()
+    }
+}
+
+test "a sealed version survives unrelated edits but cannot be installed after withdrawal" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let now = instant(START_RETRY)?
+        let key = flow.NoticeCredential { version:sha("version"),issued:START_RETRY,until:LIMIT_RETRY,generation:"",previous:"new" }
+        assert notify(.Route { previous:"new",purpose:.Failure,destination:sha("alerts") },"one",now)? is .Notices(_)
+        let install = flow.Notify.Route { previous:"one",purpose:.Retry,destination:sha("receiver"),credential:.Some(key.clone()) }
+        assert notify(install,"two",now)? is .Notices(_)
+        assert notify(.Route { previous:"two",purpose:.Retry,destination:"" },"three",now)? is .Notices(_)
+        let replay = flow.Notify.Route { previous:"three",purpose:.Retry,destination:sha("receiver"),credential:.Some(key) }
+        assert notify(replay,"four",now)? is .Conflict
+    }
+}
+
+test "an unavailable outbox rolls back the failure and its inbox entry" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = enable_notifications()?
+        let _ = commit(.Start { key: "push", source: "local" }, "r", START_RETRY)?
+        let _ = commit(.Assign { key: "assign", run: "r", job: "api", revision: 1 }, "a", START_RETRY)?
+        let cmd = flow.Command.Complete { key: "fail", run: "r", job: "api", attempt: "a", outcome: .Failed }
+        sql.exec_script("DROP TABLE notices")?
+        assert (try commit(cmd, "", START_RETRY)).is_err()
+        assert sql.scalar<i64>("SELECT count(*) FROM inbox", [])? == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM transitions", [])? == 2
+        assert sql.scalar<i64>("SELECT revision FROM runs", [])? == 2
+    }
+}

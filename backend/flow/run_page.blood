@@ -1,0 +1,85 @@
+namespace flow
+
+/// Run numbers are local to the controller. A cursor is exclusive and
+/// follows admission order, independently of later job decisions.
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct RunQuery { pub before: i64 = 0, pub active: bool = false, pub number: i64 = 0 }
+
+pub fn valid_run_query(q: RunQuery) -> bool {
+    q.before >= 0 && q.number >= 0 && (q.number == 0 || (q.before == 0 && !q.active))
+}
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase", deny_unknown_fields)
+pub struct RunSummary {
+    pub id: str, pub number: i64, pub state: str, pub pipeline_id: str,
+    @std.Json(omit_empty) pub reason: str = "",
+    @std.Json(omit_empty) pub conclusion: Option<Outcome>,
+    @std.Json(rename:"ref") pub source_ref: str,
+    @std.Json(omit_empty) pub source_revision: str = "",
+    pub started_at: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RunPage {
+    pub revision: i64, pub active: i64, pub runs: Vec<RunSummary>,
+    @std.Json(omit_empty) pub next: Option<i64> = .None,
+}
+
+pub fn matches_runs(q: RunQuery, page: RunPage) -> bool {
+    if !valid_run_query(q) || page.active < 0 || page.revision < 1 || page.runs.len() > 32 { return false }
+    let before = q.before
+    let active = 0i64
+    let ids = Set.new<str>()
+    for r in page.runs {
+        if !token(r.id) || !ids.insert(r.id.clone()) || r.number < 1 ||
+            (before != 0 && r.number >= before) || (q.number != 0 && r.number != q.number) { return false }
+        if r.source_revision.is_empty() || r.pipeline_id.is_empty() || r.started_at.is_empty() { return false }
+        before = r.number
+        if r.state == "finished" {
+            if q.active || r.conclusion.is_none() { return false }
+        } else {
+            if r.conclusion.is_some() || (r.state != "active" && r.state != "stopping") { return false }
+            active += 1
+        }
+        if !r.reason.is_empty() && (r.reason != "awaiting_retry" || r.state != "active") { return false }
+    }
+    if page.next is .Some(next) && (page.runs.len() != 32 || next != before || next <= 1) { return false }
+    if q.active && page.next.is_some() && active >= page.active { return false }
+    if q.before == 0 && q.number == 0 && page.next.is_none() && active != page.active { return false }
+    active <= page.active
+}
+
+test "run pages reject ambiguous identities, states and continuation" {
+    let a = RunSummary { id:"a",number:3,state:"active",pipeline_id:"git.app",conclusion:.None,
+        source_ref:"main",source_revision:"abc",started_at:"2026-01-01T00:00:00Z",reason:"awaiting_retry" }
+    let b = a.clone()
+    b.id = "b"
+    b.number = 1
+    b.state = "finished"
+    b.conclusion = .Some(.Failed)
+    b.reason = ""
+    let page = RunPage { revision:5,active:1,runs:[a.clone(),b.clone()] }
+    let q = RunQuery {}
+    assert matches_runs(q,page)
+    assert !matches_runs(RunQuery { active:true },page)
+    assert !matches_runs(RunQuery { number:3 },page)
+    assert !matches_runs(RunQuery { before:3 },page)
+    page.next = .Some(1)
+    assert !matches_runs(q,page)
+    page.next = .None
+    page.runs[1].id = "a"
+    assert !matches_runs(q,page)
+    page.runs = [b.clone(),a.clone()]
+    assert !matches_runs(q,page)
+    page.runs = [a.clone()]
+    assert matches_runs(RunQuery { active:true },page)
+    page.runs[0].state = "stopping"
+    assert !matches_runs(q,page)
+    page.runs[0].reason = ""
+    assert matches_runs(q,page)
+    page.runs[0].conclusion = .Some(.Cancelled)
+    assert !matches_runs(q,page)
+}

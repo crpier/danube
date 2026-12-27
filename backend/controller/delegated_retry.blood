@@ -1,0 +1,205 @@
+namespace controller
+
+/// Only original checks. Registered work also needs an organization
+/// and a first-pass job; live authorization independently resolves the
+/// original validation and its active registration period.
+priv fn retry_target(run: Run, scope: flow.Observation) -> bool {
+    let .Some(grant) = scope.retry else { return false }
+    let g = run.graph
+    if run.id != scope.run || !g.supervised || !g.parent.is_empty() ||
+        g.guest.is_some() || g.trial.is_some() || !g.imports.is_empty() || !g.candidate.is_empty() || g.shard.is_some() { return false }
+    if !g.worker.is_empty() {
+        let .Some(c) = g.checkout else { return false }
+        if c.tag.is_some() || !flow.digest(g.worker) { return false }
+    }
+    if g.checkout.is_some() != scope.organization.is_some() { return false }
+    if g.checkout.is_some() && (flow.branch_validator(g).is_none() ||
+        !(branch_resource(run,scope.job) is .Validation { .. })) { return false }
+    let .Some(job) = flow.producer(g,scope.job,g.stages.len()) else { return false }
+    let .Some(first) = job.failure else { return false }
+    first.attempt == grant.attempt && first.decision == grant.decision
+}
+
+/// A withdrawal ends delegation for this admission, including when a
+/// subsequent approval looks identical. Ignore later events on replay.
+priv fn retry_placement(policy: flow.Fleet, graph: flow.Graph, admitted: i64, sequence: i64) -> bool {
+    if admitted < 1 || sequence <= admitted { return false }
+    let .Some(target) = flow.placement_at(policy,graph,admitted) else { return false }
+    if !flow.scoped(target) || target.daemon.is_empty() || target.enrollment.is_empty() { return false }
+    for event in policy.history {
+        if event.after_transition < admitted { continue }
+        if event.after_transition >= sequence { break }
+        if event.change is .Withdraw { pin, .. } && pin == graph.worker { return false }
+    }
+    true
+}
+
+/// Reconstruct cleanup at the decision boundary. A result can arrive
+/// while the worker still holds the container and its reservation.
+priv fn retry_evidence(tx: sql.Tx, policy: flow.Fleet, run: Run, scope: flow.Observation, sequence: i64)
+    -> AttemptEvidence needs { sql.Db } fails { sql.Error } {
+    if !retry_target(run,scope) { return .Invalid }
+    if run.graph.worker.is_empty() {
+        if policy.generation.is_empty() { return .Unsigned }
+        return .Invalid
+    }
+    let .Some(grant) = scope.retry else { return .Invalid }
+    let id = run.id
+    let admitted = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1")?
+    if !retry_placement(policy,run.graph,admitted,sequence) { return .Invalid }
+    retry_cleanup(tx,policy,run,grant,admitted,sequence)?
+}
+
+/// Both a delegated retry and an observed suite retry must follow
+/// retirement of the exact failed attempt when the fleet owns capacity.
+priv fn retry_cleanup(tx: sql.Tx, policy: flow.Fleet, run: Run, grant: flow.RetryGrant, admitted: i64, sequence: i64)
+    -> AttemptEvidence needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let attempt = grant.attempt
+    let .Some(row) = tx.query_opt<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE run=$id AND attempt=$attempt")?
+        else { return .Invalid }
+    let decision = grant.decision
+    let report = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=$decision AND attempt=$attempt")?
+    if row.generation != policy.generation || row.pin != run.graph.worker || row.reserved <= admitted ||
+        row.reserved >= report || row.released < report || row.released >= sequence ||
+        flow.retired_container(run.graph,attempt) != .Some(row.container.clone()) { return .Invalid }
+    let .Some(target) = flow.placement_at(policy,run.graph,row.reserved) else { return .Invalid }
+    if target.signature.is_empty() && row.proof.is_empty() { return .Unsigned }
+    let .Some(proof) = retirement_proof(tx,policy,run,row,cleanup_record(row))? else { return .Invalid }
+    .Signed(proof)
+}
+
+/// Never hold SQLite locks while verifying a linked worker's signature.
+priv fn checked_retry(run: Run, scope: flow.Observation) -> AttemptEvidence
+    needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let evidence = sql.tx { mut tx: sql.Tx =>
+        retry_evidence(tx,current_fleet(tx)?,run,scope,activity_revision(tx)?)?
+    }?
+    if evidence is .Signed(proof) && !AttemptVerifier.accepts(proof) { return .Invalid }
+    evidence
+}
+
+priv fn retry_open(run: Run, scope: flow.Observation, now: str) -> bool {
+    if !retry_target(run,scope) || run.graph.cancelled { return false }
+    let .Some(job) = flow.producer(run.graph,scope.job,run.graph.stages.len()) else { return false }
+    let .Some(first) = job.failure else { return false }
+    let finished = std.time.parse_rfc3339(first.finished) ?? return false
+    let at = std.time.parse_rfc3339(now) ?? return false
+    job.phase == .AwaitingRetry && at.ns >= finished.ns && !flow.due(first,now)
+}
+
+priv fn retry_command(p: flow.Permission, endorsement: Option<flow.RetrySignature>) -> Option<flow.Command> {
+    let .Some(g) = p.scope.retry else { return .None }
+    if p.pending || p.recipient.is_none() || !flow.token(p.rule) || !flow.digest(p.id) ||
+        !flow.valid_observation(p.scope) { return .None }
+    let key = if endorsement.is_some() { "retry-signed-${p.id}" } else { "retry-grant-${p.id}" }
+    .Some(.Decide { key, delegation:p.id.clone(), endorsement:endorsement.clone(), run:p.scope.run.clone(),
+        job:p.scope.job.clone(), attempt:g.attempt.clone(), decision:g.decision, choice:.Retry })
+}
+
+priv fn check_retry_record(row: Recorded, event: flow.AccessEvent) fails { sql.Error } {
+    let .Decide { endorsement,.. } = decode_record(row)? else { fail sql.Error.Decode }
+    if flow.retry_method(endorsement) != event.retry_method { fail sql.Error.Decode }
+    let .Some(cmd) = retry_command(event.permission,endorsement) else { fail sql.Error.Decode }
+    if event.action != .Retry || row.recorded != event.at || row.revision != event.revision ||
+        row.attempt != .Some(event.attempt.clone()) || row.command != std.json.encode(cmd) ||
+        row.request_key != flow.request_key(cmd) { fail sql.Error.Decode }
+}
+
+/// A retry-only grant has at most four records: invitation, claim,
+/// decision and optional revocation. Check both directions of the link.
+priv fn check_retry_history(tx: sql.Tx, row: Recorded, id: str) -> flow.Permission needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<AccessRow>(sql"SELECT seq,run,grant_id,revision,body FROM access_events WHERE grant_id=$id ORDER BY seq LIMIT 5")?
+    if rows.len() < 3 || rows.len() > 4 { fail sql.Error.Decode }
+    let previous: Option<flow.AccessEvent> = .None
+    for i in 0..rows.len() {
+        let event = decode_access(rows[i])?
+        if !flow.access_follows(previous,event) { fail sql.Error.Decode }
+        if i == 2 { check_retry_record(row,event)? }
+        previous = .Some(event)
+    }
+    let .Some(last) = previous else { fail sql.Error.Decode }
+    last.permission.clone()
+}
+
+@derive(Copy)
+priv enum RetryMode { Bearer, Signed, Recover }
+
+/// The transition is the one-use budget. Append its authorization in the
+/// same SQL writer so a failed audit write rolls back the queue change too.
+priv fn apply_retry(tx: sql.Tx, lease: Lease, verified: AttemptEvidence, mode: RetryMode) -> Decision needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let p = lease.permission
+    if mode is .Bearer {
+        if !flow.digest(lease.bearer) || !lease.signed_retry.is_empty() || lease.endorsement.is_some() || lease.browser.is_some() {
+            return .Conflict
+        }
+    } else if !lease.bearer.is_empty() || !flow.digest(lease.signed_retry) || p.scope.organization.is_none() {
+        return .Conflict
+    } else {
+        let seal = lease.endorsement ?? return .Conflict
+        if !flow.valid_retry_signature(seal) || lease.browser.is_some() == seal.session.is_empty() { return .Conflict }
+    }
+    let .Some(cmd) = retry_command(p,lease.endorsement) else { return .Conflict }
+    let key = flow.request_key(cmd)
+    let command = std.json.encode(cmd)
+    let .Some(run) = load(tx,p.scope.run)? else { return .Conflict }
+    if !retry_target(run,p.scope) { return .Conflict }
+    let result = if prior_decision(tx,key,command)? is .Some(prior) {
+        if mode is .Signed || !(prior is .Replayed(_)) || !live(lease,std.sys.Clock.now(),std.sys.Clock.wall().ns) { return .Conflict }
+        prior.clone()
+    } else {
+        if mode is .Recover { return .Conflict }
+        let fleet = current_fleet(tx)?
+        if verified is .Invalid || !placement_allowed(tx,fleet,run)? ||
+            retry_evidence(tx,fleet,run,p.scope,activity_revision(tx)?)? != verified { return .Conflict }
+        let wall = std.sys.Clock.wall().ns
+        if !live(lease,std.sys.Clock.now(),wall) { return .Conflict }
+        let now = utc(wall)
+        if !retry_open(run,p.scope,now) { return .Conflict }
+        let .Some(next) = transition(run,cmd,true,"",now) else { return .Conflict }
+        let .Some(attempt) = transition_attempt(cmd,"") else { fail sql.Error.Internal }
+        // A signed order has no independent bearer. The claim, decision
+        // and retry event share one timestamp and one SQL commit.
+        if mode is .Signed { append_access(tx,run,p,.Claim,"",now,.None)? }
+        let accepted = replace(tx,run,next,key,command,.Some(attempt.clone()),now)?
+        let .Some(updated) = load(tx,run.id)? else { fail sql.Error.Internal }
+        append_access(tx,updated,p,.Retry,attempt,now,flow.retry_method(lease.endorsement))?
+        accepted
+    }
+    let row = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE request_key=$key")?
+    if check_retry_history(tx,row,p.id)? != p { fail sql.Error.Decode }
+    if lease.endorsement is .Some(seal) {
+        let _ = retry_proof(tx,run,p,seal,row.recorded)?
+    }
+    result
+}
+
+priv fn retry_request(lease: Lease, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier, CheckReaders, InboxFeed } fails { sql.Error } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let g = req.json<flow.RetryGrant>() ?? return http.Response.status(400)
+    if lease.permission.scope.retry != .Some(g) { return http.Response.status(403) }
+    execute_retry(lease,.Bearer)?
+}
+
+priv fn execute_retry(lease: Lease, mode: RetryMode) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier, CheckReaders, InboxFeed } fails { sql.Error } {
+    // The observer dispatcher owns the source and roster locks.
+    let directory = access_directory(std.sys.Clock.wall().ns) ?? return http.Response.status(503)
+    if !authorized_lease(lease,directory) || !still_live(lease) { return http.Response.status(401) }
+    let scope = lease.permission.scope
+    let .Some(run) = read_run(scope.run)? else { return http.Response.status(409) }
+    let verified = checked_retry(run,scope)?
+    let outcome = sql.tx_write { mut tx: sql.Tx =>
+        apply_retry(tx,lease,verified,mode)?
+    }?
+    match outcome {
+        .Accepted { receipt, payload, .. } => {
+            let _ = http.SseHub.publish(receipt.run,frame(receipt.run,receipt.revision,payload))
+            publish_activity()
+            http.Response.json(201,receipt)
+        },
+        .Replayed(receipt) => http.Response.json(200,receipt),
+        _ => http.Response.status(409),
+    }
+}

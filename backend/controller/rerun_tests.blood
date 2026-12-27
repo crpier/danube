@@ -1,0 +1,79 @@
+namespace controller
+
+test "dispatch rechecks the exact parent of a reused output even without an imported file" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let source = std.text.repeat("c",64)
+        let graph = flow.Graph { retained:true,image:source.clone(),stages:[
+            flow.Stage { label:"Build",jobs:[flow.Job { id:"x",label:"One",dependencies:[],phase:.Queued,
+                reuse:.Some(.Verified),recipe:source.clone() }] },
+            flow.Stage { label:"Check",jobs:[flow.Job { id:"y",label:"Two",dependencies:["x"],phase:.Waiting,
+                recipe:source.clone() }] },
+        ] }
+        assert commit(.Submit {key:"push",source:source.clone(),graph},"r",START_RETRY)? is .Accepted { .. }
+        assert commit(.Assign {key:"take",run:"r",job:"x",revision:1},"a",START_RETRY)? is .Accepted { .. }
+        assert commit(.Bind {key:"bind",run:"r",attempt:"a",container:source.clone()},"",START_RETRY)? is .Accepted { .. }
+        let result = flow.Report { image:source.clone(),code:0,stdout:"one",stderr:"",memory:.Some(.NoKill) }
+        assert commit(.Report {key:"done",run:"r",job:"x",attempt:"a",result},"",START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel {key:"stop",run:"r"},"",START_RETRY)? is .Accepted { .. }
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let cmd = flow.Command.Rerun { key:"repeat",parent:"r",revision:5,source:source.clone(),selected:"y",supervised:true }
+        let prior = sql.tx { mut tx: sql.Tx => rerun_evidence(tx,cmd,run)? }?
+        let .Some(proof) = prior else { assert false; return }
+        assert commit_checked(cmd,"s",START_RETRY,.None,.None,.None,.Rerun(proof.clone()))? is .Accepted { .. }
+        let inputs = sql.tx { mut tx: sql.Tx => dispatch_inputs(tx,proof.next)? }?
+        let .Some(checked) = inputs else { assert false; return }
+        let .Some(reuse) = checked.reuse else { assert false; return }
+        assert reuse.parent.id == "r" && reuse.artifacts.is_empty()
+        let claim = flow.Command.Assign {key:"claim",run:"s",job:"y",revision:1}
+        assert commit(claim,"b",START_RETRY)? is .Conflict
+        let changed = checked.clone()
+        changed.reuse = .None
+        assert commit_checked(claim,"b",START_RETRY,.None,.None,.None,.Imports(changed))? is .Conflict
+        let altered = reuse.clone()
+        altered.parent.graph_digest = "changed"
+        let wrong = checked.clone()
+        wrong.reuse = .Some(altered)
+        assert commit_checked(claim,"b",START_RETRY,.None,.None,.None,.Imports(wrong))? is .Conflict
+        assert commit_checked(claim,"b",START_RETRY,.None,.None,.None,.Imports(checked.clone()))? is .Accepted { .. }
+        assert commit(claim,"other",START_RETRY)? is .Replayed(_)
+    }
+}
+
+test "a fresh rerun requires the checked command, parent, child and historical proofs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let source = std.text.repeat("c",64)
+        let graph = flow.Graph { retained:true,image:source.clone(),stages:[
+            flow.Stage { label:"Check", jobs:[
+                flow.Job { id:"x",label:"One",dependencies:[],phase:.Queued,recipe:source.clone() },
+            ] },
+        ] }
+        let start = flow.Command.Submit { key:"first",source:source.clone(),graph:graph.clone() }
+        assert commit(start,"r",START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel { key:"stop",run:"r" },"",START_RETRY)? is .Accepted { .. }
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let cmd = flow.Command.Rerun { key:"again",parent:"r",revision:2,source:source.clone(),selected:"",supervised:true }
+        let result = sql.tx { mut tx: sql.Tx => rerun_evidence(tx,cmd,run)? }?
+        let .Some(proof) = result else { assert false; return }
+        assert commit(cmd,"s",START_RETRY)? is .Conflict
+        for i in 0..4 {
+            let changed = proof.clone()
+            if i == 0 { changed.command = "" }
+            if i == 1 { changed.parent.cancelled = false }
+            if i == 2 { changed.next.supervised = false }
+            if i == 3 { changed.proofs.push(HostProof { purpose:.Worker,key:"k",packet:"a",signature:"s" }) }
+            assert commit_checked(cmd,"s",START_RETRY,.None,.None,.None,.Rerun(changed))? is .Conflict
+        }
+        assert read_run("s")?.is_none()
+        assert commit_checked(cmd,"s",START_RETRY,.None,.None,.None,.Rerun(proof.clone()))? is .Accepted { .. }
+        assert commit(cmd,"t",START_RETRY)? is .Replayed(_)
+        graph.retained = false
+        assert commit(.Submit { key:"temporary",source:source.clone(),graph },"temp",START_RETRY)? is .Accepted { .. }
+        assert commit(.Cancel { key:"end",run:"temp" },"",START_RETRY)? is .Accepted { .. }
+        let .Some(other) = read_run("temp")? else { assert false; return }
+        let request = flow.Command.Rerun { key:"another",parent:"temp",revision:2,source,selected:"",supervised:true }
+        let missing = sql.tx { mut tx: sql.Tx => rerun_evidence(tx,request,other)? }?
+        assert missing.is_none()
+    }
+}

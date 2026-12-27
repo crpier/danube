@@ -1,0 +1,377 @@
+.tree-line,
+.tree-line button,
+.scope,
+.compact,
+.sections,
+.criteria,
+.query,
+.paging,
+.outcomes,
+.result > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tree-line {
+  gap: 4px;
+  min-height: 38px;
+  margin-left: -9px;
+  color: var(--nav-ink);
+  font-weight: 510;
+}
+.tree-line button {
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 30px;
+  border-radius: 5px;
+}
+.tree-line button:hover {
+  background: var(--nav-field);
+}
+.tree-line button .icon {
+  width: 14px;
+}
+.tree-line button[aria-expanded="true"] .icon {
+  transform: rotate(90deg);
+}
+.tree-line span .icon {
+  width: 14px;
+  transform: rotate(35deg);
+}
+.tree-line a {
+  padding: 7px 4px;
+  border-radius: 5px;
+}
+.browse {
+  container-type: inline-size;
+}
+.browse small,
+.browse .title span,
+.count {
+  color: var(--sub);
+  font-size: 12px;
+}
+.count {
+  background: var(--faint);
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+.scope,
+.criteria,
+.paging {
+  flex-wrap: wrap;
+}
+.scope h1,
+.paging > span {
+  margin-right: auto;
+}
+.browse input,
+.browse select,
+.query {
+  min-width: 0;
+  max-width: 100%;
+  height: 36px;
+  font-size: 13px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  padding: 0 10px;
+}
+.browse .button {
+  min-height: 36px;
+}
+.scope button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--tint);
+  border-color: currentColor;
+}
+.browse .attention {
+  padding: 13px 18px;
+  gap: 12px;
+}
+.attention + .attention {
+  margin-top: 9px;
+}
+.attention.incident {
+  color: var(--red);
+  background: var(--rose);
+  border-color: color-mix(in srgb, var(--red) 40%, var(--bg));
+}
+.attention:hover {
+  border-color: currentColor;
+}
+.attention div > span {
+  display: block;
+  color: var(--ink);
+  font-size: 13px;
+}
+.attention div > span + span {
+  color: var(--amber);
+  font-size: 12px;
+  font-weight: 600;
+  margin-top: 3px;
+}
+.attention strong {
+  font-size: 16px;
+}
+.attention b {
+  flex: none;
+}
+.columns,
+.compare,
+.result {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  color: var(--sub);
+  font-size: 12px;
+  padding: 13px 16px;
+}
+.columns {
+  grid-template-columns: minmax(185px, 1.35fr) minmax(140px, 1fr) minmax(132px, 1fr) 134px;
+}
+.columns:first-child {
+  background: var(--faint);
+  font-weight: 550;
+  padding-block: 9px;
+  border-radius: 10px 10px 0 0;
+}
+.columns + .columns,
+.compare + .compare,
+.result + .result {
+  border-top: 1px solid var(--border);
+}
+.compact {
+  min-height: 32px;
+  gap: 6px;
+  color: var(--sub);
+  width: fit-content;
+}
+.compact b,
+.identity:hover strong,
+.result b {
+  color: var(--link);
+}
+.compact:hover,
+.identity:hover strong,
+.crumb a:hover {
+  text-decoration: underline;
+}
+.caption {
+  display: none;
+}
+.outcomes {
+  gap: 2px;
+}
+.outcomes a {
+  display: grid;
+  place-items: center;
+  min-height: 34px;
+  width: 25px;
+  border-radius: 5px;
+}
+.outcomes a:hover,
+.result:hover {
+  background: var(--faint);
+}
+.sections {
+  margin: 18px 0 24px;
+  border-bottom: 1px solid var(--border);
+  gap: 22px;
+  flex-wrap: wrap;
+}
+.sections a {
+  padding: 10px 0;
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 570;
+  border-bottom: 2px solid transparent;
+}
+.sections a[aria-current="page"],
+.sections a:hover {
+  color: var(--accent);
+  border-color: var(--focus);
+}
+.sections a[aria-current="page"] {
+  font-weight: 680;
+}
+.compare {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+.compare strong,
+.result strong {
+  color: var(--ink);
+  font-size: 14px;
+}
+.branches > p,
+.configuration {
+  padding: 18px;
+}
+.configuration h2 {
+  margin-bottom: 6px;
+}
+.configuration p:last-child {
+  margin-bottom: 0;
+}
+.history {
+  margin-top: 28px;
+}
+.history h2 {
+  scroll-margin-top: 16px;
+}
+.criteria {
+  margin: 12px 0;
+}
+.criteria > input:not([type="date"]) {
+  width: 104px;
+}
+.query {
+  flex: 1 1 232px;
+  color: var(--sub);
+}
+.browse .query input {
+  padding: 0;
+  border: none;
+  width: 100%;
+  background: transparent;
+  color: var(--ink);
+  outline: none;
+}
+.query:focus-within {
+  outline: 2px solid var(--focus);
+}
+.browse input::placeholder {
+  color: var(--sub);
+}
+.result {
+  grid-template-columns: 142px 1fr auto auto;
+}
+.result > div:first-child {
+  flex-wrap: wrap;
+  align-content: center;
+}
+.result > div:nth-child(2) > *,
+.result > div:nth-child(3) > * {
+  display: block;
+}
+.result > div:nth-child(3) {
+  text-align: right;
+}
+.result strong {
+  font-weight: 570;
+  margin: 2px 0;
+}
+.result .diagnostic {
+  color: var(--red);
+  margin-top: 3px;
+}
+.result .role {
+  color: var(--accent);
+}
+.result .icon {
+  width: 14px;
+}
+.paging {
+  color: var(--sub);
+  font-size: 12px;
+  margin: 12px 0;
+}
+@container (max-width:720px) {
+  .columns:first-child {
+    display: none;
+  }
+  .columns {
+    grid-template-columns: 1fr 1fr;
+    align-items: start;
+    gap: 8px;
+  }
+  .columns:nth-child(2) {
+    border: 0;
+  }
+  .identity,
+  .outcomes {
+    grid-column: 1/-1;
+  }
+  .caption {
+    display: block;
+    font-weight: 570;
+  }
+  .outcomes {
+    flex-wrap: wrap;
+  }
+  .outcomes .caption {
+    margin-right: auto;
+  }
+  .result {
+    grid-template-columns: 1fr auto;
+    gap: 6px;
+  }
+  .result > div:nth-child(2),
+  .result > div:nth-child(3) {
+    grid-column: 1/-1;
+    text-align: left;
+  }
+  .result > div:nth-child(3) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .result > .icon {
+    grid-area: 1/2;
+  }
+  .compare {
+    grid-template-columns: 1fr 1fr;
+  }
+  .compare strong {
+    grid-column: 1/-1;
+  }
+  .browse .attention {
+    align-items: flex-start;
+    display: grid;
+    grid-template-columns: auto 1fr;
+  }
+  .attention b {
+    grid-column: 2;
+    margin: 0;
+  }
+  .attention .dot {
+    margin-top: 3px;
+  }
+}
+@container (max-width:480px) {
+  .scope h1,
+  .query {
+    flex-basis: 100%;
+  }
+  .scope select {
+    flex: 1;
+  }
+  .browse .attention,
+  .columns,
+  .compare,
+  .result {
+    padding: 12px;
+  }
+  .sections {
+    gap: 14px;
+  }
+  .criteria > * {
+    flex-grow: 1;
+  }
+  .criteria > input[type="date"] {
+    max-width: 100%;
+  }
+  .outcomes a {
+    width: 26px;
+  }
+  .compact {
+    flex-wrap: wrap;
+    padding: 5px 0;
+  }
+}
+@media (max-width: 650px) {
+  .crumb a:not(:first-child) {
+    display: none;
+  }
+}

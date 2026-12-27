@@ -1,0 +1,12 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let task = ci.Task {
+        id: "contract", label: "Verify contract format",
+        mounts: [ci.materialize(ci.imported("contract"), "contract.bin")],
+        testing: ci.json_tests(.Required),
+        script: r#"printf '\000\377' | cmp -n 2 - contract.bin
+            echo '[{"name":"format","result":"passed"}]' > "$DANUBE_REPORT""#,
+    }
+    plan.stages.push(ci.Stage { label: "Compatibility", tasks: [task] })
+}

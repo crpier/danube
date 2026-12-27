@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Danube · Signed inspection study</title>
+<link rel="stylesheet" href="src/palette.css">
+<style>
+body{margin:0;color:var(--ink);font:15px/1.5 system-ui;display:grid;grid-template-columns:230px minmax(0,1fr)}
+aside{background:var(--nav);color:var(--nav-ink);padding:24px 18px;min-height:100vh}
+b{display:flex;align-items:center;font-size:21px;gap:12px}
+small{font-weight:600;letter-spacing:.1em;color:var(--nav-sub);display:block;margin:42px 10px 12px;text-transform:uppercase}
+aside div{border-radius:5px;padding:10px 12px;background:var(--chosen);color:var(--chosen-ink)}
+aside details{padding:10px 12px;border-top:1px solid var(--nav-line);overflow-wrap:anywhere}
+summary{cursor:pointer}aside code{font-size:13px;color:var(--nav-sub)}
+aside span{display:block;color:var(--live);margin:5px 0}
+aside #latest{font-size:13px;color:var(--nav-ink);padding:0;background:none}
+header{border-bottom:1px solid var(--border);padding:18px 5%;color:var(--sub)}
+button{background:white;border:1px solid var(--border);color:var(--ink);border-radius:5px;padding:8px 14px;font:inherit;cursor:pointer}
+header button{float:right;margin-top:-7px}
+section{padding:24px 5%;max-width:820px}h1{font-size:26px;margin:6px 0}
+code{overflow-wrap:anywhere}p{color:var(--sub)}strong{color:var(--red)}
+article{display:flex;justify-content:space-between;border-top:1px solid var(--border);padding:16px 0}
+pre{background:var(--terminal);color:white;padding:18px;white-space:pre-wrap;border-radius:6px}
+button.selected{background:var(--tint);border-color:var(--primary-border)}
+@media(max-width:720px){body{display:block}aside{min-height:0}small{margin-top:16px}}
+</style>
+<aside><b><img width="34" src="public/danube.svg" alt="">Danube</b>
+<small>Signed inspection</small><div>river &nbsp; / &nbsp; suite<br><code>37fb86fccef6</code></div>
+<small>Latest checks</small>
+<details open><summary>river</summary><span id="state">Succeeded</span>
+<div id="latest"><code>ba0de225c387</code> · New commit</div></details>
+<details><summary>docs · Pending</summary><code>6fb63cbaa543</code></details>
+<small>Also accessible</small>
+<details><summary>api</summary><code>Activation 84313290fed6…</code></details>
+</aside>
+<main><header>north &nbsp; / &nbsp; ada <button onclick="preview.hidden=!preview.hidden; signin.hidden=!signin.hidden; this.textContent=preview.hidden?'Preview job':'Preview sign-in'">Preview sign-in</button></header>
+<section id="preview">
+<p>river &nbsp; / &nbsp; <code>37fb86fccef6</code></p>
+<h1>suite</h1>
+<strong>Awaiting retry</strong> · Attempt 1 failed
+<p>Read-only access to this job. Session expires at 14:32.</p>
+<p>Command failed · Exit code 1</p>
+<button class="selected" onclick="tests.hidden=false;logs.hidden=true">Tests</button>
+<button onclick="tests.hidden=true;logs.hidden=false">Logs</button>
+<div id="tests"><h3>1 failed · Required</h3><article><code>greeting</code><strong>Failed</strong></article></div>
+<pre id="logs" hidden>stderr  1   AssertionError: unexpected greeting</pre>
+<p><button onclick="document.getElementById('state').textContent='Pending'; latest.innerHTML='<code>46bcc426e83b</code> · New commit'">Simulate another push</button></p>
+</section>
+<section id="signin" hidden>
+<h1>Inspect a job</h1>
+<p>Review the request for this browser before signing with the CLI. Keep your private key on your computer.</p>
+<article>Account <code>ada / north</code></article>
+<article>Job <code>river / suite</code></article>
+<article>Commit <code>37fb86fccef6b494882c23da1a7341c8cbe4a46a</code></article>
+<article>Access <span>Status, tests and saved logs</span></article>
+<article>Latest checks <span>river, docs</span></article>
+<article>Directory <span>Accessible registrations in north</span></article>
+<button class="selected">Download challenge</button> <button>Choose signed response</button>
+</section></main>
+</html>

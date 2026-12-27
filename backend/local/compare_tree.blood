@@ -1,0 +1,115 @@
+namespace local
+
+/// Relative paths come only from the verified declaration. A directory
+/// includes a trailing slash; the empty prefix represents the root.
+priv struct ArtifactDirectory { prefix: str, children: Vec<str> = [] }
+
+priv fn directory_inventory(entries: [flow.FileMember]) -> Vec<ArtifactDirectory> {
+    let dirs = [ArtifactDirectory { prefix:"" }]
+    for entry in entries {
+        let parent = 0u64
+        let name = std.text.strip_suffix(entry.name,"/") ?? entry.name.clone()
+        let parts = std.text.split(name,"/")
+        for i in 0..parts.len() {
+            let part = parts[i]
+            if !dirs[parent].children.contains(part) { dirs[parent].children.push(part.clone()) }
+            if i+1 == parts.len() && entry.kind != .Some(.Directory) { break }
+            let prefix = "${dirs[parent].prefix}$part/"
+            parent = for n in 0..dirs.len() { if dirs[n].prefix == prefix { break n } } else {
+                dirs.push(ArtifactDirectory { prefix })
+                dirs.len()-1
+            }
+        }
+    }
+    dirs
+}
+
+@derive(std.Json)
+priv struct ExtraEntries { directory: str, count: u64 }
+
+@derive(std.Json)
+priv struct TreeDiff {
+    missing: Vec<str> = [], changed: Vec<str> = [], executable: Vec<str> = [], extra: Vec<ExtraEntries> = [],
+}
+
+priv fn same_tree(diff: TreeDiff) -> bool {
+    diff.missing.is_empty() && diff.changed.is_empty() && diff.executable.is_empty() && diff.extra.is_empty()
+}
+
+priv fn compare_member(path: str, entry: flow.FileMember, executables: bool, mut diff: TreeDiff)
+    needs { std.sys.Fs } fails { Problem } {
+    let stat = std.sys.Fs.lstat(path) ?? fail problem("Cannot inspect artifact member")
+    if !statefiles.single(stat) { fail problem("Expected a single-link regular artifact member") }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail problem("Cannot open artifact member")
+    defer std.sys.Fs.close_quiet(move fd)
+    if statefiles.inspect(fd,path) != .Some(stat) { fail problem("Artifact member changed during comparison") }
+    if stat.len != entry.bytes { diff.changed.push(entry.name.clone()) }
+    else {
+        let data = std.sys.Fs.read_regular_bounded_fd(fd,entry.bytes) ?? fail problem("Cannot read artifact member")
+        if hash(data.view_of()) != entry.digest { diff.changed.push(entry.name.clone()) }
+    }
+    if statefiles.inspect(fd,path) != .Some(stat) { fail problem("Artifact member changed during comparison") }
+    if ((stat.mode & 0o111u16) != 0) != (executables && entry.kind == .Some(.Executable)) {
+        diff.executable.push(entry.name.clone())
+    }
+}
+
+/// Never descend into an extra entry or reflect its name. Recheck every
+/// visited directory after the last file read to detect intervening edits.
+priv fn compare_tree(root: str, entries: [flow.FileMember], executables: bool) -> TreeDiff
+    needs { std.sys.Fs } fails { Problem } {
+    let diff = TreeDiff {}
+    let dirs = directory_inventory(entries)
+    let observed: Vec<(str,std.sys.Stat)> = []
+    let present: Vec<str> = []
+    let remaining = 4096u64
+    for dir in dirs {
+        let relative = std.text.strip_suffix(dir.prefix,"/") ?? ""
+        if !relative.is_empty() && !present.contains(relative) { continue }
+        let path = if relative.is_empty() { root.clone() } else { "$root/$relative" }
+        let stat = std.sys.Fs.lstat(path) ?? fail problem("Cannot inspect artifact directory")
+        if !(stat.kind is .Dir) { fail problem("Expected a real artifact directory") }
+        if stat.len > 1048576 { fail problem("Artifact directory inventory too large") }
+        let listing = std.sys.Fs.list_lossless(path) ?? fail problem("Cannot list artifact directory")
+        let size = listing.entries.len()+listing.invalid.len()
+        if size > remaining { fail problem("Artifact directory inventory exceeds 4096 entries") }
+        remaining -= size
+        let count = listing.invalid.len()
+        for child in listing.entries {
+            if !dir.children.contains(child.name) { count += 1; continue }
+            present.push("${dir.prefix}${child.name}")
+        }
+        for child in dir.children {
+            let name = "${dir.prefix}$child"
+            if !present.contains(name) { diff.missing.push(name) }
+        }
+        if count > 0 {
+            let directory = if relative.is_empty() { "." } else { relative.clone() }
+            diff.extra.push(ExtraEntries { directory,count })
+        }
+        observed.push((path,stat))
+    }
+    for entry in entries {
+        if entry.kind == .Some(.Directory) || !present.contains(entry.name) { continue }
+        compare_member("$root/${entry.name}",entry,executables,mut diff)?
+    }
+    for (path,stat) in observed {
+        let final = std.sys.Fs.lstat(path) ?? fail problem("Cannot verify artifact directory")
+        if stat != final { fail problem("Directory changed during comparison") }
+    }
+    diff
+}
+
+test "directory comparison derives each parent once and accounts for empty directories" {
+    let entries: Vec<flow.FileMember> = []
+    for name in ["app/bin/tool","app/data","app/empty/","version"] {
+        let entry = flow.FileMember { name:name.clone(),offset:0,bytes:0,digest:"" }
+        if name.ends_with("/") { entry.kind = .Some(.Directory) }
+        entries.push(entry)
+    }
+    let dirs = directory_inventory(entries)
+    assert dirs.len() == 4 && dirs[0].prefix == "" && dirs[0].children == ["app","version"]
+    assert dirs[1].prefix == "app/" && dirs[1].children == ["bin","data","empty"]
+    assert dirs[2].prefix == "app/bin/" && dirs[2].children == ["tool"]
+    assert dirs[3].prefix == "app/empty/" && dirs[3].children.is_empty()
+}

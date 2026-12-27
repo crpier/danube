@@ -1,0 +1,130 @@
+namespace local
+
+priv const READ_USAGE: str = "Usage: danube access read PORT FILE (status | diagnose | tests ATTEMPT | logs ATTEMPT --all | logs ATTEMPT [--head | --before RECORD | --around RECORD | --after CURSOR] [--stream stdout|stderr | --service NAME] [--text TEXT] | search TEXT [--stream stdout|stderr|service] [--after CURSOR] | artifact [--resume /private/directory]) < CLAIM"
+
+priv enum GrantRead {
+    Status, Diagnosis(flow.Observation), CheckDiagnosis, CheckJobs, Tests(str), CompleteLogs(str),
+    Output(flow.LogWindow), Search(flow.LogQuery), Artifact(flow.ArtifactGrant),
+    CheckArtifact { pin: Option<flow.ArtifactGrant>, output: str },
+}
+
+/// Scope supplies both job coordinates. No user-selected run, job or
+/// arbitrary path can reach the HTTP request builder.
+priv fn grant_read(scope: flow.Observation, args: [str]) -> GrantRead fails { Problem } {
+    if scope.retry.is_some() { fail problem("A retry invitation permits no reads") }
+    if args.len() == 1 && args[0] == "diagnose" {
+        if scope.diagnosis != .Some(true) { fail problem("No diagnosis permission") }
+        return .Diagnosis(scope.clone())
+    }
+    if args.len() == 1 && args[0] == "artifact" {
+        let .Some(pin) = scope.artifact else { fail problem("No artifact permission") }
+        return .Artifact(pin.clone())
+    }
+    if !args.is_empty() {
+        if args[0] == "tests" && !scope.tests { fail problem("No test permission") }
+        if (args[0] == "logs" || args[0] == "search") && !scope.logs { fail problem("No log permission") }
+    }
+    bind_diagnostic(scope.run,parse_diagnostic(scope.job,args,READ_USAGE)?)?
+}
+
+priv fn parse_diagnostic(job: str, args: [str], usage: str) -> GrantRead fails { Problem } {
+    if args.is_empty() { fail problem(usage) }
+    if args.len() == 1 && args[0] == "status" { return .Status }
+    if args.len() == 2 && args[0] == "tests" && flow.token(args[1]) { return .Tests(args[1].clone()) }
+    if args.len() == 3 && args[0] == "logs" && flow.token(args[1]) && args[2] == "--all" { return .CompleteLogs(args[1].clone()) }
+    if args[0] == "logs" { return .Output(log_window(args[1..],job,usage)?) }
+    if args[0] == "search" { return .Search(log_query(args[1..],job,usage)?) }
+    fail problem(usage)
+}
+
+/// Parse user options before signing. Only a verified verdict or
+/// invitation supplies the run ID for the eventual request.
+priv fn bind_diagnostic(run: str, read: GrantRead) -> GrantRead fails { Problem } {
+    if !flow.token(run) { fail problem("Invalid diagnostic run") }
+    match read {
+        .Output(q) => { let w = q.clone(); w.run = run.clone(); .Output(w) },
+        .Search(q) => { let s = q.clone(); s.run = run.clone(); .Search(s) },
+        .Status | .Tests(_) | .CheckDiagnosis | .CheckJobs | .CompleteLogs(_) | .CheckArtifact { .. } => read.clone(),
+        .Artifact(_) | .Diagnosis(_) => fail problem("Expected a check diagnostic"),
+    }
+}
+
+priv fn read_grant(port: i64, expected: flow.Permission, args: [str]) -> u8
+    needs { http.Client, std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let resumable = args.len() == 3 && args[0] == "artifact" && args[1] == "--resume"
+    let read = grant_read(expected.scope,if resumable { args[0..1] } else { args })?
+    let base = "http://127.0.0.1:$port/dev/job"
+    if resumable {
+        let .Artifact(pin) = read else { fail problem(READ_USAGE) }
+        // A zero-byte receipt has no satisfiable HTTP byte range.
+        if flow.download_digest(pin) != hash("") { return resume_download(base,expected,pin,args[2])? }
+    }
+    let req = match read {
+        .Status => http.ClientRequest.get(base),
+        .Diagnosis(_) => http.ClientRequest.get("$base/diagnosis"),
+        .CheckDiagnosis | .CheckJobs | .CheckArtifact { .. } => fail problem("Expected a check session"),
+        .Tests(id) => http.ClientRequest.get("$base/tests/$id"),
+        .CompleteLogs(id) => http.ClientRequest.get("$base/logs/$id"),
+        .Output(q) => http.ClientRequest.post("$base/log-pages/${q.attempt}").with_json(q),
+        .Search(q) => http.ClientRequest.post("$base/search").with_json(q),
+        .Artifact(pin) => http.ClientRequest.get("$base/artifact/${pin.attempt}"),
+    }
+    req.max_response_bytes = read_limit(read)
+    req.timeout = http.ClientTimeout { total_ms:10000 }
+    let authenticated = grant_request(move req,expected)?
+    let response = http.Client.execute(authenticated) ?? fail problem("Job service unavailable")
+    if response.status != 200 { fail problem("Job read refused: HTTP ${response.status}") }
+    if response.headers.get_all("Danube-Grant") != [flow.grant_digest(expected)] { fail problem("Unexpected job grant") }
+    print_job_read(expected.scope.run,expected.scope.job,read,response)?
+}
+
+priv fn read_limit(read: GrantRead) -> u64 {
+    match read {
+        .Status | .CheckDiagnosis => 4096u64, .CheckJobs | .Tests(_) | .Diagnosis(_) => 16384u64, .Search(_) => 262144u64,
+        .Output(_) => 655360u64, .CompleteLogs(_) => flow.COMPLETE_LOG_BYTES, .Artifact(_) => flow.ARTIFACT_LIMIT,
+        .CheckArtifact { pin,.. } => if pin.is_some() { flow.ARTIFACT_LIMIT } else { 8192u64 },
+    }
+}
+
+priv fn print_job_read(run: str, job: str, read: GrantRead, response: http.ClientResponse) -> u8
+    needs { std.sys.Stdio } fails { Problem } {
+    match read {
+        .CheckArtifact { .. } => fail problem("Expected a check session"),
+        .CheckJobs => {
+            let page = response.json<flow.JobDirectory>() ?? fail problem("Invalid job directory")
+            if !job.is_empty() || !flow.matches_job_directory(run,page) { fail problem("Unexpected job directory") }
+            std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write job directory")
+        },
+        .Diagnosis(_) | .CheckDiagnosis => {
+            let view = response.json<flow.ObservedDiagnosis>() ?? fail problem("Invalid job diagnosis")
+            let valid = if read is .Diagnosis(scope) { flow.matches_observed_diagnosis(scope,view) }
+                else { flow.matches_check_diagnosis(run,job,view) }
+            if !valid { fail problem("Unexpected job diagnosis") }
+            std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write job diagnosis")
+        },
+        .Status => {
+            let view = response.json<flow.JobObservation>() ?? fail problem("Invalid job status")
+            if !flow.matches_job_status(run,job,view) { fail problem("Unexpected job status") }
+            std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write job status")
+        },
+        .Tests(_) => {
+            let tests = response.json<flow.Tests>() ?? fail problem("Invalid test report")
+            if !flow.valid_tests(tests) { fail problem("Unexpected test coverage") }
+            std.sys.Stdio.write_out("${std.json.encode(tests)}\n") ?? fail problem("Cannot write test report")
+        },
+        .CompleteLogs(attempt) => {
+            let data = response.json<flow.Logs>() ?? fail problem("Invalid attempt logs")
+            if !flow.matches_logs(run,job,attempt,data) { fail problem("Unexpected attempt logs") }
+            std.sys.Stdio.write_out("${std.json.encode(data)}\n") ?? fail problem("Cannot write attempt logs")
+        },
+        .Output(q) => return print_output(q,response.json<flow.OutputPage>() ?? fail problem("Invalid output page"))?,
+        .Search(q) => return print_search(q,response.json<flow.LogPage>() ?? fail problem("Invalid search page"))?,
+        .Artifact(pin) => {
+            if response.headers.get_all("Content-Type") != ["application/octet-stream"] || hash(response.bytes()) != flow.download_digest(pin) {
+                fail problem("Artifact differs from invitation")
+            }
+            std.sys.Stdio.write_out(response.bytes()) ?? fail problem("Cannot write artifact")
+        },
+    }
+    0
+}

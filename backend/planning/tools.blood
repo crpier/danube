@@ -1,0 +1,38 @@
+namespace planning
+
+@derive(Copy)
+pub enum PipelineTool { Compiler, Linker, Evaluator, Wasmtime }
+
+/// Only an explicitly trusted backend can supply defaults. Resolve before
+/// entering a controller child or poll task with a restricted environment.
+/// A bad override must fail at its normal validation point.
+pub fn tool_path(tool: PipelineTool) -> str needs { std.sys.Env } {
+    let (key,path) = match tool {
+        .Compiler => ("DANUBE_BLOOD_DIR","tools/blood"),
+        .Linker => ("DANUBE_RUST_LIB","tools/rust"),
+        .Evaluator => ("DANUBE_EVALUATOR","danube-evaluate"),
+        .Wasmtime => ("DANUBE_WASMTIME_LIB","tools/wasmtime"),
+    }
+    if std.sys.Env.var(key) is .Some(value) { return value.clone() }
+    let root = std.sys.Env.var("DANUBE_BACKEND") ?? ""
+    if !root.starts_with("/") { return "" }
+    "$root/$path"
+}
+
+test "pipeline tools use the trusted installation and preserve explicit overrides" {
+    let paths = std.sys.EnvMap.from([
+        ("DANUBE_BACKEND","/private/install"),("DANUBE_BLOOD_DIR","/compiler"),
+        ("DANUBE_WASMTIME_LIB",""),("DANUBE_EVALUATOR","relative"),
+    ])?
+    provide { std.sys.Env.Fixed(move paths) } {
+        assert tool_path(.Compiler) == "/compiler"
+        assert tool_path(.Linker) == "/private/install/tools/rust"
+        assert tool_path(.Wasmtime).is_empty()
+        assert tool_path(.Evaluator) == "relative"
+    }
+    let relative = std.sys.EnvMap.from([("DANUBE_BACKEND",".")])?
+    provide { std.sys.Env.Fixed(move relative) } {
+        assert tool_path(.Evaluator).is_empty()
+        assert tool_path(.Wasmtime).is_empty()
+    }
+}

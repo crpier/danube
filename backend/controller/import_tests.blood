@@ -1,0 +1,69 @@
+namespace controller
+
+test "import admission checks exact receipts against the original run in the transaction" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let digest = std.text.repeat("c", 64)
+        let graph = flow.Graph { stages: [
+            flow.Stage { label: "Pack", jobs: [
+                flow.Job { id: "pack", label: "Pack", dependencies: [], phase: .Queued, recipe: digest.clone(), artifact: "payload" },
+            ] },
+        ] }
+        let _ = commit(.Submit { key: "push", source: digest.clone(), graph: graph.clone() }, "r", "now")?
+        let _ = commit(.Assign { key: "claim", run: "r", job: "pack", revision: 1 }, "a", "now")?
+        let _ = commit(.Bind { key: "bind", run: "r", attempt: "a", container: digest.clone() }, "", "now")?
+        let file = flow.Artifact { digest: digest.clone(), bytes: 42 }
+        let report = flow.Report { image: digest.clone(), code: 0, stdout: "", stderr: "",
+            memory: .Some(.NoKill), artifact: .Some(file.clone()) }
+        let entry = flow.Import {
+            run: "r", source: digest.clone(), job: "pack", alias: "input", attempt: "a", slot: "payload", artifact: file,
+        }
+        graph.stages[0].jobs[0].imports = ["input"]
+        graph.imports = [entry.clone()]
+        let submit = flow.Command.Submit { key: "consume", source: digest.clone(), graph: graph.clone() }
+        assert commit(submit, "downstream", "now")? is .Conflict
+        let _ = commit(.Report { key: "done", run: "r", job: "pack", attempt: "a", result: report }, "", "now")?
+        graph.imports[0].attempt = "wrong"
+        assert commit(.Submit { key: "wrong", source: digest.clone(), graph: graph.clone() }, "bad", "now")? is .Conflict
+        graph.imports[0] = entry.clone()
+        graph.imports[0].artifact.bytes = 41
+        assert commit(.Submit { key: "wrong", source: digest.clone(), graph: graph.clone() }, "bad", "now")? is .Conflict
+        graph.imports = []
+        assert commit(.Submit { key: "wrong", source: digest.clone(), graph }, "bad", "now")? is .Conflict
+        assert commit(submit,"downstream","now")? is .Conflict
+        let .Submit { graph: inputs, .. } = submit else { assert false; return }
+        let evidence = sql.tx { mut tx: sql.Tx => import_evidence(tx,inputs)? }?
+        let .Some(checked) = evidence else { assert false; return }
+        assert checked.origins.len() == 1 && checked.origins[0].initial.is_none()
+        let changed = checked.clone()
+        changed.origins[0].graph_digest = ""
+        assert commit_checked(submit,"downstream","now",.None,.None,.None,.Imports(changed))? is .Conflict
+        assert commit_checked(submit,"downstream","now",.None,.None,.None,.Imports(checked.clone()))? is .Accepted { .. }
+        assert commit(submit,"other","now")? is .Replayed(_)
+        let .Some(child) = read_run("downstream")? else { assert false; return }
+        assert child.graph.imports == [entry.clone()]
+        let pins = flow.Scratch { manifest: "sha256:$digest", index: "sha256:${std.text.repeat("d",64)}" }
+        let smoke = child.graph.clone()
+        smoke.stages[0].jobs[0].artifact = ""
+        smoke.stages[0].jobs[0].scratch = .Some(pins.clone())
+        let image = flow.Command.Submit { key:"image", source:digest.clone(), graph:smoke }
+        let assign = flow.Command.Assign { key:"run-image", run:"probe", job:"pack", revision:1 }
+        let bind = flow.Command.Bind { key:"start-image", run:"probe", attempt:"b", container:digest.clone() }
+        for cmd in [image,assign,bind] {
+            let fresh = if cmd is .Submit { .. } { "probe" } else { "b" }
+            assert commit(cmd,fresh,"now")? is .Conflict
+            let altered = checked.clone()
+            altered.entries[0].alias = "other"
+            assert commit_checked(cmd,fresh,"now",.None,.None,.None,.Imports(altered))? is .Conflict
+            assert commit_checked(cmd,fresh,"now",.None,.None,.None,.Imports(checked.clone()))? is .Accepted { .. }
+        }
+        let observed = flow.Report { image: digest.clone(), code: 0, stdout: "", stderr: "", memory: .Some(.NoKill) }
+        assert commit(.Report { key: "missing", run: "probe", job: "pack", attempt: "b", result: observed.clone() }, "", "now")? is .Conflict
+        observed.scratch = .Some(flow.Scratch { index: pins.manifest.clone(), manifest: pins.index.clone() })
+        assert commit(.Report { key: "substitute", run: "probe", job: "pack", attempt: "b", result: observed.clone() }, "", "now")? is .Conflict
+        observed.scratch = .Some(pins)
+        assert commit(.Report { key: "verified", run: "probe", job: "pack", attempt: "b", result: observed }, "", "now")? is .Accepted { .. }
+        let .Some(done) = read_run("probe")? else { assert false; return }
+        audit_history(done)?
+    }
+}

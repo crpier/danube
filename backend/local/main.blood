@@ -1,0 +1,868 @@
+namespace local
+
+priv fn read_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail problem("Cannot read bounded file $path")
+    let text = std.bytes.Bytes.into_str(move bytes) ?? fail problem("Expected UTF-8 in $path")
+    if text.contains("\0") { fail problem("NUL in $path") }
+    text
+}
+
+priv fn find_task(plan: ci.Plan, job: str) -> ci.Task fails { Problem } {
+    for stage in plan.stages {
+        for task in stage.tasks { if task.id == job { return task.clone() } }
+    }
+    fail problem("Unknown job in controller response")
+}
+
+priv fn assignment(target: Target, work: flow.Work, job: flow.Job, snap: snapshots.Snapshot, idle: bool)
+    -> Option<Assignment> needs { Channel, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let task = find_task(snap.plan, job.id)?
+    if task.guest_service.is_some() { fail problem("A guest service requires disposable placement") }
+    let project = snapshots.workspace_limit(task,snap.trees) == snapshots.PROJECT_FILES
+    if project && job.phase == .Queued {
+        let build = if target is .Local { budget, .. } { budget.is_some() } else { capacity(target)?.budget.is_some() }
+        if !build { fail problem("Project directories require a worker with a build budget") }
+    }
+    let files: Vec<str> = []
+    for path in workspace_paths(task, snap.trees)? {
+        let found = false
+        for file in snap.files {
+            if file.name == path {
+                files.push(path.clone())
+                if file.base64 is .Some(encoded) {
+                    if !project || !snapshots.binary_path(snap.trees,path) || snapshots.input_bytes(file).is_none() {
+                        fail problem("Invalid binary directory member: $path")
+                    }
+                    files.push(encoded.clone())
+                } else { files.push(std.enc.base64_str(file.text, .Standard)) }
+                found = true
+            }
+        }
+        if !found { fail problem("Missing workspace file: $path") }
+    }
+    let transferred = 0u64
+    let sets = !task.artifact_files.is_empty()
+    for mount in task.mounts {
+        let file = if mount.producer.is_empty() {
+            imported_receipt(snap.imports, mount.name)?
+        } else { product_receipt(work, mount.producer, mount.name)? }
+        if !mount.members.is_empty() { sets = true }
+        files.push(mount.path.clone())
+        if file.bytes > 32768 {
+            let hashes = InputHashes { running:std.crypto.Sha256.new() }
+            inspect_mount(.Retained(artifacts(false)?),file,mount.members,mut hashes)?
+            if target is .Enrolled { .. } || target is .Remote { .. } || target is .Linked { .. } {
+                if transferred == 0 && job.phase == .Queued && flow.linked_artifact_limit(capacity(target)?.budget) <= 32768 {
+                    fail problem("Large artifact inputs require --budget build-artifacts on an enrolled worker")
+                }
+                transferred += file.bytes
+                if transferred > transfer_limit(target) {
+                    if transferred > flow.ARTIFACT_LIMIT { fail problem("Large worker inputs exceed 32 MiB per job") }
+                    if transfer_limit(target) == flow.LARGE_ARTIFACT_LIMIT { fail problem("Large worker inputs exceed 8 MiB per job") }
+                    fail problem("Large worker inputs exceed 1 MiB per job")
+                }
+            } else if target is .Local { budget, .. } {
+                transferred += file.bytes
+                if transferred > flow.ARTIFACT_LIMIT { fail problem("Large local inputs exceed 32 MiB per job") }
+                if transferred > direct_total(budget) { fail problem("Large local inputs exceed 8 MiB per job; use DANUBE_LOCAL_BUDGET=bulk-build") }
+                if !direct_input(budget,file.bytes,transferred) {
+                    if file.bytes > flow.BUILD_ARTIFACT_LIMIT { fail problem("Expected DANUBE_LOCAL_BUDGET=large-build") }
+                    fail problem("Large artifact inputs require DANUBE_LOCAL_BUDGET=build or --budget build-artifacts")
+                }
+            }
+            files.push("@${file.digest}")
+        } else {
+            let bytes = receipt_bytes(file)?
+            if !mount.members.is_empty() && flow.file_members(mount.members,bytes.view_of()).is_none() {
+                fail problem("Artifact does not match the declared files: ${mount.name}")
+            }
+            files.push(std.enc.base64_str(bytes.view_of(), .Standard))
+        }
+    }
+    let args: Vec<str> = [""]
+    if task.shard.is_some() {
+        let .Some(shard) = snap.shard else { fail problem("Missing acceptance session") }
+        args = ["${shard.ordinal}", "${shard.count}", shard.generation.clone()]
+    }
+    for file in snap.files { if file.name == task.input { args[0] = file.text.clone() } }
+    for dep in task.dependencies {
+        let found = false
+        for stage in work.graph.stages {
+            for producer in stage.jobs {
+                if producer.id == dep && producer.stdout.is_none() && flow.successful(producer) &&
+                    producer.report is .Some(result) && flow.passed(result) && result.image == snap.image {
+                    if result.stdout.len() > 2048 || result.stdout.contains("\0") { fail problem("Invalid input value") }
+                    args.push(result.stdout.clone())
+                    found = true
+                }
+            }
+        }
+        if !found { fail problem("Missing accepted output: $dep") }
+    }
+    let header = ""
+    if job.scratch != task.scratch { fail problem("Scratch image changed") }
+    if task.scratch is .Some(image) {
+        if !ci.valid_scratch_task(task) || files.len() != 2 { fail problem("Invalid scratch recipe") }
+        for input in snap.images {
+            if input.alias == task.mounts[0].name { header = input.header.clone() }
+        }
+        let valid = if (try std.text.strip_prefix(files[1],"@")) is .Ok(id) {
+            let app = checked_object(artifacts(false)?,id,flow.ARTIFACT_LIMIT)?
+            verify_scratch(image,header,app.view_of())
+        } else {
+            let app = std.enc.base64_decode_vec(files[1],.Standard) ?? fail problem("Invalid imported executable")
+            verify_scratch(image,header,app)
+        }
+        if !valid { fail problem("Scratch image no longer matches the accepted artifact") }
+    }
+    let attempt = match job.phase {
+        .Running { attempt } => attempt.clone(),
+        .Queued => {
+            let turn: Option<flow.ProjectTurn> = match work.budget { .Some(b) => b.turn.clone(), .None => .None }
+            if turn is .Some(t) {
+                if work.ready_jobs.is_empty() || work.ready_jobs[0].job != job.id { fail problem("Unexpected project job order") }
+                if work.protected_for is .Some(hold) {
+                    if hold.run != work.id || hold.first != work.ready_jobs[0] { return .None }
+                } else if !project_window(t,work.id,work.ready_jobs[0],idle)? { return .None }
+            }
+            let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate command key")
+            let reply = Channel.call(.Commit(.Assign {
+                key: uuid.text(), run: work.id.clone(), job: job.id.clone(), revision: work.revision, turn:turn.clone(),
+            }))?
+            let receipt = match reply {
+                .Accepted(ack) | .Replayed(ack) => ack.clone(),
+                .Conflict => {
+                    // A supervisor on a different worker can claim the last
+                    // pool slot between the capacity check and this write.
+                    if work.budget is .Some(b) && b.pool.is_some() {
+                        let latest = read_work(work.id)?
+                        if latest.revision == work.revision && latest.budget is .Some(now) &&
+                            (flow.pool_full_for(now,latest.graph) || turn != now.turn ||
+                                (latest.protected_for is .Some(hold) && hold.run != work.id)) { return .None }
+                    }
+                    fail problem("Controller conflict (409)")
+                },
+                _ => fail problem("Invalid assignment response"),
+            }
+            if receipt.run != work.id || receipt.revision != work.revision + 1 { fail problem("Assignment mismatch") }
+            receipt.attempt ?? fail problem("Missing attempt")
+        },
+        _ => fail problem("Job is not runnable"),
+    }
+    if !flow.token(attempt) { fail problem("Invalid attempt ID") }
+    let name = "danube-${work.id}-$attempt"
+    let linked = target is .Linked { .. }
+    let recipe: Option<ci.Task> = if linked || sets || project || task.scratch.is_some() || task.stdout.is_some() {
+        .Some(task.clone())
+    } else { .None }
+    .Some(Assignment {
+        job: job.id.clone(), attempt, name, script: task.script, args,
+        recover: job.phase is .Running { .. }, source: work.source.clone(),
+        container: job.container.clone(), files, exporting: !task.artifact.is_empty(), testing: job.testing.clone(),
+        service: task.service.clone(), task: recipe, header, shard: if linked || sets || project || task.stdout.is_some() { snap.shard.clone() } else { .None },
+        project:if project { .Some(true) } else { .None },
+    })
+}
+
+priv fn finish(target: Target, work: flow.Work, a: Collection, done: Received, background: bool, backend: str)
+    needs { ImageExport, std.sys.Clock, Channel, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let run = work.id
+    let attempt = a.bound.attempt
+    if a.bound.run != run || a.bound.source != work.source || done.container != a.bound.container {
+        fail problem("Collection identity mismatch")
+    }
+    let result = done.report.clone()
+    result.tests = parse_tests(a.testing, done.raw, backend)?
+    retain_logs(done)?
+    if !flow.passed(result) { result.artifact = .None }
+    if result.artifact is .Some(file) {
+        match done.product {
+            .Inline(data) => publish(artifacts(true)?,file.digest,data,flow.ARTIFACT_LIMIT)?,
+            .Parts(_) | .Direct => {
+                let .Some(job) = flow.producer(work.graph,a.job,work.graph.stages.len()) else { fail problem("Unknown result producer") }
+                publish_result(target,a,file,done.product,job.artifact_files)?
+            },
+        }
+    }
+    let receipt = send(.Report {
+        run: run.clone(), job: a.job.clone(), key: "result-$attempt",
+        attempt: attempt.clone(), result: result.clone(),
+    })?
+    if receipt.run != run || receipt.attempt != .Some(attempt.clone()) { fail problem("Completion mismatch") }
+    remove(target,a.bound,false)?
+    release_slot(target,work,attempt,done.container)?
+    clear_intent(attempt)?
+    std.sys.Stdio.eprintln("${a.job}: exit ${result.code}")
+    if result.memory == .Some(.OutOfMemory) {
+        std.sys.Stdio.eprintln("${a.job}: out of memory; the job cgroup recorded a memory kill")
+    }
+    if result.tests is .Some(t) && !flow.passing(t) {
+        let role = if t.policy.role == .Required { "required" } else { "diagnostic" }
+        std.sys.Stdio.eprintln("${a.job}: $role tests did not pass; see danube status $run")
+    }
+    if background { return }
+    let stdout = if done.logs.stdout.is_empty() { result.stdout.clone() } else {
+        std.text.strip_prefix(done.logs.stdout,flow.stdout_header(run,a.job,attempt)) ?? fail problem("Missing stdout header")
+    }
+    if !stdout.is_empty() {
+        std.sys.Stdio.write_out(stdout) ?? fail problem("Cannot write output")
+        if !stdout.ends_with("\n") { std.sys.Stdio.write_out("\n") ?? fail problem("Cannot write output") }
+    }
+    let stderr = if done.logs.stderr.is_empty() { result.stderr.clone() } else {
+        std.text.strip_prefix(done.logs.stderr,flow.stderr_header(run,a.job,attempt)) ?? fail problem("Missing stderr header")
+    }
+    if !stderr.is_empty() { std.sys.Stdio.eprintln(std.text.strip_suffix(stderr,"\n") ?? stderr) }
+}
+
+@derive(Copy, Eq)
+priv enum DriveMode { Interactive, Suite, Supervise, RecoverTurn }
+
+priv const YIELDED: u8 = 5
+
+priv struct Session { target: Target, run: str, source: str, pipeline: str, mode: DriveMode = .Interactive }
+
+priv fn drive(session: Session, move snap: snapshots.Snapshot, resume: bool, maintenance: std.os.Fd)
+    -> u8 needs { ImageExport, Channel, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { Problem } {
+    let run = session.run
+    if !flow.token(run) { fail problem("Invalid run ID") }
+    let owner = exclusive("run-$run")?
+    defer std.sys.Fs.close_quiet(move owner)
+    std.sys.Stdio.eprintln("Run: $run")
+    if Channel.origin() is .Some(host) { std.sys.Stdio.eprintln("$host/orgs/local/runs/$run") }
+    let requests = std.sync.Channel.new<Collection>(2)
+    let replies = std.sync.Channel.new<Collected>(2)
+    defer std.sync.Channel.release<Collection>(move requests)
+    defer std.sync.Channel.release<Collected>(move replies)
+    scope {
+        let left = fork { collector(session.target, requests, replies) }
+        let right = fork { collector(session.target, requests, replies) }
+        let outcome = try schedule(session, snap, resume, requests, replies, maintenance)
+        std.sync.Channel.close(requests)
+        left.join_ok()
+        right.join_ok()
+        match outcome { .Ok(code) => code, .Err(err) => fail err }
+    }
+}
+
+/// The driver owns assignment, replay and report commits. The collectors
+/// wait independently and return only an attempt's own output.
+priv fn schedule(session: Session, initial: snapshots.Snapshot, resume: bool,
+    requests: std.sync.Channel<Collection>, replies: std.sync.Channel<Collected>, maintenance: std.os.Fd)
+    -> u8 needs { ImageExport, Channel, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { Problem } {
+    let Session { target, run, source, pipeline, mode } = session
+    let background = mode != .Interactive
+    let supervised = mode == .Supervise || mode == .RecoverTurn
+    let spent = false
+    let backend = std.sys.Env.var("DANUBE_BACKEND") ?? ""
+    let snap = initial.clone()
+    let pending: Vec<Collection> = []
+    let recovering = resume
+    let collecting = false
+    loop {
+        let work = read_work(run)?
+        if work.archived.is_some() { fail problem("Cannot resume a run from before restore") }
+        if target is .Linked { .. } && work.budget.is_none() { fail problem("Worker links require controller approval") }
+        if work.source != source { fail problem("Plan or input changed since admission") }
+        if target_image(target) != snap.image || !image_matches(work.graph.image, snap.image) {
+            fail problem("Image changed since admission")
+        }
+        if work.graph.checkout != snap.checkout || work.graph.trial != snap.trial { fail problem("Git origin changed since admission") }
+        if work.graph.shard != snap.shard { fail problem("Shard identity changed since admission") }
+        if work.graph.imports != snap.imports || work.graph.candidate != snap.candidate { fail problem("Import bindings changed since admission") }
+        if work.graph.worker != snap.worker || identity(target) != snap.worker { fail problem("Worker identity changed since admission") }
+        if recovering {
+            reconcile(target, work)?
+            recovering = false
+            // A crash after reporting but before advancing the turn must
+            // not automatically buy another batch. Always finish recovery.
+            if mode == .RecoverTurn && work.revision > 1 { spent = true }
+            if release_retired(target,work)? { continue }
+        }
+        if !work.graph.cancelled && stop_siblings(target, work, pending)? { continue }
+        let blocked = work.withdrawn || work.imports_blocked || work.source_issue.is_some()
+        if !work.graph.cancelled && work.source_issue.is_none() && replay(pipeline, work, mut snap)? { continue }
+        if flow.conclusion(work.graph) is .Some(outcome) {
+            if outcome is .Succeeded { return 0 }
+            if flow.rejection(work.graph) is .Some(fault) {
+                std.sys.Stdio.eprintln("Pipeline rejected after ${fault.after}: ${std.json.encode(fault.reason)}")
+            }
+            if outcome is .Cancelled { std.sys.Stdio.eprintln("Run cancelled") }
+            return 1
+        }
+        let ready: Vec<flow.Job> = []
+        let queued = false
+        let unstarted = false
+        if pending.is_empty() { collecting = false }
+        // After a restart a bound job already consumes a slot, regardless
+        // of where it appears relative to queued work in the graph.
+        for stage in work.graph.stages {
+            for job in stage.jobs {
+                if job.phase == .Queued { queued = true }
+                if job.phase is .Running { attempt } {
+                    if blocked && job.container.is_empty() {
+                        discard_unbound(target,work,attempt)?
+                        continue
+                    }
+                    if !pending.is_empty() && pending[0].bound.attempt == attempt { continue }
+                    if !job.container.is_empty() {
+                        if pending.len() >= 2 { fail problem("Too many active attempts") }
+                        let .Some(request) = resume_collection(target,work,job,attempt)? else {
+                            unstarted = true
+                            continue
+                        }
+                        if target is .Linked { .. } { let _ = maintain_lease(target,request.bound,maintenance,false)? }
+                        dispatch(requests,mut pending,move request)?
+                        collecting = true
+                    } else { ready.push(job.clone()) }
+                }
+            }
+        }
+        if ready.len() + pending.len() > 2 { fail problem("Too many active attempts") }
+        // Finish a recovered binding before reconstructing any sibling
+        // workspace. Its inputs may no longer be available for a new job.
+        if unstarted && pending.is_empty() {
+            if work.source_issue.is_some() { fail problem("Restore retained source to reconcile an interrupted preparation") }
+            if !recover_prestart(target,work,snap)? { fail problem("Missing interrupted preparation") }
+            spent = true
+            continue
+        }
+        if collecting { ready = [] }
+        if !collecting && queued && !blocked {
+            let rotate = supervised && (spent || !ready.is_empty()) && next_run(target,
+                .Refill { run: run.clone(), registration: flow.queue_registration(work.graph),
+                    first:if work.ready_jobs.is_empty() { .None } else { .Some(work.ready_jobs[0].clone()) } })?.is_some()
+            if rotate {
+                // No new assignments. Collect every existing sibling and
+                // reconcile its reservation before releasing the run lock.
+                if ready.is_empty() && pending.is_empty() { return YIELDED }
+            } else {
+                append_queued(work,mut ready)?
+            }
+        }
+        if !(target is .Local { .. }) && !ready.is_empty() {
+            let (info,clock) = measure_capacity(target,true)?
+            // A skewed worker cannot accept a fresh launch. Finish any
+            // sibling already in collection before surfacing the refusal.
+            if !clock_ready(clock) {
+                if pending.is_empty() { require_worker_clock(clock)? }
+                ready = []
+            }
+            if work.budget is .Some(b) {
+                if target is .Linked { .. } && b.linked != .Some(true) { fail problem("Missing signed worker approval") }
+                if !b.enrollment.is_empty() && b.enrollment != enrollment_id(target) { fail problem("Worker enrollment mismatch") }
+                if info.daemon != b.daemon { fail problem("Native runtime differs from approved worker") }
+                if info.slots != b.slots { fail problem("Capacity differs from approved worker") }
+                let free = flow.free_for(b,work.graph)
+                if info.free > free { info.free = free }
+            }
+            ready = eligible(ready, info, pending.len())
+            if ready.is_empty() && pending.is_empty() {
+                if info.state != .Ready { fail problem("Worker draining; resume when enabled") }
+                if supervised && flow.queue_state(work) == .PoolLimit { return YIELDED }
+                fail problem("Worker capacity exhausted; resume after cleanup")
+            }
+        }
+        if ready.is_empty() && pending.is_empty() {
+            let paused = false
+            for stage in work.graph.stages {
+                for job in stage.jobs {
+                    if job.phase == .AwaitingRetry && job.failure is .Some(first) {
+                        if work.graph.shard is .Some(shard) {
+                            std.sys.Stdio.eprintln("Awaiting QA approval until ${first.deadline} or suite expiry: danube suite request ${shard.target} ${shard.session} retry")
+                        } else {
+                            std.sys.Stdio.eprintln("Awaiting retry until ${first.deadline}: danube retry $run ${job.id} ${first.attempt} ${first.decision}")
+                        }
+                        paused = true
+                    }
+                }
+            }
+            if paused { return 3 }
+            // Every bound attempt has been collected and any unbound
+            // preparation discarded. The supervisor may put the run aside.
+            if background && blocked { return 4 }
+            if work.source_issue.is_some() { fail problem("Retained source unavailable; inspect danube status") }
+            if work.imports_blocked { fail problem("Artifact imports unavailable; check producer evidence, custody and any registration shares") }
+            if work.withdrawn { fail problem("Worker approval withdrawn; cancel the run or review worker authorization") }
+            fail problem("Active run without eligible work")
+        }
+        let linked_exited = false
+        if !ready.is_empty() {
+            let transfer: TransferMode = if snap.imports.is_empty() { .NoImports }
+                else if snap.checkout.is_some() { .RegisteredImports } else { .LocalImports }
+            if assignment(target, work, ready[0], snap,pending.is_empty())? is .Some(a) {
+                let sibling: Option<Assignment> = if ready.len() > 1 && pending.is_empty() {
+                    let current = read_work(run)?
+                    if current.source != source || !flow.prefix(work.graph, current.graph) ||
+                        current.revision != work.revision + (if a.recover { 0i64 } else { 1i64 }) {
+                        fail problem("Run changed during assignment")
+                    }
+                    assignment(target, current, ready[1], snap,false)?
+                } else { .None }
+                if sibling is .Some(b) {
+                    let (first, second) = all {
+                        launch(target, run, a, transfer)?,
+                        launch(target, run, b, transfer)?,
+                    }
+                    dispatch(requests, mut pending, launched(work,a,first))?
+                    dispatch(requests, mut pending, launched(work,b,second))?
+                } else {
+                    let id = launch(target, run, a, transfer)?
+                    if target is .Linked { .. } {
+                        let inventory = mode == .Supervise && !a.recover && pending.is_empty() &&
+                            std.sys.Env.var("DANUBE_LINK_INVENTORY") == .Some("renewed") &&
+                            Channel.origin().is_some() && separate_link_storage(target)
+                        linked_exited = maintain_lease(target,binding(work,a.attempt,id),maintenance,inventory)?
+                    }
+                    dispatch(requests, mut pending, launched(work,a,id))?
+                }
+            } else if pending.is_empty() {
+                if supervised { return YIELDED }
+                fail problem("Worker pool full or project turn changed; resume after cleanup")
+            }
+        }
+        // Even a confirmed renewal cannot authorize an unlocked transfer.
+        // Only a fresh exit on the one-slot link can open that window.
+        let yieldable = target is .Local { .. } ||
+            (work.budget.is_some() && (target is .Remote { .. } || target is .Enrolled { .. } ||
+                (linked_exited && pending.len() == 1 && separate_link_storage(target))))
+        let reply = if !collecting && mode != .Suite && yieldable {
+            wait_collectors(maintenance,pending,replies)?
+        } else { replies.recv() ?? fail problem("Collector stopped") }
+        let done = match reply { .Done(value) => value, .Failed(err) => fail err }
+        let index = if pending[0].bound.container == done.container { 0u64 } else { 1u64 }
+        if index >= pending.len() || pending[index].bound.container != done.container { fail problem("Unexpected container result") }
+        finish(target, work, pending[index], done, background, backend)?
+        spent = true
+        if pending.len() == 2 && index == 0 { pending[0] = pending[1].clone() }
+        let _ = pending.pop() ?? fail problem("Missing pending attempt")
+    }
+}
+
+priv fn cli(args: Vec<str>) -> u8
+    needs { ImageExport, Channel, RemoteGit, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock }
+    fails { Problem } {
+    if !args.is_empty() && args[0] == "guest" { return guest_probe_command(args)? }
+    if !args.is_empty() && args[0] == "worker-admin" { return worker_admin(args)? }
+    if !args.is_empty() && args[0] == "doctor" { return doctor(args)? }
+    if !args.is_empty() && args[0] == "workers" { return workers_command(args)? }
+    if !args.is_empty() && args[0] == "roster" { return roster_command(args)? }
+    if !args.is_empty() && args[0] == "recovery" { return recovery_command(args)? }
+    if !args.is_empty() && args[0] == "login" { return login_command(args)? }
+    if !args.is_empty() && args[0] == "inbox" { return inbox(args)? }
+    if args.len() >= 2 && args[0] == "connect" && args[1] == "--repository" { return connect_repository(args[1..])? }
+    if !args.is_empty() && args[0] == "candidate" { return candidate_command(args)? }
+    if !args.is_empty() && args[0] == "provenance" { return provenance_command(args)? }
+    if !args.is_empty() && args[0] == "library-pin" { return library_pin(args)? }
+    if !args.is_empty() && args[0] == "supervise" { return supervise(args)? }
+    if !args.is_empty() && args[0] == "queue" { return show_queue(args)? }
+    if !args.is_empty() && args[0] == "runs" { return show_runs(args)? }
+    if !args.is_empty() && args[0] == "occurrences" { return history(args)? }
+    if args.len() >= 3 && args[0] == "poll" && args[2] == "--watch" { return watch_git(args)? }
+    if args.len() > 4 && args[0] == "poll" && args[2] == "--track" { return watch_git(args)? }
+    if args.len() == 4 && args[0] == "tick" && args[3] == "--watch" {
+        return watch_schedule(args[1], args[2])?
+    }
+    if args.len() >= 4 && args[0] == "pushes" && args[3] == "--watch" { return watch_github(args)? }
+    if args.len() == 4 && args[0] == "github-check" && args[3] == "--watch" { return watch_checks(args[1],args[2])? }
+    if !args.is_empty() && (args[0] == "activate" || args[0] == "replace" || args[0] == "refresh-base" || args[0] == "poll" || args[0] == "pushes" ||
+        args[0] == "request-check" || args[0] == "deliver-check" ||
+        args[0] == "deliver" || args[0] == "deliver-import" || args[0] == "delivery" || args[0] == "verdict" || args[0] == "tick" || args[0] == "schedule" ||
+        args[0] == "registration" || args[0] == "pause" || args[0] == "unpause" || args[0] == "github-check") { return registration(args)? }
+    if !args.is_empty() && args[0] == "rerun" { return rerun(args)? }
+    if !args.is_empty() && args[0] == "logs" {
+        if args.len() >= 3 && args[2] == "--follow" { return follow_logs(args)? }
+        return show_logs(args)?
+    }
+    if !args.is_empty() && args[0] == "status" { return status(args)? }
+    if !args.is_empty() && args[0] == "diagnose" {
+        if args.len() == 2 && flow.token(args[1]) {
+            let .RunDiagnosis(view) = Channel.call(.DiagnoseRun(args[1].clone()))? else { fail problem("Run diagnosis unavailable") }
+            if !flow.matches_run_diagnosis(args[1],view) { fail problem("Inconsistent run diagnosis") }
+            std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print run diagnosis")
+            return 0
+        }
+        if args.len() != 3 || !flow.token(args[1]) || !flow.token(args[2]) { fail problem("Usage: danube diagnose RUN [JOB]") }
+        let q = flow.Query.Diagnose { run:args[1].clone(),job:args[2].clone() }
+        let .Diagnosis(view) = Channel.call(q)? else { fail problem("Job diagnosis unavailable") }
+        if !flow.matches_diagnosis(args[1],args[2],view) { fail problem("Inconsistent job diagnosis") }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print job diagnosis")
+        return 0
+    }
+    if !args.is_empty() && args[0] == "tests" {
+        if args.len() != 3 || !flow.token(args[1]) || !flow.token(args[2]) { fail problem("Usage: danube tests RUN JOB") }
+        let q = flow.Query.TestHistory { run:args[1].clone(),job:args[2].clone() }
+        let .TestHistory(view) = Channel.call(q)? else { fail problem("Test history unavailable") }
+        if view.job != args[2] || view.current.run != args[1] || view.previous.len() > 4 ||
+            (view.archived && !view.previous.is_empty()) || !flow.valid_testing(view.policy) ||
+            !flow.matches_test_attempts(view.current,view.policy) { fail problem("Inconsistent test history") }
+        for earlier in view.previous {
+            if !flow.matches_test_attempts(earlier,view.policy) { fail problem("Inconsistent earlier test history") }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print test history")
+        return 0
+    }
+    if !args.is_empty() && args[0] == "timings" {
+        let estimates = args.len() == 3 && args[2] == "--estimates"
+        if (!estimates && args.len() != 2) || !flow.token(args[1]) { fail problem("Usage: danube timings RUN [--estimates]") }
+        let query = if estimates { flow.Query.Estimates(args[1].clone()) } else { flow.Query.Timing(args[1].clone()) }
+        let .Timing(view) = Channel.call(query)? else { fail problem("Run timings unavailable") }
+        if view.estimates.is_some() != estimates || !flow.valid_timing(args[1],view) { fail problem("Inconsistent run timings") }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot print run timings")
+        return 0
+    }
+    if !args.is_empty() && args[0] == "readers" { return request_reader(args)? }
+    if !args.is_empty() && args[0] == "services" { return request_service(args)? }
+    if !args.is_empty() && args[0] == "memberships" { return request_membership(args)? }
+    if !args.is_empty() && args[0] == "shares" {
+        if args.len() > 2 && args[1] == "request" { return request_share(args)? }
+        if args.len() != 2 || !flow.token(args[1]) { fail problem("Usage: danube shares RUN") }
+        let .Shares(history) = Channel.call(.Shares(args[1].clone()))? else { fail problem("Cannot verify share history") }
+        if history.run != args[1] { fail problem("Unexpected share history") }
+        std.sys.Stdio.write_out("${std.json.encode(history)}\n") ?? fail problem("Cannot print share history")
+        return 0
+    }
+    if !args.is_empty() && args[0] == "view" { return view_link(args)? }
+    if !args.is_empty() && args[0] == "access" { return manage_access(args)? }
+    if !args.is_empty() && args[0] == "sessions" { return manage_sessions(args)? }
+    if !args.is_empty() && args[0] == "holds" { return artifact_holds(args)? }
+    if !args.is_empty() && args[0] == "expire-artifact" { return expire_artifact(args)? }
+    if !args.is_empty() && args[0] == "prune-artifact" { return prune_artifact(args)? }
+    if !args.is_empty() && (args[0] == "retry" || args[0] == "finish") { return decide(args)? }
+    if !args.is_empty() && args[0] == "cancel" { return cancel_run(args)? }
+    if !args.is_empty() && args[0] == "drain" { return drain(args)? }
+    let suite = !args.is_empty() && args[0] == "suite"
+    let smoke = !args.is_empty() && args[0] == "smoke"
+    let trial = !args.is_empty() && args[0] == "trial"
+    if trial && args.len() >= 4 && args[3] == "--history" { return trial_history(args)? }
+    if trial && args.len() >= 4 && (args[3] == "--previews" || args[3] == "--close-preview") {
+        return preview_history(args)?
+    }
+    if suite && (args.len() < 7 || args[1] != "open") { return suite_command(args)? }
+    if args.is_empty() || (!trial && !suite && !smoke && args[0] != "run" && args[0] != "resume" && args[0] != "check") {
+        fail problem("Usage: danube COMMAND [OPTIONS]. Run danube --help for commands and examples.")
+    }
+    let resume = args[0] == "resume"
+    if resume && args.len() == 2 {
+        let maintenance = hold_state(Channel.storage()?)?
+        defer std.sys.Fs.close_quiet(move maintenance)
+        return restore(args[1], .Interactive, maintenance)?
+    }
+    let proposal: Option<flow.Trial> = .None
+    let options = if smoke {
+        let parsed = smoke_options(args)?
+        parsed.smoke = .Some(smoke_image(parsed.grants[0])?)
+        parsed
+    } else if trial {
+        let (parsed,origin) = trial_options(args)?
+        proposal = .Some(origin)
+        parsed
+    } else if suite {
+        if !flow.token(args[6]) { fail problem("Invalid task name") }
+        let observed = args.len() > 8 && args[7] == "--observer-key"
+        parse_options(args, if observed { 9u64 } else { 7u64 })?
+    } else { task_options(args)? }
+    if suite && (options.candidate.is_empty() || options.retain || options.explain) {
+        fail problem("Suite opening requires --candidate and cannot enqueue or preview")
+    }
+    if options.retain && (resume || (options.explain && !trial)) {
+        fail problem("--retain or --enqueue requires a new run")
+    }
+    if resume && options.explain { fail problem("Cannot resume in plan mode") }
+    let view = git_view(options)?
+    let (pipeline,scratch) = pipeline_paths(options)?
+    defer clean_compiler(scratch)
+    let definition = ""
+    let libraries: Vec<snapshots.Library> = []
+    if !scratch.is_empty() {
+        definition = try { compile(options, mut view, scratch, mut libraries)? } catch {
+            err => {
+                if options.record_preview { let _ = record_preview(args,proposal,.CompileFailed)? }
+                fail err
+            },
+        }
+    }
+    if options.describe {
+        let .Some(t) = proposal else { fail problem("Expected a trial description") }
+        return describe_trial(t,pipeline,definition,move libraries)?
+    }
+    let initial = try { initial_proposal(pipeline,options.parameters)? } catch {
+        err => {
+            if options.record_preview { let _ = record_preview(args,proposal,.EvaluationFailed)? }
+            fail err
+        },
+    }
+    if options.smoke is .Some(image) && initial.proposal.plan != smoke_plan(options.grants[0].alias,image) {
+        fail problem("Unexpected compiled smoke check")
+    }
+    apply_project_inputs(mut options,initial.proposal.plan)?
+    let (snap, choices) = try { prepare(initial,options,move view,definition)? } catch {
+        err => {
+            if options.record_preview { let _ = record_preview(args,proposal,.CaptureFailed)? }
+            fail err
+        },
+    }
+    snap.libraries = libraries
+    if !options.candidate.is_empty() {
+        let manifest = read_candidate(options.candidate)?
+        for entry in manifest.components {
+            options.grants.push(Grant {
+                alias: entry.alias.clone(), run: entry.run.clone(), job: entry.job.clone(), digest: entry.artifact.digest.clone(),
+            })
+        }
+        snap.candidate = options.candidate.clone()
+    }
+    if options.from_check.is_empty() { snap.imports = capture_imports(snap.plan,options.grants)? }
+    snap.images = capture_images(snap,options.grants)?
+    if !snap.candidate.is_empty() && !flow.matches_candidate(snap.imports, snap.candidate) {
+        fail problem("Candidate receipts differ from the selected inputs")
+    }
+    let target = destination()?
+    snap.worker = identity(target)
+    snap.queue_seconds = options.queue_seconds
+    if proposal is .Some(t) {
+        snap.trial = proposal.clone()
+        if suite_plan(snap.plan) || snapshots.submission(snap,.Supervised).is_none() {
+            fail problem("Invalid trial submission")
+        }
+        if connection_tip(t.branch)? != t.commit { fail problem("Trial branch moved during compilation") }
+    }
+    let producer: Option<flow.ValidationVerdict> = .None
+    if !options.guest.is_empty() {
+        if suite || resume || !(target is .Local { .. }) { fail problem("Choose a guest route alone for a new check") }
+        let fleet = worker_policy(.Show)?
+        let t = approved_guest(fleet,options.guest)?
+        if !options.from_check.is_empty() {
+            let .Some(route) = t.guest else { fail problem("Missing guest route") }
+            let (entry,verdict) = guest_check_input(snap.plan,route,fleet.generation,options.from_check)?
+            snap.imports = [entry]
+            producer = .Some(verdict)
+        }
+        snap.worker = t.pin.clone()
+        snap.guest = t.guest.clone()
+        snap.image = t.image.clone()
+        let .Some(graph) = snapshots.submission(snap,.Supervised) else { fail problem("Invalid guest submission") }
+        if !flow.guest_graph(graph) || snapshots.denied_pass(snap.plan,snap).is_some() {
+            fail problem("Expected one fixed guest check matching the approved route")
+        }
+    }
+    let raw = std.json.encode(snap)
+    if raw.len() > snapshots.SNAPSHOT_BYTES { fail problem("Encoded source exceeds 16 MiB") }
+    let source = hash(raw)
+    if !options.expect.is_empty() && options.expect != source { fail problem("Snapshot differs from preview") }
+    if suite { return open_suite(args, snap, source, pipeline)? }
+    if !options.explain && suite_plan(snap.plan) { fail problem("Use danube suite open for sharded tests") }
+    if options.explain {
+        let images: Vec<flow.Scratch> = []
+        for stage in snap.plan.stages {
+            for item in stage.tasks { if item.scratch is .Some(image) { images.push(image.clone()) } }
+        }
+        let report = Explanation {
+            preview_id:if options.record_preview {
+                record_preview(args,proposal,.Planned,source,.Some(snapshots.preview_evidence(snap)))?
+            } else { "" },
+            form:snap.plan.form.clone(),
+            trial:snap.trial.clone(),
+            guest:snap.guest.clone(),producer,
+            images, evaluator: snap.evaluator.clone(), queue_seconds:snap.queue_seconds,
+            scope: snap.scope, base: snap.base.clone(), module: snap.module.clone(), source, choices, image: snap.image.clone(),
+            waiting: snap.plan.waiting.clone(), empty: snap.plan.stages.is_empty(),
+            trees: snap.trees.clone(),
+            libraries: snap.libraries.clone(), worker: snap.worker.clone(), imports: snap.imports.clone(), candidate: snap.candidate.clone(),
+        }
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail problem("Cannot print selection")
+        return 0
+    }
+    if snap.plan.stages.is_empty() {
+        if resume { fail problem("Selection changed since admission") }
+        std.sys.Stdio.eprintln("No affected checks; no run submitted")
+        return 0
+    }
+    if resume && read_work(args[1])?.archived.is_some() { fail problem("Cannot resume a run from before restore") }
+    if target is .Linked { .. } && !options.retain && !snap.files.is_empty() &&
+        (!resume || !flow.needs_snapshot(read_work(args[1])?.graph)) {
+        fail problem("Worker-initiated SSH requires --retain or --enqueue for repository inputs")
+    }
+    if !options.enqueue {
+        let largest = 0u64
+        for image in snap.images {
+            for entry in snap.imports {
+                if image.alias == entry.alias { largest = std.num.max(largest,entry.artifact.bytes) }
+            }
+        }
+        probe(target,resume,snap.trees,largest)?
+    }
+    if options.retain { pipeline = retain(snap, source, pipeline)? }
+    let run = if resume {
+        args[1].clone()
+    } else {
+        let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate command key")
+        let mode = if options.enqueue { snapshots.Execution.Supervised }
+            else if options.retain { snapshots.Execution.Retained } else { snapshots.Execution.Foreground }
+        let .Some(initial) = snapshots.submission(snap,mode) else { fail problem("Invalid initial graph") }
+        let key = if !options.key.is_empty() { options.key.clone() }
+            else if !options.from_check.is_empty() { "wheel-$source" }
+            else { uuid.text() }
+        let receipt = send(.Submit { key, source: source.clone(), graph: initial })?
+        if options.enqueue {
+            std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? fail problem("Cannot print queue receipt")
+            return 0
+        }
+        receipt.run
+    }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    drive(Session { target, run, source, pipeline }, move snap, resume, maintenance)?
+}
+
+priv fn invoke() -> u8
+    needs { Channel, http.Client, ImageExport, KeyStore, gittransport.Sodium, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    try {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "view" && args[1] == "--rotate" { return rotate_viewer()? }
+        if !args.is_empty() && (args[0] == "pack" || args[0] == "verify-image") { return pack_image(args)? }
+        if !args.is_empty() && args[0] == "artifact" { return download(args)? }
+        if !args.is_empty() && args[0] == "review" { return review_command(args)? }
+        if !args.is_empty() && args[0] == "notify" { return notify_command(args)? }
+        if !args.is_empty() && args[0] == "git-credential" { return git_credential(args)? }
+        provide { ReviewedGit } { cli(args)? }
+    } catch {
+        err => { std.sys.Stdio.eprintln(err.message); 2u8 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if help_request(args) { return show_help(args)? }
+            if !args.is_empty() && args[0] == "worker-install" {
+                provide { ImageExport } { return worker_install(args)? }
+            }
+            if !args.is_empty() && args[0] == "discover" { return discover(args)? }
+            if !args.is_empty() && (args[0] == "tasks" || args[0] == "inputs") { return inspect_pipeline(args)? }
+        } catch {
+            err => { std.sys.Stdio.eprintln(err.message); return 2 },
+        }
+        if !args.is_empty() && args[0] == "github-app" {
+            try { return github_app(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if !args.is_empty() && args[0] == "guest" &&
+            (args.len() < 2 || (args[1] != "probe" && args[1] != "recover" && args[1] != "inspect" &&
+                args[1] != "cancel" && args[1] != "allow" && args[1] != "grant" && args[1] != "propose" &&
+                args[1] != "batch" && args[1] != "supervise")) {
+            try { return guest_command(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if !args.is_empty() && args[0] == "native-execute" {
+            try { native_execute(args)?; return 0 } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if !args.is_empty() && args[0] == "worker" { return worker(args) }
+        if !args.is_empty() && args[0] == "connect" && (args.len() < 2 || args[1] != "--repository") {
+            try { return connect_worker(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if !args.is_empty() && (args[0] == "link-call" || args[0] == "link-serve" || args[0] == "link-pin") {
+            provide { std.os.Libc } {
+                try { return link_command(args)? } catch {
+                    err => { std.sys.Stdio.eprintln(err.message); return 2 },
+                }
+            }
+        }
+        if args.len() >= 2 && args[0] == "recovery" && args[1] == "sign" {
+            try { return recovery_sign(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if args.len() >= 2 && (args[0] == "readers" || args[0] == "services" || args[0] == "memberships") && args[1] == "sign" {
+            try { return sign_owner(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if args.len() >= 2 && args[0] == "provenance" && args[1] == "sign" {
+            try { return sign_provenance(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if args.len() >= 2 && args[0] == "review" && args[1] == "sign" {
+            try { return sign_review(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if args.len() >= 2 && args[0] == "shares" && args[1] == "sign" {
+            try { return sign_share(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if args.len() >= 2 && args[0] == "login" && args[1] == "authorize" {
+            try { return authorize_invitation(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if args.len() >= 2 && args[0] == "login" && args[1] == "accept" {
+            try { return accept_invitation(args)? } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if args.len() >= 2 && args[0] == "checks" && (args[1] == "sign-browser" ||
+            args[1] == "sign-browser-retry" || args[1] == "sign-browser-stop") {
+            try { provide { std.os.Libc } { return sign_browser(args)? } } catch {
+                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            }
+        }
+        if (!args.is_empty() && (args[0] == "checks" || args[0] == "check-serve" || args[0] == "retry-serve")) ||
+            (args.len() >= 2 && args[0] == "access" && (args[1] == "claim" || args[1] == "retry" || args[1] == "read")) {
+            provide { http.LiteralLookup, std.sys.TlsRoots.Empty,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                try {
+                    if args[0] == "checks" { provide { ImageExport } { return read_check(args)? } }
+                    if args[0] == "check-serve" {
+                        provide { std.os.Libc } { return serve_check(args)? }
+                    }
+                    if args[0] == "retry-serve" {
+                        provide { std.os.Libc } { return serve_retry(args)? }
+                    }
+                    if args.len() >= 4 && args[1] == "retry" && args[3] == "--ssh" { return remote_retry(args)? }
+                    return claim(args)?
+                } catch {
+                    err => { std.sys.Stdio.eprintln(err.message); return 2 },
+                }
+            }
+        }
+        if std.sys.Env.var("DANUBE_PORT") is .Some(value) {
+            let port = if value == "auto" {
+                if args.len() == 2 && args[0] == "doctor" && args[1] == "--wait" {
+                    for _ in 0..100 {
+                        if (try connection(local_state())).is_ok() { break }
+                        std.sys.Clock.sleep(std.time.millis(100))
+                    }
+                }
+                let .Ok(access) = try connection(local_state()) else { std.sys.Stdio.eprintln("No active controller"); return 2 }
+                access.port
+            } else { std.num.parse_i64(value) ?? 0i64 }
+            if port < 1 || port > 65535 { std.sys.Stdio.eprintln("Invalid DANUBE_PORT"); return 2 }
+            provide { ImageExport, KeyStore, gittransport.Sodium, std.tasks.PoolTasks, http.LiteralLookup, std.sys.TlsRoots.Empty,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                Loopback(port, local_state()) } {
+                invoke()
+            }
+        } else {
+            let backend = std.sys.Env.var("DANUBE_BACKEND") ?? ""
+            let state = local_state()
+            let evaluator = planning.tool_path(.Evaluator)
+            let previous = std.sys.Env.var("DANUBE_REPLAY_EVALUATOR") ?? ""
+            let library = planning.tool_path(.Wasmtime)
+            let scratch = std.sys.temp_dir()
+            let wrapping = std.sys.Env.var("DANUBE_GIT_WRAP_KEY") ?? ""
+            let git_history = std.sys.Env.var("DANUBE_GIT_HISTORY") ?? ""
+            provide { ImageExport, KeyStore, gittransport.Sodium, std.tasks.PoolTasks, http.LiteralLookup, std.sys.TlsRoots.Empty,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                Standalone(move backend, move state, move evaluator, move library, move scratch, move previous, move wrapping, move git_history) } { invoke() }
+        }
+    }
+}

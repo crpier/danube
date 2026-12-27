@@ -1,0 +1,106 @@
+namespace controller
+
+@derive(sql.Row, std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct JournalHead { seq: i64, checksum: str }
+
+/// Keep the latest authorization sequence and its rolling checksum
+/// separately from the rows it covers. The last link supports a bounded
+/// startup check. Audit and service inventory recompute the entire chain.
+@derive(sql.Row, Eq, Show)
+priv struct AccessHead { seq: i64 = 0, previous: str = "", checksum: str = "" }
+
+priv fn next_access(head: AccessHead, seq: i64, body: str) -> AccessHead fails { sql.Error } {
+    if seq <= 0 || seq > 9007199254740991 || head.seq != seq-1 { fail sql.Error.Decode }
+    let checksum = sha("danube-job-access-v1:$seq:${head.checksum}:$body")
+    AccessHead { seq,previous:head.checksum.clone(),checksum }
+}
+
+priv fn access_tail(tx: sql.Tx) -> AccessHead needs { sql.Db } fails { sql.Error } {
+    let head = tx.query_one<AccessHead>(sql"SELECT seq,previous,checksum FROM access_head WHERE singleton=1")?
+    let last = tx.query_opt<AccessRow>(sql"SELECT seq,run,grant_id,revision,body FROM access_events ORDER BY seq DESC LIMIT 1")?
+    if last is .Some(row) {
+        let _ = decode_access(row)?
+        if (row.seq == 1 && !head.previous.is_empty()) || (row.seq > 1 && !flow.digest(head.previous)) {
+            fail sql.Error.Decode
+        }
+        let prior = AccessHead { seq:row.seq-1,checksum:head.previous.clone() }
+        if next_access(prior,row.seq,row.body)? != head { fail sql.Error.Decode }
+    } else if head != (AccessHead {}) { fail sql.Error.Decode }
+    head
+}
+
+priv fn access_chain(tx: sql.Tx) -> AccessHead needs { sql.Db } fails { sql.Error } {
+    let count = tx.scalar<i64>(sql"SELECT count(*) FROM access_events")?
+    access_prefix(tx,count)?
+}
+
+priv fn access_prefix(tx: sql.Tx, through: i64) -> AccessHead needs { sql.Db } fails { sql.Error } {
+    let head = AccessHead {}
+    while head.seq < through {
+        let after = head.seq
+        let rows = tx.query_as<AccessRow>(sql"SELECT seq,run,grant_id,revision,body FROM access_events WHERE seq>$after AND seq<=$through ORDER BY seq LIMIT 32")?
+        for row in rows {
+            let _ = decode_access(row)?
+            head = next_access(head,row.seq,row.body)?
+        }
+        if rows.len() < 32 { break }
+    }
+    if through != head.seq { fail sql.Error.Decode }
+    head
+}
+
+/// A producer has immutable identity and a bounded canonical event list.
+/// Hash the whole list so losing a valid suffix cannot reopen a receipt.
+@derive(sql.Row)
+priv struct CustodyHead { attempt: str, checksum: str }
+
+priv fn custody_checksum(row: CustodyRow) -> str {
+    sha("danube-custody-v1:${row.run}:${row.job}:${row.attempt}:${row.digest}:${row.history}")
+}
+
+priv fn create_custody_head(tx: sql.Tx, row: CustodyRow) needs { sql.Db } fails { sql.Error } {
+    let checksum = custody_checksum(row)
+    let attempt = row.attempt
+    if tx.exec(sql"INSERT INTO custody_heads(attempt,checksum) VALUES($attempt,$checksum)")? != 1 {
+        fail sql.Error.Internal
+    }
+}
+
+/// Only bootstrap and explicit migration can establish these baselines.
+/// Never derive new heads when opening a current installation.
+priv fn history_heads(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE access_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), seq INTEGER NOT NULL CHECK(seq>=0), previous TEXT NOT NULL, checksum TEXT NOT NULL)")?
+    let _ = tx.exec(sql"CREATE TABLE custody_heads (attempt TEXT PRIMARY KEY NOT NULL, checksum TEXT NOT NULL)")?
+    let head = access_chain(tx)?
+    let seq = head.seq
+    let previous = head.previous
+    let checksum = head.checksum
+    let _ = tx.exec(sql"INSERT INTO access_head VALUES(1,$seq,$previous,$checksum)")?
+    // Restore and older migrations can enter without an upgrade preview.
+    // Derive the inventory from the producers inside this transaction.
+    let after = 0i64
+    let count = 0i64
+    loop {
+        let rows = tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number>$after ORDER BY number LIMIT 32")?
+        for key in rows {
+            let .Some(run) = load(tx,key.id)? else { fail sql.Error.Decode }
+            if run.number <= after { fail sql.Error.Decode }
+            after = run.number
+            for stage in run.graph.stages {
+                for job in stage.jobs {
+                    let .Some(result) = job.report else { continue }
+                    let .Some(file) = result.artifact else { continue }
+                    if job.phase is .Reused { .. } { continue }
+                    let .Finished { outcome:.Succeeded,attempt } = job.phase else { fail sql.Error.Decode }
+                    let row = custody_row(tx,run.id,job.id)?
+                    let _ = replay_custody(row,attempt,file)?
+                    create_custody_head(tx,row)?
+                    count += 1
+                }
+            }
+        }
+        if rows.len() < 32 { break }
+    }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM custody")? != count { fail sql.Error.Decode }
+}

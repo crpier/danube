@@ -1,0 +1,26 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let server = ci.Service {
+        name: "fixture",
+        setup: "test ! -e seed; cp response seed; echo seeded",
+        command: "while true; do nc -l -s 127.0.0.1 -p 8080 < seed; done",
+        ready: "nc -w 1 127.0.0.1 8080 </dev/null | cmp - seed",
+    }
+    let api = ci.Task {
+        id: "api", label: "Build API", files: ["response"], service: .Some(server.clone()),
+        artifact: "payload", reuse: ci.reusable(),
+        script: r#"nc -w 1 127.0.0.1 8080 </dev/null > "$DANUBE_ARTIFACT"
+            cmp "$DANUBE_ARTIFACT" response"#,
+    }
+    let web = ci.Task {
+        id: "web", label: "Build web", files: ["response"], service: .Some(server),
+        retry: ci.manual_retry(300), testing: ci.json_tests(.Required),
+        script: r#"test ! -e previous; touch previous
+            nc -w 1 127.0.0.1 8080 </dev/null > status
+            cat status
+            grep -qx 503 status
+            echo '[{"name":"checkout returns success","result":"failed","message":"Expected 200, got 503"}]' > "$DANUBE_REPORT""#,
+    }
+    plan.stages.push(ci.Stage { label: "Build", tasks: [api, web] })
+}

@@ -1,0 +1,148 @@
+namespace vmprobe
+
+/// One private probe slot. Record intent before creation and dispatch.
+/// A lost host can only retire an existing offer, never repeat a start.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Phase { Preparing, Ready, Assigned, Accepted }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Offer {
+    domain: str, kernel: str, initrd: str, deadline: u64, phase: Phase = .Preparing,
+    boot: str = "", attempt: str = "", digest: str = "", retired: bool = false,
+    @std.Json(omit_empty) control: Option<flow.ProbeId> = .None,
+    @std.Json(omit_empty) product: Option<flow.Artifact> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Journal { offer: Offer, checksum: str }
+
+priv fn sha(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn image_id(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,33554432) ?? fail error("Cannot check VM input")
+    sha(data.view_of())
+}
+
+priv fn save(offer: Offer) needs { std.sys.Fs } fails { Failure } {
+    let file = Journal { offer:offer.clone(), checksum:sha(std.json.encode(offer)) }
+    std.sys.Fs.write_durable("$HOME/${offer.domain}.json",std.json.encode(file),.Stable) ?? fail error("Cannot record offer")
+}
+
+priv fn read_slot() -> Option<Offer> needs { std.sys.Fs } fails { Failure } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$HOME/current",36) ?? fail error("Missing slot")
+    let id = data.into_str() ?? fail error("Invalid slot")
+    if id == "idle" { return .None }
+    if !flow.probe_uuid(id) { fail error("Invalid slot identity") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$HOME/$id.json",4096) ?? fail error("Missing offer")
+    let raw = bytes.into_str() ?? fail error("Invalid offer")
+    let file = std.json.decode<Journal>(raw) ?? fail error("Invalid offer")
+    let o = file.offer
+    if o.control is .Some(c) && (c.domain != id || !flow.valid_probe_request(.Reserve { id:c.clone() })) {
+        fail error("Invalid controlled offer")
+    }
+    let verified = match o.control {
+        .Some(c) => flow.guest_output(c,o.attempt,o.product,o.digest),
+        .None => o.product.is_none() && o.digest == flow.probe_digest(o.attempt),
+    }
+    if std.json.encode(file) != raw || file.checksum != sha(std.json.encode(o)) || o.domain != id ||
+        !hex_digest(o.kernel) || !hex_digest(o.initrd) || o.deadline == 0 ||
+        (if o.phase == .Preparing { !o.boot.is_empty() } else { !flow.probe_uuid(o.boot) }) ||
+        (if o.phase == .Assigned || o.phase == .Accepted { !flow.probe_uuid(o.attempt) } else { !o.attempt.is_empty() }) ||
+        (if o.phase == .Accepted { !verified } else { !o.digest.is_empty() || o.product.is_some() }) {
+        fail error("Invalid offer journal")
+    }
+    .Some(o.clone())
+}
+
+/// Cancellation and handoff serialize independently from the long-lived
+/// host lock. A queued cancellation cannot target the next guest.
+priv fn decision_lock() -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
+    let lock = std.sys.Fs.open("$HOME/decision.lock",.ReadWriteCreateNoFollow) ?? fail error("Missing decision lock")
+    if (try std.sys.Fs.lock(lock,.Exclusive)).is_err() {
+        std.sys.Fs.close_quiet(move lock)
+        fail error("Cannot lock offer")
+    }
+    move lock
+}
+
+priv fn cancel(domain: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let guard = decision_lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let .Some(o) = read_slot()? else { fail error("No offer") }
+    if o.domain != domain || o.retired || !o.attempt.is_empty() { fail error("Offer no longer cancellable") }
+    if o.control is .Some(id) {
+        let r = request(id,.Cancel { id:id.clone() })?
+        if r.offer.cancelled.is_empty() { fail error("Missing cancellation") }
+    }
+    std.sys.Fs.write_durable("$HOME/$domain.cancel",domain,.Stable) ?? fail error("Cannot record cancellation")
+}
+
+priv fn assign(mut offer: Offer, local: str, mode: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    let guard = decision_lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let .Some(current) = read_slot()? else { fail error("Missing reservation") }
+    if std.json.encode(current) != std.json.encode(offer) || current.retired || current.phase != .Ready {
+        fail error("Offer changed")
+    }
+    if std.sys.Fs.exists("$HOME/${offer.domain}.cancel") ?? fail error("Cannot check cancellation") {
+        fail error("Guest offer cancelled")
+    }
+    if std.sys.Clock.now() >= offer.deadline { fail error("Guest offer expired") }
+    let (attempt,payload) = match offer.control {
+        .Some(id) => handoff(id,offer.boot)?,
+        .None => (local.clone(),""),
+    }
+    interrupt(mode,"handoff-loss",offer)?
+    offer.phase = .Assigned
+    offer.attempt = attempt.clone()
+    save(offer)?
+    if std.sys.Clock.now() >= offer.deadline { fail error("Probe handoff expired") }
+    payload
+}
+
+/// Check the private PID namespace as well as libvirt. An old control
+/// process still finishing a create could make an empty domain list stale.
+priv fn inactive() -> bool needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let processes = std.sys.Fs.list_lossless("/proc") ?? fail error("Cannot inspect guest processes")
+    if !processes.invalid.is_empty() { fail error("Invalid process inventory") }
+    for entry in processes.entries {
+        let pid: Option<u64> = try std.num.parse_u64(entry.name)
+        if pid.is_none() { continue }
+        let name = std.sys.Fs.read_text("/proc/${entry.name}/comm") ?? return false
+        if name.starts_with("qemu-system") || name == "virsh\n" || name == "timeout\n" { return false }
+    }
+    virsh(["list","--all","--uuid"])?.is_empty()
+}
+
+priv fn release(mut offer: Offer) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Failure } {
+    let deadline = std.sys.Clock.now()+4_000_000_000
+    while !inactive()? {
+        if std.sys.Clock.now() >= deadline { fail error("Guest retirement uncertain") }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    let path = "$HOME/${offer.domain}.sock"
+    if std.sys.Fs.exists(path) ?? fail error("Cannot inspect channel") {
+        let stat = std.os.lstat(path) ?? fail error("Missing probe channel")
+        if (std.sys.stat_mode(stat) & 0o170000u16) != 0o140000u16 { fail error("Unexpected probe channel") }
+        std.sys.Fs.remove(path) ?? fail error("Cannot retire probe channel")
+    }
+    let guard = decision_lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let .Some(current) = read_slot()? else { fail error("Missing reservation") }
+    if std.json.encode(current) != std.json.encode(offer) { fail error("Changed reservation") }
+    offer.retired = true
+    save(offer)?
+}
+
+/// Synchronization point for a real host SIGKILL in the lab. The
+/// independent control-client deadline remains armed while we are stuck.
+priv fn interrupt(mode: str, point: str, offer: Offer) needs { std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    if mode != point { return }
+    std.sys.Stdio.write_out("${std.json.encode(offer)}\n") ?? fail error("Cannot signal test driver")
+    std.sys.Clock.sleep(std.time.millis(25000))
+    fail error("Expected host interruption")
+}

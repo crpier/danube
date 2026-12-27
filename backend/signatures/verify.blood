@@ -1,0 +1,309 @@
+namespace signatures
+
+@derive(Copy, Eq)
+pub enum Purpose { Review, Observation, Retry, Provenance, Library, Worker, Retirement, WorkerResult, Preparation, Launch, Renewal, Guest, GuestReady, GuestResult, GuestRetirement, CheckLogin, LoginEnrollment, ArtifactShare, DirectoryRecovery, CheckSignOutAll, ValidationRetry, CheckSessions, CheckReader, JobService, BrowserLogin, BrowserRetry, Membership, LoginAuthorization, BrowserWatch, BrowserDirectory, BrowserBranches, BrowserSelection, BrowserActivity, BrowserWork, BrowserCapacity, BrowserSlots, BrowserOutput, TeamMembership, SuiteTarget, BrowserTimings, ServiceObservation, ExternalCheck, TrialReview, BrowserTestHistory, BrowserLiveHistory, BrowserFollowOutput, BrowserFollowLiveHistory, BrowserStop, CheckDirectory, CheckLatest, BrowserInspection, BrowserFollowInspection, CheckDiagnosis, BrowserDetailedInspection, BrowserActivityInspection, CheckJobs, CheckArtifact, CheckDownload }
+
+pub struct Signer { pub id: str, pub key: str }
+
+priv fn packet_fits(purpose: Purpose, bytes: u64) -> bool {
+    let limit = if purpose == .Provenance { flow.PROVENANCE_LIMIT } else { 16384u64 }
+    bytes > 0 && bytes <= limit
+}
+
+test "only provenance can sign and verify a full project inventory" {
+    assert packet_fits(.Provenance,flow.PROVENANCE_LIMIT)
+    assert !packet_fits(.Provenance,flow.PROVENANCE_LIMIT+1) && !packet_fits(.Provenance,0)
+    assert packet_fits(.Review,16384) && !packet_fits(.Review,16385) && !packet_fits(.WorkerResult,16385)
+}
+
+/// Only operator-registered principals and keys enter the allowed-signers
+/// file. The caller owns a private, fresh directory and removes it on exit.
+pub fn verify(dir: str, purpose: Purpose, signer: Signer, packet: str, signature: str) -> bool
+    needs { std.sys.Process, std.sys.Fs } {
+    if !flow.token(signer.id) || !flow.reviewer_key(signer.key) || !signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") ||
+        !signature.ends_with("-----END SSH SIGNATURE-----\n") || signature.len() > 1024 ||
+        !packet_fits(purpose,packet.len()) { return false }
+    let domain = namespace_for(purpose)
+    std.sys.Fs.write_atomic("$dir/allowed", "${signer.id} ssh-ed25519 ${signer.key}\n") ?? return false
+    std.sys.Fs.write_atomic("$dir/signature", signature) ?? return false
+    let cmd = std.sys.command("/usr/bin/ssh-keygen")
+    cmd.args = ["-Y", "verify", "-f", "allowed", "-I", signer.id.clone(), "-n", domain, "-s", "signature"]
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["PATH=/usr/bin", "HOME=/nonexistent"])
+    cmd.timeout_ns = 5_000_000_000
+    let child = std.sys.spawn_stdin(cmd) ?? return false
+    if (try child.write_all(packet)).is_err() { child.abort(); return false }
+    let out = child.close() ?? return false
+    !out.timed_out && out.status is .Code { code: 0 }
+}
+
+priv fn namespace_for(purpose: Purpose) -> str {
+    match purpose {
+        .Review => "danube-review-v1", .Observation => "danube-observation-v1",
+        .Retry => "danube-job-retry-v1",
+        .ValidationRetry => "danube-validation-retry-v2",
+        .CheckLogin => "danube-check-login-v1",
+        .BrowserLogin => "danube-browser-check-v1",
+        .BrowserWatch => "danube-browser-watch-v1",
+        .BrowserDirectory => "danube-browser-directory-v1",
+        .CheckDirectory => "danube-check-directory-v1",
+        .CheckLatest => "danube-check-latest-v1",
+        .CheckDiagnosis => "danube-check-diagnosis-v1",
+        .CheckJobs => "danube-check-jobs-v1",
+        .CheckArtifact => "danube-check-artifact-v1",
+        .CheckDownload => "danube-check-download-v1",
+        .BrowserDetailedInspection => "danube-browser-detailed-inspection-v1",
+        .BrowserActivityInspection => "danube-browser-activity-inspection-v1",
+        .BrowserBranches => "danube-browser-branches-v1",
+        .BrowserSelection => "danube-browser-selection-v1",
+        .BrowserActivity => "danube-browser-activity-v1",
+        .BrowserWork => "danube-browser-work-v1",
+        .BrowserCapacity => "danube-browser-capacity-v1",
+        .BrowserSlots => "danube-browser-slots-v1",
+        .BrowserOutput => "danube-browser-output-v1",
+        .BrowserLiveHistory => "danube-browser-live-history-v1",
+        .BrowserFollowOutput => "danube-browser-follow-output-v1",
+        .BrowserFollowLiveHistory => "danube-browser-follow-live-history-v1",
+        .BrowserTimings => "danube-browser-timings-v1",
+        .BrowserTestHistory => "danube-browser-test-history-v1",
+        .BrowserInspection => "danube-browser-inspection-v1",
+        .BrowserFollowInspection => "danube-browser-follow-inspection-v1",
+        .BrowserRetry => "danube-browser-retry-v2",
+        .BrowserStop => "danube-browser-stop-v1",
+        .CheckSignOutAll => "danube-check-sign-out-all-v1",
+        .CheckSessions => "danube-check-sessions-v1",
+        .CheckReader => "danube-check-reader-v1",
+        .JobService => "danube-job-service-v1",
+        .Membership => "danube-organization-membership-v1",
+        .TeamMembership => "danube-team-membership-v1",
+        .SuiteTarget => "danube-suite-target-v1",
+        .ServiceObservation => "danube-service-observation-v1",
+        .ExternalCheck => "danube-external-check-v1",
+        .TrialReview => "danube-trial-review-v1",
+        .LoginEnrollment => "danube-login-enrollment-v1",
+        .LoginAuthorization => "danube-login-authorization-v1",
+        .DirectoryRecovery => "danube-directory-recovery-v1",
+        .ArtifactShare => "danube-artifact-share-v1",
+        .Provenance => "danube-local-provenance-v1",
+        .Library => "danube-library-pin-v1",
+        .Worker => "danube-worker-enrollment-v1",
+        .Retirement => "danube-worker-retirement-v1",
+        .WorkerResult => "danube-worker-result-v1",
+        .Preparation => "danube-worker-preparation-v1",
+        .Launch => "danube-controller-launch-v1",
+        .Renewal => "danube-controller-renewal-v1",
+        .Guest => "danube-guest-bundle-v1",
+        .GuestReady => "danube-guest-ready-v1",
+        .GuestResult => "danube-guest-result-v1",
+        .GuestRetirement => "danube-guest-retirement-v1",
+    }
+}
+
+priv fn ed25519(line: str) -> Option<str> {
+    let text = std.text.trim_end(line)
+    if text.contains("\n") || text.contains("\0") || text.contains("\r") { return .None }
+    let fields = std.text.split(text," ")
+    if fields.len() < 2 || fields[0] != "ssh-ed25519" || !flow.reviewer_key(fields[1]) { return .None }
+    .Some(fields[1].clone())
+}
+
+pub fn public_key(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,512) ?? return .None
+    ed25519(bytes.into_str() ?? return .None)
+}
+
+priv fn key_command(dir: str, name: str) -> Option<std.sys.Command> needs { std.sys.Fs } {
+    let path = if name.starts_with("/") { name.clone() } else { "$dir/$name" }
+    let key = std.sys.Fs.lstat(path) ?? return .None
+    if !(key.kind is .File) || (key.mode & 0o077u16) != 0 { return .None }
+    let cmd = std.sys.command("/usr/bin/ssh-keygen")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","SSH_ASKPASS_REQUIRE=never"])
+    cmd.timeout_ns = 5_000_000_000
+    .Some(cmd)
+}
+
+/// Only the controller process needs the private key. Check configuration
+/// before committing a binding so ordinary key errors remain retryable.
+pub fn launch_ready(expected: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    key_ready(".","launch-key",expected)
+}
+
+pub fn observer_ready(dir: str, expected: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    key_ready(dir,"observer",expected)
+}
+
+priv fn key_ready(dir: str, name: str, expected: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let path = if name.starts_with("/") { "$name.pub" } else { "$dir/$name.pub" }
+    if !flow.reviewer_key(expected) || public_key(path) != .Some(expected.clone()) { return false }
+    identity_key(dir,name) == .Some(expected.clone())
+}
+
+pub fn identity_key(dir: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let cmd = key_command(dir,name) ?? return .None
+    cmd.args = ["-y","-P","","-f",name.clone()]
+    let out = std.sys.Process.run_status(cmd) ?? return .None
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
+    ed25519(out.stdout)
+}
+
+pub fn sign(dir: str, purpose: Purpose, packet: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let name = match purpose {
+        .Launch | .Renewal => "launch-key",
+        .GuestReady | .GuestResult | .GuestRetirement => "observer",
+        .Worker | .Retirement | .WorkerResult | .Preparation => "identity",
+        _ => return .None,
+    }
+    sign_file(dir,name,purpose,packet)
+}
+
+pub fn check_purpose(intent: flow.CheckIntent, login: flow.CheckLogin) -> Purpose {
+    if intent == .SignIn && login.browser.is_empty() {
+        if login.directory.is_some() { return .CheckDirectory }
+        if !login.follow.is_empty() { return .CheckLatest }
+    }
+    if intent == .SignIn && login.diagnostic is .Some(d) {
+        if d.access == .Diagnosis { return .CheckDiagnosis }
+        if d.access == .Jobs { return .CheckJobs }
+        if d.access == .Artifact { return if d.download.is_some() { .CheckDownload } else { .CheckArtifact } }
+        if d.access == .DetailedInspection {
+            return if login.follow.is_empty() { .BrowserDetailedInspection } else { .BrowserActivityInspection }
+        }
+        if d.access == .Inspection { return if login.follow.is_empty() { .BrowserInspection } else { .BrowserFollowInspection } }
+        if d.access == .Live { return if login.follow.is_empty() { .BrowserOutput } else { .BrowserFollowOutput } }
+        if d.access == .LiveHistory { return if login.follow.is_empty() { .BrowserLiveHistory } else { .BrowserFollowLiveHistory } }
+    }
+    if intent == .SignIn && login.diagnostic is .Some(d) && d.access == .Timings { return .BrowserTimings }
+    if intent == .SignIn && login.diagnostic is .Some(d) && d.access == .TestHistory { return .BrowserTestHistory }
+    if !login.follow.is_empty() && intent == .SignIn {
+        if login.capacity == .Some(.SlotsOnly) { return .BrowserSlots }
+        if login.capacity.is_some() { return .BrowserCapacity }
+        if login.work.is_some() { return .BrowserWork }
+        if login.directory.is_some() { return .BrowserActivity }
+        return if login.check.is_some() { .BrowserSelection } else { .BrowserBranches }
+    }
+    if login.directory.is_some() && intent == .SignIn { return .BrowserDirectory }
+    if !login.watch.is_empty() && intent == .SignIn { return .BrowserWatch }
+    if !login.browser.is_empty() && intent == .SignIn { return .BrowserLogin }
+    match intent { .SignIn => .CheckLogin, .SignOutAll => .CheckSignOutAll, .Sessions(_) => .CheckSessions }
+}
+
+pub fn browser_preview(packet: flow.CheckChallenge) -> str {
+    let purpose = namespace_for(check_purpose(.SignIn,packet.login))
+    "$purpose\n${flow.check_packet(packet)}"
+}
+
+pub fn sign_check(key: str, challenge: flow.CheckChallenge, intent: flow.CheckIntent) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || !flow.valid_check_login(challenge.login) ||
+        !flow.digest(challenge.challenge) || challenge.port < 1 || challenge.port > 65535 { return .None }
+    if intent is .Sessions(action) && (!flow.valid_reader_action(action) || challenge.login.diagnostic.is_some()) { return .None }
+    if (!challenge.login.browser.is_empty() || challenge.login.check.is_none()) && intent != .SignIn { return .None }
+    sign_file("/",key,check_purpose(intent,challenge.login),flow.intent_packet(challenge,intent))
+}
+
+pub fn sign_retry(key: str, order: flow.RetryOrder) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || !flow.valid_retry_order(order) { return .None }
+    sign_file("/",key,.ValidationRetry,flow.retry_packet(order))
+}
+
+pub fn sign_browser_retry(key: str, q: flow.BrowserRetry) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || flow.browser_order(q).is_none() { return .None }
+    sign_file("/",key,.BrowserRetry,flow.browser_retry_packet(q))
+}
+
+pub fn sign_browser_stop(key: str, q: flow.StopStatement) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || !flow.valid_stop(q) { return .None }
+    sign_file("/",key,.BrowserStop,flow.stop_packet(q))
+}
+
+pub fn sign_reader(key: str, q: flow.ReaderRequest) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || !flow.valid_reader_request(q) || !key_ready("/",key,q.owner.key) { return .None }
+    sign_file("/",key,.CheckReader,flow.reader_packet(q))
+}
+
+pub fn sign_service(key: str, q: flow.ServiceRequest) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || !flow.valid_service_request(q) || !key_ready("/",key,q.owner.key) { return .None }
+    sign_file("/",key,.JobService,flow.service_packet(q))
+}
+
+pub fn membership_purpose(q: flow.MembershipRequest) -> Purpose {
+    if q.team.is_some() { return .TeamMembership }
+    .Membership
+}
+
+pub fn sign_membership(key: str, q: flow.MembershipRequest) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || !flow.valid_membership_request(q) || !key_ready("/",key,q.owner.key) { return .None }
+    sign_file("/",key,membership_purpose(q),flow.membership_packet(q))
+}
+
+pub fn sign_share(key: str, request: flow.ShareRequest, side: flow.ShareSide) -> Option<str>
+    needs { std.sys.Process, std.sys.Fs } {
+    let signer = if side == .Export { request.exporter.clone() } else { request.importer.clone() }
+    if !key.starts_with("/") || !flow.valid_share_request(request) || !key_ready("/",key,signer.key) { return .None }
+    sign_file("/",key,.ArtifactShare,flow.share_packet(request,side))
+}
+
+/// Only the independent target owner can establish custody and cleanup.
+/// Derive the packet from its checked record, never a caller's byte string.
+pub fn sign_suite(key: str, record: flow.SuiteRecord, action: flow.SuiteAction)
+    -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    if !key.starts_with("/") || !flow.valid_suite(record) || !flow.suite_action_allowed(record,action,now) ||
+        !key_ready("/",key,record.suite.observer) { return .None }
+    let sig = sign_file("/",key,.SuiteTarget,flow.suite_packet(record,action)) ?? return .None
+    let at = std.sys.Clock.wall().ns
+    if at < now || !flow.suite_action_allowed(record,action,at) { return .None }
+    .Some(sig)
+}
+
+pub fn sign_review(key: str, review: flow.Review, revision: str, packet: flow.Ballot)
+    -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let signer = flow.checked_ballot(review,revision,packet,now) ?? return .None
+    if !key.starts_with("/") || !key_ready("/",key,signer.key) { return .None }
+    let signature = sign_file("/",key,.Review,"${std.json.encode(packet)}\n") ?? return .None
+    let at = std.sys.Clock.wall().ns
+    if at < now || flow.checked_ballot(review,revision,packet,at).is_none() { return .None }
+    .Some(signature)
+}
+
+pub fn sign_recovery(key: str, person: str, q: flow.RecoveryRequest, roster: flow.Roster)
+    -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !key.starts_with("/") || !flow.recovery_proposal(q,roster,std.sys.Clock.wall().ns) { return .None }
+    let who = if q.guard.first.person.name == person { q.guard.first } else { q.guard.second }
+    if who.person.name != person || !key_ready("/",key,who.key) { return .None }
+    sign_file("/",key,.DirectoryRecovery,flow.recovery_packet(q))
+}
+
+pub fn accept_login(key: str, invitation: flow.LoginInvitation)
+    -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !key.starts_with("/") || !flow.live_invitation(invitation,std.sys.Clock.wall().ns) ||
+        !key_ready("/",key,invitation.key) { return .None }
+    sign_file("/",key,.LoginEnrollment,flow.enrollment_packet(invitation))
+}
+
+pub fn authorize_login(key: str, invitation: flow.LoginInvitation)
+    -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !key.starts_with("/") || !flow.live_invitation(invitation,std.sys.Clock.wall().ns) ||
+        !key_ready("/",key,invitation.member_key) { return .None }
+    sign_file("/",key,.LoginAuthorization,flow.login_authorization_packet(invitation))
+}
+
+/// The offline CLI checks the candidate and reviewed local statement.
+/// There is deliberately no parameter for a different signing purpose.
+pub fn sign_local_provenance(key: str, expected: str, packet: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !key.starts_with("/") || !key_ready("/",key,expected) { return .None }
+    sign_file("/",key,.Provenance,packet)
+}
+
+priv fn sign_file(dir: str, name: str, purpose: Purpose, packet: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !packet_fits(purpose,packet.len()) { return .None }
+    let cmd = key_command(dir,name) ?? return .None
+    cmd.args = ["-q","-Y","sign","-n",namespace_for(purpose),"-f",name.clone()]
+    let child = std.sys.spawn_stdin(cmd) ?? return .None
+    if (try child.write_all(packet)).is_err() { child.abort(); return .None }
+    let out = child.close() ?? return .None
+    if out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout.len() > 1024 ||
+        !out.stdout.starts_with("-----BEGIN SSH SIGNATURE-----\n") { return .None }
+    .Some(out.stdout)
+}

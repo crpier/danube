@@ -1,0 +1,87 @@
+namespace controller
+
+priv service PassVerifier {
+    fn admits(snap: snapshots.Snapshot, graph: flow.Graph) -> bool;
+    fn confirms(work: flow.Work, command: str) -> bool;
+}
+
+priv layer RetainedPass: PassVerifier needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, ControllerTimings } {
+    fn admits(snap: snapshots.Snapshot, graph: flow.Graph) -> bool {
+        let verified = provide { HostVerifier } { library_signatures(snap.libraries) }
+        if !verified { return false }
+        let wasm = object(snap.module) ?? return false
+        let start = std.sys.Clock.now()
+        defer ControllerTimings.elapsed("evaluate",start)
+        planning.admits(wasm.view_of(),snap,graph)
+    }
+
+    fn confirms(work: flow.Work, command: str) -> bool {
+        if (try folder("objects")).is_err() { return false }
+        let snap = captured_inputs(work.source) ?? return false
+        let check = SourceCheck { source:work.source.clone(),checkout:work.graph.checkout.clone(),trial:work.graph.trial.clone(),
+            worker:work.graph.worker.clone(), image:work.graph.image.clone(), observed:flow.Workspace {} }
+        if !matches_bindings(check,snap) { return false }
+        let wasm = object(snap.module) ?? return false
+        planning.confirms(work,snap,wasm.view_of(),command)
+    }
+}
+
+priv fn local_admission(source: str, graph: flow.Graph) -> bool needs { std.sys.Fs, PassVerifier } {
+    if (try folder("objects")).is_err() { return false }
+    let snap = captured_inputs(source) ?? return false
+    PassVerifier.admits(snap,graph)
+}
+
+/// Never hold a SQLite reader or writer across a subprocess. Compare the
+/// exact decision and its input graph again under the writer lock.
+priv struct CheckedPass { command: str, graph: flow.Graph }
+
+priv fn pass_request(cmd: flow.Command, fresh: str)
+    -> Decision needs { sql.Db, std.sys.Clock, PassVerifier, ControllerTimings } fails { sql.Error } {
+    let command = std.json.encode(cmd)
+    let prior = sql.tx { mut tx: sql.Tx => prior_decision(tx,flow.request_key(cmd),command)? }?
+    if prior is .Some(decision) { return decision.clone() }
+    let .Some(run) = read_run(target_run(cmd))? else { return .Missing }
+    if !flow.needs_snapshot(run.graph) { return timed_commit(cmd,fresh,.None,.None)? }
+    if transition(run,cmd,true,fresh,utc(std.sys.Clock.wall().ns)).is_none() { return .Conflict }
+    let work = flow.Work { id:run.id.clone(), revision:run.revision, source:run.source.clone(), graph:run.graph.clone() }
+    if !PassVerifier.confirms(work,command) { return replay_or_refuse(cmd)? }
+    let proof = CheckedPass { command, graph:run.graph.clone() }
+    timed_commit(cmd,fresh,.None,.Pass(proof))?
+}
+
+test "a retained pass requires an exact graph and command in the writer, including a refusal" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let source = std.text.repeat("a",64)
+        let recipe = std.text.repeat("b",64)
+        let base = flow.Graph { stages:[flow.Stage { label:"First", jobs:[
+            flow.Job { id:"x",label:"Read",dependencies:[],phase:.Queued,recipe:recipe.clone() },
+        ] }] }
+        let .Some(graph) = flow.initial(base,.Some("x")) else { assert false; return }
+        graph.retained = true
+        graph.image = recipe.clone()
+        assert commit(.Submit { key:"push",source:source.clone(),graph }, "r","now")? is .Accepted { .. }
+        assert commit(.Assign { key:"assign",run:"r",job:"x",revision:1 },"a","now")? is .Accepted { .. }
+        assert commit(.Bind { key:"start",run:"r",attempt:"a",container:recipe.clone() },"","now")? is .Accepted { .. }
+        let result = flow.Report { image:recipe, code:0, stdout:"hello", stderr:"", memory:.Some(.NoKill) }
+        assert commit(.Report { key:"report",run:"r",job:"x",attempt:"a",result },"","now")? is .Accepted { .. }
+        let .Some(run) = read_run("r")? else { assert false; return }
+        let .Some(evidence) = flow.evidence(run.graph,"x") else { assert false; return }
+        let batch = flow.Expansion { proposal:base, reads:["x"], evidence:evidence.clone(), waiting:.None }
+        let expand = flow.Command.Expand { key:"expand-r-4", run:"r", source:source.clone(), revision:4, batch }
+        let reject = flow.Command.Reject { key:"expand-r-4", run:"r", source, revision:4, evidence, reason:.Trapped }
+        assert transition(run,expand,true,"","now").is_some() && transition(run,reject,true,"","now").is_some()
+        assert commit(expand,"","now")? is .Conflict
+        assert commit(reject,"","now")? is .Conflict
+        let proof = CheckedPass { command:std.json.encode(expand),graph:run.graph.clone() }
+        assert commit_checked(reject,"","now",.None,.None,.None,.Pass(proof.clone()))? is .Conflict
+        proof.graph.stages[0].label = "Changed"
+        assert commit_checked(expand,"","now",.None,.None,.None,.Pass(proof.clone()))? is .Conflict
+        let .Some(unchanged) = read_run("r")? else { assert false; return }
+        assert unchanged.revision == 4 && unchanged.graph == run.graph
+        proof.graph = run.graph.clone()
+        assert commit_checked(expand,"","now",.None,.None,.None,.Pass(proof))? is .Accepted { .. }
+        assert commit(expand,"","later")? is .Replayed(_)
+    }
+}

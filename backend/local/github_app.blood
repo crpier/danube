@@ -1,0 +1,165 @@
+namespace local
+
+priv fn github_check(args: [str], current: flow.RegistrationHead) -> u8
+    needs { Channel, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube github-check NAME ACTIVATION COMMIT [--merge-group GROUP] [--publish | --reconcile] | github-check NAME ACTIVATION --watch"
+    let grouped = args.len() >= 6 && args[4] == "--merge-group" && flow.token(args[5])
+    let end = if grouped { 6u64 } else { 4u64 }
+    if args.len() != end && args.len() != end+1 { fail problem(usage) }
+    let action: flow.CheckAction = if args.len() == end { .Status } else {
+        match args[end] { "--publish" => .Publish, "--reconcile" => .Reconcile, _ => fail problem(usage) }
+    }
+    let subject = flow.ValidationSubject { registration:args[1].clone(),activation:args[2].clone(),commit:args[3].clone(),
+        merge_group:if grouped { args[5].clone() } else { "" } }
+    if !flow.check_subject(subject) { fail problem(usage) }
+    if current.activation != subject.activation || current.paused { fail problem("Expected the current active registration") }
+    let result = report_check(subject,action)? ?? fail problem("Expected a completed original validation")
+    if result.receipt.phase == .Confirmed { 0 } else { 3 }
+}
+
+priv fn report_check(subject: flow.ValidationSubject, action: flow.CheckAction) -> Option<flow.CheckResult>
+    needs { Channel, std.sys.Stdio } fails { Problem } {
+    let reply = Channel.call(.GitHubCheck(flow.CheckRequest { subject:subject.clone(),action }))?
+    if reply is .Missing { return .None }
+    let .GitHubCheck(result) = reply else { fail problem("Cannot verify current GitHub App check") }
+    if result.receipt.verdict.subject != subject || !flow.valid_check_receipt(result.receipt) {
+        fail problem("Unexpected GitHub check receipt")
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot write GitHub check receipt")
+    .Some(result.clone())
+}
+
+/// Advance before provider I/O so a restart can get past a missing ref or
+/// an ambiguous provider reply. A cursor can only select a candidate.
+priv fn next_report(state: str, name: str, active: str, source: flow.ReportSource) -> Option<flow.ValidationSubject>
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let cursor = if source == .MergeQueue { "$state/locks/github-report-$active" }
+        else { "$state/locks/github-unknown-$active" }
+    let query = flow.ReportScan { registration:name.clone(),activation:active.clone() }
+    if std.sys.Fs.exists(cursor) ?? fail problem("Cannot inspect GitHub report cursor") {
+        let text = read_file(cursor,19)?
+        query.after = std.num.parse_i64(text) ?? fail problem("Invalid GitHub report cursor")
+        if !flow.valid_report_scan(query) || "${query.after}" != text { fail problem("Invalid GitHub report cursor") }
+    }
+    let turn = match source {
+        .MergeQueue => {
+            let .GroupTurn(t) = Channel.call(.GroupReports(query.clone()))? else { fail problem("Cannot select GitHub group") }
+            t.clone()
+        },
+        .Unknown => {
+            let .UnknownTurn(t) = Channel.call(.UnknownReports(query.clone()))? else { fail problem("Cannot select unknown GitHub check") }
+            t.clone()
+        },
+    }
+    if !flow.valid_report_turn(query,source,turn) { fail problem("Invalid GitHub report turn") }
+    if turn.through != query.after {
+        std.sys.Fs.write_durable(cursor,"${turn.through}",.Stable) ?? fail problem("Cannot persist GitHub report cursor")
+    }
+    turn.subject
+}
+
+priv fn report_group(state: str, name: str, active: str) -> Option<str>
+    needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let .Some(subject) = next_report(state,name,active,.MergeQueue)? else { return .Some("") }
+    let .Some(result) = report_check(subject,.Publish)? else { fail problem("Missing GitHub group verdict") }
+    if result.receipt.phase != .Confirmed {
+        std.sys.Stdio.eprintln("Unconfirmed GitHub check for ${subject.merge_group} ${subject.commit}: ${result.problem}")
+        return .None
+    }
+    .Some("")
+}
+
+/// The mirror is a selection hint. The controller independently checks
+/// the active registration, terminal history and GitHub's live ref.
+priv fn report_tip(name: str, active: str, confirmed: str, mut due: u64) -> Option<str>
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let state = Channel.storage()?
+    private_dir(state,false)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let guard = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let head = pointer("$state/registrations/$name")?
+    if head.activation != active || head.paused { fail problem("Expected the current active registration") }
+    let reg = registered(name,active)?
+    if reg.tag.is_some() { fail problem("GitHub tag checks stay in Danube") }
+    let .Some(remote) = reg.github else { fail problem("Expected a GitHub App registration") }
+    if remote.connection.is_none() { fail problem("Expected a GitHub App registration") }
+    let reporter = exclusive("report-$active")?
+    defer std.sys.Fs.close_quiet(move reporter)
+    if !remote.queue_base.is_empty() { return report_group(state,name,active)? }
+    if repository()? != reg.repository { fail problem("Expected the registered GitHub App mirror") }
+    let reference = snapshots.git_reference(reg,"") ?? fail problem("Invalid GitHub App source")
+    let line = git(["for-each-ref","--format=%(objectname) %(refname)",reference.clone()],256)?
+    let tip = if line.is_empty() { "" } else {
+        std.text.strip_suffix(line," $reference\n") ?? fail problem("Unexpected GitHub mirror ref")
+    }
+    if !tip.is_empty() && !flow.github_sha(tip) { fail problem("Invalid GitHub mirror tip") }
+    let current = report_current(reg,active,tip,confirmed)?
+    if std.sys.Clock.now() >= due {
+        let prior = next_report(state,name,active,.Unknown)?
+        if prior is .Some(subject) && subject.commit != tip {
+            // Even a stale or substituted hint cannot authorize a POST.
+            let .Some(result) = report_check(subject,.Reconcile)? else { fail problem("Missing prior GitHub verdict") }
+            if result.receipt.phase != .Confirmed {
+                std.sys.Stdio.eprintln("Still unconfirmed GitHub check for ${subject.commit}: ${result.problem}")
+            }
+            // Throttle provider reads. Empty pages and cursor wrap can
+            // advance at the normal local polling interval.
+            due = std.sys.Clock.now()+60_000_000_000
+        }
+    }
+    current
+}
+
+priv fn report_current(reg: snapshots.Registration, active: str, tip: str, confirmed: str) -> Option<str>
+    needs { Channel, std.sys.Stdio } fails { Problem } {
+    if tip.is_empty() { return .Some("") }
+    if tip == confirmed { return .Some(confirmed.clone()) }
+    let subject = flow.ValidationSubject { registration:reg.name.clone(),activation:active.clone(),commit:tip.clone() }
+    let .Some(result) = report_check(subject,.Publish)? else { return .Some("") }
+    if result.receipt.phase != .Confirmed {
+        std.sys.Stdio.eprintln("Unconfirmed GitHub check for $tip: ${result.problem}")
+        return .None
+    }
+    .Some(tip.clone())
+}
+
+priv fn watch_checks(name: str, active: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    if !flow.token(name) || !flow.digest(active) { fail problem("Expected registration and activation digest") }
+    let confirmed = ""
+    let due = 0u64
+    loop {
+        confirmed = report_tip(name,active,confirmed,mut due)? ?? return 3
+        std.sys.Clock.sleep(std.time.millis(5000))
+    }
+}
+
+@derive(std.Json)
+priv struct AppCheck {
+    app: i64, installation: i64, repository: snapshots.GitHubRepository,
+    private_repository: bool, contents: str, revoked: bool,
+}
+
+priv fn github_number(value: str, usage: str) -> i64 fails { Problem } {
+    let id = std.num.parse_i64(value) ?? fail problem(usage)
+    if id < 1 || "$id" != value { fail problem(usage) }
+    id
+}
+
+priv fn github_app(args: [str]) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube github-app APP_ID INSTALLATION_ID REPOSITORY_ID OWNER/REPO --key /private/key.pem"
+    if args.len() != 7 || args[5] != "--key" { fail problem(usage) }
+    let app = github_number(args[1],usage)?
+    let installation = github_number(args[2],usage)?
+    let repo = snapshots.GitHubRepository { id:github_number(args[3],usage)?,name:args[4].clone(),
+        connection:.Some(snapshots.GitHubApp { app,installation }) }
+    if !snapshots.valid_github(repo) { fail problem(usage) }
+    let private_repository = try { githubapp.preflight(repo,args[6])? } catch { err => fail problem(err.message) }
+    repo.connection = .None
+    let result = AppCheck { app,installation,repository:repo,private_repository,contents:"read",revoked:true }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print GitHub App check")
+    0
+}

@@ -1,0 +1,156 @@
+namespace gittransport
+
+/// Read a trusted, already resolved Git directory. No network, inherited
+/// Git settings, replacement objects, hooks or working tree are needed.
+pub fn local_read(repository: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C"])
+    cmd.args = ["--git-dir=$repository", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+        "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "submodule.recurse=false"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 5_000_000_000
+    cmd
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EntryState { Unchanged, Modified, Missing, Excluded, Recreated }
+
+@derive(std.Json)
+pub struct EntryHistory {
+    pub state: EntryState, pub commits: u64, pub approved_blob: str, pub current_blob: Option<str>,
+    @std.Json(omit_empty) pub interrupted: str = "",
+}
+
+/// Walk the integration branch, including merge results but excluding
+/// private edits on the merged side. A truncated walk must reach the
+/// exact approved definition before any entry can be considered live.
+priv fn first_parents(approved: str, tip: str, raw: str) -> Option<Vec<str>> {
+    let commits: Vec<str> = []
+    let next = tip.clone()
+    let lines = std.text.split(raw,"\n")
+    if lines.len() > 1025 || !lines[lines.len()-1].is_empty() { return .None }
+    for i in 0..lines.len()-1 {
+        let fields = std.text.split(lines[i]," ")
+        if fields.len() < 2 || fields[0] != next || next == approved { return .None }
+        for field in fields {
+            if field.len() != approved.len() || !std.enc.is_lower_hex(field) { return .None }
+        }
+        commits.push(next.clone())
+        next = fields[1].clone()
+    }
+    if next != approved { return .None }
+    commits.push(approved.clone())
+    .Some(commits)
+}
+
+/// One metadata reply per commit, newest first. Even a one-commit
+/// deletion followed by an identical blob needs another approval.
+priv fn entry_rows(commits: [str], path: str, raw: str) -> Option<EntryHistory> {
+    let rows = std.text.split(raw,"\n")
+    if commits.is_empty() || rows.len() != commits.len()+1 || !rows[commits.len()].is_empty() { return .None }
+    let history = EntryHistory { state:.Unchanged,commits:commits.len(),approved_blob:"",current_blob:.None }
+    for i in 0..commits.len() {
+        if rows[i] == "${commits[i]}:$path missing" {
+            if i == 0 { history.state = .Missing }
+            history.interrupted = commits[i].clone()
+            continue
+        }
+        let fields = std.text.split(rows[i]," ")
+        if fields.len() != 4 || fields[3].len() != commits[i].len() || !std.enc.is_lower_hex(fields[3]) { return .None }
+        let bytes = std.num.parse_u64(fields[2]) ?? return .None
+        if fields[2] != "$bytes" { return .None }
+        if (fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" || bytes > 65536 {
+            if i == 0 { history.state = .Excluded }
+            history.interrupted = commits[i].clone()
+            continue
+        }
+        if i == 0 { history.current_blob = .Some(fields[3].clone()) }
+        if i+1 == commits.len() { history.approved_blob = fields[3].clone() }
+    }
+    if history.approved_blob.is_empty() { return .None }
+    if history.current_blob is .Some(current) {
+        if !history.interrupted.is_empty() { history.state = .Recreated }
+        else if current != history.approved_blob { history.state = .Modified }
+    }
+    .Some(history)
+}
+
+/// The caller checks the direct ref before and after this observation.
+/// The command stream is bounded by the walk, the ID width and key size.
+pub fn entry_history(reg: snapshots.Registration, tip: str, via: str = "") -> Option<EntryHistory> needs { std.sys.Process } {
+    if reg.connection.is_none() || tip.len() != reg.definition.len() || !std.enc.is_lower_hex(tip) { return .None }
+    let walk = if tip == reg.definition { "" } else {
+        let cmd = local_read(reg.repository,["rev-list","--first-parent","--parents","--max-count=1024","${reg.definition}..$tip"])
+        let result = std.sys.run_bytes(cmd,262144) ?? return .None
+        if result.timed_out || result.truncated || !(result.status is .Code { code:0 }) || !result.stderr.is_empty() { return .None }
+        std.bytes.to_str(result.stdout) ?? return .None
+    }
+    let commits = first_parents(reg.definition,tip,walk) ?? return .None
+    // A proposed fast-forward must retain the observed integration tip
+    // on the same first-parent path as the current approval.
+    if !via.is_empty() {
+        let included = for id in commits { if id == via { break true } } else { false }
+        if !included { return .None }
+    }
+    let path = "danube/pipelines/${reg.pipeline}.blood"
+    let request = ""
+    for id in commits { request.push("info $id:$path\n") }
+    request.push("flush\n")
+    let cmd = local_read(reg.repository,["cat-file","--buffer","--batch-command=%(objectmode) %(objecttype) %(objectsize) %(objectname)"])
+    let child = std.sys.spawn_stdin(cmd) ?? return .None
+    if (try child.write_all(request)).is_err() { child.abort(); return .None }
+    let out = child.close() ?? return .None
+    if out.timed_out || !(out.status is .Code { code:0 }) || !out.stderr.is_empty() { return .None }
+    entry_rows(commits,path,out.stdout)
+}
+
+/// A batch "missing" reply can also mean an unavailable object. Require
+/// a successful tree listing before turning an interruption into a lasting
+/// suspension. A regular entry of unknown size is inconclusive.
+pub fn confirmed_interruption(reg: snapshots.Registration, commit: str) -> bool needs { std.sys.Process } {
+    if reg.connection.is_none() || commit.len() != reg.definition.len() || commit == reg.definition ||
+        !std.enc.is_lower_hex(commit) { return false }
+    let path = "danube/pipelines/${reg.pipeline}.blood"
+    let cmd = local_read(reg.repository,["ls-tree","--format=%(objectmode) %(objecttype) %(objectsize) %(objectname)",
+        commit.clone(),"--",path])
+    let result = std.sys.run_bytes(cmd,256) ?? return false
+    if result.timed_out || result.truncated || !(result.status is .Code { code:0 }) || !result.stderr.is_empty() { return false }
+    let raw = std.bytes.to_str(result.stdout) ?? return false
+    if raw.is_empty() { return true }
+    let row = std.text.strip_suffix(raw,"\n") ?? return false
+    let fields = std.text.split(row," ")
+    if fields.len() != 4 || fields[3].len() != commit.len() || !std.enc.is_lower_hex(fields[3]) { return false }
+    if fields[0] == "040000" { return fields[1] == "tree" }
+    if fields[0] == "160000" { return fields[1] == "commit" }
+    if fields[1] != "blob" { return false }
+    let size = std.num.parse_u64(fields[2]) ?? return false
+    fields[0] == "120000" || ((fields[0] == "100644" || fields[0] == "100755") && size > 65536)
+}
+
+test "connected checks require every first parent up to the exact approved commit" {
+    let a = std.text.repeat("a",40)
+    let b = std.text.repeat("b",40)
+    let c = std.text.repeat("c",40)
+    let .Some(ids) = first_parents(a,c,"$c $b $a\n$b $a\n") else { assert false; return }
+    assert ids == [c.clone(),b.clone(),a.clone()]
+    assert first_parents(a,a,"").is_some()
+    for raw in ["","$c $b $a\n","$b $a\n","$c $b\n$c $a\n","$c $a","$c $a\n$a $b\n"] {
+        assert first_parents(a,c,raw).is_none()
+    }
+    let row = "100644 blob 65536 $a\n"
+    let .Some(same) = entry_rows(ids,"p","$row$row$row") else { assert false; return }
+    assert same.state == .Unchanged && same.interrupted.is_empty()
+    let .Some(changed) = entry_rows(ids,"p","100755 blob 12 $b\n$row$row") else { assert false; return }
+    assert changed.state == .Modified && changed.interrupted.is_empty()
+    for lost in ["$b:p missing\n","120000 blob 10 $a\n","040000 tree 50 $a\n","100644 blob 65537 $a\n"] {
+        let .Some(history) = entry_rows(ids,"p","$row$lost$row") else { assert false; return }
+        assert history.state == .Recreated && history.interrupted == b
+    }
+    for raw in ["$row$row","$row$row$row$row","$row$c:p missing\n$row","$row$row$a:p missing\n"] {
+        assert entry_rows(ids,"p",raw).is_none()
+    }
+}

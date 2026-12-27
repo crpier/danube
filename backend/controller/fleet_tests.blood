@@ -1,0 +1,200 @@
+namespace controller
+
+priv fn worker_budget(pin: str, now: i64) -> flow.Budget needs { sql.Db } fails { sql.Error } {
+    let (result,_) = read_budget(pin,now)?
+    result
+}
+
+priv fn cleanup(q: flow.Cleanup) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    apply_cleanup(q,.None)?
+}
+
+priv fn workers(q: flow.Workers, now: str) -> flow.Reply
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    apply_workers(q,now,.None,"")?
+}
+
+priv fn fixture_receipt(generation: str) -> flow.Recovery {
+    let time = "2026-12-01T00:00:00Z"
+    flow.Recovery { generation:generation.clone(),manifest:std.text.repeat("b",64),
+        capture:flow.CaptureTime { snapshot:time.clone(),copied:time.clone() },started:time.clone(),verified:time,
+        elapsed_ms:0,max_age_seconds:60,through_run:.Some(0),binding:.Some(.FleetV1) }
+}
+
+priv fn install_receipt(r: flow.Recovery, reset: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        if reset { reset_fleet(tx,r.generation,recovery_checksum(r))? }
+        let body = std.json.encode(r)
+        let _ = tx.exec(sql"UPDATE recovery SET body=$body WHERE singleton=1")?
+    }?
+}
+
+test "queue reads distinguish initial restriction from recovery and reject changed or missing evidence" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed } {
+        bootstrap()?
+        assert work_page()?.fleet.generation.is_empty()
+        let .Fleet(empty) = workers(.Restrict,START_RETRY)? else { assert false; return }
+        let limited = work_page()?
+        assert limited.fleet == empty && limited.restored.is_none()
+        let r = fixture_receipt(std.text.repeat("e",64))
+        install_receipt(r,true)?
+        let restored = work_page()?
+        assert restored.restored == .Some(r.clone()) && restored.fleet.recovery == recovery_checksum(r)
+        let changed = r.clone()
+        changed.elapsed_ms = 1
+        install_receipt(changed,false)?
+        assert (try work_page()).is_err()
+        changed = r.clone()
+        changed.binding = .None
+        install_receipt(changed,false)?
+        assert (try work_page()).is_err()
+        sql.exec_script("UPDATE recovery SET body=''")?
+        assert (try work_page()).is_err()
+        install_receipt(r,false)?
+        sql.exec_script("UPDATE fleet SET through_run=1 WHERE seq=3")?
+        assert (try work_page()).is_err()
+        sql.exec_script("DELETE FROM fleet WHERE seq=3")?
+        assert (try work_page()).is_err()
+    }
+}
+
+test "unmarked legacy restore receipts preserve their boundary through the next restore" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let first = fixture_receipt(std.text.repeat("c",64))
+        first.binding = .None
+        install_receipt(first,true)?
+        assert work_page()?.restored == .Some(first.clone()) && work_page()?.fleet.recovery.is_empty()
+        let next = fixture_receipt(std.text.repeat("d",64))
+        next.binding = .None
+        install_receipt(next,true)?
+        assert work_page()?.restored == .Some(next)
+        install_receipt(first,false)?
+        assert (try work_page()).is_err()
+        sql.exec_script("UPDATE recovery SET body=''")?
+        assert (try work_page()).is_err()
+    }
+}
+
+test "withdrawal fences assignment and start but drains prior bindings and preserves lost replies" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed } {
+        bootstrap()?
+        let .Fleet(empty) = workers(.Restrict,START_RETRY)? else { assert false; return }
+        let pin = std.text.repeat("c",64)
+        let digest = std.text.repeat("d",64)
+        let graph = flow.Graph { worker: pin.clone(), image: digest.clone(), stages: [
+            flow.Stage { label: "Test", jobs: [
+                flow.Job { id: "unit", label: "Unit", recipe: digest.clone(), dependencies: [], phase: .Queued },
+                flow.Job { id: "lint", label: "Lint", recipe: digest.clone(), dependencies: [], phase: .Queued },
+                flow.Job { id: "docs", label: "Docs", recipe: digest.clone(), dependencies: [], phase: .Queued },
+            ] },
+        ] }
+        let start = flow.Command.Submit { key: "push", source: digest.clone(), graph }
+        assert commit(start,"r",START_RETRY)? is .Conflict
+        let permit = flow.Workers.Allow { generation: empty.generation.clone(), revision: 0,
+            target: flow.Placement { pin: pin.clone(), image: digest.clone(), slots: 2,
+                enrollment: std.text.repeat("b",64), daemon: std.text.repeat("a",64) } }
+        assert workers(permit,START_RETRY)? is .Fleet(_)
+        assert commit(start,"r",START_RETRY)? is .Accepted { .. }
+        let assign = flow.Command.Assign { key:"first", run:"r", job:"unit", revision:1 }
+        assert commit(assign,"a",START_RETRY)? is .Accepted { .. }
+        let bind = flow.Command.Bind { key:"bind", run:"r", attempt:"a", container:digest.clone() }
+        assert commit(bind,"",START_RETRY)? is .Accepted { .. }
+        assert commit(.Assign { key:"second", run:"r", job:"docs", revision:3 },"b",START_RETRY)? is .Accepted { .. }
+        assert worker_budget(pin,1)?.free == 0
+        let third = flow.Command.Assign { key:"third", run:"r", job:"lint", revision:4 }
+        assert commit(third,"c",START_RETRY)? is .Conflict
+        let release = flow.Cleanup { generation: empty.generation.clone(), pin: pin.clone(), run: "r", attempt: "a", container: digest.clone() }
+        assert cleanup(release)? is .Conflict
+        assert workers(.Withdraw { generation: empty.generation.clone(), revision: 1, pin: pin.clone() }, START_RETRY)? is .Fleet(_)
+        assert workers(permit,START_RETRY)? is .Conflict
+        assert commit(start,"new",START_RETRY)? is .Replayed(_)
+        assert commit(assign,"new",START_RETRY)? is .Replayed(_)
+        assert commit(bind,"",START_RETRY)? is .Replayed(_)
+        assert commit(.Assign { key:"later", run:"r", job:"lint", revision:4 },"c",START_RETRY)? is .Conflict
+        assert commit(.Bind { key:"late-bind", run:"r", attempt:"b", container:std.text.repeat("e",64) },"",START_RETRY)? is .Conflict
+        let report = flow.Report { image: digest, code: 0, stdout: "", stderr: "", memory: .Some(.NoKill) }
+        assert commit(.Report { key:"result", run:"r", job:"unit", attempt:"a", result:report },"",START_RETRY)? is .Accepted { .. }
+        assert worker_budget(pin,1)?.held.len() == 2
+        let metrics = metric_gauges(instant(START_RETRY)?)?
+        assert metrics.contains("\ndanube_approved_slots 0\n")
+        assert metrics.contains("\ndanube_reservations 2\n")
+        assert metrics.contains("\ndanube_cleanup_reservations 1\n")
+        let other = release.clone()
+        other.container = std.text.repeat("e",64)
+        assert cleanup(other)? is .Conflict
+        assert cleanup(release)? is .Cleaned(_)
+        assert cleanup(release)? is .Cleaned(_)
+        assert worker_budget(pin,1)?.held.len() == 1
+        other.attempt = "b"
+        other.container = ""
+        assert cleanup(other)? is .Conflict
+        assert commit(.Cancel { key:"close", run:"r" },"",START_RETRY)? is .Accepted { .. }
+        assert active_runs(0)?.is_empty()
+        assert outstanding_runs(0,true)?.len() == 1
+        assert outstanding_runs(1,true)?.is_empty()
+        assert cleanup(other)? is .Cleaned(_)
+        assert outstanding_runs(0,true)?.is_empty()
+        assert worker_budget(pin,1)?.held.is_empty()
+        assert metric_gauges(instant(START_RETRY)?)?.contains("\ndanube_cleanup_reservations 0\n")
+        let .Some(run) = read_run("r")? else { assert false; return }
+        assert run.revision == 6 && flow.conclusion(run.graph) == .Some(.Cancelled)
+        audit_history(run)?
+        audit_fleet(Activations { records:std.Map.new() })?
+        sql.exec_script("UPDATE reservations SET released=4 WHERE attempt='a'")?
+        assert (try audit_history(run)).is_err()
+    }
+}
+
+test "a reservation write failure rolls back assignment and its receipt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Fixed, UnsignedFixtures } {
+        bootstrap()?
+        let .Fleet(empty) = workers(.Restrict,START_RETRY)? else { assert false; return }
+        let pin = std.text.repeat("c",64)
+        let image = std.text.repeat("d",64)
+        let target = flow.Placement { pin: pin.clone(), image: image.clone(), slots: 1,
+            enrollment: std.text.repeat("b",64), daemon: std.text.repeat("a",64) }
+        assert workers(.Allow { generation: empty.generation.clone(), revision: 0, target },START_RETRY)? is .Fleet(_)
+        let graph = flow.Graph { worker: pin.clone(), image: image.clone(), stages: [
+            flow.Stage { label: "Test", jobs: [
+                flow.Job { id: "unit", label: "Unit", recipe: image.clone(), dependencies: [], phase: .Queued },
+            ] },
+        ] }
+        assert commit(.Submit { key: "push", source: image, graph },"r",START_RETRY)? is .Accepted { .. }
+        let assign = flow.Command.Assign { key: "claim", run: "r", job: "unit", revision: 1 }
+        sql.exec_script("CREATE TRIGGER refuse_slot BEFORE INSERT ON reservations BEGIN SELECT RAISE(ABORT,'full'); END;")?
+        assert (try commit(assign,"lost",START_RETRY)).is_err()
+        assert health()?.transitions == 1 && worker_budget(pin,1)?.free == 1
+        sql.exec_script("DROP TRIGGER refuse_slot")?
+        assert commit(assign,"a",START_RETRY)? is .Accepted { .. }
+        assert worker_budget(pin,1)?.held[0].attempt == "a"
+        assert commit(assign,"b",START_RETRY)? is .Replayed(_)
+        verify()?
+        let alias = flow.Placement { pin: std.text.repeat("e",64), image: std.text.repeat("d",64),
+            slots: 1, enrollment: std.text.repeat("b",64), daemon: std.text.repeat("a",64) }
+        assert workers(.Allow { generation: empty.generation.clone(), revision: 1, target: alias.clone() },START_RETRY)? is .Conflict
+        assert workers(.Withdraw { generation: empty.generation.clone(), revision: 1, pin: pin.clone() },START_RETRY)? is .Fleet(_)
+        let rotate = flow.Workers.Allow { generation: empty.generation.clone(), revision: 2, target: alias }
+        assert workers(rotate,START_RETRY)? is .Conflict
+        sql.exec_script("DELETE FROM reservations")?
+        assert (try verify()).is_err()
+        sql.tx_write { mut tx: sql.Tx =>
+            let generation = empty.generation
+            let _ = tx.exec(sql"INSERT INTO reservations(reserved,generation,pin,run,revision,attempt) VALUES(2,$generation,$pin,'r',2,'a')")?
+        }?
+        verify()?
+        assert commit(.Cancel { key: "close", run: "r" },"",START_RETRY)? is .Accepted { .. }
+        verify()?
+        let saved = sql.scalar<str>("SELECT command FROM transitions WHERE revision=3",[])?
+        sql.exec_script("UPDATE transitions SET command='{}' WHERE revision=3")?
+        assert (try verify()).is_err()
+        sql.tx_write { mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE transitions SET command=$saved WHERE revision=3")?
+        }?
+        verify()?
+        assert workers(rotate,START_RETRY)? is .Conflict
+        assert cleanup(flow.Cleanup { generation: empty.generation.clone(), pin, run: "r", attempt: "a", container: "" })? is .Cleaned(_)
+        assert workers(rotate,START_RETRY)? is .Fleet(_)
+        audit_fleet(Activations { records:std.Map.new() })?
+    }
+}

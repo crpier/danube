@@ -1,0 +1,50 @@
+namespace local
+
+priv fn show_updates(args: [str], head: flow.RegistrationHead) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube registration NAME --updates ACTIVATION ALIAS [AFTER]"
+    if args.len() < 5 || args.len() > 6 { fail problem(usage) }
+    let q = flow.UpdateQuery { registration:args[1].clone(),activation:args[3].clone(),alias:args[4].clone() }
+    if args.len() == 6 {
+        if args[5].is_empty() { fail problem(usage) }
+        q.after = args[5].clone()
+    }
+    if !flow.valid_update_query(q) { fail problem(usage) }
+    let reg = published_activation(q.registration,head,q.activation)?
+    if !snapshots.connected_imports_allowed(reg) || before_first_submission()? { fail problem("Expected a connected import") }
+    let input = snapshots.product_input(activated_snapshot(reg)?,q.alias) ?? fail problem("Unknown registered import")
+    let .Updates(view) = Channel.call(.Updates(q.clone()))? else { fail problem("Import updates unavailable") }
+    if !flow.matches_updates(q,input,view) { fail problem("Invalid import updates") }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write import updates")
+    0
+}
+
+priv fn show_products(args: [str], head: flow.RegistrationHead) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let usage = "Usage: danube registration NAME --products ACTIVATION JOB [AFTER | --run RUN]"
+    if args.len() < 5 || args.len() > 7 { fail problem(usage) }
+    let q = flow.ProductQuery { registration:args[1].clone(),activation:args[3].clone(),job:args[4].clone() }
+    if args.len() == 7 {
+        if args[5] != "--run" { fail problem(usage) }
+        q.run = .Some(args[6].clone())
+    }
+    if args.len() == 6 {
+        if args[5].is_empty() { fail problem(usage) }
+        q.after = args[5].clone()
+    }
+    if !flow.valid_product_query(q) { fail problem(usage) }
+    let page = if before_first_submission()? {
+        let reg = published_activation(q.registration,head,q.activation)?
+        if !q.after.is_empty() || !snapshots.product_job(reg,activated_snapshot(reg)?,q.job) ||
+            !reg.connection_generation.is_empty() || !reg.approval_generation.is_empty() || reg.renewal.is_some() {
+            fail problem("Product history unavailable")
+        }
+        flow.ProductPage {}
+    } else {
+        let .Products(result) = Channel.call(.Products(q.clone()))? else { fail problem("Product history unavailable") }
+        result
+    }
+    if !flow.matches_products(q,page) { fail problem("Invalid product history") }
+    std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? fail problem("Cannot write product history")
+    0
+}

@@ -1,0 +1,270 @@
+namespace local
+
+priv const CHECK_COMMAND: str = "danube-check-v1"
+priv const CHECK_WAIT_COMMAND: str = "danube-check-wait-v1"
+priv const CHECK_END_COMMAND: str = "danube-check-sign-out-all-v1"
+priv const CHECK_SESSIONS_COMMAND: str = "danube-check-sessions-v1"
+priv const CHECK_INTERRUPTED: str = "Remote check refused or interrupted"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CheckEndpoint { host: str, port: i64, user: str, installation: flow.InstallationId }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CheckHello { port: i64, login: flow.CheckLogin }
+
+/// Read and test the lock on the same inode. A SIGKILL can leave a
+/// well-formed port file behind. Its old listener is no longer trusted.
+priv fn announced_port(dir: str) -> i64 needs { std.sys.Fs } fails { Problem } {
+    let directory = std.sys.Fs.lstat(dir) ?? fail problem(CHECK_INTERRUPTED)
+    if !(directory.kind is .Dir) || (directory.mode & 0o777u16) != 0o750u16 { fail problem(CHECK_INTERRUPTED) }
+    let path = "$dir/${flow.CHECK_PORT_FILE}"
+    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail problem(CHECK_INTERRUPTED)
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = statefiles.inspect(file,path) ?? fail problem(CHECK_INTERRUPTED)
+    if (stat.mode & 0o777u16) != 0o640u16 { fail problem(CHECK_INTERRUPTED) }
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(file,0,6,mut data) ?? fail problem(CHECK_INTERRUPTED)
+    if n == 0 || n > 5 || n != stat.len { fail problem(CHECK_INTERRUPTED) }
+    let .Err(error) = try std.sys.Fs.lock(file,.SharedNonBlocking) else { fail problem(CHECK_INTERRUPTED) }
+    if !(error.kind is .WouldBlock) { fail problem(CHECK_INTERRUPTED) }
+    flow.check_port(data.into_str() ?? fail problem(CHECK_INTERRUPTED)) ?? fail problem(CHECK_INTERRUPTED)
+}
+
+/// One forced command, one named reader, one organization. The SSH
+/// command and signature purpose must agree on the operation.
+priv fn serve_check(args: [str]) -> u8
+    needs { std.os.Libc, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let command = std.sys.Env.var("SSH_ORIGINAL_COMMAND")
+    let ending = command == .Some(CHECK_END_COMMAND)
+    let sessions = command == .Some(CHECK_SESSIONS_COMMAND)
+    let waiting = command == .Some(CHECK_WAIT_COMMAND)
+    if args.len() != 5 || (!ending && !sessions && !waiting && command != .Some(CHECK_COMMAND)) {
+        fail problem("Expected a restricted SSH check command")
+    }
+    let discover = args[1].starts_with("/")
+    let expected = if discover { 0i64 } else { flow.check_port(args[1]) ?? fail problem("Invalid check port") }
+    let hello = std.json.decode<CheckHello>(link_read(0,2048,5)?) ?? fail problem(CHECK_INTERRUPTED)
+    let login = hello.login
+    if hello.port != expected || !flow.valid_check_login(login) || !login.browser.is_empty() ||
+        login.person != args[2] || ((ending || sessions || waiting) && (login.diagnostic.is_some() || login.check.is_none())) ||
+        login.organization != .Some(flow.OrganizationId { name:args[3].clone() }) ||
+        login.installation != .Some(flow.InstallationId { id:args[4].clone() }) { fail problem(CHECK_INTERRUPTED) }
+    let port = if discover { announced_port(args[1])? } else { expected }
+    let packet = begin_login(port,login)?
+    if packet.port != port || packet.login != login || !flow.digest(packet.challenge) { fail problem(CHECK_INTERRUPTED) }
+    std.sys.Stdio.write_out(flow.check_packet(packet)) ?? fail problem(CHECK_INTERRUPTED)
+    let frame = link_read(0,2048,30)?
+    if discover && announced_port(args[1])? != port { fail problem(CHECK_INTERRUPTED) }
+    if sessions {
+        let order = std.json.decode<flow.ReaderClaim>(frame) ?? fail problem(CHECK_INTERRUPTED)
+        if order.claim.challenge != packet.challenge || !flow.valid_reader_action(order.action) { fail problem(CHECK_INTERRUPTED) }
+        let reply = reader_sessions(port,login,order)?
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n") ?? fail problem(CHECK_INTERRUPTED)
+        return 0
+    }
+    let claim = std.json.decode<flow.Claim>(frame) ?? fail problem(CHECK_INTERRUPTED)
+    if claim.challenge != packet.challenge { fail problem(CHECK_INTERRUPTED) }
+    if ending {
+        check_sign_out_all(port,claim)?
+        std.sys.Stdio.write_out("ended:${packet.challenge}\n") ?? fail problem(CHECK_INTERRUPTED)
+        return 0
+    }
+    let session = check_sign_in(port,login,claim)?
+    defer {
+        if !discover || (announced_port(args[1]) ?? 0i64) == port {
+            let _ = try signed_check(port,session,"sign-out",204)
+        }
+    }
+    if login.check.is_none() { return serve_lookup(port,session)? }
+    if waiting { return serve_wait(port,session,if discover { args[1].clone() } else { "" })? }
+    let response = signed_check(port,session,"verdict",200)?
+    let result = decode_verdict(response,login.check ?? fail problem(CHECK_INTERRUPTED))?
+    let text = response.text() ?? fail problem(CHECK_INTERRUPTED)
+    std.sys.Stdio.write_out("$text\n") ?? fail problem(CHECK_INTERRUPTED)
+    let .Some(d) = login.diagnostic else { return 0 }
+    let .Verdict(v) = result else { return 0 }
+    let .Some(run) = v.run else { return 0 }
+    let read = std.json.decode<flow.CheckRead>(link_read(0,4096,10)?) ?? fail problem(CHECK_INTERRUPTED)
+    if !flow.matches_diagnostic(d,run,read) { fail problem(CHECK_INTERRUPTED) }
+    let reply = check_job(port,session,read)?
+    if d.download.is_some() {
+        std.sys.Stdio.write_out(reply.bytes()) ?? fail problem(CHECK_INTERRUPTED)
+        return 0
+    }
+    let data = reply.text() ?? fail problem(CHECK_INTERRUPTED)
+    std.sys.Stdio.write_out("$data\n") ?? fail problem(CHECK_INTERRUPTED)
+    0
+}
+
+/// One verdict per round trip. A disconnect ends the wait, and an idle
+/// reader cannot keep the relay making calls. Reauthorize every sample.
+priv fn serve_wait(port: i64, session: flow.CheckSession, directory: str) -> u8
+    needs { std.os.Libc, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let subject = session.login.check ?? fail problem(CHECK_INTERRUPTED)
+    let start = std.sys.Clock.now()
+    for i in 0..=240 {
+        if !directory.is_empty() && announced_port(directory)? != port { fail problem(CHECK_INTERRUPTED) }
+        let response = signed_check(port,session,"verdict",200)?
+        let result = decode_verdict(response,subject)?
+        let text = response.text() ?? fail problem(CHECK_INTERRUPTED)
+        std.sys.Stdio.write_out("$text\n") ?? fail problem(CHECK_INTERRUPTED)
+        let .Verdict(v) = result else { return 0 }
+        if v.state != .Pending && v.state != .Missing { return 0 }
+        let order = link_read(0,8,10)?
+        if order == "done" { return 0 }
+        if order != "next" || i == 240 || std.sys.Clock.now()-start >= 240_000_000_000 {
+            fail problem(CHECK_INTERRUPTED)
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    fail problem(CHECK_INTERRUPTED)
+}
+
+/// Return data only after the SSH process has completed cleanly.
+priv enum CheckResult {
+    Ended,
+    Directory(DirectorySnapshot), NoAdmission,
+    Sessions(flow.ReaderReceipt),
+    Verdict(flow.ValidationVerdict), Archive(flow.ArchivedVerdict),
+    Job { run: str, job: str, read: GrantRead, reply: http.ClientResponse },
+}
+
+priv fn check_frame(mut child: std.sys.IoChild, limit: u64) -> http.ClientResponse
+    needs { std.sys.Clock } fails { Problem } {
+    let line = ssh_frame(mut child,limit,CHECK_INTERRUPTED)?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str_range(line,0,line.len())
+    http.ClientResponse { status:200,body:bytes.into_vec() }
+}
+
+priv fn visit_check(mut child: std.sys.IoChild, port: i64, login: flow.CheckLogin, key: str, selection: Option<GrantRead>, intent: flow.CheckIntent, wait: u64) -> CheckResult
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let hello = CheckHello { port,login:login.clone() }
+    child.write_all("${std.json.encode(hello)}\n") ?? fail problem(CHECK_INTERRUPTED)
+    let packet = std.json.decode<flow.CheckChallenge>(ssh_frame(mut child,4096,CHECK_INTERRUPTED)?)
+        ?? fail problem("Invalid remote check challenge")
+    if packet.port < 1 || packet.port > 65535 || !flow.digest(packet.challenge) { fail problem(CHECK_INTERRUPTED) }
+    let actual = if port == 0 { packet.port } else { port }
+    let claim = sign_challenge(actual,login,key,intent,packet)?
+    if intent is .Sessions(action) {
+        let order = flow.ReaderClaim { action:action.clone(),claim }
+        child.write_all("${std.json.encode(order)}\n") ?? fail problem(CHECK_INTERRUPTED)
+        let reply = std.json.decode<flow.ReaderReceipt>(ssh_frame(mut child,SESSION_LIMIT,CHECK_INTERRUPTED)?)
+            ?? fail problem(CHECK_INTERRUPTED)
+        if !flow.valid_reader_receipt(login,packet.challenge,action,reply) { fail problem(CHECK_INTERRUPTED) }
+        return .Sessions(reply)
+    }
+    child.write_all("${std.json.encode(claim)}\n") ?? fail problem(CHECK_INTERRUPTED)
+    if intent == .SignOutAll {
+        if ssh_frame(mut child,70,CHECK_INTERRUPTED)? != "ended:${packet.challenge}" { fail problem(CHECK_INTERRUPTED) }
+        return .Ended
+    }
+    if login.check.is_none() { return decode_lookup(login,check_frame(mut child,LOOKUP_LIMIT)?)? }
+    let subject = login.check ?? fail problem(CHECK_INTERRUPTED)
+    let start = std.sys.Clock.now()
+    let previous: Option<flow.ValidationVerdict> = .None
+    let result = loop {
+        let reply = decode_verdict(check_frame(mut child,4096)?,subject)?
+        if wait == 0 { break reply }
+        let .Verdict(current) = reply else { break reply }
+        if !check_progress(previous,current)? { break reply }
+        if std.sys.Clock.now()-start >= wait*1_000_000_000 {
+            child.write_all("done\n") ?? fail problem(CHECK_INTERRUPTED)
+            break reply
+        }
+        previous = .Some(current.clone())
+        child.write_all("next\n") ?? fail problem(CHECK_INTERRUPTED)
+    }
+    if result is .ArchivedVerdict(record) {
+        if login.diagnostic.is_some() { fail problem("Check diagnostics unavailable for archived runs") }
+        return .Archive(record.clone())
+    }
+    let .Verdict(v) = result else { fail problem("Invalid remote check verdict") }
+    let .Some(d) = login.diagnostic else { return .Verdict(v.clone()) }
+    let .Some(run) = v.run else { fail problem("No validation run for this check") }
+    let read = bind_diagnostic(run,selection ?? fail problem(CHECK_JOB_USAGE))?
+    let body = check_body(run,read)?
+    child.write_all("${std.json.encode(body)}\n") ?? fail problem(CHECK_INTERRUPTED)
+    let reply = if d.download.is_some() {
+        let bytes = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now()+20_000_000_000
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail problem(CHECK_INTERRUPTED) }
+            let n = child.read_stdout_within(mut bytes,deadline-now) ?? fail problem(CHECK_INTERRUPTED)
+            if n == 0 { break }
+            if bytes.len() > flow.ARTIFACT_LIMIT { fail problem(CHECK_INTERRUPTED) }
+        }
+        http.ClientResponse { status:200,body:bytes.into_vec() }
+    } else { check_frame(mut child,read_limit(read))? }
+    .Job { run:run.clone(),job:d.job.clone(),read,reply }
+}
+
+priv struct UserConnection { endpoint: CheckEndpoint, record: str, host_key: str, transport: str }
+
+priv fn user_connection(dir: str, alias: str) -> UserConnection
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    private_dir(dir,false)?
+    let endpoint = std.json.decode<CheckEndpoint>(read_file("$dir/endpoint.json",1024)?) ?? fail problem("Invalid check endpoint")
+    let (record,host_key) = ssh_files(dir,alias,endpoint.host,endpoint.port,endpoint.user)?
+    let transport = signatures.identity_key(dir,"identity") ?? fail problem("Invalid SSH identity")
+    if transport == host_key { fail problem("Expected separate SSH and host keys") }
+    UserConnection { endpoint,record,host_key,transport }
+}
+
+priv fn user_ssh(dir: str, link: UserConnection, service: SshService, key: str) -> std.sys.Command
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let account = signatures.identity_key("/",key) ?? fail problem("Invalid account key")
+    if account == link.transport || account == link.host_key { fail problem("Expected separate SSH, host and account keys") }
+    let pin = hash(link.record)
+    std.sys.Fs.write_atomic("$dir/host-$pin",link.record) ?? fail problem("Cannot freeze SSH host key")
+    let endpoint = link.endpoint
+    pinned_ssh(dir,endpoint.host,endpoint.port,endpoint.user,pin,service)
+}
+
+priv fn remote_check(dir: str, port: i64, login: flow.CheckLogin, key: str, selection: Option<GrantRead>, intent: flow.CheckIntent, wait: u64 = 0) -> u8
+    needs { ImageExport, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    if wait > 240 || (wait > 0 && (intent != .SignIn || login.check.is_none() || login.diagnostic.is_some())) {
+        fail problem("Expected a bounded wait for one exact verdict")
+    }
+    let command = match intent {
+        .SignIn => if wait > 0 { CHECK_WAIT_COMMAND } else { CHECK_COMMAND },
+        .SignOutAll => CHECK_END_COMMAND, .Sessions(_) => CHECK_SESSIONS_COMMAND,
+    }
+    let service = SshService { alias:"danube-check",command }
+    let link = user_connection(dir,service.alias)?
+    let signed = login.clone()
+    signed.installation = .Some(link.endpoint.installation.clone())
+    if !flow.valid_check_login(signed) { fail problem("Invalid check installation") }
+    let cmd = user_ssh(dir,link,service,key)?
+    cmd.timeout_ns += wait*1_000_000_000
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? fail problem("Cannot start OpenSSH")
+    let result = match (try visit_check(mut child,port,signed,key,selection,intent,wait)) {
+        .Ok(value) => value,
+        .Err(reason) => { child.abort(); fail reason },
+    }
+    child.close_stdin()
+    let out = child.close() ?? fail problem(CHECK_INTERRUPTED)
+    if out.timed_out || !(out.status is .Code { code:0 }) || !out.stdout.is_empty() { fail problem(CHECK_INTERRUPTED) }
+    print_check_result(result)?
+}
+
+priv fn print_check_result(result: CheckResult) -> u8 needs { ImageExport, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    match result {
+        .Ended => 0,
+        .Directory(snapshot) => {
+            std.sys.Stdio.write_out("${std.json.encode(snapshot)}\n") ?? fail problem("Cannot print check directory")
+            0
+        },
+        .NoAdmission => {
+            std.sys.Stdio.write_out("null\n") ?? fail problem("Cannot print empty branch")
+            3
+        },
+        .Sessions(reply) => print_sessions(reply)?,
+        .Verdict(v) => print_verdict(v)?,
+        .Archive(record) => print_archive(record)?,
+        .Job { run,job,read,reply } => print_check_job(run,job,read,reply)?,
+    }
+}

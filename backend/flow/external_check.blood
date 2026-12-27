@@ -1,0 +1,86 @@
+namespace flow
+
+/// One external schema: request the ordinary validation of a connected
+/// branch tip. The checked-out data, validator and worker remain entirely
+/// under the existing registration. The producer supplies no job inputs.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExternalRequest {
+    pub registration: str, pub activation: str, pub subject: str, pub id: str,
+    pub issued: str, pub resumes: u64, pub generation: str,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExternalCheck {
+    pub request: ExternalRequest, pub signature: str,
+    @std.Json(omit_empty) pub decided: str = "",
+}
+
+pub fn external_packet(q: ExternalRequest) -> str { "${std.json.encode(q)}\n" }
+
+pub fn valid_external_request(q: ExternalRequest) -> bool {
+    token(q.registration) && digest(q.activation) && git_object_id(q.subject) &&
+        q.subject != std.text.repeat("0",q.subject.len()) && token(q.id) && hold_time(q.issued) > 0 &&
+        q.resumes <= 9007199254740991 && (q.generation.is_empty() || digest(q.generation))
+}
+
+pub fn check_window(q: ExternalRequest, now: i64) -> bool {
+    let start = hold_time(q.issued)
+    start > 0 && now >= start && now-start < 300000000000
+}
+
+pub fn requested_event(q: ExternalRequest, signature: str) -> SourceEvent {
+    SourceEvent {
+        id:DeliveryId { registration:q.registration.clone(),delivery:"request.${q.id}" },
+        activation:q.activation.clone(),subject:q.subject.clone(),
+        external:.Some(ExternalCheck { request:q.clone(),signature:signature.clone() }),
+    }
+}
+
+/// The SQL writer alone fills in decision evidence. Redelivery
+/// still compares every byte of the original request and signature.
+pub fn same_delivery(d: Delivery, event: SourceEvent) -> bool {
+    if delivery_reason(d).is_none() { return false }
+    if d.event.import_decision.is_some() {
+        let request = d.event.clone()
+        request.import_decision = .None
+        return request == event
+    }
+    if d.event.tip is .Some(t) {
+        let request = d.event.clone()
+        let change = t.clone()
+        change.decided = ""
+        change.intake = .None
+        if t.paths is .Some(paths) {
+            let evidence = paths.clone()
+            evidence.checksum = ""
+            change.paths = .Some(evidence)
+        }
+        request.tip = .Some(change)
+        return request == event
+    }
+    if d.event.external is .Some(proof) {
+        return requested_event(proof.request,proof.signature) == event
+    }
+    d.event == event
+}
+
+test "external checks have a closed freshness boundary and a distinct delivery identity" {
+    let q = ExternalRequest { registration:"verify",activation:std.text.repeat("a",64),subject:std.text.repeat("b",40),
+        issued:"2026-01-01T00:00:00Z",id:"one",resumes:0,generation:"" }
+    let at = hold_time(q.issued)
+    assert valid_external_request(q) && !check_window(q,at-1) && check_window(q,at)
+    assert check_window(q,at+299999999999) && !check_window(q,at+300000000000)
+    let e = requested_event(q,"-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n")
+    assert valid_event(e) && delivery_id(e.id.delivery) && !token(e.id.delivery)
+    let d = Delivery { event:e.clone(),observed:q.subject.clone(),run:.Some("run") }
+    assert delivery_reason(d).is_none()
+    let .Some(s) = e.external else { assert false; return }
+    let proof = s.clone()
+    proof.decided = q.issued.clone()
+    d.event.external = .Some(proof)
+    assert same_delivery(d,e) && delivery_reason(d) == .Some(.ExternalCheck)
+    e.external = .None
+    assert !valid_event(e) && !same_delivery(d,e)
+}

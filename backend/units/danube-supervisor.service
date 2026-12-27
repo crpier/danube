@@ -1,0 +1,20 @@
+[Unit]
+Description=Danube development queue supervisor
+After=danube-controller.service
+BindsTo=danube-controller.service
+PartOf=danube-controller.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/opt/danube
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Environment=DANUBE_STATE=%h/.local/state/danube DANUBE_PORT=auto
+Environment=DANUBE_BACKEND=%h/.local/opt/danube DANUBE_EVALUATOR=%h/.local/opt/danube/danube-evaluate
+EnvironmentFile=%h/.config/danube/worker.env
+ExecStartPre=%h/.local/opt/danube/danube doctor --worker
+ExecStart=%h/.local/opt/danube/danube supervise
+
+[Install]
+WantedBy=default.target

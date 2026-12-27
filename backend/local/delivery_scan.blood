@@ -1,0 +1,220 @@
+namespace local
+
+/// One acknowledged page at a time. A keyless read may also revisit
+/// earlier observations, without rewinding the provider continuation.
+@derive(std.Json)
+priv struct ScanPosition { revision: str, page: u64, first_page: u64, latest_page: u64 }
+
+priv const SCAN_BYTES: u64 = 1048576
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EarlierPage {
+    page: u64, observed_at: str, attempts: Vec<githubapp.DeliveryAttempt>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScanPage {
+    registration: str, activation: str, period: u64, nonce: str,
+    observed_at: str, used: Vec<str>, page: githubapp.DeliveryPage,
+    @std.Json(omit_empty) earlier: Vec<EarlierPage> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedScan { revision: str, data: ScanPage }
+
+priv enum ScanStep { Read, Revisit { page: u64, revision: str }, Start, Next(str), Restart(str) }
+
+priv fn scan_step(args: [str]) -> Option<ScanStep> {
+    if args.len() < 4 || !flow.digest(args[2]) { return .None }
+    if args.len() == 4 { return .Some(.Read) }
+    if args.len() == 8 && args[4] == "--page" && args[6] == "--expect" && flow.digest(args[7]) {
+        let page = std.num.parse_u64(args[5]) ?? return .None
+        if page < 1 || page > 256 || "$page" != args[5] { return .None }
+        return .Some(.Revisit { page,revision:args[7].clone() })
+    }
+    if (args.len() != 6 && args.len() != 8) || args[4] != "--key" || !args[5].starts_with("/") { return .None }
+    if args.len() == 6 { return .Some(.Start) }
+    if !flow.digest(args[7]) { return .None }
+    match args[6] {
+        "--next" => .Some(.Next(args[7].clone())),
+        "--restart" => .Some(.Restart(args[7].clone())),
+        _ => .None,
+    }
+}
+
+priv fn scan_revision(data: ScanPage) -> str {
+    hash("danube-github-scan-v1:${std.json.encode(data)}")
+}
+
+/// Retain hashes of consumed continuations to detect provider loops,
+/// including across filtered pages and independent CLI processes.
+priv fn scan_progress(used: [str], next: str) -> bool {
+    if used.len() >= 256 { return false }
+    let upcoming = if next.is_empty() { "" } else { hash(next) }
+    for i in 0..used.len() {
+        if !flow.digest(used[i]) || used[i] == upcoming { return false }
+        for j in 0..i { if used[j] == used[i] { return false } }
+    }
+    true
+}
+
+priv fn scan_time(value: str) -> bool {
+    let at = std.time.parse_rfc3339(value) ?? return false
+    at.ns > 0 && value == std.time.format_rfc3339(at)
+}
+
+/// Older scans retained only their latest page. Accept a contiguous
+/// suffix ending at the current page; never synthesize an empty prefix.
+priv fn valid_earlier(repo: snapshots.GitHubRepository, data: ScanPage) -> bool {
+    if data.earlier.len() > data.used.len() { return false }
+    let first = data.used.len()+1-data.earlier.len()
+    for i in 0..data.earlier.len() {
+        let row = data.earlier[i]
+        if row.page != first+i || !scan_time(row.observed_at) || !githubapp.valid_delivery_attempts(repo,row.attempts) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn load_scan(file: str, name: str, active: str, period: u64, repo: snapshots.GitHubRepository)
+    -> Option<SavedScan> needs { std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(file) ?? fail problem("Cannot inspect GitHub delivery scan")) { return .None }
+    let raw = read_file(file,SCAN_BYTES)?
+    let saved = std.json.decode<SavedScan>(raw) ?? fail problem("Invalid GitHub delivery scan")
+    let data = saved.data
+    if data.registration != name || data.activation != active || data.period > period ||
+        !flow.digest(data.nonce) || !scan_time(data.observed_at) ||
+        raw != std.json.encode(saved) || saved.revision != scan_revision(data) ||
+        !githubapp.valid_delivery_page(repo,data.page) || !scan_progress(data.used.view_of(),data.page.next) ||
+        !valid_earlier(repo,data) {
+        fail problem("Invalid GitHub delivery scan")
+    }
+    if data.period != period { return .None }
+    .Some(saved)
+}
+
+priv fn scan_cursor(step: ScanStep, saved: Option<SavedScan>) -> str fails { Problem } {
+    if step is .Start {
+        if saved.is_some() { fail problem("Read the existing delivery scan before advancing or restarting") }
+        return ""
+    }
+    let .Some(last) = saved else { fail problem("No delivery scan for this activation period") }
+    let revision = match step {
+        .Next(id) | .Restart(id) => id.clone(),
+        _ => fail problem("Expected a scan revision"),
+    }
+    if last.revision != revision { fail problem("Stale delivery scan revision") }
+    if step is .Restart(_) { return "" }
+    if last.data.page.next.is_empty() { fail problem("GitHub supplied no further page") }
+    if last.data.used.len() >= 255 { fail problem("Delivery scan reached 256 pages") }
+    last.data.page.next.clone()
+}
+
+priv fn scan_comparison(current: SavedScan, step: ScanStep, path: str)
+    -> DeliveryComparison needs { Channel, std.sys.Fs } fails { Problem } {
+    let data = current.data
+    let latest = data.used.len()+1
+    let first = latest-data.earlier.len()
+    let number = latest
+    if step is .Revisit { page,revision } {
+        if revision != current.revision { fail problem("Stale delivery scan revision") }
+        if page < first || page > latest { fail problem("Delivery scan page not retained") }
+        number = page
+    }
+    let report = if number == latest {
+        compare_page(data.registration,data.activation,path,data.period,data.page,data.observed_at)?
+    } else {
+        let row = data.earlier[number-first]
+        let page = githubapp.DeliveryPage { attempts:row.attempts.clone(),next:"" }
+        compare_page(data.registration,data.activation,path,data.period,page,row.observed_at)?
+    }
+    report.scan = .Some(ScanPosition { revision:current.revision.clone(),page:number,first_page:first,latest_page:latest })
+    report
+}
+
+priv fn delivery_scan(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let step = scan_step(args) ?? fail problem("Usage: danube pushes NAME ACTIVATION --delivery-scan [--page NUMBER --expect REVISION | --key /private/key.pem [--next REVISION | --restart REVISION]]")
+    let name = args[1]
+    let active = args[2]
+    let period = observation_period(name,path,active)?
+    let reg = registered(name,active)?
+    let .Some(repo) = reg.github else { fail problem("Expected a GitHub App registration") }
+    if repo.connection.is_none() { fail problem("Expected a GitHub App registration") }
+    let owner = exclusive("scan-$active")?
+    defer std.sys.Fs.close_quiet(move owner)
+    let file = "${Channel.storage()?}/locks/github-scan-$active"
+    let saved = load_scan(file,name,active,period,repo)?
+    let reading = step is .Read || step is .Revisit { .. }
+    let current = if reading {
+        saved ?? fail problem("No delivery scan for this activation period")
+    } else {
+        let cursor = scan_cursor(step,saved)?
+        let used: Vec<str> = []
+        let earlier: Vec<EarlierPage> = []
+        if !cursor.is_empty() && saved is .Some(last) {
+            used = last.data.used.clone()
+            earlier = last.data.earlier.clone()
+            earlier.push(EarlierPage { page:used.len()+1,observed_at:last.data.observed_at.clone(),
+                attempts:last.data.page.attempts.clone() })
+            used.push(hash(cursor))
+        }
+        let page = fetch_delivery_page(repo,args[5],cursor)?
+        if !scan_progress(used.view_of(),page.next) { fail problem("Repeated GitHub delivery cursor") }
+        let data = ScanPage { registration:name.clone(),activation:active.clone(),period,used,page,earlier,
+            nonce:hash((std.Uuid.v4() ?? fail problem("Cannot identify delivery scan")).text()),
+            observed_at:std.time.format_rfc3339(std.sys.Clock.wall()) }
+        SavedScan { revision:scan_revision(data),data }
+    }
+    let guard = state_lock("registration-$name",false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let report = scan_comparison(current,step,path)?
+    if !reading {
+        let raw = std.json.encode(current)
+        if raw.len() > SCAN_BYTES { fail problem("GitHub delivery scan too large") }
+        std.sys.Fs.write_durable(file,raw,.Stable) ?? fail problem("Recheck the saved GitHub delivery scan")
+    }
+    print_comparison(report)?
+}
+
+test "delivery scan checks earlier continuations and limits the page count" {
+    let used: Vec<str> = [hash("one"),hash("two")]
+    assert scan_progress(used.view_of(),"three") && scan_progress(used.view_of(),"")
+    assert !scan_progress(used.view_of(),"one")
+    used.push(hash("one"))
+    assert !scan_progress(used.view_of(),"")
+    let full: Vec<str> = []
+    for i in 0..255 { full.push(hash("page-$i")) }
+    assert scan_progress(full.view_of(),"next")
+    full.push(hash("next"))
+    assert !scan_progress(full.view_of(),"")
+}
+
+test "delivery scan retains a full merge queue listing within the file limit" {
+    let repo = snapshots.GitHubRepository { id:1,name:"org/repo",queue_base:std.text.repeat("b",40),
+        connection:.Some(snapshots.GitHubApp { app:1,installation:1 }) }
+    let at = "2026-12-24T11:25:00.123456789Z"
+    let attempts: Vec<githubapp.DeliveryAttempt> = []
+    for i in 0..16 {
+        attempts.push(githubapp.DeliveryAttempt { id:std.i64.MAX-i.to_i64(),
+            delivery:"github-00000000-0000-0000-0000-000000000001",delivered_at:at.clone(),
+            redelivery:false,status_code:503,event:"merge_group",action:.Some("checks_requested") })
+    }
+    let data = ScanPage { registration:std.text.repeat("r",64),activation:hash("active"),period:1,nonce:hash("nonce"),
+        observed_at:at.clone(),used:[],page:githubapp.DeliveryPage { attempts:attempts.clone(),next:std.text.repeat("a",512) } }
+    for i in 1..256 {
+        data.used.push(hash("cursor-$i"))
+        data.earlier.push(EarlierPage { page:i,observed_at:at.clone(),attempts:attempts.clone() })
+    }
+    assert valid_earlier(repo,data)
+    let raw = std.json.encode(SavedScan { revision:scan_revision(data),data })
+    assert raw.len() <= SCAN_BYTES
+    let saved = std.json.decode<SavedScan>(raw)?
+    assert saved.revision == scan_revision(saved.data)
+    saved.data.earlier[254].page = 254
+    assert !valid_earlier(repo,saved.data)
+}

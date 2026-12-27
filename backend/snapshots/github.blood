@@ -1,0 +1,175 @@
+namespace snapshots
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GitHubApp { pub app: i64, pub installation: i64 }
+
+/// A GitHub.com repository. The numeric ID binds the API read;
+/// the canonical name pins the expected owner and Git transport path.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GitHubRepository {
+    pub id: i64, pub name: str,
+    @std.Json(omit_empty) pub pull_request: Option<flow.PullRequest> = .None,
+    @std.Json(omit_empty) pub queue_base: str = "",
+    @std.Json(omit_empty) pub connection: Option<GitHubApp> = .None,
+}
+
+pub fn pull_request(reg: Registration) -> Option<flow.PullRequest> {
+    match reg.github { .Some(repo) => repo.pull_request.clone(), .None => .None }
+}
+
+pub fn queue_base(reg: Registration) -> str {
+    match reg.github { .Some(repo) => repo.queue_base.clone(), .None => "" }
+}
+
+pub fn matches_checkout(reg: Registration, c: flow.Checkout) -> bool {
+    if reg.connection.is_some() && (!c.merge_group.is_empty() || c.subject.len() != reg.definition.len()) { return false }
+    if reg.remote is .Some(remote) && (!c.merge_group.is_empty() || c.subject.len() != git_width(remote.format)) { return false }
+    if reg.tag != c.tag || (reg.tag is .Some(tag) && tag.commit != c.subject) { return false }
+    c.registration == reg.name && c.definition == reg.definition && c.branch == reg.branch &&
+        c.provider == reg.provider && pull_request(reg) == c.pull_request && queue_base(reg) == c.queue_base &&
+        (reg.github.is_none() || c.merge_group.is_empty() == c.queue_base.is_empty())
+}
+
+pub fn valid_github(repo: GitHubRepository) -> bool {
+    if repo.id < 1 || repo.name.len() > 140 { return false }
+    if repo.connection is .Some(c) && (c.app < 1 || c.installation < 1) { return false }
+    if !repo.queue_base.is_empty() && (repo.pull_request.is_some() || !flow.github_sha(repo.queue_base)) { return false }
+    if repo.pull_request is .Some(pr) && !flow.valid_pull(pr) { return false }
+    let parts = std.text.split(repo.name,"/")
+    if parts.len() != 2 || parts[0].len() > 39 || parts[1].len() > 100 ||
+        parts[0].ends_with("-") || !flow.branch(repo.name) { return false }
+    !parts[0].contains("_") && !parts[0].contains(".")
+}
+
+pub fn github_tag(repo: GitHubRepository, tag: flow.GitTag) -> bool {
+    valid_github(repo) && repo.pull_request.is_none() &&
+        repo.queue_base.is_empty() && flow.valid_git_tag(tag) && flow.github_sha(tag.object)
+}
+
+/// Bind the whole received observation, including its body digest. The
+/// delivery header by itself is outside the provider's signature.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TagCreation { pub delivery: str, pub receipt: str }
+
+pub fn tag_creation(push: flow.Push) -> TagCreation {
+    TagCreation { delivery:push.event.id.delivery.clone(),receipt:hash("danube-tag-creation-v1:${std.json.encode(push)}") }
+}
+
+/// Reuse only the approved validator and exact tag object. The caller
+/// checks receipt order and the generation independently of the payload.
+pub fn tag_replacement(prior: Registration, push: flow.Push, period: u64) -> Option<Registration> {
+    let tag = prior.tag ?? return .None
+    let notice = push.tag ?? return .None
+    let previous = hash(std.json.encode(prior))
+    if !flow.valid_push(push) || push.forced || notice.action != .Created || notice.reference != tag.reference ||
+        push.event.id.registration != prior.name || push.event.activation != previous ||
+        push.event.subject != tag.object { return .None }
+    let next = prior.clone()
+    next.previous = previous
+    next.prior_period = "$period"
+    next.renewal = .None
+    next.approval_generation = push.generation.clone()
+    next.from_tag_creation = .Some(tag_creation(push))
+    registration(prior.name,std.json.encode(next))
+}
+
+test "a tag creation approval binds the direct object, exact predecessor and full intake receipt" {
+    let a = std.text.repeat("a",64)
+    let commit = std.text.repeat("b",40)
+    let tag = flow.GitTag { reference:"refs/tags/v1",commit:commit.clone(),object:std.text.repeat("c",40) }
+    let prior = Registration { name:"api",repository:"/repo/.git",definition:commit.clone(),branch:"",snapshot:a.clone(),
+        fixed:[],previous:"",provider:a.clone(),validator:a.clone(),tag:.Some(tag.clone()),
+        github:.Some(GitHubRepository { id:1,name:"org/repo" }) }
+    let id = flow.DeliveryId { registration:"api",delivery:"github-00000000-0000-0000-0000-000000000001" }
+    let event = flow.SourceEvent { id,activation:hash(std.json.encode(prior)),subject:tag.object.clone() }
+    let p = flow.Push { event,payload:a.clone(),before:std.text.repeat("0",40),received:"2026-12-24T00:00:00Z",
+        created:true,forced:false,tag:.Some(flow.TagNotice { reference:tag.reference.clone(),action:.Created }) }
+    let .Some(next) = tag_replacement(prior,p,2) else { assert false; return }
+    assert next.previous == p.event.activation && next.prior_period == "2" && next.tag == prior.tag
+    assert tag_replacement(prior,p,1).is_none() && tag_replacement(next,p,0).is_none()
+    p.payload = hash("different")
+    let .Some(changed) = tag_replacement(prior,p,2) else { assert false; return }
+    assert changed.from_tag_creation != next.from_tag_creation
+    p.forced = true
+    assert tag_replacement(prior,p,2).is_none()
+    p.forced = false
+    p.event.subject = commit.clone()
+    assert tag_replacement(prior,p,2).is_none()
+    p.event.subject = tag.object.clone()
+    p.tag = .Some(flow.TagNotice { reference:"refs/tags/other",action:.Created })
+    assert tag_replacement(prior,p,2).is_none()
+}
+
+/// A tag transfer preserves the direct object. Branch-only operations
+/// (for example publishing a commit check) still use github_source.
+pub fn transfer_ref(reg: Registration, group: str) -> Option<str> {
+    let .Some(repo) = reg.github else { return .None }
+    if reg.tag is .Some(tag) {
+        if !group.is_empty() || !reg.branch.is_empty() || !github_tag(repo,tag) { return .None }
+        return .Some(tag.reference.clone())
+    }
+    github_source(repo,reg.branch,group)
+}
+
+/// Select the provider's source ref independently of the local mirror
+/// destination. The marked PR head must never fall back to its target.
+pub fn github_source(repo: GitHubRepository, branch: str, group: str) -> Option<str> {
+    if !valid_github(repo) || !flow.branch(branch) || branch.starts_with("gh-readonly-queue/") ||
+        repo.queue_base.is_empty() != group.is_empty() { return .None }
+    if repo.pull_request is .Some(pr) { return .Some("refs/pull/${pr.number}/head") }
+    if group.is_empty() { return .Some("refs/heads/$branch") }
+    let queue = flow.queue_branch(branch,group) ?? return .None
+    .Some("refs/heads/$queue")
+}
+
+/// Remote and local observations use different ref namespaces, including
+/// when they happen to name the same branch in the same object store.
+pub fn git_reference(reg: Registration, group: str) -> Option<str> {
+    if reg.connection.is_some() && !group.is_empty() { return .None }
+    if reg.remote.is_some() {
+        if !group.is_empty() || remote_ref(reg).is_none() { return .None }
+        let id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(reg))))
+        return .Some("refs/danube/git/$id")
+    }
+    if reg.tag is .Some(tag) {
+        if !group.is_empty() || !reg.branch.is_empty() || !flow.valid_git_tag(tag) { return .None }
+        let .Some(remote) = reg.github else { return .Some(tag.reference.clone()) }
+        if !github_tag(remote,tag) { return .None }
+    }
+    if reg.github is .Some(remote) {
+        if remote.queue_base.is_empty() != group.is_empty() { return .None }
+        let activation = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(reg))))
+        if !group.is_empty() {
+            if flow.queue_branch(reg.branch,group).is_none() { return .None }
+            return .Some("refs/danube/github/$activation/$group")
+        }
+        return .Some("refs/danube/github/$activation")
+    }
+    if !group.is_empty() { return .Some("refs/danube/merge/$group") }
+    .Some("refs/heads/${reg.branch}")
+}
+
+test "a public GitHub binding names one numeric identity and one owner/repository" {
+    assert valid_github(GitHubRepository { id:1,name:"Team-7/ci.example_tools" })
+    assert !valid_github(GitHubRepository { id:0,name:"team/docs" })
+    for bad in ["team/repo/other","team/.","a../repo","a/../b","name/ci?ref=a","-x/a","a/b#c","a@b/c","a/b%2Fc"] {
+        assert !valid_github(GitHubRepository { id:1,name:bad.clone() })
+    }
+}
+
+test "a GitHub App PR fetch is pinned to its provider head ref" {
+    let repo = GitHubRepository { id:42,name:"example/project",connection:.Some(GitHubApp { app:5,installation:8 }) }
+    assert github_source(repo,"main","") == .Some("refs/heads/main")
+    repo.pull_request = .Some(flow.PullRequest { number:17,base:std.text.repeat("b",40) })
+    assert github_source(repo,"main","") == .Some("refs/pull/17/head")
+    assert github_source(repo,"main","group").is_none()
+    assert github_source(repo,"gh-readonly-queue/main/group","").is_none()
+    repo.queue_base = std.text.repeat("b",40)
+    assert github_source(repo,"main","group").is_none()
+    repo.pull_request = .None
+    assert github_source(repo,"main","").is_none()
+    assert github_source(repo,"main","group") == .Some("refs/heads/gh-readonly-queue/main/group")
+}

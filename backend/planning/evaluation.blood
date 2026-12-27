@@ -1,0 +1,251 @@
+namespace planning
+
+// Linux x86-64 libwasmtime.so from the 51.0.2 C API archive.
+priv const WASMTIME: str = "96045a782800c9ac6e3cfcd1fc7892961e16adde90919922d99c7a6a2c0f6520"
+
+pub enum Evaluation { Proposed(ci.Proposal), Rejected(flow.ReplayFailure) }
+pub struct InitialPlan { pub proposal: ci.Proposal, pub evaluator: snapshots.Evaluator }
+pub struct Problem { pub message: str }
+priv fn problem(message: str) -> Problem { Problem { message:message.clone() } }
+priv fn hash(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+pub fn initial(pipeline: str, parameters: str = "") -> InitialPlan
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let wasm = read_module(pipeline)?
+    let (result, evaluator) = evaluate(wasm.view_of(), "", .Initial, [],parameters)?
+    if !parameters.is_empty() && result is .Rejected(_) { fail problem("Invalid or unused trial parameters") }
+    let .Proposed(value) = result else { fail problem("Invalid initial proposal") }
+    InitialPlan { proposal: value.clone(), evaluator }
+}
+
+pub fn read_module(pipeline: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    if !pipeline.starts_with("/") { fail problem("Set an absolute DANUBE_PIPELINE path") }
+    std.sys.Fs.read_regular_bounded_nofollow(pipeline,1048576) ?? fail problem("Cannot read Wasm (limit 1 MiB)")
+}
+
+/// Never reopen the original path for a mount after checking its digest.
+/// The private copies also keep the host filenames out of the sandbox.
+priv fn stage_pass(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? fail problem("Cannot stage evaluator input")
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) ?? fail problem("Cannot write evaluator input; check temporary storage space and quota")
+    std.sys.set_file_mode(fd,mode) ?? fail problem("Cannot set evaluator input mode")
+}
+
+/// An old executable can only continue an already admitted observation
+/// sequence. A caller-supplied snapshot cannot select it for admission.
+priv enum EvaluatorRequest { Initial, Admission(snapshots.Evaluator), Replay(snapshots.Evaluator) }
+
+/// Read the proposed primary and runtime without staging or executing them.
+pub fn primary_evaluator() -> snapshots.Evaluator needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    check_evaluator(.None,.Initial)?
+}
+
+/// Preflight reads the same bytes as replay without executing them.
+pub fn installed_evaluator(required: snapshots.Evaluator) -> snapshots.Evaluator
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    check_evaluator(.None,.Replay(required.clone()))?
+}
+
+/// A new acceptance shard is a fresh admission, even when earlier
+/// ordinals have already passed under this exact template.
+pub fn admission_evaluator(required: snapshots.Evaluator) -> snapshots.Evaluator
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    check_evaluator(.None,.Admission(required.clone()))?
+}
+
+priv fn evaluator_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    let stat = std.sys.Fs.lstat(path) ?? fail problem("Missing Wasm evaluator")
+    if !(stat.kind is .File) || (stat.mode & 0o111u16) == 0 { fail problem("Expected executable Wasm evaluator") }
+    std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? fail problem("Cannot read Wasm evaluator")
+}
+
+/// An operator can supply one previous executable or a directory of
+/// reviewed releases. Never enumerate it or try unrelated executables.
+priv fn replay_binary(path: str, expected: snapshots.Evaluator) -> str needs { std.sys.Fs } fails { Problem } {
+    if path.is_empty() || expected.wasmtime != WASMTIME || !flow.digest(expected.executable) {
+        fail problem("Evaluator changed since admission")
+    }
+    if !path.starts_with("/") { fail problem("Set an absolute DANUBE_REPLAY_EVALUATOR path") }
+    let stat = std.sys.Fs.lstat(path) ?? fail problem("Missing Wasm evaluator")
+    if stat.kind is .File { return path.clone() }
+    if !(stat.kind is .Dir) || (stat.mode & 0o022u16) != 0 || (std.sys.Fs.resolve(path) ?? "") != path {
+        fail problem("Expected a canonical trusted replay directory or executable")
+    }
+    let file = "$path/danube-evaluate-${expected.executable}"
+    let entry = std.sys.Fs.lstat(file) ?? fail problem("Missing historical Wasm evaluator: $file")
+    if !(entry.kind is .File) || (entry.mode & 0o022u16) != 0 {
+        fail problem("Expected a trusted historical evaluator file")
+    }
+    file
+}
+
+priv fn close_runtime(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move file {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Read the installed library exactly once per check. Hash the same
+/// chunks that go to the private copy and never mount a partial copy.
+/// Preflight uses the identical read path without a destination.
+priv fn verify_runtime(path: str, dir: Option<str>) needs { std.sys.Fs } fails { Problem } {
+    let input = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail problem("Cannot read Wasmtime runtime")
+    defer std.sys.Fs.close_quiet(move input)
+    let stat = std.sys.Fs.stat_fd(input) ?? fail problem("Cannot read Wasmtime runtime")
+    if !(stat.kind is .File) || stat.len > 33554432 { fail problem("Cannot read Wasmtime runtime") }
+    let output: Option<std.os.Fd> = if dir is .Some(target) {
+        .Some(std.sys.Fs.open("$target/runtime",.CreateNew) ?? fail problem("Cannot stage evaluator input"))
+    } else { .None }
+    defer close_runtime(move output)
+    let digest = std.crypto.Sha256.new()
+    let data = std.bytes.Bytes.with_capacity(262144)
+    let at = 0u64
+    loop {
+        data.clear()
+        let n = std.sys.Fs.read_at(input,at,262144,mut data) ?? fail problem("Cannot read Wasmtime runtime")
+        if n == 0 { break }
+        if n > stat.len-at || n != data.len() { fail problem("Cannot read Wasmtime runtime") }
+        digest.update(data.view_of())
+        if output is .Some(fd) {
+            std.sys.Fs.write_all(fd,data.view_of()) ?? fail problem("Cannot write evaluator input; check temporary storage space and quota")
+        }
+        at += n
+    }
+    if at != stat.len || std.enc.hex_32(digest.finish()) != WASMTIME { fail problem("Wasmtime runtime digest mismatch") }
+    if output is .Some(fd) { std.sys.set_file_mode(fd,0o400) ?? fail problem("Cannot set evaluator input mode") }
+}
+
+priv fn check_evaluator(dir: Option<str>, request: EvaluatorRequest) -> snapshots.Evaluator
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let path = tool_path(.Evaluator)
+    let library = tool_path(.Wasmtime)
+    if !path.starts_with("/") || !library.starts_with("/") {
+        fail problem("Set absolute DANUBE_EVALUATOR and DANUBE_WASMTIME_LIB paths")
+    }
+    let binary = evaluator_bytes(path)?
+    let pin = snapshots.Evaluator { executable:hash(binary.view_of()), wasmtime:WASMTIME }
+    match request {
+        .Initial => (),
+        .Admission(expected) => {
+            if expected != pin { fail problem("Evaluator changed since admission") }
+        },
+        .Replay(expected) => {
+            if expected != pin {
+                let previous = std.sys.Env.var("DANUBE_REPLAY_EVALUATOR") ?? ""
+                binary = evaluator_bytes(replay_binary(previous,expected)?)?
+                pin.executable = hash(binary.view_of())
+                if expected != pin { fail problem("Evaluator changed since admission") }
+            }
+        },
+    }
+    verify_runtime("$library/libwasmtime.so",dir)?
+    if dir is .Some(target) {
+        stage_pass("$target/evaluate",binary.view_of(),0o500)?
+    }
+    pin
+}
+
+pub struct Description { pub form: ci.Form, pub module: str, pub evaluator: snapshots.Evaluator }
+
+pub fn describe(path: str) -> Description
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let wasm = read_module(path)?
+    let module = hash(wasm.view_of())
+    let (out,evaluator) = isolated(wasm.view_of(),module,.Initial,"",true)?
+    if out.timed_out || !(out.status is .Code { code:0 }) || out.stdout.len() > 8192 {
+        fail problem("Manual description failed: ${out.stderr}")
+    }
+    let form = std.json.decode<ci.Form>(out.stdout) ?? fail problem("Invalid manual description")
+    if !ci.valid_form(form) || std.json.encode(form) != out.stdout { fail problem("Invalid manual form") }
+    Description { form,module,evaluator }
+}
+
+priv fn isolated(wasm: [u8], module: str, request: EvaluatorRequest, input: str, describe: bool)
+    -> (std.sys.Output,snapshots.Evaluator) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let base = std.sys.temp_dir()
+    if !base.starts_with("/") { fail problem("Expected absolute temporary directory") }
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate evaluator directory")
+    let dir = "$base/danube-pass-${id.text()}"
+    std.sys.Fs.create_dir_mode(dir,0o700) ?? fail problem("Cannot create private evaluator directory")
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let pin = check_evaluator(.Some(dir.clone()),request)?
+    stage_pass("$dir/module",wasm,0o400)?
+    let cmd = std.sys.command("/usr/bin/prlimit")
+    cmd.args = [
+        "--as=536870912","--cpu=3","--fsize=0","--nofile=64","--core=0","--",
+        "/usr/bin/bwrap","--unshare-all","--unshare-user","--die-with-parent","--new-session",
+        "--cap-drop","ALL","--disable-userns","--assert-userns-disabled","--clearenv",
+        "--ro-bind","/lib64/ld-linux-x86-64.so.2","/lib64/ld-linux-x86-64.so.2",
+        "--ro-bind","/usr/lib/libc.so.6","/lib/libc.so.6",
+        "--ro-bind","/usr/lib/libgcc_s.so.1","/lib/libgcc_s.so.1",
+        "--ro-bind","/usr/lib/libpthread.so.0","/lib/libpthread.so.0",
+        "--ro-bind","/usr/lib/libm.so.6","/lib/libm.so.6",
+        "--ro-bind","/usr/lib/libdl.so.2","/lib/libdl.so.2",
+        "--ro-bind","$dir/runtime","/lib/libwasmtime.so","--setenv","LD_LIBRARY_PATH","/lib",
+        // Bound native compilation concurrency and glibc arena reservations
+        // inside the existing process-wide CPU and address space limits.
+        "--setenv","RAYON_NUM_THREADS","4","--setenv","MALLOC_ARENA_MAX","2",
+        "--ro-bind","$dir/evaluate","/evaluate","--ro-bind","$dir/module","/module",
+        "--remount-ro","/","--chdir","/","--","/evaluate","/module",
+    ]
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5_000_000_000
+    if describe {
+        cmd.args.push("--describe")
+    } else if !input.is_empty() {
+        cmd.args.push("--replay")
+        cmd.args.push(module.clone())
+    }
+    // Close stdin even for the first pass; a caller may have a live pipe.
+    let child = std.sys.spawn_stdin(cmd) ?? fail problem("Cannot start isolated Wasm evaluator")
+    if !input.is_empty() && (try child.write_all(input)) is .Err(_) {
+        child.abort()
+        fail problem("Cannot send observations to evaluator")
+    }
+    let output = child.close() ?? fail problem("Cannot finish Wasm evaluation")
+    (output,pin)
+}
+
+priv fn evaluate(wasm: [u8], expected: str, request: EvaluatorRequest, answers: Vec<ci.Answer>, parameters: str)
+    -> (Evaluation,snapshots.Evaluator) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let module = hash(wasm)
+    if !expected.is_empty() && module != expected { fail problem("Pipeline changed during replay") }
+    let input = if !parameters.is_empty() {
+        if !ci.bounded_parameters(parameters) { fail problem("Invalid trial parameters") }
+        std.json.encode(ci.Invocation { parameters:parameters.clone(),answers:answers.clone() })
+    } else if answers.is_empty() { "" } else { std.json.encode(answers) }
+    if input.len() > 196608 { fail problem("Replay input too large") }
+    let (output,pin) = isolated(wasm,module,request,input,false)?
+    let result = pass_result(output,module,input,answers)?
+    if result is .Proposed(p) && p.plan.parameters != parameters { fail problem("Mismatched trial parameters") }
+    (result,pin)
+}
+
+/// Only a canonical refusal from the pinned evaluator for the exact pass
+/// may advance history. Sandbox setup and process failures stay retryable.
+priv fn pass_result(output: std.sys.Output, module: str, input: str, answers: [ci.Answer]) -> Evaluation fails { Problem } {
+    if output.timed_out { fail problem("Wasm evaluation timed out") }
+    if !input.is_empty() && output.status is .Code { code: 1 } && output.stdout.len() <= 512 &&
+        (try std.json.decode<ci.Refusal>(output.stdout)) is .Ok(refusal) {
+        if refusal.module != module || refusal.observations != hash(input) || std.json.encode(refusal) != output.stdout {
+            fail problem("Invalid evaluator refusal")
+        }
+        return .Rejected(match refusal.reason {
+            .InvalidOutput => flow.ReplayFailure.InvalidOutput,
+            .InvalidProposal => flow.ReplayFailure.InvalidProposal,
+            .Trapped => flow.ReplayFailure.Trapped,
+        })
+    }
+    if output.status is .Signal { number } { fail problem("Wasm evaluator stopped by signal $number") }
+    if !(output.status is .Code { code: 0 }) { fail problem("Wasm evaluation failed: ${output.stderr}") }
+    if output.stdout.len() > 131072 { fail problem("Oversized evaluator response") }
+    let proposal = std.json.decode<ci.Proposal>(output.stdout) ?? fail problem("Invalid plan JSON")
+    if proposal.module != module { fail problem("Invalid module digest") }
+    if !ci.matches(proposal.plan, answers) || std.json.encode(proposal) != output.stdout {
+        fail problem("Invalid proposal or observations")
+    }
+    .Proposed(proposal)
+}

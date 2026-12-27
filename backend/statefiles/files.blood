@@ -1,0 +1,51 @@
+namespace statefiles
+
+/// File locks belong to inodes. An alias could make ownership of one
+/// resource look like ownership of a different resource.
+pub fn single(stat: std.sys.Stat) -> bool {
+    stat.kind is .File && stat.nlink == 1
+}
+
+/// Check the descriptor we will actually use and that its name still
+/// selects it. The containing directories must be under trusted control.
+pub fn inspect(fd: std.os.Fd, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let held = std.sys.Fs.stat_fd(fd) ?? return .None
+    let .Some(id) = held.file_id() else { return .None }
+    let named = std.sys.Fs.lstat(path) ?? return .None
+    if !single(held) || !single(named) || named.file_id() != .Some(id) { return .None }
+    .Some(held)
+}
+
+/// Read a small operator-controlled file through the descriptor whose
+/// privacy and identity we checked. Reject aliases and partial reads.
+pub fn private_text(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    if limit > 4096 { return .None }
+    let data = private_bytes(path,limit) ?? return .None
+    if data.len() == 0 { return .None }
+    .Some(data.into_str() ?? return .None)
+}
+
+/// Private offline transfers can include a zero-length artifact. The
+/// caller supplies the limit from a checked receipt or a format bound.
+pub fn private_bytes(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if limit > 32*1024*1024 { return .None }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = inspect(fd,path) ?? return .None
+    let mode = stat.mode & 0o7777u16
+    if (mode != 0o400u16 && mode != 0o600u16) || stat.len > limit { return .None }
+    let data = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd,0,stat.len+1,mut data) ?? return .None) != stat.len { return .None }
+    let after = inspect(fd,path) ?? return .None
+    if after != stat { return .None }
+    .Some(data)
+}
+
+pub fn lock_file(path: str, create: bool) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path,if create { .ReadWriteCreateNoFollow } else { .ReadNonBlockNoFollow }) ?? return .None
+    if inspect(fd,path).is_none() {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}

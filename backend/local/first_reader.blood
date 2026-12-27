@@ -1,0 +1,114 @@
+namespace local
+
+priv const FIRST_READER: str = "Usage: danube roster first-reader ORG PERSON /absolute/signing.pub NAME ACTIVATION [--activity] [--job JOB [--listed] [--tests] [--logs] [--diagnosis] [--artifact]]"
+
+/// Only the initial graph is known at activation. The operator must
+/// separately request each class of output on the exact reviewed job.
+priv fn reader_diagnostic(options: [str], graph: flow.Graph) -> Option<flow.DiagnosticRule> fails { Problem } {
+    if options.is_empty() { return .None }
+    if options.len() < 2 || options[0] != "--job" || !flow.token(options[1]) || options[1].len() > 32 {
+        fail problem(FIRST_READER)
+    }
+    let task = flow.producer(graph,options[1],graph.stages.len()) ?? fail problem("Expected a job from the activation preview")
+    if !flow.digest(task.recipe) { fail problem("Missing job recipe") }
+    let grant = flow.DiagnosticRule { job:task.id.clone(),recipe:task.recipe.clone() }
+    for flag in options[2..] {
+        if flag == "--tests" && !grant.tests { grant.tests = true }
+        else if flag == "--logs" && !grant.logs { grant.logs = true }
+        else if flag == "--diagnosis" && grant.diagnosis.is_none() { grant.diagnosis = .Some(true) }
+        else if flag == "--listed" && grant.listed.is_none() { grant.listed = .Some(true) }
+        else if flag == "--artifact" && grant.artifact.is_none() {
+            if task.artifact.is_empty() { fail problem("Expected a job that declares an artifact") }
+            grant.artifact = .Some(true)
+        }
+        else { fail problem(FIRST_READER) }
+    }
+    .Some(grant)
+}
+
+/// Draft only. A complete roster observation must still pass the ordinary
+/// preview, pinned installation and independent login enrollment checks.
+priv fn first_reader(args: [str]) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if args.len() < 7 || !flow.token(args[2]) || !flow.token(args[3]) || !args[4].starts_with("/") ||
+        !flow.token(args[5]) || !flow.digest(args[6]) { fail problem(FIRST_READER) }
+    let key = signatures.public_key(args[4]) ?? fail problem("Expected the person's Ed25519 signing public key")
+    let state = Channel.storage()?
+    private_dir(state,false)?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let sources = state_lock("source-policy",false)?
+    defer std.sys.Fs.close_quiet(move sources)
+    let lock = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if current_recovery()?.is_some() { fail problem("First reader requires a fresh installation") }
+    for path in ["$state/roster.json","$state/roster.required"] {
+        if std.sys.Fs.exists(path) ?? fail problem("Cannot check roster state") {
+            fail problem("Existing roster: review danube roster show before updating membership")
+        }
+    }
+    let pending = "$state/locks/directory-recovery"
+    if (std.sys.Fs.exists(pending) ?? fail problem("Cannot check recovery setup")) && !read_file(pending,4096)?.is_empty() {
+        fail problem("Apply or cancel pending recovery setup first")
+    }
+    let name = args[5]
+    let head = pointer("$state/registrations/$name")?
+    if flow.reading_period(head,args[6]).is_none() { fail problem("Expected the current unpaused activation") }
+    let reg = registered(name,args[6])?
+    if reg.tag.is_some() || !snapshots.queue_base(reg).is_empty() || !flow.digest(reg.validator) {
+        fail problem("Expected a branch or pull request validator")
+    }
+    let snap = activated_snapshot(reg)?
+    let graph = ci.graph(snap.plan) ?? fail problem("Invalid activated graph")
+    let activity = args.len() > 7 && args[7] == "--activity"
+    if activity && snapshots.pull_request(reg).is_some() { fail problem("Activity requires an ordinary branch") }
+    let diagnostic = reader_diagnostic(if activity { args[8..] } else { args[7..] },graph)?
+    let organization = flow.OrganizationId { name:args[2].clone() }
+    let person = flow.Member { id:args[3].clone(),kind:.Person,active:true,key }
+    let membership = flow.OrganizationMember { person:flow.PersonId { name:person.id.clone() },active:true,period:1 }
+    let reader = flow.CheckReader {
+        subject:.Member { id:person.id.clone() },organization:.Some(organization.clone()),
+        validator:flow.BranchValidator { registration:name.clone(),activation:args[6].clone() },diagnostic,
+    }
+    if activity {
+        reader.directory = .Some(.Registrations)
+        reader.follow = .Some(.Latest)
+    }
+    let observed = std.time.format_rfc3339(std.sys.Clock.wall())
+    let draft = flow.Roster { observed:observed.clone(),members:[person],check_readers:[reader],
+        check_organizations:[flow.CheckOrganization { id:organization,registrations:[name.clone()],members:[membership] }] }
+    if !flow.valid_roster(flow.RosterRecord { roster:draft.clone(),installed:observed,previous:"",number:1,reset:false }) {
+        fail problem("Invalid initial reader")
+    }
+    std.sys.Stdio.write_out("${std.json.encode(draft)}\n") ?? fail problem("Cannot print roster draft")
+    0
+}
+
+test "initial check access defaults to verdict only and pins each requested permission to the recipe" {
+    let recipe = std.text.repeat("b",64)
+    let task = flow.Job { id:"build",label:"Build",recipe:recipe.clone(),phase:.Waiting,dependencies:[] }
+    let graph = flow.Graph { stages:[flow.Stage { label:"Checks",jobs:[task] }] }
+    assert reader_diagnostic([],graph)?.is_none()
+    let grant = flow.DiagnosticRule { job:"build",recipe }
+    assert reader_diagnostic(["--job","build"],graph)? == .Some(grant.clone())
+    let listed = grant.clone()
+    listed.listed = .Some(true)
+    assert reader_diagnostic(["--job","build","--listed"],graph)? == .Some(listed)
+    assert (try reader_diagnostic(["--job","build","--listed","--listed"],graph)).is_err()
+    assert (try reader_diagnostic(["--job","build","--artifact"],graph)).is_err()
+    graph.stages[0].jobs[0].artifact = "dist"
+    let product = grant.clone()
+    product.artifact = .Some(true)
+    assert reader_diagnostic(["--job","build","--artifact"],graph)? == .Some(product)
+    let reasons = grant.clone()
+    reasons.diagnosis = .Some(true)
+    assert reader_diagnostic(["--job","build","--diagnosis"],graph)? == .Some(reasons)
+    assert (try reader_diagnostic(["--job","build","--diagnosis","--diagnosis"],graph)).is_err()
+    grant.logs = true
+    assert reader_diagnostic(["--job","build","--logs"],graph)? == .Some(grant.clone())
+    grant.tests = true
+    assert reader_diagnostic(["--job","build","--tests","--logs"],graph)? == .Some(grant.clone())
+    assert (try reader_diagnostic(["--job","build","--logs","--logs"],graph)).is_err()
+    assert (try reader_diagnostic(["--job","dynamic"],graph)).is_err()
+    assert (try reader_diagnostic(["--tests"],graph)).is_err()
+}

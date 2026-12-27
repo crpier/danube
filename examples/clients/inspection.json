@@ -1,0 +1,76 @@
+{
+  "stagesAtOp14": [
+    { "label": "Discovery", "nodes": [{ "id": "jd", "needs": [] }] },
+    { "label": "Build & test", "nodes": [{ "id": "gb", "needs": ["jd"] }] },
+    { "label": "Deployment", "nodes": [{ "id": "gp", "needs": ["gb"] }] }
+  ],
+  "retry": {
+    "jobId": "jw",
+    "worker": "worker-2",
+    "input": "source-184",
+    "image": "test-runner-I4",
+    "startedAt": "2026-12-20T14:34:03Z",
+    "finishedAt": "2026-12-20T14:35:00Z",
+    "outputReceipts": ["web-v2"]
+  },
+  "retryTests": [
+    {
+      "id": "t8",
+      "attemptId": "aw2",
+      "name": "checkout returns success",
+      "result": "passed",
+      "file": "checkout.spec.ts",
+      "line": 73,
+      "logRecord": "r2"
+    }
+  ],
+  "output": [
+    {
+      "id": "setup",
+      "at": "2026-12-20T14:31:19Z",
+      "stream": "stdout",
+      "text": "Preparing checkout fixture"
+    },
+    { "id": "ready", "at": "2026-12-20T14:31:23Z", "stream": "stdout", "text": "Loaded 3 products" },
+    { "id": "l1", "at": "2026-12-20T14:31:50Z", "stream": "stdout", "text": "Running checkout.spec" },
+    {
+      "id": "l2",
+      "at": "2026-12-20T14:32:00Z",
+      "stream": "stderr",
+      "level": "error",
+      "text": "Expected 200, got 503"
+    }
+  ],
+  "serviceOutput": [
+    {
+      "id": "s1",
+      "at": "2026-12-20T14:31:45Z",
+      "stream": "stdout",
+      "level": "info",
+      "text": "Listening on port 8080"
+    },
+    {
+      "id": "s2",
+      "at": "2026-12-20T14:31:59Z",
+      "stream": "stderr",
+      "level": "warn",
+      "text": "POST /checkout → 503\nUpstream inventory unavailable"
+    }
+  ],
+  "retryOutput": [
+    { "id": "r1", "at": "2026-12-20T14:34:03Z", "stream": "stdout", "text": "Running checkout.spec" },
+    {
+      "id": "r2",
+      "at": "2026-12-20T14:35:00Z",
+      "stream": "stdout",
+      "text": "checkout returns success · passed"
+    }
+  ],
+  "shards": { "size": 80, "running": 10, "label": "acceptance", "id": "suite" },
+  "rejectedExpansion": {
+    "evaluation": "pass-7",
+    "inputRevision": 6,
+    "operation": "extend-suite",
+    "message": "Duplicate member key: acceptance[38]. No additional jobs were admitted."
+  }
+}

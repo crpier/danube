@@ -1,0 +1,93 @@
+namespace local
+
+// Keep the wire types narrow. A lookup never returns a browser selection,
+// another branch, work, capacity, or diagnostic data.
+@derive(std.Json)
+priv struct DirectoryRequest { organization: flow.OrganizationId }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DirectorySnapshot { organization: flow.OrganizationId, registrations: Vec<flow.BranchValidator> }
+
+@derive(std.Json)
+priv struct BranchRequest { follow: Vec<flow.BranchValidator> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BranchObservation { validator: flow.BranchValidator, latest: Option<flow.ValidationVerdict> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BranchSnapshot { branches: Vec<BranchObservation> }
+
+priv const LOOKUP_LIMIT: u64 = 16384
+
+priv fn lookup_request(port: i64, login: flow.CheckLogin) -> http.ClientRequest fails { Problem } {
+    let base = "http://127.0.0.1:$port/dev/checks"
+    if login.directory.is_some() {
+        let org = login.organization ?? fail problem(CHECK_INTERRUPTED)
+        return http.ClientRequest.post("$base/directory").with_json(DirectoryRequest { organization:org.clone() })
+    }
+    http.ClientRequest.post("$base/latest").with_json(BranchRequest { follow:login.follow.clone() })
+}
+
+priv fn decode_lookup(login: flow.CheckLogin, reply: http.ClientResponse) -> CheckResult fails { Problem } {
+    if login.directory.is_some() {
+        let value = reply.json<DirectorySnapshot>() ?? fail problem(CHECK_INTERRUPTED)
+        if login.organization != .Some(value.organization.clone()) || value.registrations.len() > 64 {
+            fail problem(CHECK_INTERRUPTED)
+        }
+        let last = ""
+        for v in value.registrations {
+            if !flow.token(v.registration) || !flow.digest(v.activation) || v.registration.cmp(last) != .Greater {
+                fail problem(CHECK_INTERRUPTED)
+            }
+            last = v.registration.clone()
+        }
+        return .Directory(value)
+    }
+    let value = reply.json<BranchSnapshot>() ?? fail problem(CHECK_INTERRUPTED)
+    if login.follow.len() != 1 || value.branches.len() != 1 || value.branches[0].validator != login.follow[0] {
+        fail problem(CHECK_INTERRUPTED)
+    }
+    let .Some(v) = value.branches[0].latest else { return .NoAdmission }
+    if v.subject.registration != login.follow[0].registration || v.subject.activation != login.follow[0].activation ||
+        !v.subject.merge_group.is_empty() || v.state == .Missing || !flow.valid_verdict(v.subject,v) {
+        fail problem(CHECK_INTERRUPTED)
+    }
+    .Verdict(v.clone())
+}
+
+priv fn serve_lookup(port: i64, session: flow.CheckSession) -> u8
+    needs { http.Client, std.sys.Stdio } fails { Problem } {
+    let req = lookup_request(port,session.login)?
+    let reply = session_request(move req,session,200,LOOKUP_LIMIT)?
+    let _ = decode_lookup(session.login,reply)?
+    let text = reply.text() ?? fail problem(CHECK_INTERRUPTED)
+    std.sys.Stdio.write_out("$text\n") ?? fail problem(CHECK_INTERRUPTED)
+    0
+}
+
+priv fn check_lookup(args: [str]) -> u8
+    needs { ImageExport, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    let usage = "Usage: danube checks PORT|auto PERSON (--directory | NAME ACTIVATION --latest) --organization NAME (--installation ID | --ssh /private/directory) --key /absolute/key"
+    let listing = args[3] == "--directory"
+    let i = if listing { 4u64 } else { 6u64 }
+    if args.len() != i+6 || args[i] != "--organization" || args[i+4] != "--key" ||
+        !args[i+5].starts_with("/") { fail problem(usage) }
+    let ssh = args[i+2] == "--ssh" && args[i+3].starts_with("/")
+    if !ssh && (args[i+2] != "--installation" || !flow.digest(args[i+3])) { fail problem(usage) }
+    let port = if ssh && args[1] == "auto" { 0i64 } else { flow.check_port(args[1]) ?? fail problem(usage) }
+    let login = flow.CheckLogin { person:args[2].clone(),organization:.Some(flow.OrganizationId { name:args[i+1].clone() }) }
+    if listing { login.directory = .Some(.Registrations) }
+    else { login.follow = [flow.BranchValidator { registration:args[3].clone(),activation:args[4].clone() }] }
+    if ssh { return remote_check(args[i+3],port,login,args[i+5],.None,.SignIn)? }
+    // Discovery has no fixed commit. Require the caller's independent
+    // installation pin even on loopback, as the SSH endpoint does.
+    login.installation = .Some(flow.InstallationId { id:args[i+3].clone() })
+    if !flow.valid_check_login(login) { fail problem(usage) }
+    let session = check_sign_in(port,login,check_claim(port,login,args[i+5],.SignIn)?)?
+    defer { let _ = try signed_check(port,session,"sign-out",204) }
+    let reply = session_request(lookup_request(port,login)?,session,200,LOOKUP_LIMIT)?
+    print_check_result(decode_lookup(login,reply)?)?
+}

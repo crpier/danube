@@ -1,0 +1,138 @@
+namespace flow
+
+priv fn share_directory() -> RosterRecord {
+    let a = PersonId { name:"ada" }
+    let b = PersonId { name:"bo" }
+    let org = OrganizationId { name:"north" }
+    let site = InstallationId { id:std.text.repeat("e",64) }
+    let key = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let second = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let grant = ArtifactShare {
+        organization:.Some(org.clone()),
+        producer:BranchValidator { registration:"build",activation:std.text.repeat("a",64) },
+        consumer:BranchValidator { registration:"verify",activation:std.text.repeat("b",64) },
+        input:Import { alias:"pkg",run:"one",job:"pack",attempt:"first",slot:"binary",
+            source:std.text.repeat("c",64),artifact:Artifact { digest:std.text.repeat("d",64),bytes:42 } },
+        approval:.Some(ShareApproval { exporter:ShareSignature { person:a.clone(),signature:"a" },
+            importer:ShareSignature { person:b.clone(),signature:"b" } }),
+    }
+    let roster = Roster { observed:"2026-12-01T00:00:00Z",members:[
+        Member { id:"ada",kind:.Person,active:true,key },
+        Member { id:"bo",kind:.Person,active:true,key:second,teams:["clients"] },
+    ],shares:[grant],check_organizations:[
+        CheckOrganization { id:org,registrations:["build","verify"],members:[
+            OrganizationMember { person:a,period:1,active:true,teams:["builders","clients"] },
+            OrganizationMember { person:b,period:1,active:true,teams:["clients"] },
+        ],share_owners:[
+            RegistrationTeam { registration:"build",team:TeamId { name:"builders" } },
+            RegistrationTeam { registration:"verify",team:TeamId { name:"clients" } },
+        ] },
+    ] }
+    RosterRecord { installed:"2026-12-01T00:01:00Z",previous:"",roster,number:1,reset:false,
+        installation:.Some(site),share_policy:.Some(.Organization) }
+}
+
+test "delegated sharing needs two local representatives even with overlapping teams" {
+    let record = share_directory()
+    assert valid_roster(record)
+    let grant = record.roster.shares[0].clone()
+    let .Some(q) = approved_request(record,grant) else { assert false; return }
+    assert !share_request(q.installation,"",record.roster,grant,q.exporter.person,q.exporter.person).is_some()
+    let removed = record.clone()
+    removed.roster.check_organizations[0].members[1].teams = []
+    assert !valid_roster(removed) && approved_request(removed,grant).is_none()
+    removed.roster.shares = []
+    assert valid_roster(removed)
+    removed.roster.check_organizations[0].share_owners[0].team.name = "clients"
+    assert valid_roster(removed) && !organization_successor(record.roster,removed.roster)
+    record.roster.shares[0].approval = .None
+    assert !valid_roster(record) && !shared_input(record.roster,grant.producer,grant.consumer,grant.input)
+}
+
+test "a subscription follows one signed successor with unchanged representatives and a renewed original grant" {
+    let before = share_directory()
+    let original = before.roster.shares[0].clone()
+    assert follow_grant(before,original.consumer,original.input).is_none()
+    before.guard = guarded_setup().guard
+    before.number = 2
+    before.previous = std.text.repeat("e",64)
+    before.roster.members[0].key = "AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER"
+    before.roster.members[1].key = "AAAAC3NzaC1lZDI1NTE5AAAAI${std.text.repeat("A",42)}B"
+    before.roster.members.push(Member { id:"cy",kind:.Person,active:true,key:"AAAAC3NzaC1lZDI1NTE5AAAAI${std.text.repeat("A",42)}C" })
+    before.roster.check_organizations[0].members.push(OrganizationMember {
+        person:PersonId { name:"cy" },period:1,active:true,teams:["clients"] })
+    assert valid_roster(before)
+    assert follow_grant(before,original.consumer,original.input) == .Some(original.clone())
+    let after = before.clone()
+    after.previous = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(before))))
+    after.number = 3
+    after.roster.observed = "2026-12-01T00:02:00Z"
+    after.installed = after.roster.observed.clone()
+    let next = original.clone()
+    next.consumer.activation = std.text.repeat("c",64)
+    next.input.run = "two"
+    next.input.attempt = "second"
+    after.roster.shares.push(next.clone())
+    assert valid_roster(after) && roster_successor(before,after)
+    assert follow_successor(before,original,after) == .Some(next.clone())
+    let .Some(signed) = next.approval else { assert false; return }
+    let other = signed.clone()
+    other.importer.person.name = "cy"
+    for i in 0..6 {
+        let changed = after.clone()
+        if i == 0 { changed.roster.shares = [next.clone()] }
+        if i == 1 { changed.previous = std.text.repeat("b",64) }
+        if i == 2 { changed.roster.shares[1].approval = .Some(other.clone()) }
+        if i == 3 { changed.roster.shares[0].approval = .Some(other.clone()) }
+        if i == 4 { changed.roster.shares[1].producer.activation = std.text.repeat("d",64) }
+        if i == 5 {
+            let extra = next.clone()
+            extra.consumer.activation = std.text.repeat("f",64)
+            changed.roster.shares.push(extra)
+        }
+        assert valid_roster(changed)
+        assert follow_successor(before,original,changed).is_none()
+    }
+}
+
+test "offline share comparison requires the selected team and exact independent activation preview" {
+    let record = share_directory()
+    let .Some(q) = approved_request(record,record.roster.shares[0]) else { assert false; return }
+    let org = OrganizationId { name:"north" }
+    let team = q.exporter.team
+    let grant = q.grant.clone()
+    assert !matches_share_preview(q,.Export,org,team,grant)
+    grant.organization = .None
+    assert matches_share_preview(q,.Export,org,team,grant)
+    assert matches_share_preview(q,.Import,org,q.importer.team,grant)
+    assert !matches_share_preview(q,.Import,org,team,grant)
+    assert !matches_share_preview(q,.Export,OrganizationId { name:"south" },team,grant)
+    for i in 0..7 {
+        let changed = grant.clone()
+        if i == 0 { changed.input.run = "other" }
+        if i == 1 { changed.input.attempt = "second" }
+        if i == 2 { changed.input.alias = "different" }
+        if i == 3 { changed.producer.activation = std.text.repeat("c",64) }
+        if i == 4 { changed.consumer.activation = std.text.repeat("c",64) }
+        if i == 5 { changed.input.artifact.bytes += 1 }
+        if i == 6 { changed.approval = record.roster.shares[0].approval.clone() }
+        assert !matches_share_preview(q,.Export,org,team,changed)
+    }
+}
+
+test "artifact approval binds side, installation, recovery, observation, membership and exact receipt" {
+    let record = share_directory()
+    let .Some(q) = approved_request(record,record.roster.shares[0]) else { assert false; return }
+    let packet = share_packet(q,.Export)
+    assert packet != share_packet(q,.Import)
+    for i in 0..6 {
+        let changed = q.clone()
+        if i == 0 { changed.installation.id = std.text.repeat("f",64) }
+        if i == 1 { changed.generation = std.text.repeat("f",64) }
+        if i == 2 { changed.observed = "2026-12-01T00:00:01Z" }
+        if i == 3 { changed.importer.period = 2 }
+        if i == 4 { changed.grant.input.attempt = "second" }
+        if i == 5 { changed.exporter.team.name = "other" }
+        assert valid_share_request(changed) && packet != share_packet(changed,.Export)
+    }
+}

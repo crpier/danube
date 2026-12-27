@@ -1,0 +1,66 @@
+namespace flow
+
+test "a smoke receipt requires an original retained single attempt of the exact candidate" {
+    let digest = std.text.repeat("d",64)
+    let entry = Import { alias: "app", job: "pack", attempt: "first", run: "one", source: digest.clone(),
+        slot: "file", artifact: Artifact { digest: digest.clone(), bytes: 420 } }
+    let .Some(value) = candidate([entry.clone()]) else { assert false; return }
+    let pins = Scratch { manifest: "sha256:$digest", index: "sha256:${std.text.repeat("a",64)}" }
+    let report = Report { code: 0, stdout: "available\n", stderr: "", image: digest.clone(),
+        memory: .Some(.NoKill), scratch: .Some(pins.clone()) }
+    let task = Job { id: "smoke", label: "Probe", recipe: digest.clone(), dependencies: [], imports: ["app"],
+        phase: .Finished { outcome: .Succeeded, attempt: "second" }, container: digest.clone(),
+        scratch: .Some(pins), report: .Some(report) }
+    let graph = Graph { retained: true, image: digest.clone(), imports: [entry],
+        stages: [Stage { label: "Run", jobs: [task] }] }
+    let work = Work { id: "check", revision: 4, source: digest, graph }
+    assert valid(work.graph,work.revision)
+    let .Some(proof) = smoke_evidence(value,work,"smoke") else { assert false; return }
+    assert valid_smoke(proof)
+    assert !std.json.encode(proof).contains("stdout_sha256")
+    let expected = std.enc.hex_32(std.crypto.sha256("available\n"))
+    let .Some(checked) = smoke_evidence(value,work,"smoke",expected) else { assert false; return }
+    proof.stdout_sha256 = expected.clone()
+    assert checked == proof && valid_smoke(checked)
+    assert smoke_evidence(value,work,"smoke",std.enc.hex_32(std.crypto.sha256("available"))).is_none()
+    proof.stdout_sha256 = "truncated"
+    assert !valid_smoke(proof)
+    proof.stdout_sha256 = ""
+    proof.cwd = "/"
+    assert !valid_smoke(proof)
+    work.graph.retained = false
+    assert smoke_evidence(value,work,"smoke").is_none()
+    work.graph.supervised = true
+    assert smoke_evidence(value,work,"smoke").is_some()
+    work.graph.parent = "original"
+    assert smoke_evidence(value,work,"smoke").is_none()
+    work.graph.parent = ""
+    work.graph.imports[0].run = "identical-bytes"
+    assert smoke_evidence(value,work,"smoke").is_none()
+}
+
+test "candidate identity binds an unordered set of distinct producer receipts" {
+    let digest = std.text.repeat("b", 64)
+    let a = Import {
+        alias: "a", job: "pack", attempt: "first", run: "one", source: digest.clone(),
+        slot: "file", artifact: Artifact { digest: digest.clone(), bytes: 42 },
+    }
+    let b = a.clone()
+    b.alias = "b"
+    assert candidate([a.clone(), b.clone()]).is_none()
+    b.attempt = "second"
+    b.run = "two"
+    let .Some(set) = candidate([b.clone(), a.clone()]) else { assert false; return }
+    assert set.components[0].alias == "a"
+    let id = candidate_id(set)
+    assert matches_candidate([a.clone(), b.clone()], id)
+    assert !matches_candidate([a.clone()], id)
+    b.run = "three"
+    assert !matches_candidate([a.clone(), b.clone()], id)
+    let graph = example()
+    graph.imports = [a.clone(), b.clone()]
+    graph.candidate = id.clone()
+    assert !valid(graph, 1)
+    b.alias = "a"
+    assert candidate([a, b]).is_none()
+}

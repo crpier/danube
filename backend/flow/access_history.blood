@@ -1,0 +1,109 @@
+namespace flow
+
+/// Authorizations committed before returning a successful HTTP response.
+/// Never record the credential, challenge, signature, query or result body.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AccessAction { Issue, Invite, Claim, Revoke, Status, Logs, Tests, Artifact, Search, Retry, Diagnosis }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AccessEvent {
+    pub action: AccessAction, pub at: str, pub revision: i64, pub permission: Permission,
+    @std.Json(omit_empty) pub attempt: str = "",
+    @std.Json(omit_empty) pub retry_method: Option<RetryMethod> = .None,
+}
+
+@derive(std.Json)
+pub struct AccessPage { pub events: Vec<AccessEvent>, pub before: Option<i64> }
+
+/// Replaying these records never recreates a live credential. A claim
+/// changes only the pending flag, and revocation ends this sequence.
+pub fn access_follows(prior: Option<AccessEvent>, event: AccessEvent) -> bool {
+    let p = event.permission
+    let scope = p.scope
+    if event.retry_method.is_some() && (event.action != .Retry || scope.organization.is_none() ||
+        !(p.recipient is .Some(who) && who.kind == .Person)) { return false }
+    if !valid_observation(scope) || !digest(p.id) || event.revision < 1 || event.revision > 64 { return false }
+    let end = std.time.parse_rfc3339(p.expires) ?? return false
+    let at = std.time.parse_rfc3339(event.at) ?? return false
+    let duration = (scope.seconds * 1000000000).to_i64()
+    if std.time.format_rfc3339(end) != p.expires || std.time.format_rfc3339(at) != event.at ||
+        end.ns <= duration || at.ns < end.ns - duration || at.ns >= end.ns { return false }
+    if p.recipient is .Some(who) {
+        if !token(who.member) || !digest(who.roster) || !token(p.rule) { return false }
+    } else if p.pending || !p.rule.is_empty() || scope.retry.is_some() || scope.organization.is_some() { return false }
+    if !event.attempt.is_empty() && !token(event.attempt) { return false }
+    let .Some(last) = prior else {
+        return at.ns == end.ns-duration && event.attempt.is_empty() && ((event.action == .Invite && p.pending) ||
+            (event.action == .Issue && p.recipient.is_none()))
+    }
+    if event.retry_method.is_some() && (last.revision != event.revision-1 || last.at != event.at) { return false }
+    let previous = std.time.parse_rfc3339(last.at) ?? return false
+    if last.action == .Revoke || last.revision > event.revision || previous.ns > at.ns { return false }
+    let expected = last.permission.clone()
+    if event.action == .Claim {
+        if !expected.pending { return false }
+        expected.pending = false
+    }
+    if p != expected || (p.pending && event.action != .Revoke) { return false }
+    if scope.retry.is_some() && event.action != .Claim && event.action != .Revoke && event.action != .Retry { return false }
+    match event.action {
+        .Retry => last.action == .Claim && scope.retry is .Some(g) && g.attempt == event.attempt && event.revision > g.decision,
+        .Issue | .Invite => false,
+        .Claim | .Revoke | .Status => event.attempt.is_empty(),
+        .Diagnosis => scope.diagnosis == .Some(true) && event.attempt.is_empty(),
+        .Search => scope.logs && event.attempt.is_empty(),
+        .Logs => scope.logs && !event.attempt.is_empty(),
+        .Tests => scope.tests && !event.attempt.is_empty(),
+        .Artifact => scope.artifact is .Some(a) && a.attempt == event.attempt,
+    }
+}
+
+test "a grant starts at issue and cannot disclose before the preceding authorization" {
+    let p = Permission { id:std.text.repeat("c",64),expires:"2026-12-01T00:01:00Z",
+        scope:Observation { client:"agent",run:"r",job:"unit",seconds:60 } }
+    let issued = AccessEvent { action:.Issue,at:"2026-12-01T00:00:01Z",revision:1,permission:p }
+    assert !access_follows(.None,issued)
+    issued.at = "2026-12-01T00:00:00Z"
+    assert access_follows(.None,issued)
+    let read = issued.clone()
+    read.action = .Status
+    read.at = "2026-12-01T00:00:01Z"
+    assert access_follows(.Some(issued),read)
+    let again = read.clone()
+    again.at = "2026-12-01T00:00:00.999999999Z"
+    assert !access_follows(.Some(read.clone()),again)
+    again.at = "2026-12-01T00:00:02+00:00"
+    assert !access_follows(.Some(read.clone()),again)
+    assert access_follows(.Some(read.clone()),read)
+}
+
+test "a disclosure requires a claimed unchanged scope and cannot follow revocation" {
+    let id = std.text.repeat("a",64)
+    let scope = Observation { run:"run", job:"job", seconds:60, client:"ci", logs:true }
+    let permission = Permission { id:id.clone(), expires:"2026-12-01T00:01:00Z", pending:true, scope, rule:"analysis",
+        recipient:.Some(Recipient { member:"member", kind:.Person, roster:id }) }
+    let invite = AccessEvent { action:.Invite, at:"2026-12-01T00:00:00Z", revision:1, permission }
+    assert access_follows(.None,invite)
+    let claimed = invite.clone()
+    claimed.action = .Claim
+    claimed.permission.pending = false
+    assert access_follows(.Some(invite.clone()),claimed)
+    let read = claimed.clone()
+    read.action = .Logs
+    read.attempt = "attempt"
+    read.revision = 4
+    assert !access_follows(.Some(invite),read)
+    assert access_follows(.Some(claimed.clone()),read)
+    read.action = .Tests
+    assert !access_follows(.Some(claimed.clone()),read)
+    read.permission.scope.tests = true
+    assert !access_follows(.Some(claimed.clone()),read)
+    let closed = claimed.clone()
+    closed.action = .Revoke
+    assert access_follows(.Some(claimed.clone()),closed)
+    assert !access_follows(.Some(closed.clone()),closed)
+    closed.at = closed.permission.expires.clone()
+    assert !access_follows(.Some(claimed),closed)
+}

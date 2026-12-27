@@ -1,0 +1,199 @@
+namespace controller
+
+/// Project approvals name the same physical slot. Count even withdrawn
+/// pins, independently of the observer's held domain. At an assignment
+/// sequence examine only the reservations that preceded this one.
+priv fn guest_slot_idle(tx: sql.Tx, fleet: flow.Fleet, sequence: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let generation = fleet.generation
+    let rows = if sequence == 0 {
+        tx.query_as<Occupant>(sql"SELECT pin,run,attempt,reserved FROM reservations WHERE generation=$generation AND released=0 LIMIT 129")?
+    } else {
+        tx.query_as<Occupant>(sql"SELECT pin,run,attempt,reserved FROM reservations WHERE generation=$generation AND reserved<$sequence AND (released=0 OR released>=$sequence) LIMIT 129")?
+    }
+    if rows.len() > 128 { fail sql.Error.Decode }
+    for row in rows { if flow.guest_pin(fleet,row.pin) { return false } }
+    true
+}
+
+/// Check the exact queued submission on both sides of boot. A grant
+/// cannot authorize a different run, even with an identical executable.
+priv fn guest_eligible(tx: sql.Tx, fleet: flow.Fleet, id: flow.ProbeId, snapshot: Option<flow.Graph>, profile: ProbeProfile)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    if !guest_slot_idle(tx,fleet,0)? { return false }
+    let .Some(w) = id.work else { return true }
+    let .Some(run) = load(tx,w.run)? else { return false }
+    if run.revision != 1 || run.source != w.source || !placement_allowed(tx,fleet,run)? { return false }
+    let .Submit { graph, .. } = reconstruct(tx,run)? else { return false }
+    if graph != run.graph || snapshot != .Some(graph.clone()) || !flow.guest_graph(graph) ||
+        graph.stages[0].jobs[0].phase != .Queued { return false }
+    for t in fleet.allowed {
+        if t.pin != graph.worker { continue }
+        if !matches_guest_job(t,id,run,fleet.generation) || qualification(tx,t)?.profile != profile { return false }
+        return true
+    }
+    false
+}
+
+priv fn matches_guest_job(t: flow.Placement, id: flow.ProbeId, run: Run, generation: str) -> bool {
+    let .Ok(limit) = try queue_limit(run) else { return false }
+    let request = flow.GuestRequest { generation:generation.clone(),domain:id.domain.clone(),run:run.id.clone(),
+        source:run.source.clone(),queue_deadline:limit }
+    let .Some(expected) = flow.guest_grant(t,request,run.graph) else { return false }
+    if id.batch is .Some(b) {
+        if b.pin != t.pin { return false }
+        expected.batch = .Some(b.clone())
+    }
+    expected == id
+}
+
+/// The assignment and bind share the readiness transaction. Report and
+/// loss are mutually exclusive. Never synthesize a process exit on loss.
+priv fn guest_commands(o: flow.ProbeOffer, w: flow.GuestJob) -> Vec<flow.Command> {
+    let d = o.id.domain
+    let commands: Vec<flow.Command> = [
+        .Assign { key:"guest-assign-$d",run:w.run.clone(),job:w.job.clone(),revision:1 },
+        .Bind { key:"guest-bind-$d",run:w.run.clone(),attempt:o.attempt.clone(),container:flow.guest_container(o) },
+    ]
+    if !o.accepted.is_empty() {
+        let report = flow.Report { image:o.id.profile.clone(),code:0,stdout:flow.smoke_stdout(o.id),stderr:"",
+            memory:.Some(.NoKill),scratch:o.id.scratch.clone() }
+        if o.id.service == .Some(.Sqlite) {
+            report.stdout = flow.SQLITE_OUTPUT
+            report.service = .Some(flow.ServiceResult { name:"sqlite",state:.Ready,command_exit:.Some(0),log:"" })
+        } else if flow.wheel_service(o.id.service) {
+            report.stdout = ""
+            report.artifact = o.product.clone()
+        }
+        commands.push(.Report { key:"guest-report-$d",run:w.run.clone(),job:w.job.clone(),attempt:o.attempt.clone(),result:report })
+    } else if !o.retired.is_empty() {
+        commands.push(.Complete { key:"guest-lost-$d",run:w.run.clone(),job:w.job.clone(),attempt:o.attempt.clone(),outcome:.Failed })
+    }
+    commands
+}
+
+priv fn guest_transition(tx: sql.Tx, current: Run, cmd: flow.Command, attempt: str, now: str) -> Notice
+    needs { sql.Db } fails { sql.Error } {
+    if !flow.valid_command(cmd) || target_run(cmd) != current.id { fail sql.Error.Decode }
+    let .Some(next) = transition(current,cmd,!(cmd is .Complete { .. }),attempt,now) else { fail sql.Error.Decode }
+    let decision = replace(tx,current,next,flow.request_key(cmd),std.json.encode(cmd),.Some(attempt.clone()),now)?
+    let .Accepted { receipt, payload, .. } = decision else { fail sql.Error.Internal }
+    Notice { receipt:receipt.clone(),payload:payload.clone() }
+}
+
+/// Called only after a fresh, verified offer change. Any inconsistent
+/// job or reservation rolls back the entire offer transaction as well.
+priv fn advance_guest_job(tx: sql.Tx, o: flow.ProbeOffer, q: flow.Probe, mut notices: Vec<Notice>)
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(w) = o.id.work else { return }
+    if o.attempt.is_empty() { return }
+    let .Some(run) = load(tx,w.run)? else { fail sql.Error.Decode }
+    let commands = guest_commands(o,w)
+    let attempt = o.attempt
+    if q is .Ready { .. } {
+        notices.push(guest_transition(tx,run,commands[0],attempt,o.assigned)?)
+        reserve(tx,run,o.id.generation,attempt)?
+        let .Some(assigned) = load(tx,w.run)? else { fail sql.Error.Decode }
+        notices.push(guest_transition(tx,assigned,commands[1],attempt,o.assigned)?)
+    } else if q is .Result { .. } {
+        notices.push(guest_transition(tx,run,commands[2],attempt,o.accepted)?)
+    } else if q is .Retire { .. } {
+        if o.accepted.is_empty() { notices.push(guest_transition(tx,run,commands[2],attempt,o.retired)?) }
+        let .Some(done) = load(tx,w.run)? else { fail sql.Error.Decode }
+        let container = flow.guest_container(o)
+        if flow.retired_container(done.graph,attempt) != .Some(container.clone()) { fail sql.Error.Decode }
+        let last = tx.scalar<i64>(sql"SELECT max(rowid) FROM transitions")?
+        let id = w.run
+        let pin = done.graph.worker
+        let generation = o.id.generation
+        if tx.exec(sql"UPDATE reservations SET released=$last,container=$container WHERE attempt=$attempt AND run=$id AND generation=$generation AND pin=$pin AND released=0 AND container='' AND proof=''")? != 1 {
+            fail sql.Error.Decode
+        }
+    }
+}
+
+priv fn assigned_probe(tx: sql.Tx, key: str) -> ProbeRecord needs { sql.Db } fails { sql.Error } {
+    let domain = std.text.strip_prefix(key,"guest-assign-") ?? fail sql.Error.Decode
+    let row = tx.query_one<ProbeRow>(sql"SELECT domain,generation,boot,held,body,checksum,observer FROM guest_probes WHERE domain=$domain")?
+    decode_probe(row)?
+}
+
+/// Reconstruct both ledgers in lockstep. Cancellation is the only
+/// independent command that may interleave with the observer receipts.
+priv fn guest_history(tx: sql.Tx, run: Run, rows: [Recorded], target: flow.Placement, generation: str,
+    mut proofs: Vec<HostProof>, timing: bool) -> Option<flow.GuestTiming> needs { sql.Db } fails { sql.Error } {
+    if rows.len() == 1 { return .None }
+    if decode_record(rows[1])? is .Cancel { .. } {
+        if rows.len() != 2 { fail sql.Error.Decode }
+        return .None
+    }
+    let record = assigned_probe(tx,rows[1].request_key)?
+    let o = record.offer
+    let .Some(w) = o.id.work else { fail sql.Error.Decode }
+    if !matches_guest_job(target,o.id,run,generation) ||
+        o.attempt.is_empty() || record.readiness.is_empty() { fail sql.Error.Decode }
+    let commands = guest_commands(o,w)
+    let index = 0u64
+    let finished = if o.accepted.is_empty() { o.retired.clone() } else { o.accepted.clone() }
+    for i in 1..rows.len() {
+        let r = rows[i]
+        if decode_record(r)? is .Cancel { .. } {
+            if index != 2 { fail sql.Error.Decode }
+            continue
+        }
+        let timed = if index < 2 { r.recorded == o.assigned } else { r.recorded == finished }
+        if index >= commands.len() || r.command != std.json.encode(commands[index]) ||
+            r.attempt != .Some(o.attempt.clone()) || !timed { fail sql.Error.Decode }
+        index += 1
+    }
+    let attempt = o.attempt
+    let released = tx.scalar<i64>(sql"SELECT released FROM reservations WHERE attempt=$attempt")?
+    if index != commands.len() || (released == 0) != o.retired.is_empty() { fail sql.Error.Decode }
+    proofs.push(probe_proof(record.profile))
+    guest_proofs(mut proofs,record)
+    if !timing { return .None }
+    let approved = assigned_qualification(tx,target,record)?
+    guest_proofs(mut proofs,approved)
+    .Some(flow.GuestTiming { domain:o.id.domain.clone(),attempt:o.attempt.clone(),reserved:o.reserved.clone(),
+        assigned:o.assigned.clone(),accepted:o.accepted.clone(),retired:o.retired.clone(),usage:o.usage })
+}
+
+priv fn guest_proofs(mut proofs: Vec<HostProof>, record: ProbeRecord) {
+    let o = record.offer
+    proofs.push(ready_proof(o,o.boot,record.readiness))
+    if o.usage is .Some(u) { proofs.push(result_proof(o,o.digest,u,record.result)) }
+    if !o.retired.is_empty() { proofs.push(guest_cleanup(o,record.retirement)) }
+}
+
+priv fn assigned_qualification(tx: sql.Tx, target: flow.Placement, record: ProbeRecord) -> ProbeRecord
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(route) = target.guest else { fail sql.Error.Decode }
+    let approved = qualification(tx,target)?
+    if approved.profile != record.profile || approved.offer.id.generation != record.offer.id.generation ||
+        flow.qualified_guest(approved.offer,route.preparations,route.project_preparations) != .Some(target.clone()) {
+        fail sql.Error.Decode
+    }
+    approved
+}
+
+/// A wheel can outlive its input bytes and both worker approvals. Check
+/// the same historical source, qualification and measured build before
+/// export. Only the original module producer is replayed here.
+priv fn verify_wheel(run: Run, route: flow.GuestRoute)
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let (history,approved,origin) = sql.tx { mut tx: sql.Tx =>
+        let history = replay_run(tx,run,false)?
+        let id = run.id
+        let key = tx.scalar<str>(sql"SELECT request_key FROM transitions WHERE run=$id AND revision=2")?
+        let record = assigned_probe(tx,key)?
+        let o = record.offer
+        let .Some(target) = flow.guest_placement(route) else { fail sql.Error.Decode }
+        let approved = assigned_qualification(tx,target,record)?
+        let access = GuestAccess.Historical { generation:o.id.generation.clone(),revision:o.policy.to_u64() }
+        let .Some(origin) = probe_origin(tx,run.graph.imports[0],route.linked_source,access)? else { fail sql.Error.Decode }
+        (history,approved,origin.clone())
+    }?
+    verify_attempts(history.proofs)?
+    check_observations(approved)?
+    if !AttemptVerifier.accepts(guest_cleanup(approved.offer,approved.retirement)) ||
+        !audit_source(run,history.admission) || !check_origin(origin) { fail sql.Error.Decode }
+}

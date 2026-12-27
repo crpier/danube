@@ -1,0 +1,20 @@
+Package {
+    name: "controller"
+    entry: "controller.main"
+    // Wire the private Git reader to the transport's libsodium adapter.
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "flow", caps: [] }
+        Dep { name: "statefiles", caps: [.Fs] }
+        Dep { name: "snapshots", caps: [] }
+        Dep { name: "planning", caps: [.Env, .Fs, .Process, .Random] }
+        Dep { name: "signatures", caps: [.Fs, .Process] }
+        Dep { name: "githubapp", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "gittransport", caps: [.Clock, .Fs, .Process], allow_ffi: true }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

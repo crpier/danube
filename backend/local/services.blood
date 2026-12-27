@@ -1,0 +1,33 @@
+namespace local
+
+/// Keep service diagnostics separate from the task's typed stdout and
+/// from the optional test and artifact records that follow this header.
+priv fn service_result(name: str, code: u8, mut output: str) -> Option<flow.ServiceResult> fails { Problem } {
+    if name.is_empty() { return .None }
+    if !flow.token(name) || name.len() > 32 { fail problem("Invalid service name") }
+    if output.is_empty() && code != 0 {
+        return .Some(flow.ServiceResult { name: name.clone(), state: .Interrupted, command_exit: .None, log: "" })
+    }
+    let header = std.text.split_once(output, "\n") ?? fail problem("Missing service header")
+    let fields = std.text.split(header.before, ":")
+    if fields.len() != 4 || fields[0] != "service" || fields[3].len() > 1368 { fail problem("Invalid service record") }
+    let state: flow.ServiceState = match fields[1] {
+        "ready" => flow.ServiceState.Ready, "exited" => .Exited,
+        "not_ready" => .NotReady, "setup_failed" => .SetupFailed,
+        _ => fail problem("Invalid service state"),
+    }
+    let command_exit: Option<u8> = .None
+    if fields[2] != "-" {
+        let value = std.num.parse_i64(fields[2]) ?? fail problem("Invalid service client exit")
+        if value < 0 || value > 255 { fail problem("Invalid service client status") }
+        command_exit = .Some(value.to_u8())
+    }
+    let data = std.enc.base64_decode_vec(fields[3], .Standard) ?? fail problem("Invalid service log")
+    if data.len() > 1024 { fail problem("Oversized service log") }
+    let log = std.text.from_utf8(data) ?? "[non-UTF-8 service log]"
+    output = header.after.clone()
+    .Some(flow.ServiceResult {
+        name: name.clone(), state, command_exit,
+        log: if log.contains("\0") { "[binary service log]" } else { log },
+    })
+}

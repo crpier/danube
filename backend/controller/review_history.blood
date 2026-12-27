@@ -1,0 +1,378 @@
+namespace controller
+
+@derive(std.Json)
+priv struct RegistryIntent {
+    target: str, revision: str, manifest: str,
+    @std.Json(omit_empty) at: str = "",
+}
+
+@derive(std.Json)
+priv struct RegistryBacklog {
+    preflight: u64 = 0, partial: u64 = 0, issued: u64 = 0, legacy: u64 = 0,
+    first: Option<RegistryIntent> = .None,
+    @std.Json(omit_empty) rollouts: Vec<RegistryIntent> = [],
+}
+
+@derive(std.Json)
+priv struct DeliveryInventory {
+    publications: Vec<RegistryIntent> = [], rollouts: Vec<RegistryIntent> = [],
+}
+
+@derive(Copy)
+priv struct WriteInterval { last: i64, resolved: Option<i64> = .None }
+
+/// Keep these in the publication inventory so a pre-visibility binary
+/// refuses backup rather than silently omitting observed drift.
+priv fn visibility_id(name: str) -> Option<str> {
+    let id = std.text.strip_prefix(name,"visibility-") ?? return .None
+    if !flow.digest(id) { return .None }
+    .Some(id.clone())
+}
+
+priv fn visibility_file(id: str) -> Option<str> needs { std.sys.Fs } fails { BackupError } {
+    let path = location(.Visibility,id)?
+    match try std.sys.Fs.lstat(path) {
+        .Err(err) => {
+            if err.kind is .NotFound { return .None }
+            fail refuse("Cannot inspect visibility history")
+        },
+        .Ok(stat) => if !statefiles.single(stat) { fail refuse("Unsafe visibility history") },
+    }
+    .Some(bounded(path,.Visibility)?.into_str() ?? fail refuse("Invalid visibility encoding"))
+}
+
+priv fn rollout_evidence(revision: str) -> Option<flow.Rollout> needs { std.sys.Fs } fails { BackupError } {
+    let path = "rollouts/$revision"
+    if !(std.sys.Fs.exists(path) ?? fail refuse("Cannot inspect rollout")) { return .None }
+    let text = bounded(path,.Rollout)?.into_str() ?? fail refuse("Invalid rollout encoding")
+    .Some(flow.rollout_record(text) ?? fail refuse("Invalid rollout history"))
+}
+
+/// Count unresolved publications, not HTTP requests. An issue decision
+/// never proves a write. Older records lack an issue time; list them
+/// first, breaking ties by digest so directory order cannot affect plans.
+priv fn inventory_publication(mut backlog: RegistryBacklog, record: flow.Publication) fails { sql.Error } {
+    if record.verified_once { return }
+    let at = ""
+    if record.transfer is .Some(t) {
+        at = t.at.clone()
+        if t.issued.is_empty() { backlog.preflight += 1 }
+        else if t.issued.len() < t.missing.len() { backlog.partial += 1 }
+        else { backlog.issued += 1 }
+    } else { backlog.legacy += 1 }
+    if backlog.first is .Some(first) {
+        let prior = if first.at.is_empty() { 0i64 } else { instant(first.at)? }
+        let time = if at.is_empty() { 0i64 } else { instant(at)? }
+        if prior < time || (prior == time && first.revision.cmp(record.revision) != .Greater) { return }
+    }
+    backlog.first = .Some(RegistryIntent { target:record.target.clone(),revision:record.revision.clone(),
+        manifest:record.manifest.clone(),at })
+}
+
+priv fn review_pointer(path: str) -> ReviewPointer needs { std.sys.Fs } fails { BackupError } {
+    let text = bounded(path,.Review)?.into_str() ?? fail refuse("Invalid review encoding")
+    std.json.decode<ReviewPointer>(text) ?? fail refuse("Invalid review pointer")
+}
+
+/// Upgrade and offline audit must agree on every retained handoff,
+/// including withdrawn approvals, replaced targets and confirmed records.
+priv fn audit_publications(roster: [str], mut delivery: DeliveryInventory) -> Option<RegistryBacklog>
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let backlog = RegistryBacklog {}
+    let journals = listing("tag-observations")?
+    let services = listing("rollouts")?
+    if services.len() > 1024 { fail refuse("Rollout history exceeds limit") }
+    let observed = 0u64
+    let publications: std.Map<str,WriteInterval> = std.Map.new()
+    let dependents: std.Map<str,i64> = std.Map.new()
+    let checked = 0u64
+    for entry in listing("publications")? {
+        if visibility_id(entry.name) is .Some(id) {
+            if !(std.sys.Fs.exists("publications/$id") ?? fail refuse("Cannot inspect publication")) {
+                fail refuse("Orphaned visibility history")
+            }
+            continue
+        }
+        if !flow.digest(entry.name) { fail refuse("Invalid publication name") }
+        let data = bounded("publications/${entry.name}", .Publication)?
+        let raw = data.into_str() ?? fail refuse("Invalid publication encoding")
+        let record = std.json.decode<flow.Publication>(raw) ?? fail refuse("Invalid publication")
+        if !flow.valid_publication(record) || record.revision != entry.name || raw != std.json.encode(record) {
+            fail refuse("Invalid publication identity")
+        }
+        let rollout = rollout_evidence(record.revision)?
+        let review = audit_review(record.revision,roster,.Some(record.clone()),rollout)?
+        let interval = WriteInterval { last:flow.last_issue(record) }
+        if rollout is .Some(r) {
+            observed += 1
+            interval.last = instant(r.decision.issued)?
+            if r.decision.service.dependency is .Some(dep) {
+                let id = dep.outcome.operation
+                if interval.last > (dependents.get(id) ?? 0i64) {
+                    dependents.insert_str_view(id,interval.last)
+                }
+            }
+            if r.receipt is .Some(done) { interval.resolved = .Some(instant(done.observed)?) }
+            else {
+                interval.resolved = .Some(9223372036854775807)
+                delivery.rollouts.push(RegistryIntent { target:record.target.clone(),revision:record.revision.clone(),
+                    manifest:record.manifest.clone(),at:r.decision.issued.clone() })
+            }
+        }
+        publications.insert_str_view(record.revision,interval)
+        inventory_publication(mut backlog,record)?
+        if !record.verified_once {
+            delivery.publications.push(RegistryIntent { target:record.target.clone(),revision:record.revision.clone(),
+                manifest:record.manifest.clone(),at:if record.transfer is .Some(t) { t.at.clone() } else { "" } })
+        }
+        let path = "tag-observations/${entry.name}"
+        if std.sys.Fs.exists(path) ?? fail refuse("Cannot inspect tag history") {
+            let file = bounded(path,.Tags)?
+            let history = file.into_str() ?? fail refuse("Invalid tag history")
+            if flow.tag_history(history,record,review.policy.observe_tags).is_none() { fail refuse("Invalid tag history") }
+            checked += 1
+        }
+    }
+    if checked != journals.len() { fail refuse("Orphaned tag history") }
+    if observed != services.len() { fail refuse("Orphaned rollout history") }
+    for entry in listing("reviews")? {
+        if !flow.token(entry.name) { fail refuse("Invalid review target") }
+        let head = review_pointer("reviews/${entry.name}")?
+        audit_target(entry.name,head.revision,roster,mut publications,dependents)?
+    }
+    if !publications.is_empty() { fail refuse("Publication outside retained review history") }
+    if backlog.first.is_none() && delivery.rollouts.is_empty() { return .None }
+    delivery.publications.sort_by(|a: RegistryIntent,b: RegistryIntent| -> std.Ordering { a.revision.cmp(b.revision) })
+    delivery.rollouts.sort_by(|a: RegistryIntent,b: RegistryIntent| -> std.Ordering { a.revision.cmp(b.revision) })
+    backlog.rollouts = delivery.rollouts.clone()
+    .Some(backlog)
+}
+
+/// Replay against archived observations and public keys only. A changed
+/// live roster, restored installation or expired review conveys no authority.
+priv layer OfflineReview: flow.ReviewWitness needs { sql.Db, std.sys.Fs, AttemptVerifier } {
+    fn observed(key: str, packet: str, signature: str) -> bool {
+        AttemptVerifier.accepts(HostProof {
+            purpose:.ServiceObservation,key:key.clone(),packet:packet.clone(),signature:signature.clone(),
+        })
+    }
+
+    fn registration(run: str) -> Option<str> {
+        let .Some(owner) = read_run(run) ?? return .None else { return .None }
+        if owner.graph.checkout is .Some(c) { return .Some(c.registration.clone()) }
+        .Some("")
+    }
+
+    fn directory(revision: str) -> Option<flow.RosterRecord> {
+        .Some(share_roster(revision) ?? return .None)
+    }
+
+    fn accepts(who: flow.Reviewer, packet: str, signature: str) -> bool {
+        AttemptVerifier.accepts(HostProof {
+            purpose:.Review,key:who.key.clone(),packet:packet.clone(),signature:signature.clone(),
+        })
+    }
+}
+
+/// The chain is newest first. Establish that each decision used the
+/// current directory at that instant, including when two votes name the
+/// same revision but an intervening removal went unreported by the client.
+priv fn roster_at(roster: [str], through: u64, revision: str, at: i64) -> u64
+    needs { std.sys.Fs } fails { BackupError, sql.Error } {
+    if revision.is_empty() { return through }
+    let index = through
+    while index > 0 && roster[index-1] != revision { index -= 1 }
+    if index == 0 || instant(share_roster(revision)?.installed)? > at {
+        fail refuse("Missing or out-of-order review roster")
+    }
+    if index > 1 && instant(share_roster(roster[index-2])?.installed)? < at {
+        fail refuse("Superseded review roster")
+    }
+    index
+}
+
+priv fn review_expiry(review: flow.Review, opened: i64) -> i64
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let duration = review.policy.lifetime.to_i64()*1_000_000_000
+    if opened > 9223372036854775807-duration { fail refuse("Invalid review clock") }
+    let deadline = opened+duration
+    if !review.policy.roster.is_empty() {
+        let record = share_roster(review.policy.roster)?
+        let end = flow.roster_deadline(record.roster) ?? fail refuse("Invalid review roster")
+        if end < deadline { deadline = end }
+    }
+    if review.policy.acceptance is .Some(rule) {
+        let raw = object(rule.revision)?.into_str() ?? fail refuse("Invalid review acceptance")
+        let suite = std.json.decode<flow.SuiteRecord>(raw) ?? fail refuse("Invalid review acceptance")
+        if !flow.satisfies(rule,suite,review.evidence.candidate) { fail refuse("Review acceptance changed") }
+        audit_suite(suite)?
+        let start = instant(suite.suite.opened)?
+        let age = rule.max_age.to_i64()*1_000_000_000
+        if opened < start || start > 9223372036854775807-age { fail refuse("Invalid acceptance time") }
+        if start+age < deadline { deadline = start+age }
+    }
+    deadline
+}
+
+/// A replacement points to the final decision of its predecessor. Replay
+/// each of those reviews once; the signed prefixes are part of the record.
+priv fn audit_target(target: str, head: str, roster: [str], mut publications: std.Map<str,WriteInterval>,
+    dependents: std.Map<str,i64>)
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let revision = head.clone()
+    let until = 9223372036854775807i64
+    let next_rollout = 9223372036854775807i64
+    let expected = ""
+    let seen = false
+    for _ in 0..flow.MAX_REVIEWS_PER_TARGET {
+        let review = audit_review(revision,roster,.None,.None)?
+        if review.policy.target != target { fail refuse("Invalid review target") }
+        let end = if review.events.is_empty() { review.opened.clone() }
+            else { review.events[review.events.len()-1].recorded.clone() }
+        if instant(end)? > until { fail refuse("Invalid review replacement time") }
+        // A publication can name an approved prefix. The next decision
+        // (including withdrawal), or replacement, ends its write interval.
+        for i in 0..review.events.len()+1 {
+            let j = review.events.len()-i
+            let id = if i == 0 { revision.clone() } else { review.events[j].revision.clone() }
+            let .Some(window) = publications.remove(id) else { continue }
+            if i == 0 && window.last > until { fail refuse("Publication after review replacement") }
+            if i != 0 && window.last > instant(review.events[j].recorded)? { fail refuse("Publication after review decision") }
+            if window.resolved is .Some(at) {
+                if at > next_rollout { fail refuse("Overlapping service rollouts") }
+                if (dependents.get(id) ?? 0i64) > next_rollout {
+                    fail refuse("Service dependency superseded before issue")
+                }
+                if seen && expected != id { fail refuse("Missing or displaced service predecessor") }
+                let service = review.policy.test_service ?? fail refuse("Missing reviewed service")
+                expected = if service.after is .Some(prior) { prior.operation.clone() } else { "" }
+                seen = true
+                next_rollout = window.last
+            }
+        }
+        if review.previous == "new" {
+            if !expected.is_empty() { fail refuse("Service predecessor outside review history") }
+            return
+        }
+        until = instant(review.opened)?
+        revision = review.previous.clone()
+    }
+    fail refuse("Review history exceeds backup limit")
+}
+
+/// Every component must still have its own original receipt and live
+/// custody, even if another producer supplied byte-identical output.
+priv fn audit_components(policy: flow.ReviewPolicy, value: flow.Candidate) -> Vec<str>
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let statements: Vec<str> = []
+    if !policy.sources.is_empty() && policy.sources.len() != value.components.len() {
+        fail refuse("Incomplete review sources")
+    }
+    for i in 0..value.components.len() {
+        let entry = value.components[i]
+        let .Some(run) = read_run(entry.run)? else { fail refuse("Missing review producer") }
+        if flow.receipt_for(entry.alias,run.id,run.source,run.graph,entry.job) != .Some(entry.clone()) ||
+            expired_jobs(run)?.contains(entry.job) { fail refuse("Invalid review producer") }
+        if policy.sources.is_empty() { continue }
+        let work = flow.Work { id:run.id,source:run.source,graph:run.graph,revision:run.revision }
+        if flow.component_source(entry,work) != .Some(policy.sources[i].clone()) {
+            fail refuse("Review source differs from producer")
+        }
+        if policy.attestations.is_empty() { continue }
+        let proof = policy.attestations[i]
+        let .Some(c) = work.graph.checkout else { fail refuse("Missing review checkout") }
+        let raw = object(c.activation)?.into_str() ?? fail refuse("Invalid review activation")
+        let reg = snapshots.registration(c.registration,raw) ?? fail refuse("Invalid review activation")
+        let origin = snapshots.BuildOrigin {
+            repository:reg.repository,pipeline:reg.pipeline,validator:reg.validator,fixed:reg.fixed,
+        }
+        let snap = captured_inputs(work.source)?
+        let packet = snapshots.statement(entry,work,snap,origin) ?? fail refuse("Invalid review build")
+        if sha(packet) != proof.digest || !AttemptVerifier.accepts(HostProof {
+            purpose:.Provenance,key:proof.key.clone(),packet:packet.clone(),signature:proof.signature.clone(),
+        }) { fail refuse("Invalid review provenance signature or digest") }
+        statements.push(packet)
+    }
+    statements
+}
+
+priv fn audit_review(revision: str, roster: [str], publication: Option<flow.Publication>, rollout: Option<flow.Rollout>) -> flow.Review
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let raw = object(revision)?.into_str() ?? fail refuse("Invalid review record")
+    let review = std.json.decode<flow.Review>(raw) ?? fail refuse("Invalid review record")
+    if std.json.encode(review) != raw || !flow.valid_review_policy(review.policy) || review.events.len() > 64 {
+        fail refuse("Invalid review policy")
+    }
+    let opened = instant(review.opened)?
+    if review.policy.test_service is .Some(service) {
+        if service.dependency is .Some(dep) {
+            let prior = rollout_evidence(dep.outcome.operation)? ?? fail refuse("Missing service dependency")
+            if !flow.dependency_matches(review.policy,opened,prior) {
+                fail refuse("Service dependency differs from review")
+            }
+        }
+        if service.after is .Some(after) {
+            let prior = rollout_evidence(after.operation)? ?? fail refuse("Missing prior service rollout")
+            if !flow.follows_rollout(service,review.policy.target,review.policy.organization,opened,prior) {
+                fail refuse("Prior service outcome differs from review")
+            }
+        }
+    }
+    if instant(review.expires)? != review_expiry(review,opened)? { fail refuse("Review expiry changed") }
+    let index = roster_at(roster,roster.len(),review.policy.roster,opened)?
+    for event in review.events {
+        if event.roster.is_empty() != review.policy.roster.is_empty() { fail refuse("Missing review roster") }
+        index = roster_at(roster,index,event.roster,instant(event.recorded)?)?
+    }
+    let proof = review.evidence
+    let text = object(proof.candidate)?.into_str() ?? fail refuse("Invalid review candidate")
+    let value = std.json.decode<flow.Candidate>(text) ?? fail refuse("Invalid review candidate")
+    let .Some(run) = read_run(proof.run)? else { fail refuse("Missing review test run") }
+    let work = flow.Work { id:run.id,source:run.source,graph:run.graph,revision:run.revision }
+    if !flow.matches_candidate(value.components,proof.candidate) ||
+        flow.candidate_evidence(proof.candidate,work,proof.job) != .Some(proof.clone()) {
+        fail refuse("Review test evidence changed")
+    }
+    let image = audit_smoke(review,value)?
+    let statements = audit_components(review.policy,value)?
+    if review.policy.prerequisite is .Some(prior) {
+        if flow.last_issue(prior) > opened { fail refuse("Publication prerequisite postdates review") }
+        folder("publications")?
+        let data = bounded("publications/${prior.revision}",.Publication)?
+        let stored = data.into_str() ?? fail refuse("Invalid prerequisite encoding")
+        if stored != std.json.encode(prior) { fail refuse("Publication prerequisite mismatch") }
+    }
+    let state = provide { OfflineReview } {
+        try { flow.replay_review(review,value,.None)? } catch { e => fail refuse(e.message) }
+    }
+    // Historical show/verify uses the separately stored prefix. Replay
+    // above has already reconstructed and hashed its expected bytes.
+    for event in review.events { let _ = object(event.revision)? }
+    if publication is .Some(record) {
+        if state.tally.rejected || state.tally.seats.len() != state.policy.slots.len() {
+            fail refuse("Publication lacks approved review")
+        }
+        let suite = if review.policy.acceptance is .Some(rule) {
+            object(rule.revision)?.into_str() ?? fail refuse("Invalid acceptance encoding")
+        } else { "" }
+        let names = snapshots.publication_inventory(record,review,value,statements,suite,image)
+            ?? fail refuse("Publication differs from review")
+        if visibility_file(record.revision)? is .Some(text) {
+            if flow.visibility_history(text,record,names).is_none() { fail refuse("Invalid visibility history") }
+        }
+        if record.transfer is .Some(t) {
+            let current = roster_at(roster,index,t.roster,instant(t.at)?)?
+            if !t.issued.is_empty() {
+                let _ = roster_at(roster,current,t.roster,instant(t.issued[t.issued.len()-1])?)?
+            }
+            provide { OfflineReview } {
+                try { flow.check_handoff(review,state,t,names)? } catch { e => fail refuse(e.message) }
+                if rollout is .Some(r) {
+                    let _ = roster_at(roster,current,t.roster,instant(r.decision.issued)?)?
+                    try { flow.check_rollout(r,record,review,state)? } catch { e => fail refuse(e.message) }
+                }
+            }
+        } else if !review.transfer_profile.is_empty() || rollout.is_some() { fail refuse("Missing transfer evidence") }
+    }
+    review
+}

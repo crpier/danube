@@ -1,0 +1,150 @@
+namespace local
+
+@derive(std.Json)
+priv struct DelegationPlan {
+    policy: str, prior: flow.BranchValidator, period: str, roster: str, expires: str,
+    team: flow.TrialTeam, project: str, branch: str, pipeline: str, definition: str,
+    inputs: Vec<str>, tracked_paths: Vec<flow.TrackedPath>, evaluator: snapshots.Evaluator,
+    worker: str, image: str,
+}
+
+/// The relay can select a successful trial and present an eligible person's
+/// signature. No paths, compilation options or Git refs come from the file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TrialApproval { run: str, reviewer: str, signature: str }
+
+priv fn trial_approval(path: str) -> Option<TrialApproval> needs { std.sys.Fs } fails { Problem } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(err) => {
+            if err.kind is .NotFound { return .None }
+            fail problem("Cannot inspect trial approval")
+        },
+        .Ok(stat) => if !(stat.kind is .File) { fail problem("Expected a regular trial approval file") },
+    }
+    let raw = read_file(path,2048)?
+    let proof = std.json.decode<TrialApproval>(raw) ?? fail problem("Invalid trial approval")
+    if !flow.token(proof.run) || !flow.token(proof.reviewer) || proof.signature.is_empty() ||
+        proof.signature.len() > 1024 || "${std.json.encode(proof)}\n" != raw {
+        fail problem("Expected a canonical trial approval with final newline")
+    }
+    .Some(proof)
+}
+
+priv fn delegation_plan(prior: flow.BranchValidator, period: u64, roster: str, reg: snapshots.Registration)
+    -> DelegationPlan needs { Channel, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Problem } {
+    let team = reg.trial_review_team ?? fail problem("Expected a managed trial review team")
+    let c = reg.connection ?? fail problem("Expected a connected registration")
+    if reg.renewal.is_some() || reg.connection_generation != current_generation()? || repository()? != c.repository {
+        fail problem("Expected a current connected validator")
+    }
+    let snap = activated_snapshot(reg)?
+    retained_trial_review(reg,snap)?
+    let lock = state_lock("roster",false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let record = trial_directory()?
+    if hash(std.json.encode(record)) != roster || record.generation != reg.connection_generation ||
+        flow.trial_team(record,reg.name,team.organization,team.team) != reg.trial_review_team {
+        fail problem("Stale trial delegation roster or team")
+    }
+    let end = flow.roster_deadline(record.roster) ?? fail problem("Missing roster deadline")
+    let inputs: Vec<str> = []
+    for file in snap.files { inputs.push(file.name.clone()) }
+    DelegationPlan { policy:snapshots.trial_policy(prior,period,roster),prior:prior.clone(),period:"$period",
+        roster:roster.clone(),expires:std.time.format_rfc3339(std.time.Timestamp { ns:end }),team:team.clone(),
+        project:c.project.clone(),branch:c.branch.clone(),pipeline:reg.pipeline.clone(),definition:reg.definition.clone(),
+        inputs,tracked_paths:reg.tracked_paths.clone(),evaluator:snap.evaluator ?? fail problem("Missing evaluator"),
+        worker:c.worker.clone(),image:c.image.clone() }
+}
+
+/// Recovery never authorizes a fresh write. Verify the installed person's
+/// original membership even after later withdrawal or a registration pause.
+priv fn recovered_delegation(head: flow.RegistrationHead, prior: flow.BranchValidator, roster: str,
+    policy: str, proof: TrialApproval) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let reg = registered(prior.registration,head.activation)?
+    let who = reg.trial_reviewer ?? fail problem("Stale trial delegation")
+    let c = reg.connection ?? fail problem("Missing trial connection")
+    if reg.previous != prior.activation || reg.trial_delegation != policy || who.roster != roster ||
+        who.signer.person.name != proof.reviewer || reg.trial_review != proof.signature ||
+        reg.connection_generation != current_generation()? || repository()? != c.repository {
+        fail problem("Installed activation differs from delegated trial")
+    }
+    let flags: Vec<str> = []
+    if reg.from_trial != .Some(reviewed_trial(c,proof.run,mut flags)?) { fail problem("Installed trial differs from approval") }
+    let snap = activated_snapshot(reg)?
+    let before = registered(reg.name,reg.previous)?
+    if !snapshots.trial_replacement(before,activated_snapshot(before)?,reg,snap) {
+        fail problem("Delegated trial changed registration policy")
+    }
+    retained_trial_review(reg,snap)?
+    std.sys.Stdio.write_out("${std.json.encode(head)}\n") ?? fail problem("Cannot write registration receipt")
+    0
+}
+
+priv fn delegate_trial(args: [str], path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let preview = args.len() == 6 && args[5] == "--plan"
+    let request = args.len() == 8 && args[5] == "--request-review" && flow.token(args[6]) && flow.token(args[7])
+    let apply = args.len() == 9 && args[5] == "--expect" && flow.digest(args[6]) && args[7] == "--approval" &&
+        args[8].starts_with("/")
+    if !(preview || request || apply) || !flow.digest(args[2]) || !flow.digest(args[4]) {
+        fail problem("Usage: danube replace NAME PRIOR --delegate-trial ROSTER (--plan | --request-review RUN PERSON | --expect POLICY --approval /absolute/file)")
+    }
+    let prior = flow.BranchValidator { registration:args[1].clone(),activation:args[2].clone() }
+    let roster = args[4]
+    let head = pointer(path)?
+    if head.activation != prior.activation {
+        if !apply { fail problem("Stale trial delegation") }
+        let reader = state_lock("registration-${prior.registration}",false)?
+        defer std.sys.Fs.close_quiet(move reader)
+        let proof = trial_approval(args[8])? ?? fail problem("Missing installed trial approval")
+        return recovered_delegation(pointer(path)?,prior,roster,args[6],proof)?
+    }
+    if head.paused { fail problem("Registration is paused") }
+    let period = flow.registration_period(head) ?? fail problem("Invalid registration period")
+    let reg = registered(prior.registration,prior.activation)?
+    let plan = delegation_plan(prior,period,roster,reg)?
+    if preview {
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print trial delegation")
+        return 0
+    }
+    let proof = if request { TrialApproval { run:args[6].clone(),reviewer:args[7].clone(),signature:"" } } else {
+        if args[6] != plan.policy { fail problem("Trial delegation differs from preview") }
+        let .Some(signed) = trial_approval(args[8])? else {
+            std.sys.Stdio.eprintln("Waiting for a signed trial approval")
+            return 3
+        }
+        signed.clone()
+    }
+    let who = team_review(reg,proof.reviewer)?
+    if who.roster != roster { fail problem("Trial review roster changed") }
+    let c = reg.connection ?? fail problem("Missing trial connection")
+    let tip = connected_tip(c)?
+    let flags: Vec<str> = ["replace",reg.name.clone(),prior.activation.clone(),tip.clone(),c.branch.clone()]
+    let link = reviewed_trial(c,proof.run,mut flags)?
+    let template = read_snapshot(link.source)?
+    template.trial = .None
+    let proposal = snapshots.delegated_trial(reg,period,link,who,template) ?? fail problem("Invalid delegated trial")
+    check_trial_template(proposal,template,false,tip)?
+    if tip != proposal.definition && proposal_tip(c,link.trial.branch)? != proposal.definition {
+        fail problem("Trial branch changed")
+    }
+    confirm_connection(c,tip)?
+    if pointer(path)? != head { fail problem("Registration changed during trial selection") }
+    if request {
+        let packet = snapshots.trial_review_packet(proposal,template) ?? fail problem("Invalid delegated trial packet")
+        std.sys.Stdio.write_out(packet) ?? fail problem("Cannot print delegated trial review")
+        return 0
+    }
+    proposal.trial_review = proof.signature.clone()
+    verify_trial_review(proposal,template)?
+    if tip != proposal.definition {
+        std.sys.Stdio.eprintln("Waiting for the exact trial commit on the connected branch")
+        return 3
+    }
+    flags.push("--expect")
+    flags.push(hash(std.json.encode(proposal)))
+    let review = TrialReviewInput { delegation:plan.policy,signature:proof.signature,person:proof.reviewer }
+    activate_definition(flags,path,.Some(c.clone()),.Some(link),review)?
+}

@@ -1,0 +1,15 @@
+namespace stock
+
+@derive(std.Json)
+priv struct Item { product: str, stock: u64 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw = r#"[{"product":"tea","stock":7},{"product":"coffee","stock":12}]"#
+        let items = std.json.decode<Vec<Item>>(raw) ?? return 1
+        let total = 0u64
+        for item in items { total += item.stock }
+        std.sys.Stdio.write_out("Available: $total\n") ?? return 2
+        if total == 19 { 0 } else { 3 }
+    }
+}

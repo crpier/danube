@@ -1,0 +1,48 @@
+{
+  "kind": "client-scenario",
+  "version": 1,
+  "case": "Explain a permission, preview a narrower grant and follow a reviewer change",
+  "base": "/api/v1/orgs/o1",
+  "sources": ["../approvals.json", "review.json"],
+  "viewer": "pat",
+  "revision": 12,
+  "delegation": {
+    "id": "d4",
+    "role": "Log reader",
+    "resource": "Billing / validate",
+    "action": "logs.read",
+    "subjects": ["val"],
+    "descendants": false,
+    "expires": "2026-12-20T15:00:00Z"
+  },
+  "teams": {
+    "billing": {"name": "Billing", "source": "Directory", "roles": ["Operator · Billing project and its pipelines", "Reviewer · Commerce production / Billing"]},
+    "orders": {"name": "Orders", "source": "Directory", "roles": ["Operator · Orders project and its pipelines", "Reviewer · Commerce production / Orders"]},
+    "analytics": {"name": "Analytics", "source": "Local", "roles": ["Status viewer · Orders / client-package"]},
+    "platform": {"name": "Platform", "source": "Local", "roles": ["Service owner · Release monitor", "Pool administrator · Shared compute", "Credential owner · Store / QA image import"]},
+    "release-managers": {"name": "Release managers", "source": "Local", "roles": ["Reviewer · Store production / Release", "Publisher review · Atlas"]}
+  },
+  "direct": [
+    {"subject": "val", "resource": "Billing / validate", "role": "Status viewer", "id": "g8"},
+    {"subject": "pat", "resource": "Billing / validate", "role": "Delegate log access", "id": "d4"},
+    {"subject": "mia", "resource": "Atlas", "role": "Publisher review", "id": "g9"}
+  ],
+  "service": {
+    "id": "svc7",
+    "name": "Release monitor",
+    "owner": "platform",
+    "purpose": "Report validation status to a dashboard",
+    "resource": "Orders / client-package",
+    "action": "status.read"
+  },
+  "review": {"approvalId": "p9", "beforeRemoval": "cam1", "afterRemoval": "cam2", "replacement": "cam3", "rejoin": "new_membership_period"},
+  "examples": [
+    {"proposal": "add Val to Billing", "result": "directory_managed", "requires": "independent_review", "existingRequest": "ineligible"},
+    {"proposal": "grant Val Billing validation logs", "result": "logs.read", "alsoKeeps": ["status.read"]},
+    {"proposal": "remove Val's log grant", "result": "logs_denied", "alsoKeeps": ["status.read"]},
+    {"proposal": "confirm at the delegation deadline", "result": "delegation_expired", "applied": false},
+    {"proposal": "suspend Val locally", "result": "all_access_blocked", "upstreamReactivation": "blocked"},
+    {"proposal": "remove service owner", "result": "service_suspended"},
+    {"proposal": "revoke service", "result": "future_requests_denied"}
+  ]
+}

@@ -1,0 +1,154 @@
+namespace flow
+
+test "review grants require a stable target owner, local teams and explicitly trusted signers" {
+    let roster = scoped_directory()
+    let org = roster.check_organizations[0].id.clone()
+    roster.members.push(Member { id:"dev",key:"request",kind:.Person,active:true })
+    roster.members.push(Member { id:"builder",key:"sign",kind:.Service,active:true,builder:.Some(.LocalGit) })
+    roster.check_organizations[0].members.push(OrganizationMember { person:PersonId { name:"dev" },period:1,active:true })
+    roster.check_organizations[0].review_targets = ["pair"]
+    let policy = ReviewPolicy { target:"pair",requester:"dev",lifetime:60,test_source:"",test_job:"suite",
+        reviewers:[Reviewer { id:"ada",key:"",teams:["qa"] }],slots:[Slot { id:"test",teams:["qa"] }] }
+    assert valid_organizations(roster,true) && !roster_allows(policy,roster)
+    policy.organization = .Some(org)
+    assert roster_allows(policy,roster)
+    let changed = roster.clone()
+    changed.check_organizations[0].review_targets = []
+    changed.check_organizations[1].review_targets = ["pair"]
+    assert valid_organizations(changed,false) && !organization_successor(roster,changed)
+    assert !roster_allows(policy,changed)
+    let seat = Seat { person:"ada",slot:"test" }
+    roster.check_organizations[0].members[0].teams = []
+    let (limited,remaining) = restrict_review(policy,Tally { seats:[seat.clone()] },roster)
+    assert remaining.seats.is_empty() && !roster_allows(policy,roster)
+    roster.check_organizations[0].members[0].teams = ["qa"]
+    let (again,after) = restrict_review(limited,remaining,roster)
+    assert cast(again,after,seat,.Approve).is_none()
+    policy.attestations = [Attestation { alias:"app",signer:"builder",key:"sign",digest:"",signature:"" }]
+    assert !roster_allows(policy,roster)
+    roster.check_organizations[1].review_signers = ["builder"]
+    assert !roster_allows(policy,roster)
+    roster.check_organizations[0].review_signers = ["builder"]
+    assert valid_organizations(roster,true) && roster_allows(policy,roster)
+    roster.check_organizations[0].review_signers.push("builder")
+    assert !valid_organizations(roster,true)
+    roster.check_organizations[0].review_signers = ["ada"]
+    assert !valid_organizations(roster,true)
+}
+
+test "provenance requires the pinned active signing service, independent of the reviewer" {
+    let roster = Roster { observed: "", members: [
+        Member { id: "request", kind: .Service, active: true, key: "a" },
+        Member { id: "builder", kind: .Service, active: true, key: "b", builder: .Some(.LocalGit) },
+        Member { id: "review", kind: .Person, active: true, key: "c" },
+    ] }
+    let policy = ReviewPolicy {
+        target: "test", requester: "request", lifetime: 60, test_source: "", test_job: "suite",
+        reviewers: [Reviewer { id: "review", key: "c" }], slots: [Slot { id: "test", people: ["review"] }],
+        attestations: [Attestation { alias: "api", signer: "builder", key: "b", digest: "", signature: "" }],
+    }
+    assert roster_allows(policy, roster)
+    assert signing_key(roster, "request").is_none() && signing_key(roster, "review").is_none()
+    roster.members[1].builder = .None
+    assert !roster_allows(policy, roster)
+    roster.members[1].builder = .Some(.LocalGit)
+    roster.members[1].active = false
+    assert !roster_allows(policy, roster)
+    roster.members[1].active = true
+    roster.members[1].key = "different"
+    assert !roster_allows(policy, roster)
+    roster.members[1].key = "b"
+    roster.members[1].kind = .Person
+    assert !roster_allows(policy, roster)
+}
+
+test "a team loss drops only the dependent seat and cannot be reversed by a later grant" {
+    let roster = Roster { observed: "2026-12-23T00:00:00Z", members: [
+        Member { id: "robot", kind: .Service, active: true, key: "a" },
+        Member { id: "ben", kind: .Person, active: true, key: "b", teams: ["clients"] },
+        Member { id: "cam", kind: .Person, active: true, key: "c", teams: ["clients"] },
+        Member { id: "ana", kind: .Person, active: true, key: "d", teams: ["clients"] },
+    ] }
+    let policy = ReviewPolicy {
+        target: "commerce", requester: "robot", lifetime: 3600, test_source: std.text.repeat("d", 64), test_job: "pair",
+        reviewers: [Reviewer { id: "ben", key: "b", teams: ["clients"] }, Reviewer { id: "ana", key: "d", teams: ["clients"] },
+            Reviewer { id: "cam", key: "c", teams: ["clients"] }],
+        slots: [Slot { id: "api", people: ["ana"] }, Slot { id: "web", teams: ["clients"] }],
+    }
+    assert roster_allows(policy, roster)
+    let ana = Seat { person: "ana", slot: "api" }
+    let ben = Seat { person: "ben", slot: "web" }
+    let cam = Seat { person: "cam", slot: "web" }
+    let changed = roster.clone()
+    changed.members[1].teams = []
+    changed.members[3].teams = []
+    let (limited, remaining) = restrict_review(policy, Tally { seats: [ana.clone(), ben.clone()] }, changed)
+    assert remaining.seats == [ana.clone()]
+    let (again, fixed) = restrict_review(limited, remaining, roster)
+    assert cast(again, fixed, ben, .Approve).is_none()
+    assert cast(again, fixed, cam, .Approve).is_some()
+    changed.members[2].active = false
+    let (blocked, latest) = restrict_review(again, fixed, changed)
+    assert !can_complete(blocked, latest)
+    roster.members[1].kind = .Service
+    assert !roster_allows(policy, roster)
+    roster.members[1].kind = .Person
+    roster.members[0].active = false
+    assert !roster_allows(policy, roster)
+}
+
+test "a review can shorten membership freshness from the observed instant only" {
+    let roster = Roster { observed:"2026-12-23T14:00:00Z",members:[] }
+    let until = std.time.parse_rfc3339("2026-12-23T14:05:00Z")?.ns
+    assert membership_deadline(roster,300) == .Some(until)
+    assert membership_deadline(roster,0).is_none()
+    assert membership_deadline(roster,86401).is_none()
+    assert membership_deadline(roster,86400) == roster_deadline(roster)
+    roster.observed = "2026-12-23T14:01:00Z"
+    assert membership_deadline(roster,300) == .Some(until+60_000_000_000)
+    roster.observed = "2026-12-23T14:00:00+00:00"
+    assert membership_deadline(roster,300).is_none()
+}
+
+test "roster observation intervals are bounded and strictly ordered" {
+    let first = RosterRecord {
+        roster: Roster { observed: "2026-12-23T00:00:00Z", members: [] },
+        installed: "2026-12-23T00:00:01Z", previous: "", number: 1, reset: false,
+    }
+    let .Some(end) = roster_deadline(first.roster) else { assert false; return }
+    assert std.time.format_rfc3339(std.time.Timestamp { ns: end }) == "2026-12-24T00:00:00Z"
+    let next = first.clone()
+    next.number = 2
+    assert !roster_successor(first, next)
+    next.roster.observed = "2026-12-23T00:00:01Z"
+    assert roster_successor(first, next)
+    next.installed = "2026-12-22T23:59:59Z"
+    assert !roster_successor(first, next)
+}
+
+test "review matching preserves signed slots, excludes the requester and reserves scarce reviewers" {
+    let policy = ReviewPolicy {
+        target: "commerce", requester: "dev", lifetime: 3600, test_source: std.text.repeat("d", 64), test_job: "pair",
+        reviewers: [Reviewer { id: "cam", key: "" }, Reviewer { id: "ana", key: "" }, Reviewer { id: "dev", key: "" }],
+        slots: [Slot { id: "orders", people: ["cam", "ana", "dev"] }, Slot { id: "billing", people: ["cam", "dev"] }],
+    }
+    assert feasible(policy, [])
+    let cam = Seat { person: "cam", slot: "billing" }
+    let ana = Seat { person: "ana", slot: "orders" }
+    assert cast(policy, Tally {}, Seat { person: "cam", slot: "orders" }, .Approve).is_none()
+    assert cast(policy, Tally {}, Seat { person: "dev", slot: "billing" }, .Approve).is_none()
+    let .Some(a) = cast(policy, Tally {}, cam, .Approve) else { assert false; return }
+    assert cast(policy, a, Seat { person: "cam", slot: "orders" }, .Approve).is_none()
+    assert cast(policy, a, ana, .Withdraw).is_none()
+    let .Some(b) = cast(policy, a, ana, .Approve) else { assert false; return }
+    assert cast(policy, b, ana, .Withdraw) == .Some(a.clone())
+    let .Some((remaining, tally)) = remove_reviewer(policy, b, "ana") else { assert false; return }
+    assert tally == a
+    assert !can_complete(remaining, tally)
+    assert cast(remaining, tally, ana, .Approve).is_none()
+    assert remove_reviewer(remaining, tally, "ana").is_none()
+    let .Some(no) = cast(policy, a, ana, .Reject) else { assert false; return }
+    assert cast(policy, no, cam, .Withdraw).is_none()
+    policy.slots[0].people = ["cam", "dev"]
+    assert !feasible(policy, [])
+}

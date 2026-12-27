@@ -1,0 +1,90 @@
+namespace local
+
+/// The request is a proposal only. The operator must install a fresh
+/// roster independently, with both signatures on this exact observation.
+priv fn request_share(args: [str]) -> u8 needs { Channel, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { Problem } {
+    let pinned = args.len() == 9 && args[7] == "--activation" && flow.digest(args[8])
+    if (!pinned && args.len() != 7) || !args[2].starts_with("/") || !flow.token(args[3]) || !flow.token(args[4]) ||
+        !flow.token(args[5]) || !flow.token(args[6]) {
+        fail problem("Usage: danube shares request /roster.json CONSUMER ALIAS EXPORTER IMPORTER [--activation DIGEST]")
+    }
+    let head = roster_head()?
+    let prior = read_roster(head.revision)?
+    let .Some(site) = prior.installation else { fail problem("Install a current roster before requesting shares") }
+    let roster = std.json.decode<flow.Roster>(read_file(args[2],32768)?) ?? fail problem("Invalid roster input")
+    let found: Option<flow.ArtifactShare> = .None
+    for grant in roster.shares {
+        if grant.consumer.registration != args[3] || grant.input.alias != args[4] { continue }
+        if pinned && grant.consumer.activation != args[8] { continue }
+        if found.is_some() || grant.approval.is_some() { fail problem("Expected one unsigned share") }
+        found = .Some(grant.clone())
+    }
+    let .Some(grant) = found else { fail problem("Missing share") }
+    let q = flow.share_request(site,head.generation,roster,grant,flow.PersonId { name:args[5].clone() },
+        flow.PersonId { name:args[6].clone() }) ?? fail problem("Expected distinct active representatives of both share owners")
+    std.sys.Stdio.write_out("${std.json.encode(q)}\n") ?? fail problem("Cannot output share request")
+    0
+}
+
+@derive(std.Json)
+priv struct SharePreview { digest: str, side: flow.ShareSide, request: flow.ShareRequest,
+    @std.Json(omit_empty) checked_grant: Option<bool> = .None }
+
+/// Offline signing never opens controller state. Bind the reviewed packet
+/// to the role, signer and expected installation before opening the key.
+priv fn sign_share(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let scoped = args.len() >= 10 && args[6] == "--grant" && flow.token(args[7]) &&
+        flow.token(args[8]) && args[9].starts_with("/")
+    let at = if scoped { 10u64 } else { 6u64 }
+    let preview = args.len() == at+1 && args[at] == "--plan"
+    let signing = args.len() == at+4 && args[at] == "--expect" && flow.digest(args[at+1]) &&
+        args[at+2] == "--key" && args[at+3].starts_with("/")
+    if (!preview && !signing) || (args[2] != "export" && args[2] != "import") || !args[5].starts_with("/") {
+        fail problem("Usage: danube shares sign export|import INSTALLATION PERSON /request.json [--grant ORG TEAM /grant.json] --plan|--expect DIGEST --key /private/key")
+    }
+    let side: flow.ShareSide = if args[2] == "export" { .Export } else { .Import }
+    let q = std.json.decode<flow.ShareRequest>(read_file(args[5],16384)?) ?? fail problem("Invalid share request")
+    let signer = if side == .Export { q.exporter.clone() } else { q.importer.clone() }
+    if !flow.valid_share_request(q) || q.installation.id != args[3] || signer.person.name != args[4] {
+        fail problem("Unexpected share or signing identity")
+    }
+    let end = flow.roster_deadline(flow.Roster { observed:q.observed.clone(),members:[] }) ?? fail problem("Invalid share time")
+    let now = std.sys.Clock.wall().ns
+    if now < end-86_400_000_000_000 || now >= end { fail problem("Stale or future share request") }
+    let packet = flow.share_packet(q,side)
+    let digest = if scoped {
+        let grant = std.json.decode<flow.ArtifactShare>(read_file(args[9],16384)?) ?? fail problem("Invalid activation grant")
+        let org = flow.OrganizationId { name:args[7].clone() }
+        let team = flow.TeamId { name:args[8].clone() }
+        if !flow.matches_share_preview(q,side,org,team,grant) { fail problem("Share differs from activation grant or owner") }
+        // A checked plan must never authorize signing without rechecking.
+        // Both paths retain the original wire format and signature purpose.
+        hash("danube-reviewed-share-v1\n$packet")
+    } else { hash(packet) }
+    if preview {
+        let plan = SharePreview { digest,side,request:q,checked_grant:if scoped { .Some(true) } else { .None } }
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? fail problem("Cannot print share plan")
+        return 0
+    }
+    if digest != args[at+1] { fail problem("Share differs from preview") }
+    let signature = signatures.sign_share(args[at+3],q,side) ?? fail problem("Cannot sign with the expected share key")
+    let result = flow.ShareSignature { person:signer.person.clone(),signature }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print share signature")
+    0
+}
+
+priv fn check_share_signatures(record: flow.RosterRecord)
+    needs { Channel, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    for grant in record.roster.shares {
+        let .Some(pair) = grant.approval else { continue }
+        let q = flow.approved_request(record,grant) ?? fail problem("Invalid share approval")
+        let dir = verification_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let a = signatures.Signer { id:q.exporter.person.name.clone(),key:q.exporter.key.clone() }
+        let b = signatures.Signer { id:q.importer.person.name.clone(),key:q.importer.key.clone() }
+        if !signatures.verify(dir,.ArtifactShare,a,flow.share_packet(q,.Export),pair.exporter.signature) ||
+            !signatures.verify(dir,.ArtifactShare,b,flow.share_packet(q,.Import),pair.importer.signature) {
+            fail problem("Invalid artifact share signature")
+        }
+    }
+}

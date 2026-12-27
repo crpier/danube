@@ -1,0 +1,434 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Succeeded, Failed, Cancelled }
+
+/// A pending decision is not a final failure.
+@derive(Eq, Show, std.Json)
+pub enum Phase {
+    Waiting,
+    Queued,
+    Running { attempt: str },
+    AwaitingRetry,
+    Exhausted,
+    Reused { attempt: str },
+    Finished { attempt: str, outcome: Outcome },
+    Blocked,
+    Cancelled,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Artifact { pub digest: str, pub bytes: u64 }
+
+pub const BUILD_ARTIFACT_LIMIT: u64 = 1048576
+/// Only an explicitly enlarged direct sandbox or signed link may produce
+/// these receipts. The controller checks the original placement separately.
+pub const LARGE_ARTIFACT_LIMIT: u64 = 8 * BUILD_ARTIFACT_LIMIT
+pub const ARTIFACT_LIMIT: u64 = 32 * BUILD_ARTIFACT_LIMIT
+
+pub fn artifact_limit(graph: Graph, report: Report) -> u64 {
+    if graph.guest.is_some() { return 32768 }
+    if !graph.worker.is_empty() && (report.signature.is_empty() || report.execution.is_none()) {
+        return BUILD_ARTIFACT_LIMIT
+    }
+    ARTIFACT_LIMIT
+}
+
+/// The worker reports a cgroup-wide OOM kill even when a surviving process
+/// exits successfully. Absence of the observation means a legacy report.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MemoryState { NoKill, OutOfMemory }
+
+pub fn valid_scratch(image: Scratch) -> bool {
+    for id in [image.manifest.clone(), image.index.clone()] {
+        if !digest(std.text.strip_prefix(id,"sha256:") ?? return false) { return false }
+    }
+    image.manifest != image.index
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub image: str,
+    pub code: u8,
+    pub stdout: str,
+    pub stderr: str,
+    @std.Json(omit_empty) pub stderr_log: str = "",
+    @std.Json(omit_empty) pub stdout_log: str = "",
+    @std.Json(omit_empty) pub bulk_logs: Option<bool> = .None,
+    @std.Json(omit_empty) pub artifact: Option<Artifact> = .None,
+    @std.Json(omit_empty) pub tests: Option<Tests> = .None,
+    @std.Json(omit_empty) pub service: Option<ServiceResult> = .None,
+    @std.Json(omit_empty) pub memory: Option<MemoryState> = .None,
+    @std.Json(omit_empty) pub native: Option<NativeUsage> = .None,
+    @std.Json(omit_empty) pub scratch: Option<Scratch> = .None,
+    @std.Json(omit_empty) pub execution: Option<Execution> = .None,
+    @std.Json(omit_empty) pub signature: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Job {
+    pub id: str,
+    pub label: str,
+    pub dependencies: Vec<str>,
+    pub phase: Phase,
+    pub recipe: str = "",
+    @std.Json(omit_empty) pub stdout: Option<Stdout> = .None,
+    @std.Json(omit_empty) pub artifact: str = "",
+    @std.Json(omit_empty) pub artifact_files: Vec<str> = [],
+    @std.Json(omit_empty) pub retry: Option<Retry> = .None,
+    @std.Json(omit_empty) pub reuse: Option<Reuse> = .None,
+    @std.Json(omit_empty) pub testing: Option<Testing> = .None,
+    @std.Json(omit_empty) pub service: str = "",
+    @std.Json(omit_empty) pub imports: Vec<str> = [],
+    @std.Json(omit_empty) pub scratch: Option<Scratch> = .None,
+    @std.Json(omit_empty) pub failure: Option<Failure> = .None,
+    @std.Json(omit_empty) pub interrupted: Option<Interrupted> = .None,
+    @std.Json(omit_empty) pub reboot: Option<WorkerReboot> = .None,
+    @std.Json(omit_empty) pub container: str = "",
+    pub started: str = "",
+    pub finished: str = "",
+    pub report: Option<Report> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Stage {
+    pub label: str, pub jobs: Vec<Job>,
+    @std.Json(omit_empty) pub on_failure: Option<OnFailure> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Graph {
+    pub stages: Vec<Stage>,
+    @std.Json(omit_empty) pub worker: str = "",
+    @std.Json(omit_empty) pub guest: Option<GuestRoute> = .None,
+    @std.Json(omit_empty) pub queue_seconds: Option<u64> = .None,
+    @std.Json(omit_empty) pub queue_expired: str = "",
+    @std.Json(omit_empty) pub branch_queue: Option<BranchQueue> = .None,
+    @std.Json(omit_empty) pub superseded_by: str = "",
+    @std.Json(omit_empty) pub image: str = "",
+    pub supervised: bool = false,
+    /// Explicit retention on foreground submission. Supervised and linked
+    /// runs already require a snapshot, including on earlier databases.
+    pub retained: bool = false,
+    @std.Json(omit_empty) pub parent: str = "",
+    @std.Json(omit_empty) pub checkout: Option<Checkout> = .None,
+    @std.Json(omit_empty) pub trial: Option<Trial> = .None,
+    @std.Json(omit_empty) pub imports: Vec<Import> = [],
+    @std.Json(omit_empty) pub candidate: str = "",
+    @std.Json(omit_empty) pub shard: Option<Shard> = .None,
+    @std.Json(omit_empty) pub passes: Vec<Pass> = [],
+    @std.Json(omit_empty) pub messages: Vec<Message> = [],
+    pub cancelled: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Action {
+    Assign { job: str, revision: i64 },
+    Complete { job: str, attempt: str, outcome: Outcome },
+}
+
+/// The built-in development plan is only used at admission.
+pub fn example() -> Graph {
+    Graph { stages: [
+        Stage { label: "Build", jobs: [
+            Job { id: "api", label: "API", dependencies: [], phase: .Queued },
+            Job { id: "web", label: "Web", dependencies: [], phase: .Queued },
+        ] },
+        Stage { label: "Verify", jobs: [
+            Job { id: "verify", label: "Integration", dependencies: ["api", "web"], phase: .Waiting },
+        ] },
+    ] }
+}
+
+priv fn prior(graph: Graph, before: u64, id: str) -> Option<Phase> {
+    for i in 0..before {
+        for job in graph.stages[i].jobs {
+            if job.id == id { return .Some(job.phase.clone()) }
+        }
+    }
+    .None
+}
+
+/// Dependencies must be in earlier stages. A failed prerequisite blocks
+/// descendants immediately, while independent work continues (Collect).
+priv fn readiness(graph: Graph, stage: u64, deps: [str]) -> Option<Phase> {
+    let waiting = false
+    let blocked = false
+    for i in 0..deps.len() {
+        for j in 0..i { if deps[i] == deps[j] { return .None } }
+        let .Some(phase) = prior(graph, stage, deps[i]) else { return .None }
+        match phase {
+            .Blocked | .Cancelled | .Exhausted => blocked = true,
+            .Finished { outcome, .. } => { if outcome != .Succeeded { blocked = true } },
+            .Reused { .. } => (),
+            _ => waiting = true,
+        }
+    }
+    if blocked { .Some(.Blocked) } else if waiting { .Some(.Waiting) } else { .Some(.Queued) }
+}
+
+pub fn valid_report(result: Report) -> bool {
+    if result.native is .Some(usage) && (result.memory.is_none() || !valid_native_usage(usage)) { return false }
+    if !result.stdout_log.is_empty() && (!digest(result.stdout_log) || !result.stdout.is_empty()) { return false }
+    if !result.stderr_log.is_empty() && !digest(result.stderr_log) { return false }
+    if result.bulk_logs.is_some() && (result.bulk_logs != .Some(true) || !sealed_logs(result)) { return false }
+    if sealed_logs(result) && (result.memory.is_none() ||
+        (result.execution.is_none() && !result.signature.is_empty()) || result.scratch.is_some()) { return false }
+    if result.scratch is .Some(image) && (!valid_scratch(image) || result.memory.is_none() ||
+        result.service.is_some() || result.tests.is_some() || result.artifact.is_some()) { return false }
+    if result.execution is .Some(e) {
+        if e.step > MAX_LEASE_STEP || e.signature.len() > 1024 || e.finished.len() > 40 { return false }
+        if e.expired {
+            if result.code != 124 || !result.stdout.is_empty() || result.artifact.is_some() || sealed_logs(result) ||
+                result.stderr != "Execution lease expired" { return false }
+            if result.tests is .Some(t) && t.coverage != .Missing { return false }
+            if result.service is .Some(s) && (s.state != .Interrupted || !s.log.is_empty()) { return false }
+        }
+    }
+    if !result.signature.is_empty() && (result.signature.len() > 1024 || result.memory.is_none() ||
+        !result.signature.starts_with("-----BEGIN SSH SIGNATURE-----\n") ||
+        !result.signature.ends_with("-----END SSH SIGNATURE-----\n")) { return false }
+    if result.service is .Some(service) && !valid_service(service, result.code) { return false }
+    if result.tests is .Some(t) && !valid_tests(t) { return false }
+    if result.artifact is .Some(file) && (!passed(result) || !digest(file.digest) || file.bytes > ARTIFACT_LIMIT ||
+        (file.bytes > 32768 && (result.memory.is_none() || (result.execution.is_none() && !result.signature.is_empty())))) {
+        return false
+    }
+    result.image.len() == 64 && std.enc.is_lower_hex(result.image) &&
+        result.stdout.len() <= 2048 && result.stderr.len() <= 2048 &&
+        !result.stdout.contains("\0") && !result.stderr.contains("\0")
+}
+
+/// Validate persisted data before using it. Each assignment and each result
+/// advances the run once. Waiting, unblocking and blocking are derived.
+pub fn valid(graph: Graph, revision: i64) -> bool {
+    if graph.trial is .Some(t) && (!valid_trial(t) || !graph.supervised || graph.retained || graph.image.is_empty() ||
+        graph.checkout.is_some() || !graph.parent.is_empty() || graph.guest.is_some() || graph.shard.is_some() ||
+        !graph.imports.is_empty() || !graph.candidate.is_empty() || graph.branch_queue.is_some()) { return false }
+    if graph.guest.is_some() && !guest_graph(graph) { return false }
+    if graph.queue_seconds is .Some(n) && (!graph.supervised || graph.retained ||
+        graph.shard.is_some() || !valid_queue_seconds(n)) { return false }
+    if !graph.queue_expired.is_empty() && (graph.queue_seconds.is_none() || revision != 2 || !graph.cancelled ||
+        probe_time(graph.queue_expired) <= 0) { return false }
+    if graph.branch_queue.is_some() && (graph.checkout.is_none() || (!graph.supervised && graph.parent.is_empty())) {
+        return false
+    }
+    if !graph.superseded_by.is_empty() && (revision != 2 || !graph.cancelled || !graph.queue_expired.is_empty() ||
+        !token(graph.superseded_by) || !replaces_queued(graph)) { return false }
+    if !valid_messages(graph.messages) { return false }
+    if !graph.candidate.is_empty() && !matches_candidate(graph.imports, graph.candidate) { return false }
+    if !graph.worker.is_empty() && !digest(graph.worker) { return false }
+    if !graph.image.is_empty() && !digest(graph.image) { return false }
+    if !graph.parent.is_empty() && !token(graph.parent) { return false }
+    if graph.checkout is .Some(c) {
+        if !valid_checkout(c) || (c.tag.is_some() && (graph.branch_queue.is_some() || !graph.imports.is_empty())) { return false }
+    }
+    if graph.checkout.is_some() && !graph.imports.is_empty() &&
+        (branch_validator(graph).is_none() || !graph.candidate.is_empty()) { return false }
+    if graph.stages.is_empty() || graph.stages.len() > 16 { return false }
+    if graph.shard is .Some(shard) {
+        if !digest(shard.session) || !token(shard.target) || !token(shard.generation) ||
+            shard.ordinal == 0 || shard.ordinal > shard.count || shard.count > 80 ||
+            graph.stages.len() != 1 || graph.stages[0].jobs.len() != 1 || graph.supervised ||
+            !graph.retained || !graph.parent.is_empty() || !graph.passes.is_empty() ||
+            graph.checkout.is_some() || !digest(graph.candidate) { return false }
+        let task = graph.stages[0].jobs[0]
+        if task.reuse.is_some() || !task.artifact.is_empty() ||
+            !(task.testing is .Some(Testing { role: .Required, .. })) { return false }
+        if task.retry.is_some() && (!task.service.is_empty() ||
+            !(task.testing is .Some(Testing { inventory:.Some(_), .. }))) { return false }
+        if task.failure is .Some(first) && !retryable_shard(first.report,shard.ordinal) { return false }
+        if task.testing is .Some(t) && t.inventory is .Some(names) {
+            if names.len() < 2 || names[names.len() - 1] != "shard-${shard.ordinal}" { return false }
+            for i in 0..names.len() - 1 { if names[i].starts_with("shard-") { return false } }
+        }
+    }
+    let ids: Vec<str> = []
+    let expected = if graph.cancelled { 2i64 } else { 1i64 }
+    let count = 0u64
+    let retries = 0u64
+    let replacements = 0u64
+    for s in 0..graph.stages.len() {
+        let stage = graph.stages[s]
+        if stage.jobs.is_empty() || stage.label.is_empty() || stage.label.len() > 96 { return false }
+        let stopped = graph.cancelled || closed(stage)
+        for job in stage.jobs {
+            count += 1
+            if count > 16 || job.label.is_empty() || job.label.len() > 96 || !token(job.id) ||
+                job.id.len() > 32 || job.dependencies.len() > 16 { return false }
+            if !job.recipe.is_empty() && !digest(job.recipe) { return false }
+            if job.stdout.is_some() && (job.recipe.is_empty() || job.scratch.is_some() || graph.guest.is_some()) { return false }
+            if job.testing is .Some(t) && !valid_testing(t) { return false }
+            if !graph.image.is_empty() {
+                if job.recipe.is_empty() { return false }
+                if job.report is .Some(r) && r.image != graph.image { return false }
+                if job.failure is .Some(first) && first.report.image != graph.image { return false }
+            }
+            if !job.service.is_empty() && (!token(job.service) || job.service.len() > 32 || job.recipe.is_empty()) { return false }
+            if job.imports.len() > 8 { return false }
+            if job.scratch is .Some(image) && (!valid_scratch(image) || job.imports.len() != 1 ||
+                !job.dependencies.is_empty() || !job.artifact.is_empty() || job.testing.is_some() ||
+                !job.service.is_empty() || job.reuse.is_some() || !graph.passes.is_empty() ||
+                graph.checkout.is_some() || !graph.candidate.is_empty()) { return false }
+            for i in 0..job.imports.len() {
+                if !token(job.imports[i]) || job.recipe.is_empty() { return false }
+                for j in 0..i { if job.imports[i] == job.imports[j] { return false } }
+            }
+            if (graph.supervised || graph.retained || !graph.worker.is_empty() || !graph.parent.is_empty() || job.reuse.is_some() || job.testing.is_some()) && job.recipe.is_empty() { return false }
+            if !valid_history(job, revision) { return false }
+            if job.reboot is .Some(r) && (!valid_reboot(r) || !graph.cancelled ||
+                graph.worker.is_empty() || graph.guest.is_some() || job.container.is_empty() ||
+                job.report.is_some() || !(job.phase is .Finished { outcome:.Cancelled, .. })) { return false }
+            if job.retry.is_some() && job.interrupted.is_none() { retries += 1 }
+            if job.interrupted is .Some(lost) {
+                if job.failure.is_some() || !token(lost.attempt) || !digest(lost.container) || !digest(job.recipe) ||
+                    lost.started.is_empty() || lost.finished.is_empty() || job.phase is .Reused { .. } ||
+                    readiness(graph, s, job.dependencies) != .Some(.Queued) { return false }
+                ids.push(lost.attempt.clone())
+                ids.push(lost.container.clone())
+                expected += 3
+                replacements += 1
+            }
+            if job.failure is .Some(first) {
+                ids.push(first.attempt.clone())
+                ids.push(first.container.clone())
+                expected += if first.choice.is_some() { 4i64 } else { 3i64 }
+            }
+            if !job.artifact.is_empty() && (!token(job.artifact) || !digest(job.recipe)) { return false }
+            if !job.artifact_files.is_empty() && (job.artifact.is_empty() || !valid_members(job.artifact_files)) { return false }
+            if !job.container.is_empty() {
+                if !digest(job.container) || !digest(job.recipe) ||
+                    (!(job.phase is .Running { .. }) && !(job.phase is .Finished { .. })) { return false }
+                ids.push(job.container.clone())
+                expected += 1
+            }
+            if job.report is .Some(r) && r.artifact is .Some(a) && a.bytes > artifact_limit(graph,r) {
+                return false
+            }
+            if job.report is .Some(result) && !(job.phase is .Reused { .. }) {
+                let .Finished { outcome, .. } = job.phase else { return false }
+                if !valid_report(result) || !matches_policy(job, result) ||
+                    (outcome != .Cancelled && (outcome is .Succeeded) != passed(result)) { return false }
+                if result.artifact.is_some() && job.artifact.is_empty() { return false }
+                if outcome == .Succeeded && !job.artifact.is_empty() && result.artifact.is_none() { return false }
+            }
+            let .Some(ready) = readiness(graph, s, job.dependencies) else { return false }
+            if job.failure.is_some() && ready != .Queued { return false }
+            ids.push(job.id.clone())
+            match job.phase {
+                .Reused { attempt } => {
+                    if !token(attempt) || graph.parent.is_empty() || !graph.passes.is_empty() ||
+                        job.reuse.is_none() || !job.started.is_empty() || !job.finished.is_empty() ||
+                        !reusable_inputs(graph, s, job) { return false }
+                    let .Some(result) = job.report else { return false }
+                    if !valid_report(result) || !matches_policy(job, result) || !passed(result) ||
+                        result.artifact.is_some() != !job.artifact.is_empty() { return false }
+                    ids.push(attempt.clone())
+                },
+                .Running { attempt } => {
+                    if !(ready is .Queued) || !token(attempt) { return false }
+                    if stopped && job.container.is_empty() { return false }
+                    expected += 1
+                    ids.push(attempt.clone())
+                },
+                .Finished { attempt, outcome } => {
+                    if !(ready is .Queued) || !token(attempt) { return false }
+                    if outcome == .Cancelled && (!stopped || (!job.container.is_empty() && !graph.cancelled && !draining(stage))) { return false }
+                    if outcome == .Cancelled && job.container.is_empty() {
+                        if job.report.is_some() { return false }
+                        expected += 1
+                    } else { expected += 2 }
+                    ids.push(attempt.clone())
+                },
+                .Cancelled => { if !stopped { return false } },
+                .AwaitingRetry => { if stopped { return false } },
+                .Exhausted => (),
+                _ => {
+                    if job.phase != ready || (stopped && job.phase != .Blocked) { return false }
+                },
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        for j in 0..i { if ids[i] == ids[j] { return false } }
+    }
+    if !graph.passes.is_empty() {
+        expected += graph.passes.len().to_i64() - 1
+        if !valid_passes(graph, count) { return false }
+        if rejection(graph) is .Some(fault) && fault.input_revision >= revision { return false }
+    }
+    let markers = if graph.passes.is_empty() { 1u64 } else { graph.passes.len() }
+    let closure = if waiting(graph).is_some() { 1u64 } else { 0u64 }
+    expected == revision && revision <= 64 && (count + replacements) * 3 + retries * 4 + markers + closure + 1 <= 64
+}
+
+pub fn needs_snapshot(graph: Graph) -> bool {
+    graph.retained || graph.supervised || graph.checkout.is_some() || !graph.parent.is_empty()
+}
+
+pub fn admissible(graph: Graph) -> bool {
+    if !graph.parent.is_empty() || !valid(graph, 1) { return false }
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if !job.started.is_empty() || !job.finished.is_empty() || job.report.is_some() { return false }
+        }
+    }
+    true
+}
+
+pub fn conclusion(graph: Graph) -> Option<Outcome> {
+    let failed = rejection(graph).is_some()
+    for stage in graph.stages {
+        for job in stage.jobs {
+            match job.phase {
+                .Finished { outcome, .. } => { if outcome is .Failed { failed = true } },
+                .Blocked | .Exhausted => failed = true,
+                .Cancelled | .Reused { .. } => (),
+                _ => return .None,
+            }
+        }
+    }
+    if graph.cancelled { return if failed { .Some(.Failed) } else { .Some(.Cancelled) } }
+    // Completing a producer and committing the next pass are separate
+    // durable transitions. Never advertise success between them.
+    if waiting(graph) is .Some(id) && prior(graph, graph.stages.len(), id) is .Some(.Finished { outcome: .Succeeded, .. }) {
+        return .None
+    }
+    if failed { .Some(.Failed) } else { .Some(.Succeeded) }
+}
+
+/// Assignment guards the observed run revision. A result is fenced by its
+/// own attempt ID, so a sibling finishing first never invalidates it.
+pub fn advance(graph: Graph, revision: i64, action: Action, fresh: str) -> Option<Graph> {
+    advance_at(graph, revision, action, fresh, "")
+}
+
+pub fn advance_at(graph: Graph, revision: i64, action: Action, fresh: str, now: str) -> Option<Graph> {
+    let next = graph.clone()
+    let changed = false
+    for s in 0..graph.stages.len() {
+        for j in 0..graph.stages[s].jobs.len() {
+            let current = graph.stages[s].jobs[j]
+            match action {
+                .Assign { job, revision: observed } => {
+                    if !graph.cancelled && current.id == job && current.phase is .Queued && observed == revision {
+                        next.stages[s].jobs[j].phase = .Running { attempt: fresh.clone() }
+                        changed = true
+                    }
+                },
+                .Complete { job, attempt, outcome } => {
+                    if current.id == job && current.phase is .Running { attempt: active } && active == attempt {
+                        let final = if graph.cancelled || draining(graph.stages[s]) { Outcome.Cancelled } else { outcome }
+                        next.stages[s].jobs[j].phase = .Finished { attempt: attempt.clone(), outcome: final }
+                        changed = true
+                    }
+                },
+            }
+        }
+    }
+    if !changed || !settle(mut next, now) || !valid(next, revision + 1) { return .None }
+    .Some(next)
+}

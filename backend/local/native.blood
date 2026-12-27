@@ -1,0 +1,379 @@
+namespace local
+
+/// A prepared sandbox has no process. Its ID commits to the complete
+/// assignment and a fresh nonce, even when re-preparing a discarded job.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Sandbox {
+    nonce: str, host: str, worker: str, image: str, run: str, assignment: Assignment,
+    @std.Json(omit_empty) leased: Option<bool> = .None,
+    @std.Json(omit_empty) budget: Option<NativeBudget> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NativeExit {
+    id: str, code: u8, stdout: str, stderr: str, memory: flow.MemoryState,
+    @std.Json(omit_empty) native: Option<flow.NativeUsage> = .None,
+    @std.Json(omit_empty) scratch: Option<flow.Scratch> = .None,
+    @std.Json(omit_empty) execution: Option<flow.Execution> = .None,
+    @std.Json(omit_empty) product: Option<flow.Artifact> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExitFile { record: NativeExit, digest: str }
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.exists(path) ?? fail problem("Cannot check native worker state")
+}
+
+priv fn native_identity(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = std.sys.Fs.resolve(root) ?? fail problem("Missing native runtime")
+    private_dir(path,false)?
+    let id = std.text.trim(read_file("$path/identity",65)?)
+    if !flow.digest(id) { fail problem("Invalid native worker identity") }
+    id
+}
+
+priv fn sandbox(root: str, id: str) -> Sandbox needs { std.sys.Fs } fails { Problem } {
+    if !flow.digest(id) { fail problem("Invalid sandbox ID") }
+    let raw = read_file("$root/attempts/$id/request",snapshots.SNAPSHOT_BYTES)?
+    let s = std.json.decode<Sandbox>(raw) ?? fail problem("Invalid native preparation")
+    if hash(raw) != id || std.json.encode(s) != raw || s.host != native_identity(root)? ||
+        !valid_budget(s.budget,s.worker,s.leased.is_some()) ||
+        !valid_workspace(s.run,s.assignment,s.budget) || !supported_image(s.image) ||
+        !valid_test_runtime(s.image,s.assignment,s.budget) {
+        fail problem("Native preparation changed")
+    }
+    s
+}
+
+priv fn preparation_label(root: str, id: str) -> str needs { std.sys.Fs } fails { Problem } {
+    request_digest(sandbox(root,id)?.assignment)
+}
+
+priv fn native_state(root: str, id: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = "$root/attempts/$id"
+    if present("$path/result")? {
+        let _ = native_exit(root,id)?
+        return "exited"
+    }
+    if present("$path/launch")? { return "running" }
+    if present("$path/consumed")? || present("$path/stop")? { fail problem("Native launch evidence missing") }
+    "created"
+}
+
+priv fn native_exit(root: str, id: str) -> NativeExit needs { std.sys.Fs } fails { Problem } {
+    let path = "$root/attempts/$id"
+    let launch = hash(read_file("$path/launch",1024)?)
+    if read_file("$path/consumed",64)? != launch { fail problem("Native launch marker changed") }
+    let prepared = sandbox(root,id)?
+    // Allow a base64 product plus up to six JSON bytes per output byte,
+    // the test and service records and the exit envelope.
+    let limit = match prepared.budget {
+        .None => 131072u64,
+        .Some(.LargeBuild) | .Some(.LinkedLargeBuild) => LARGE_COLLECT_LIMIT,
+        .Some(.BulkBuild) | .Some(.LinkedBulkBuild) => BULK_COLLECT_LIMIT,
+        .Some(_) => COLLECT_LIMIT,
+    }
+    let raw = read_file("$path/result",limit)?
+    let file = std.json.decode<ExitFile>(raw) ?? fail problem("Invalid native exit")
+    if file.record.id != id || std.json.encode(file) != raw ||
+        file.digest != hash("$launch:${std.json.encode(file.record)}") { fail problem("Native result identity mismatch") }
+    let expected: Option<flow.Scratch> = match prepared.assignment.task {
+        .Some(task) => task.scratch.clone(), .None => .None,
+    }
+    if file.record.scratch != expected { fail problem("Native result image mismatch") }
+    if file.record.product is .Some(product) {
+        let authorized = match prepared.budget {
+            .Some(.LargeBuild) | .Some(.BulkBuild) => file.record.execution.is_none(),
+            .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) => file.record.execution is .Some(flow.Execution { expired:false, .. }),
+            _ => false,
+        }
+        if !capture_enabled(prepared) || file.record.code != 0 || file.record.memory != .NoKill ||
+            !authorized ||
+            product.bytes == 0 || product.bytes > native_limits(prepared.budget).artifact_bytes || !flow.digest(product.digest) ||
+            file.record.stdout.len() > capture_overhead(native_limits(prepared.budget).stderr_bytes) {
+            fail problem("Invalid native product receipt")
+        }
+        let hashes = InputHashes { running:std.crypto.Sha256.new() }
+        inspect_mount(.Retained(path.clone()),product,[],mut hashes) ?? fail problem("Native product changed")
+    }
+    file.record
+}
+
+priv fn inspect_container(root: str, b: Binding, worker: str, pin: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !valid_binding(b) { fail problem("Invalid worker binding") }
+    let s = sandbox(root,b.container)?
+    if s.run != b.run || s.assignment.attempt != b.attempt || s.assignment.source != b.source ||
+        s.worker != worker || s.image != pin { fail problem("Uncertain sandbox identity; refusing to repeat work") }
+    native_state(root,b.container)?
+}
+
+/// Serialize publication and retirement with directory scans across all
+/// enrollments. The worker enrollment lock, when used, always comes first.
+priv fn inventory_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open("$root/attempts",.ReadNonBlockNoFollow) ?? fail problem("Missing native inventory")
+    if (try std.sys.Fs.lock(fd,.Exclusive)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        fail problem("Cannot lock native inventory")
+    }
+    move fd
+}
+
+priv fn inventory_ids(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let entries = std.sys.Fs.list("$root/attempts") ?? fail problem("Cannot read native inventory")
+    let ids: Vec<str> = []
+    for entry in entries {
+        if !flow.digest(entry.name) { fail problem("Invalid native inventory") }
+        ids.push(entry.name.clone())
+    }
+    ids
+}
+
+priv enum InventoryScope { Capacity, Exited { run: str, source: str } }
+
+priv fn native_inventory(root: str, worker: str, scope: InventoryScope) -> str needs { std.sys.Fs } fails { Problem } {
+    let guard = inventory_lock(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let listing = ""
+    for id in inventory_ids(root)? {
+        let s = sandbox(root,id)?
+        if s.worker != worker { continue }
+        if scope is .Capacity { listing.push("$id\n"); continue }
+        if scope is .Exited { run, source } && s.run == run && s.assignment.source == source &&
+            native_state(root,id)? == "exited" { listing.push("$id ${s.assignment.name}\n") }
+    }
+    listing
+}
+
+priv fn locate(root: str, b: Binding, request: str, worker: str, pin: str) -> Answer
+    needs { std.sys.Fs } fails { Problem } {
+    if !flow.token(b.run) || !flow.token(b.attempt) || !flow.digest(b.source) ||
+        (!b.container.is_empty() && !flow.digest(b.container)) || (!request.is_empty() && !flow.digest(request)) {
+        fail problem("Invalid cleanup scope")
+    }
+    let guard = inventory_lock(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let found = ""
+    for id in inventory_ids(root)? {
+        let s = sandbox(root,id)?
+        if s.assignment.attempt != b.attempt && id != b.container { continue }
+        if !found.is_empty() || (!b.container.is_empty() && id != b.container) ||
+            (b.container.is_empty() && request.is_empty()) {
+            fail problem("Native cleanup inventory mismatch")
+        }
+        if !request.is_empty() && request_digest(s.assignment) != request { fail problem("Prepared assignment mismatch") }
+        found = id.clone()
+    }
+    if found.is_empty() { return .Absent }
+    let bound = b.clone()
+    bound.container = found.clone()
+    let state = inspect_container(root,bound,worker,pin)?
+    .Located { container: found, state }
+}
+
+priv fn sync_native(dir: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail problem("Cannot sync native inventory")
+}
+
+priv fn has_products(a: Assignment) -> bool {
+    for i in 0..(a.files.len()/2) { if a.files[i*2+1].starts_with("@") { return true } }
+    false
+}
+
+/// The transport never supplies a filesystem path. The stable assignment
+/// and journal include each digest in workspace order, never the payload.
+priv enum ProductSource {
+    Store(str), Delivered(Vec<Vec<u8>>),
+    Checkpoints { dir: str, transfer: InputTransfer, layout: InputLayout },
+}
+
+priv fn transferred_products(a: Assignment, products: [str], limit: u64 = flow.BUILD_ARTIFACT_LIMIT) -> Option<Vec<Vec<u8>>> {
+    let result: Vec<Vec<u8>> = []
+    let total = 0u64
+    if products.len() > 8 { return .None }
+    for i in 0..(a.files.len()/2) {
+        let .Ok(id) = try std.text.strip_prefix(a.files[i*2+1],"@") else { continue }
+        if result.len() >= products.len() { return .None }
+        let text = products[result.len()]
+        if text.len() > ((limit-total+2)/3)*4 { return .None }
+        let bytes = std.enc.base64_decode_vec(text,.Standard) ?? return .None
+        total += bytes.len()
+        if bytes.len() <= 32768 || total > limit ||
+            hash(bytes) != id || std.enc.base64_str(bytes,.Standard) != text { return .None }
+        result.push(bytes)
+    }
+    if result.len() != products.len() { return .None }
+    .Some(result)
+}
+
+test "remote products match ordered references and share one transfer allowance" {
+    let first = std.text.repeat("x",524288)
+    let second = std.text.repeat("y",524288)
+    let x = std.enc.base64_str(std.bytes.of_str(first),.Standard)
+    let y = std.enc.base64_str(std.bytes.of_str(second),.Standard)
+    let a = Assignment { name:"danube-run-a",attempt:"a",job:"pack",source:IMAGE,script:"true",
+        args:[""],files:["one","@${hash(first)}","small","AA==","two","@${hash(second)}"],
+        container:"",recover:false,exporting:false }
+    assert transferred_products(a,[x.clone(),y.clone()]).is_some()
+    assert transferred_products(a,[y.clone(),x.clone()]).is_none()
+    assert transferred_products(a,[x.clone()]).is_none()
+    assert transferred_products(a,[x.clone(),"?"]).is_none()
+    assert transferred_products(a,[x.clone(),y.clone(),x.clone()]).is_none()
+    a.files.push("three")
+    a.files.push("@${hash(first)}")
+    assert transferred_products(a,[x.clone(),y.clone(),x.clone()]).is_none()
+    assert transferred_products(a,[x.clone(),y.clone(),x.clone()],flow.ARTIFACT_LIMIT).is_some()
+    a.files = ["small","@${hash("x")}"]
+    assert transferred_products(a,["eA=="]).is_none()
+}
+
+/// Only worker-owned copies are mounted; the store never enters Casket.
+priv fn stage_products(staging: str, source: ProductSource, a: Assignment, budget: Option<NativeBudget>) needs { std.sys.Fs } fails { Problem } {
+    let index = 0u64
+    let total = 0u64
+    for i in 0..(a.files.len()/2) {
+        let .Ok(id) = try std.text.strip_prefix(a.files[i*2+1],"@") else { continue }
+        let fd = std.sys.Fs.open("$staging/input$i",.CreateNew) ?? fail problem("Cannot create build input")
+        defer std.sys.Fs.close_quiet(move fd)
+        match source {
+            .Store(store) => {
+                if !store.starts_with("/") || !flow.digest(id) { fail problem("Missing artifact store") }
+                let stat = std.sys.Fs.lstat("$store/$id") ?? fail problem("Missing build input")
+                if !statefiles.single(stat) || stat.len > flow.ARTIFACT_LIMIT-total ||
+                    !direct_input(budget,stat.len,total+stat.len) { fail problem("Invalid local artifact size") }
+                copy_product(fd,store,flow.Artifact { digest:id.clone(),bytes:stat.len })?
+                total += stat.len
+            },
+            .Delivered(products) => {
+                if index >= products.len() || hash(products[index]) != id { fail problem("Build product mismatch") }
+                total += products[index].len()
+                if products[index].len() <= 32768 || total > native_limits(budget).artifact_bytes { fail problem("Invalid build input size") }
+                std.sys.Fs.write_all(fd,products[index]) ?? fail problem("Cannot stage build input")
+            },
+            .Checkpoints { dir,transfer,layout } => {
+                if (budget != .Some(.LinkedLargeBuild) && budget != .Some(.LinkedBulkBuild)) || index >= layout.files.len() ||
+                    layout.files[index].digest != id || layout.total > native_limits(budget).artifact_bytes {
+                    fail problem("Invalid staged product")
+                }
+                let file = layout.files[index]
+                stage_checkpoint(fd,dir,transfer,file,total)?
+                total += file.bytes
+            },
+        }
+        index += 1
+        std.sys.set_file_mode(fd,0o444) ?? fail problem("Cannot restrict build input")
+        std.sys.Fs.sync(fd,.Stable) ?? fail problem("Cannot sync build input")
+    }
+    if source is .Checkpoints { layout, .. } && (total != layout.total || index != layout.files.len()) {
+        fail problem("Incomplete input staging")
+    }
+}
+
+/// Caller holds the inventory lock through the publication decision.
+priv fn existing_container(root: str, run: str, a: Assignment, worker: str, pin: str, slots: u64,
+    leased: bool, budget: Option<NativeBudget>) -> str needs { std.sys.Fs } fails { Problem } {
+    let occupied = 0u64
+    let found = ""
+    for id in inventory_ids(root)? {
+        let s = sandbox(root,id)?
+        if s.worker == worker { occupied += 1 }
+        if s.assignment.attempt != a.attempt { continue }
+        if !a.recover || !found.is_empty() || s.worker != worker || s.run != run || s.image != pin ||
+            (s.leased == .Some(true)) != leased || s.budget != budget ||
+            request_digest(s.assignment) != request_digest(a) || native_state(root,id)? != "created" {
+            fail problem("Uncertain preparation; refusing to repeat work")
+        }
+        found = id.clone()
+    }
+    if !found.is_empty() { return found }
+    if !worker.is_empty() && occupied >= slots { fail problem("Worker capacity exhausted") }
+    ""
+}
+
+priv fn prepare_container(root: str, run: str, a: Assignment, worker: str, pin: str, slots: u64, leased: bool,
+    budget: Option<NativeBudget>, source: ProductSource) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !valid_workspace(run,a,budget) || !valid_test_runtime(pin,a,budget) { fail problem("Invalid worker assignment") }
+    if !valid_budget(budget,worker,leased) { fail problem("Invalid native budget for worker") }
+    if worker.is_empty() != (source is .Store(_)) { fail problem("Unexpected product transport") }
+    preflight(root,pin)?
+    // Recovery may no longer have the original inputs. Look up a prepared
+    // copy first, but never carry a negative lookup across staging.
+    if a.recover {
+        let guard = inventory_lock(root)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let found = existing_container(root,run,a,worker,pin,slots,leased,budget)?
+        if !found.is_empty() { return found }
+    }
+    let nonce = std.text.trim(kernel_text("/proc/sys/kernel/random/uuid")?)
+    if nonce.len() != 36 || !flow.token(nonce) { fail problem("Missing sandbox nonce") }
+    let s = Sandbox { nonce, host: native_identity(root)?, worker: worker.clone(), image: pin.clone(),
+        run: run.clone(), assignment: a.clone(), leased: if leased { .Some(true) } else { .None }, budget }
+    let raw = std.json.encode(s)
+    if raw.len() > snapshots.SNAPSHOT_BYTES { fail problem("Oversized sandbox request") }
+    let id = hash(raw)
+    let staging = "$root/stage-$id"
+    std.sys.Fs.create_dir_mode(staging,0o700) ?? fail problem("Cannot stage native request")
+    defer { std.sys.Fs.remove_tree(staging) ?? () }
+    if has_products(a) {
+        stage_products(staging,source,a,budget)?
+        if !a.header.is_empty() { let _ = scratch_app(staging,a,budget)? }
+    }
+    std.sys.Fs.write_durable("$staging/request",raw,.Stable) ?? fail problem("Cannot persist native request")
+    let guard = inventory_lock(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let found = existing_container(root,run,a,worker,pin,slots,leased,budget)?
+    if !found.is_empty() { return found }
+    std.sys.Fs.rename(staging,"$root/attempts/$id") ?? fail problem("Cannot publish native request")
+    sync_native("$root/attempts")?
+    sync_native(root)?
+    id
+}
+
+priv fn detach_native(root: str, id: str, expected: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let guard = inventory_lock(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let _ = sandbox(root,id)?
+    // State is monotone for this nonce. A concurrent start installs the
+    // launch marker under this same lock before invoking systemd.
+    if (expected != "created" && expected != "exited") || native_state(root,id)? != expected {
+        fail problem("Container state changed before cleanup")
+    }
+    let trash = "$root/retired-$id"
+    std.sys.Fs.rename("$root/attempts/$id",trash) ?? fail problem("Cannot retire native sandbox")
+    sync_native("$root/attempts")?
+    sync_native(root)?
+    trash
+}
+
+/// The caller has already checked the expected state and binding. Inspect
+/// systemd outside the inventory lock, then require exactly that state again.
+priv fn remove_native(root: str, id: str, expected: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !flow.digest(id) || !unit_gone(id)? { fail problem("Native job still active") }
+    let trash = detach_native(root,id,expected)?
+    std.sys.Fs.remove_tree(trash) ?? fail problem("Cannot erase retired sandbox")
+    sync_native(root)?
+}
+
+priv fn wait_native(root: str, id: str) -> NativeExit needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let timeout = casket_timeout(native_limits(sandbox(root,id)?.budget)) + 5_000_000_000
+    let started = std.sys.Clock.now()
+    let inspect = started + 1_000_000_000
+    while std.sys.Clock.now()-started < timeout {
+        let path = "$root/attempts/$id"
+        if present("$path/result")? {
+            if unit_gone(id)? { return native_exit(root,id)? }
+        } else if std.sys.Clock.now() >= inspect {
+            if unit_gone(id)? && !present("$path/result")? {
+                fail problem("Native unit disappeared without a result; reconcile the original attempt")
+            }
+            inspect = std.sys.Clock.now() + 1_000_000_000
+        }
+        let delay = if std.sys.Clock.now()-started < 500_000_000 { 5i64 } else { 40i64 }
+        std.sys.Clock.sleep(std.time.millis(delay))
+    }
+    fail problem("No confirmed native exit; reconcile the original attempt")
+}

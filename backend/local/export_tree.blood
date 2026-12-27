@@ -1,0 +1,60 @@
+namespace local
+
+priv fn export_member(path: str, data: [u8], executable: bool) needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? fail problem("Cannot create artifact member")
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) ?? fail problem("Cannot write artifact member")
+    let mode = if executable { 0o700u32 } else { 0o600u32 }
+    std.sys.set_file_mode(fd,mode) ?? fail problem("Cannot set artifact member mode")
+    std.sys.Fs.sync(fd,.Stable) ?? fail problem("Cannot sync artifact member")
+    let stat = statefiles.inspect(fd,path) ?? fail problem("Invalid staged artifact member")
+    if stat.len != data.len() { fail problem("Staged artifact length changed") }
+}
+
+priv fn tree_destination(name: str) -> str needs { Channel, std.sys.Env, std.sys.Fs } fails { Problem } {
+    if !ci.file_path(name) || name.contains("/") { fail problem("Expected a visible directory name in the current directory") }
+    let root = std.sys.Fs.resolve(".") ?? fail problem("Cannot resolve export directory")
+    let state = std.sys.Fs.resolve(Channel.storage()?) ?? fail problem("Cannot resolve controller state")
+    let dest = if root == "/" { "/$name" } else { "$root/$name" }
+    if dest == state || dest.starts_with("$state/") || state.starts_with("$dest/") {
+        fail problem("Choose a destination outside Danube state")
+    }
+    let runtime = std.sys.Env.var("DANUBE_NATIVE_DIR") ?? ""
+    if !runtime.is_empty() {
+        let native = std.sys.Fs.resolve(runtime) ?? fail problem("Cannot resolve native runtime")
+        if dest == native || dest.starts_with("$native/") || native.starts_with("$dest/") {
+            fail problem("Choose a destination outside the native runtime")
+        }
+    }
+    "./$name"
+}
+
+/// file_members has checked the complete declaration, every digest and
+/// all byte ranges. Existing user content wins even at the final rename.
+priv fn export_tree(dest: str, entries: [flow.FileMember], data: [u8], executables: bool)
+    needs { ImageExport, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let id = std.Uuid.v4() ?? fail problem("Cannot allocate export name")
+    let staging = "./.danube-export-${id.text()}"
+    std.sys.Fs.create_dir_mode(staging,0o700) ?? fail problem("Cannot stage artifact directory")
+    let published = false
+    defer { if !published { std.sys.Fs.remove_tree(staging) ?? () } }
+    let created: Vec<str> = [staging.clone()]
+    for dir in directory_inventory(entries) {
+        if dir.prefix.is_empty() { continue }
+        let path = "$staging/${dir.prefix}"
+        std.sys.Fs.create_dir_mode(path,0o700) ?? fail problem("Cannot create artifact directory")
+        created.push(path)
+    }
+    for entry in entries {
+        if entry.kind == .Some(.Directory) { continue }
+        let bytes = data[entry.offset..entry.offset+entry.bytes]
+        export_member("$staging/${entry.name}",bytes,executables && entry.kind == .Some(.Executable))?
+    }
+    if !same_tree(compare_tree(staging,entries,executables)?) { fail problem("Staged artifact tree changed") }
+    for i in 0..created.len() {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(created[created.len()-1-i])) ?? fail problem("Cannot sync artifact directory")
+    }
+    publish_layout(staging,dest,"artifact")?
+    published = true
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(".")) ?? fail problem("Artifact directory published; cannot sync parent")
+}

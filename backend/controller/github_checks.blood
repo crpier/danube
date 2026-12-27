@@ -1,0 +1,229 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct CheckRow { sequence: i64, run: str, revision: i64, external_id: str, record: str, checksum: str }
+
+priv fn check_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE github_checks (run TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL, external_id TEXT UNIQUE NOT NULL, record TEXT NOT NULL, checksum TEXT NOT NULL, FOREIGN KEY(run,revision) REFERENCES transitions(run,revision))")?
+}
+
+priv fn checked_report(row: CheckRow) -> flow.CheckReceipt fails { sql.Error } {
+    if row.sequence <= 0 || row.record.len() > 2048 || sha(row.record) != row.checksum { fail sql.Error.Decode }
+    let r = std.json.decode<flow.CheckReceipt>(row.record) ?? fail sql.Error.Decode
+    if !flow.valid_check_receipt(r) || r.phase == .Unsent || std.json.encode(r) != row.record ||
+        r.external_id != row.external_id || r.verdict.run != .Some(row.run.clone()) ||
+        r.verdict.revision != row.revision { fail sql.Error.Decode }
+    r
+}
+
+/// Select by admission order, independent of fetch order and local refs.
+/// A redelivery points at the same run. Old generations and unfinished
+/// runs never enter the page. A zero cursor wraps back to the beginning.
+priv fn group_turn(q: flow.ReportScan) -> flow.ReportTurn needs { sql.Db } fails { sql.Error } {
+    let name = q.registration
+    let active = q.activation
+    sql.tx { mut tx: sql.Tx =>
+        let restored = read_recovery(tx)?
+        let generation = match restored { .None => "", .Some(r) => r.generation.clone() }
+        let floor = recovery_floor(restored)?
+        let after = if q.after > floor { q.after } else { floor }
+        let rows = tx.query_as<NumberedRun>(sql"SELECT DISTINCT r.number,r.id FROM github_pushes p JOIN deliveries d ON d.registration=p.registration AND d.delivery=p.delivery JOIN runs r ON r.id=d.run WHERE p.registration=$name AND p.activation=$active AND p.generation=$generation AND r.active=0 AND r.number>$after ORDER BY r.number LIMIT 32")?
+        let turn = flow.ReportTurn { through:0,subject:.None }
+        for row in rows {
+            let id = row.id
+            turn.through = row.number
+            if tx.query_opt<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks WHERE run=$id")? is .Some(saved) {
+                if checked_report(saved)?.phase == .Confirmed { continue }
+            }
+            let .Some(run) = load(tx,id)? else { fail sql.Error.Decode }
+            let .Some(c) = run.graph.checkout else { fail sql.Error.Decode }
+            if c.registration != name || c.activation != active || c.queue_base.is_empty() || c.merge_group.is_empty() {
+                fail sql.Error.Usage
+            }
+            turn.subject = .Some(flow.ValidationSubject { registration:name.clone(),activation:active.clone(),
+                commit:c.subject.clone(),merge_group:c.merge_group.clone() })
+            return turn
+        }
+        if rows.len() < 32 { turn.through = 0 }
+        turn
+    }?
+}
+
+/// A branch or PR can advance while a create is in flight. Inspect the
+/// journal independently of the mirror and of webhook delivery: polling
+/// can also admit a run. Only a separate Reconcile may contact GitHub.
+priv fn unknown_turn(q: flow.ReportScan) -> flow.ReportTurn needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let restored = read_recovery(tx)?
+        let floor = recovery_floor(restored)?
+        let generation = match restored { .None => "", .Some(r) => r.generation.clone() }
+        // Walk only the bounded intent journal. Its cursor is independent
+        // of the admission number used to fence a restored installation.
+        let after = q.after
+        let rows = tx.query_as<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks WHERE rowid>$after ORDER BY rowid LIMIT 32")?
+        let turn = flow.ReportTurn { through:0,subject:.None }
+        for row in rows {
+            let receipt = checked_report(row)?
+            turn.through = row.sequence
+            let subject = receipt.verdict.subject
+            if receipt.phase != .Unknown || receipt.generation != generation || !subject.merge_group.is_empty() ||
+                subject.registration != q.registration || subject.activation != q.activation { continue }
+            let id = row.run
+            if tx.scalar<i64>(sql"SELECT number FROM runs WHERE id=$id")? <= floor { continue }
+            turn.subject = .Some(subject.clone())
+            return turn
+        }
+        if rows.len() < 32 { turn.through = 0 }
+        turn
+    }?
+}
+
+/// GitHub identifies this check by App, context and commit. Two distinct
+/// group names can point to the same SHA. An unknown write for one must
+/// fence the other even if the provider's listing is still empty.
+priv fn context_available(tx: sql.Tx, subject: flow.ValidationSubject) -> bool needs { sql.Db } fails { sql.Error } {
+    if subject.merge_group.is_empty() { return true }
+    let name = subject.registration
+    let commit = subject.commit
+    let rows = tx.query_as<CheckRow>(sql"SELECT DISTINCT c.rowid AS sequence,c.run,c.revision,c.external_id,c.record,c.checksum FROM github_checks c JOIN deliveries d ON d.run=c.run WHERE d.registration=$name AND d.observed=$commit LIMIT 4097")?
+    if rows.len() > 4096 { fail sql.Error.Usage }
+    for row in rows {
+        let receipt = checked_report(row)?
+        let other = receipt.verdict.subject
+        if other.activation == subject.activation && other.commit == commit && receipt.phase != .Pending { return false }
+    }
+    true
+}
+
+priv fn report_matches(tx: sql.Tx, run: Run, v: flow.ValidationVerdict) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = run.graph.checkout else { return false }
+    let event = flow.validation_event(v.subject)
+    if c.tag.is_some() || !flow.matches_event(event,run.graph) || c.definition != v.definition || run.source != v.source ||
+        run.revision != v.revision || v.run != .Some(run.id.clone()) || !run.graph.imports.is_empty() { return false }
+    let matches = match flow.conclusion(run.graph) {
+        .Some(.Succeeded) => v.state == .Succeeded, .Some(.Failed) => v.state == .Failed,
+        .Some(.Cancelled) => v.state == .Cancelled, .None => false,
+    }
+    let key = flow.check_key(event)
+    matches && tx.scalar_opt<str>(sql"SELECT run FROM transitions WHERE revision=1 AND request_key=$key")? == v.run
+}
+
+@derive(std.Json)
+priv struct CheckBacklog {
+    pending: i64 = 0, unknown: i64 = 0,
+    @std.Json(omit_empty) first_unknown: Option<flow.ValidationSubject> = .None,
+}
+
+priv fn audit_checks(tx: sql.Tx, history: Activations) -> CheckBacklog needs { sql.Db } fails { sql.Error } {
+    let backlog = CheckBacklog {}
+    let rows = tx.query_as<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks ORDER BY rowid LIMIT 4097")?
+    if rows.len() > 4096 { fail sql.Error.Usage }
+    for row in rows {
+        let r = checked_report(row)?
+        let q = r.verdict.subject
+        let info = history.records.get(q.activation) ?? fail sql.Error.Decode
+        let .Some(run) = load(tx,row.run)? else { fail sql.Error.Decode }
+        if info.app <= 0 || info.name != q.registration || !report_matches(tx,run,r.verdict)? { fail sql.Error.Decode }
+        if r.phase == .Pending { backlog.pending += 1 }
+        if r.phase == .Unknown {
+            backlog.unknown += 1
+            if backlog.first_unknown.is_none() { backlog.first_unknown = .Some(q.clone()) }
+        }
+    }
+    backlog
+}
+
+/// All mutations compare the complete previous receipt. No provider
+/// request runs inside a transaction. Restored history is never sendable.
+priv fn report_state(tx: sql.Tx, v: flow.ValidationVerdict) -> Option<flow.CheckReceipt>
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = v.run else { return .None }
+    let .Some(run) = load(tx,id)? else { return .None }
+    if !report_matches(tx,run,v)? { return .None }
+    let restored = read_recovery(tx)?
+    if archived_run(restored,run.number)?.is_some() { return .None }
+    let generation = match restored { .None => "", .Some(r) => r.generation.clone() }
+    if tx.query_opt<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks WHERE run=$id")? is .Some(row) {
+        let receipt = checked_report(row)?
+        if receipt.verdict != v || receipt.generation != generation { fail sql.Error.Decode }
+        return .Some(receipt)
+    }
+    .Some(flow.CheckReceipt { verdict:v.clone(),generation:generation.clone(),phase:.Unsent,
+        external_id:flow.check_correlation(v,generation) })
+}
+
+priv fn move_report(prior: flow.CheckReceipt, phase: flow.CheckPhase, provider: i64)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let next = prior.clone()
+    next.phase = phase
+    next.provider_id = provider
+    let allowed = match prior.phase {
+        .Unsent => phase == .Pending, .Pending => phase == .Unknown,
+        .Unknown => phase == .Confirmed, .Confirmed => false,
+    }
+    if !allowed || !flow.valid_check_receipt(next) { return false }
+    let id = next.verdict.run ?? return false
+    let revision = next.verdict.revision
+    let external = next.external_id
+    let record = std.json.encode(next)
+    let checksum = sha(record)
+    sql.tx_write { mut tx: sql.Tx =>
+        if report_state(tx,prior.verdict)? != .Some(prior.clone()) { return false }
+        if phase == .Unknown && !context_available(tx,prior.verdict.subject)? { return false }
+        if prior.phase == .Unsent {
+            if tx.scalar<i64>(sql"SELECT count(*) FROM github_checks")? >= 4096 { return false }
+            let _ = tx.exec(sql"INSERT INTO github_checks VALUES($id,$revision,$external,$record,$checksum)")?
+        } else {
+            let _ = tx.exec(sql"UPDATE github_checks SET record=$record,checksum=$checksum WHERE run=$id")?
+        }
+        report_state(tx,next.verdict)? == .Some(next.clone())
+    }?
+}
+
+priv layer JournalCheck(move reg: snapshots.Registration): githubapp.CheckGate
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } {
+    fn begin(receipt: flow.CheckReceipt, reference: githubapp.RemoteRefs) -> bool {
+        let .Some(repo) = reg.github else { return false }
+        let subject = receipt.verdict.subject
+        if receipt.phase != .Pending || !githubapp.app_matches(repo,reg.branch,subject.merge_group,subject.commit,reference) { return false }
+        let .Verdict(v) = original_verdict(subject) ?? return false else { return false }
+        if v != receipt.verdict { return false }
+        move_report(receipt,.Unknown,0) ?? false
+    }
+}
+
+priv fn github_check(q: flow.CheckRequest) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let subject = q.subject
+    if !flow.check_subject(subject) { return .Conflict }
+    let guard = registration_reader(subject.registration) ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move guard)
+    let (head,reg) = current_registration(subject.registration,subject.activation) ?? return .Conflict
+    let .Some(repo) = reg.github else { return .Conflict }
+    if head.paused || reg.tag.is_some() || repo.connection.is_none() ||
+        snapshots.github_source(repo,reg.branch,subject.merge_group).is_none() { return .Conflict }
+    let .Verdict(v) = original_verdict(subject)? else { return .Conflict }
+    if flow.check_conclusion(v.state).is_none() { return .Missing }
+    let current = sql.tx { mut tx: sql.Tx => report_state(tx,v)? }?
+    let .Some(r) = current else { return .Conflict }
+    let receipt = r.clone()
+    if q.action == .Status || receipt.phase == .Confirmed { return .GitHubCheck(flow.CheckResult { receipt }) }
+    if q.action == .Reconcile && receipt.phase != .Unknown { return .Conflict }
+    if receipt.phase == .Unsent {
+        if !move_report(receipt,.Pending,0)? { return .Conflict }
+        receipt.phase = .Pending
+    }
+    let state = std.sys.Fs.resolve(".") ?? return .Conflict
+    let result = provide { JournalCheck(reg.clone()) } { try githubapp.report(state,reg,receipt) }
+    let saved = sql.tx { mut tx: sql.Tx => report_state(tx,v)? }?
+    let .Some(last) = saved else { return .Conflict }
+    match result {
+        .Err(err) => .GitHubCheck(flow.CheckResult { receipt:last.clone(),problem:err.message.clone() }),
+        .Ok(id) => {
+            if last.phase != .Unknown || !move_report(last,.Confirmed,id)? { return .Conflict }
+            receipt.phase = .Confirmed
+            receipt.provider_id = id
+            .GitHubCheck(flow.CheckResult { receipt })
+        },
+    }
+}

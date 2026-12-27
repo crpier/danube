@@ -1,0 +1,55 @@
+namespace flow
+
+/// Shared by the pure trigger description and the host's Git readers.
+pub fn branch(name: str) -> bool {
+    if name.is_empty() || name.len() > 160 { return false }
+    for part in std.text.split(name, "/") {
+        if part.is_empty() || part.starts_with(".") || part.starts_with("-") || part.ends_with(".") ||
+            part.ends_with(".lock") || part.contains("..") { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.') { return false }
+        }
+    }
+    true
+}
+
+pub fn repository_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 192 { return false }
+    let parts = std.text.split(path, "/")
+    if parts.len() > 12 { return false }
+    for n in 0..parts.len() {
+        let part = parts[n]
+        if part.is_empty() || part.len() > 96 || part.starts_with(".") || part.starts_with("-") { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '.' || c == '_' || c == '-' ||
+                // Systemd template units are regular repository files, not
+                // response-file arguments. Only a terminal @.service is new.
+                (c == '@' && i > 0 && n+1 == parts.len() && i+9 == part.len() && part.ends_with("@.service"))) { return false }
+        }
+    }
+    true
+}
+
+pub fn distinct_paths(paths: [str]) -> bool {
+    if paths.is_empty() || paths.len() > 8 { return false }
+    for i in 0..paths.len() {
+        if !repository_path(paths[i]) { return false }
+        for j in 0..i {
+            if paths[i] == paths[j] || paths[i].starts_with("${paths[j]}/") ||
+                paths[j].starts_with("${paths[i]}/") { return false }
+        }
+    }
+    true
+}
+
+test "systemd templates are files, not arbitrary at-sign paths or refs" {
+    assert repository_path("backend/units/danube-track@.service")
+    for path in ["@.service","@input","foo@.service/bar","foo@@.service","a@b","foo@.service.bak"] {
+        assert !repository_path(path)
+    }
+    assert !branch("danube-track@.service")
+}

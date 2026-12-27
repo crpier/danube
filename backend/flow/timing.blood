@@ -1,0 +1,239 @@
+namespace flow
+
+/// Controller observations. In particular a binding is permission to
+/// launch, not proof that the process ran for the entire bound interval.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum TimingPhase {
+    Waiting, Queued, Assigned, Bound, AwaitingRetry, Finished, Cancelled, Blocked, Reused, Exhausted,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TimingStep {
+    pub phase: TimingPhase, pub from: u64,
+    @std.Json(omit_empty) pub attempt: str = "",
+    pub elapsed_ms: Option<i64> = .None,
+    @std.Json(omit_empty) pub native: Option<NativeUsage> = .None,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JobTiming { pub job: str, pub steps: Vec<TimingStep> = [] }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum ProfileMatch { Same, Similar }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JobEstimate {
+    pub job: str, pub milliseconds: i64, pub p95_ms: i64, pub samples: u64,
+    @std.Json(rename:"match") pub profile: ProfileMatch,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EstimateWindow { pub truncated: bool = false, pub jobs: Vec<JobEstimate> = [] }
+
+/// Job time sums overlapping intervals. Active and parallel time count
+/// each interval once, across all assigned and bound attempts.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TimingTotals {
+    pub waiting_ms: i64, pub queued_ms: i64, pub assigned_ms: i64, pub bound_ms: i64,
+    pub awaiting_retry_ms: i64, pub attempt_ms: i64, pub active_ms: i64, pub parallel_ms: i64,
+    pub peak_attempts: u64,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RunTiming {
+    pub run: str, pub revision: u64, pub terminal: bool,
+    pub recorded: Vec<str>, pub jobs: Vec<JobTiming>,
+    pub clock_regressed: bool = false, pub elapsed_ms: Option<i64> = .None,
+    pub totals: Option<TimingTotals> = .None,
+    @std.Json(omit_empty) pub critical_path: Option<Vec<PathSpan>> = .None,
+    @std.Json(omit_empty) pub guest: Option<GuestTiming> = .None,
+    @std.Json(omit_empty) pub estimates: Option<EstimateWindow> = .None,
+}
+
+/// A sum across sixteen jobs can exceed i64 nanoseconds even when all
+/// timestamps are valid. Carry fractional milliseconds across intervals.
+@derive(Copy)
+priv struct DurationSum { ms: i64 = 0, ns: i64 = 0 }
+
+priv fn add_duration(mut total: DurationSum, ns: i64) {
+    let remainder = total.ns + ns%1000000
+    total.ms += ns/1000000 + remainder/1000000
+    total.ns = remainder%1000000
+}
+
+/// Called only after checking step boundaries and clock order. Include
+/// the current revision in peak concurrency even if it has no duration.
+priv fn timing_totals(jobs: [JobTiming], stamps: [i64]) -> TimingTotals {
+    let counts: Vec<u64> = []
+    for _ in stamps { counts.push(0) }
+    let waiting = DurationSum {}
+    let queued = DurationSum {}
+    let assigned = DurationSum {}
+    let bound = DurationSum {}
+    let retry = DurationSum {}
+    let attempts = DurationSum {}
+    for job in jobs {
+        for i in 0..job.steps.len() {
+            let step = job.steps[i]
+            let start = step.from-1
+            let last = i+1 == job.steps.len()
+            let stop = if last { stamps.len() } else { job.steps[i+1].from-1 }
+            let ns = stamps[if last { stop-1 } else { stop }]-stamps[start]
+            match step.phase {
+                .Waiting => add_duration(mut waiting,ns),
+                .Queued => add_duration(mut queued,ns),
+                .Assigned => add_duration(mut assigned,ns),
+                .Bound => add_duration(mut bound,ns),
+                .AwaitingRetry => add_duration(mut retry,ns),
+                _ => (),
+            }
+            if step.phase == .Assigned || step.phase == .Bound {
+                add_duration(mut attempts,ns)
+                for j in start..stop { counts[j] += 1 }
+            }
+        }
+    }
+    let active = 0i64
+    let parallel = 0i64
+    let peak = 0u64
+    for i in 0..counts.len() {
+        if counts[i] > peak { peak = counts[i] }
+        if counts[i] == 0 || i+1 == counts.len() { continue }
+        let ns = stamps[i+1]-stamps[i]
+        active += ns
+        if counts[i] > 1 { parallel += ns }
+    }
+    TimingTotals { waiting_ms:waiting.ms,queued_ms:queued.ms,assigned_ms:assigned.ms,
+        bound_ms:bound.ms,awaiting_retry_ms:retry.ms,attempt_ms:attempts.ms,
+        active_ms:active/1000000,parallel_ms:parallel/1000000,peak_attempts:peak }
+}
+
+priv fn timed_phase(phase: TimingPhase) -> bool {
+    match phase {
+        .Waiting | .Queued | .Assigned | .Bound | .AwaitingRetry => true,
+        _ => false,
+    }
+}
+
+/// One-based revision boundaries keep simultaneous jobs independent.
+/// A terminal marker has no duration. An open span is measured only
+/// through the most recent committed transition, never a client clock.
+pub fn measure_run(mut view: RunTiming) -> bool {
+    if !token(view.run) || view.revision == 0 || view.revision > 64 || view.recorded.len() != view.revision ||
+        view.jobs.is_empty() || view.jobs.len() > 16 { return false }
+    let stamps: Vec<i64> = []
+    view.clock_regressed = false
+    for raw in view.recorded {
+        let t = std.time.parse_rfc3339(raw) ?? return false
+        if t.ns <= 0 || std.time.format_rfc3339(t) != raw { return false }
+        if !stamps.is_empty() && stamps[stamps.len()-1] > t.ns { view.clock_regressed = true }
+        stamps.push(t.ns)
+    }
+    if !measure_guest(mut view,stamps[0]) { return false }
+    let end = stamps[view.revision-1]
+    view.elapsed_ms = if view.clock_regressed { .None } else { .Some((end-stamps[0])/1000000) }
+    for i in 0..view.jobs.len() {
+        let job = view.jobs[i].clone()
+        if !token(job.job) || job.steps.is_empty() || job.steps.len() > view.revision { return false }
+        for j in 0..i { if view.jobs[j].job == job.job { return false } }
+        for k in 0..job.steps.len() {
+            let step = job.steps[k]
+            let attempt = step.phase == .Assigned || step.phase == .Bound || step.phase == .AwaitingRetry
+            if attempt && !token(step.attempt) { return false }
+            if !attempt && !step.attempt.is_empty() { return false }
+            if step.from == 0 || step.from > view.revision { return false }
+            let last = k+1 == job.steps.len()
+            if step.native is .Some(usage) {
+                if view.guest.is_some() || step.phase != .Bound || last || !valid_native_usage(usage) { return false }
+                let next = job.steps[k+1]
+                if next.phase != .Finished && next.phase != .Cancelled &&
+                    !(next.phase == .AwaitingRetry && next.attempt == step.attempt) { return false }
+            }
+            let through = if last { view.revision } else { job.steps[k+1].from }
+            if !last && (through <= step.from || through > view.revision || !timed_phase(step.phase) ||
+                job.steps[k+1].phase == step.phase) { return false }
+            if last && view.terminal && timed_phase(step.phase) { return false }
+            view.jobs[i].steps[k].elapsed_ms = if view.clock_regressed || !timed_phase(step.phase) { .None }
+                else { .Some((stamps[through-1]-stamps[step.from-1])/1000000) }
+        }
+    }
+    view.totals = if view.clock_regressed { .None } else { .Some(timing_totals(view.jobs.view_of(),stamps.view_of())) }
+    if view.critical_path is .Some(path) && !valid_path(view,path.view_of(),stamps.view_of()) { return false }
+    true
+}
+
+pub fn valid_timing(id: str, view: RunTiming) -> bool {
+    if view.run != id { return false }
+    if view.estimates is .Some(window) {
+        let next = 0u64
+        for item in window.jobs {
+            if item.milliseconds <= 0 || item.p95_ms < item.milliseconds || item.p95_ms > 9223372036854 ||
+                (item.samples == 1 && item.p95_ms != item.milliseconds) ||
+                item.samples == 0 || item.samples > 20 { return false }
+            while next < view.jobs.len() && view.jobs[next].job != item.job { next += 1 }
+            if next == view.jobs.len() { return false }
+            next += 1
+        }
+    }
+    let checked = view.clone()
+    measure_run(mut checked) && checked == view
+}
+
+test "native measurements require a closed binding and survive controller clock regression" {
+    let usage = NativeUsage { setup_us:10,casket_us:20,cpu_us:.Some(5) }
+    let t = RunTiming { run:"run",revision:4,terminal:true,
+        recorded:["2026-12-01T00:00:00Z","2026-12-01T00:00:01Z","2026-12-01T00:00:02Z","2026-12-01T00:00:01Z"],
+        jobs:[JobTiming { job:"build",steps:[TimingStep { phase:.Queued,from:1 },
+            TimingStep { phase:.Assigned,from:2,attempt:"a" },
+            TimingStep { phase:.Bound,from:3,attempt:"a",native:.Some(usage.clone()) },
+            TimingStep { phase:.Finished,from:4 }] }] }
+    assert measure_run(mut t) && t.clock_regressed && t.totals.is_none()
+    assert t.jobs[0].steps[2].elapsed_ms.is_none() && t.jobs[0].steps[2].native == .Some(usage.clone())
+    t.jobs[0].steps[1].native = .Some(usage)
+    assert !measure_run(mut t)
+    t.jobs[0].steps[1].native = .None
+    t.terminal = false
+    t.jobs[0].steps[3] = TimingStep { phase:.AwaitingRetry,from:4,attempt:"wrong" }
+    assert !measure_run(mut t)
+    t.jobs[0].steps[3].attempt = "a"
+    assert measure_run(mut t)
+    let _ = t.jobs[0].steps.pop()?
+    assert !measure_run(mut t)
+}
+
+test "timing sums attempts before rounding and counts overlapping wall time once" {
+    let stamps: Vec<i64> = [0,600000,1200000,1800000,3000000,4600000,6700000,8500000]
+    let jobs: Vec<JobTiming> = [
+        JobTiming { job:"a",steps:[TimingStep { phase:.Queued,from:1 },
+            TimingStep { phase:.Assigned,from:2,attempt:"a1" },TimingStep { phase:.Bound,from:3,attempt:"a1" },
+            TimingStep { phase:.AwaitingRetry,from:6,attempt:"a1" },TimingStep { phase:.Queued,from:7 },
+            TimingStep { phase:.Assigned,from:8,attempt:"a2" }] },
+        JobTiming { job:"b",steps:[TimingStep { phase:.Waiting,from:1 },
+            TimingStep { phase:.Assigned,from:4,attempt:"b1" },TimingStep { phase:.Cancelled,from:5 }] },
+        JobTiming { job:"c",steps:[TimingStep { phase:.Reused,from:1 }] },
+    ]
+    let totals = timing_totals(jobs.view_of(),stamps.view_of())
+    assert totals == TimingTotals { waiting_ms:1,queued_ms:2,assigned_ms:1,bound_ms:3,
+        awaiting_retry_ms:2,attempt_ms:5,active_ms:4,parallel_ms:1,peak_attempts:2 }
+    jobs.push(JobTiming { job:"d",steps:[TimingStep { phase:.Assigned,from:8,attempt:"d1" }] })
+    jobs.push(JobTiming { job:"e",steps:[TimingStep { phase:.Assigned,from:8,attempt:"e1" }] })
+    totals.peak_attempts = 3
+    assert timing_totals(jobs.view_of(),stamps.view_of()) == totals
+}
+
+test "aggregate job milliseconds stay exact across the full timestamp range" {
+    let jobs: Vec<JobTiming> = []
+    for i in 0..16 { jobs.push(JobTiming { job:"j$i",steps:[TimingStep { phase:.Bound,from:1,attempt:"a$i" }] }) }
+    let stamps: Vec<i64> = [1,9223372036854775807]
+    let totals = timing_totals(jobs.view_of(),stamps.view_of())
+    assert totals.active_ms == 9223372036854 && totals.parallel_ms == totals.active_ms
+    assert totals.peak_attempts == 16 && totals.attempt_ms == 147573952589676 && totals.bound_ms == totals.attempt_ms
+}

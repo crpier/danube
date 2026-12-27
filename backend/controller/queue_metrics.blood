@@ -1,0 +1,79 @@
+namespace controller
+
+/// Count each queued job independently against the same reservation ledger.
+/// Two jobs can both fit the last slot. This is a demand breakdown, never
+/// permission to launch or a claim that the worker is reachable.
+priv struct CapacitySample {
+    available: bool = true,
+    unrestricted: u64 = 0, guest: u64 = 0, placement: u64 = 0,
+    worker: u64 = 0, validator: u64 = 0, fits: u64 = 0,
+    pool: u64 = 0, registration: u64 = 0, project: u64 = 0, fleet_project: u64 = 0,
+}
+
+/// budget() can read all outstanding reservations for each pooled pin.
+/// Limit both distinct lookups and their worst-case combined row visits.
+priv fn within_capacity_sample(pins: u64, held: u64) -> bool {
+    pins <= 16 && held <= 128 && pins*held <= 256
+}
+
+priv fn sample_capacity(tx: sql.Tx, fleet: flow.Fleet, run: Run, count: u64, held: u64,
+    mut seen: Vec<ObservedBudget>, mut sample: CapacitySample) needs { sql.Db } fails { sql.Error } {
+    if !sample.available || count == 0 { return }
+    if fleet.generation.is_empty() { sample.unrestricted += count; return }
+    if !placement_allowed(tx,fleet,run)? { sample.placement += count; return }
+    if run.graph.guest.is_some() { sample.guest += count; return }
+    let pin = run.graph.worker
+    let index = for i in 0..seen.len() {
+        if seen[i].pin == pin { break i }
+    } else {
+        if !within_capacity_sample(seen.len()+1,held) { sample.available = false; return }
+        seen.push(ObservedBudget { pin:pin.clone(),budget:budget(tx,fleet,pin)? })
+        seen.len()-1
+    }
+    let b = seen[index].budget
+    if b.free == 0 { sample.worker += count; return }
+    if flow.pool_full_for(b,run.graph) {
+        let issue = flow.pool_constraint(b,run.graph) ?? fail sql.Error.Decode
+        match issue.scope {
+            .Pool => sample.pool += count,
+            .Registration => sample.registration += count,
+            .Project => sample.project += count,
+            .FleetProject => sample.fleet_project += count,
+        }
+    } else if flow.worker_slots(b,run.graph) == 0 { sample.validator += count }
+    else { sample.fits += count }
+}
+
+priv fn capacity_gauges(mut out: str, queued: Option<QueueSample>) {
+    let available = queued is .Some(q) && q.capacity.available
+    gauge(mut out,"capacity_sample_available","One when all queued jobs fit the capacity sampling budget.",
+        if available { "1" } else { "0" })
+    let .Some(sample) = queued else { return }
+    if !available { return }
+    let c = sample.capacity
+    let name = "danube_queued_jobs_by_capacity"
+    out.push("# HELP $name Queued jobs considered separately against current controller limits.\n# TYPE $name gauge\n")
+    for (label,value) in [("unrestricted",c.unrestricted),("guest",c.guest),("placement",c.placement),
+        ("worker",c.worker),("validator",c.validator),("fits",c.fits),("pool",c.pool),
+        ("registration",c.registration),("project",c.project),("fleet_project",c.fleet_project)] {
+        out.push("$name{capacity=\"$label\"} $value\n")
+    }
+}
+
+test "capacity samples never publish a partial set of queue constraints" {
+    assert within_capacity_sample(16,16) && within_capacity_sample(2,128)
+    assert !within_capacity_sample(17,0) && !within_capacity_sample(3,86)
+    let out = ""
+    capacity_gauges(mut out,.None)
+    assert out.contains("sample_available 0\n") && !out.contains("by_capacity")
+    out = ""
+    let q = QueueSample { queued:4,capacity:CapacitySample { available:false,pool:1 } }
+    capacity_gauges(mut out,.Some(q.clone()))
+    assert out.contains("sample_available 0\n") && !out.contains("by_capacity")
+    out = ""
+    q.capacity.available = true
+    q.capacity.fits = 3
+    capacity_gauges(mut out,.Some(q))
+    assert out.contains("sample_available 1\n") && out.contains("capacity=\"pool\"} 1\n")
+    assert out.contains("capacity=\"fits\"} 3\n") && out.contains("capacity=\"project\"} 0\n")
+}

@@ -1,0 +1,161 @@
+namespace controller
+
+/// Only a signed reader operation supplies an independent proof. The
+/// controller witnesses bearer sign-out and authenticated operator actions.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SignOutProof {
+    handle: str, login: flow.CheckLogin, port: i64, expires: str, signature: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Ending {
+    id: str, ended: flow.SessionEnd,
+    @std.Json(omit_empty) proof: Option<SignOutProof> = .None,
+}
+
+priv fn ending_tables(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE session_ends (seq INTEGER PRIMARY KEY CHECK(seq>0), id TEXT UNIQUE NOT NULL REFERENCES check_logins(id), body TEXT NOT NULL, previous TEXT NOT NULL, checksum TEXT NOT NULL)")?
+    let _ = tx.exec(sql"CREATE TABLE session_end_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), seq INTEGER NOT NULL, checksum TEXT NOT NULL)")?
+    let _ = tx.exec(sql"INSERT INTO session_end_head VALUES (1,0,'')")?
+}
+
+priv fn end_checksum(seq: i64, previous: str, body: str) -> str {
+    sha(std.bytes.of_str("danube-session-end-v1:$seq:$previous:$body"))
+}
+
+priv fn decode_ending(row: LoginRow) -> Ending fails { sql.Error } {
+    if row.seq < 1 || row.seq > 9007199254740991 || row.body.len() > 4096 ||
+        (if row.seq == 1 { !row.previous.is_empty() } else { !flow.digest(row.previous) }) ||
+        row.checksum != end_checksum(row.seq,row.previous,row.body) { fail sql.Error.Decode }
+    let record = std.json.decode<Ending>(row.body) ?? fail sql.Error.Decode
+    let signed = record.ended.reason == .SignOutAll || record.ended.reason == .SignOutOne
+    if record.id != row.id || !flow.digest(row.id) || std.json.encode(record) != row.body ||
+        signed != record.proof.is_some() { fail sql.Error.Decode }
+    let at = instant(record.ended.at)?
+    if record.proof is .Some(p) {
+        let expires = instant(p.expires)?
+        if !flow.digest(p.handle) || !flow.valid_check_login(p.login) || !p.login.browser.is_empty() || p.port < 1 || p.port > 65535 ||
+            p.signature.is_empty() || p.signature.len() > 1024 || at >= expires || expires-at > 30_000_000_000 {
+            fail sql.Error.Decode
+        }
+    }
+    record
+}
+
+priv fn ending_tail(tx: sql.Tx) -> JournalHead needs { sql.Db } fails { sql.Error } {
+    let head = tx.query_one<JournalHead>(sql"SELECT seq,checksum FROM session_end_head WHERE singleton=1")?
+    let last = tx.query_opt<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM session_ends ORDER BY seq DESC LIMIT 1")?
+    if last is .Some(row) {
+        if row.seq != head.seq || row.checksum != head.checksum { fail sql.Error.Decode }
+        let _ = decode_ending(row)?
+    } else if head.seq != 0 || !head.checksum.is_empty() { fail sql.Error.Decode }
+    head
+}
+
+priv fn match_ending(info: flow.SessionInfo, record: Ending) fails { sql.Error } {
+    if record.id != info.id || instant(record.ended.at)? < instant(info.signed_in)? ||
+        instant(record.ended.at)? >= instant(info.expires)? { fail sql.Error.Decode }
+    if record.proof is .Some(p) && (p.login.person != info.login.person ||
+        p.login.organization != info.login.organization) { fail sql.Error.Decode }
+}
+
+/// The reactor closes credentials before attempting storage. Failure
+/// returns 503 and never restores access. One transaction covers all
+/// affected authorizations, even across organizations for an operator.
+priv fn record_endings(ids: [str], reason: flow.EndReason, wall: i64, proof: Option<SignOutProof>)
+    needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() { return }
+    if ids.len() > 64 || ((reason == .SignOut || reason == .Revoke || reason == .SignOutOne) && ids.len() != 1) { fail sql.Error.Usage }
+    let ended = flow.SessionEnd { reason,at:utc(wall) }
+    sql.tx_write { mut tx: sql.Tx =>
+        let head = ending_tail(tx)?
+        let seq = head.seq
+        let previous = head.checksum.clone()
+        for id in ids {
+            let login = decode_login(tx.query_one<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM check_logins WHERE id=$id")?)?
+            let body = std.json.encode(Ending { id:id.clone(),ended:ended.clone(),proof:proof.clone() })
+            seq += 1
+            let checksum = end_checksum(seq,previous,body)
+            let row = LoginRow { seq,id:id.clone(),body:body.clone(),previous:previous.clone(),checksum:checksum.clone() }
+            match_ending(login.session,decode_ending(row)?)?
+            if tx.exec(sql"INSERT INTO session_ends(seq,id,body,previous,checksum) VALUES($seq,$id,$body,$previous,$checksum)")? != 1 {
+                fail sql.Error.Internal
+            }
+            previous = checksum
+        }
+        let old = head.checksum
+        if tx.exec(sql"UPDATE session_end_head SET seq=$seq,checksum=$previous WHERE singleton=1 AND checksum=$old")? != 1 {
+            fail sql.Error.Internal
+        }
+    }?
+}
+
+priv fn verify_ending(info: flow.SessionInfo, record: Ending)
+    needs { std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    match_ending(info,record)?
+    let .Some(p) = record.proof else { return }
+    let directory = login_roster(info.roster) ?? fail refuse("Missing bulk sign-out roster")
+    if !flow.login_installation(p.login,directory.installation) { fail refuse("Wrong bulk sign-out installation") }
+    let subject = p.login.check ?? fail refuse("Missing sign-out registration")
+    if !verified_readers(directory,subject.registration) { fail refuse("Invalid sign-out reader approval") }
+    let .Some(who) = flow.check_account(directory.roster,p.login) else { fail refuse("Unknown bulk sign-out identity") }
+    if who.membership_period != info.membership_period || instant(directory.installed)? > instant(p.expires)?-30_000_000_000 {
+        fail refuse("Invalid bulk sign-out membership")
+    }
+    let packet = flow.CheckChallenge { login:p.login.clone(),port:p.port,
+        challenge:login_nonce(p.handle,info.roster),expires:p.expires.clone() }
+    if record.ended.reason == .SignOutOne {
+        let intent = flow.CheckIntent.Sessions(.Revoke { id:info.id.clone() })
+        if p.login.diagnostic.is_some() || !AttemptVerifier.accepts(HostProof { purpose:.CheckSessions,key:who.key.clone(),
+            packet:flow.intent_packet(packet,intent),signature:p.signature.clone() }) { fail refuse("Invalid selected sign-out signature") }
+        return
+    }
+    if !AttemptVerifier.accepts(HostProof { purpose:.CheckSignOutAll,key:who.key.clone(),
+        packet:flow.check_packet(packet),signature:p.signature.clone() }) { fail refuse("Invalid bulk sign-out signature") }
+}
+
+priv fn session_ending(info: flow.SessionInfo) -> Option<flow.SessionEnd>
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let id = info.id
+    let row = sql.tx { mut tx: sql.Tx =>
+        let head = ending_tail(tx)?
+        let found = tx.query_opt<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM session_ends WHERE id=$id")?
+        if found is .Some(r) && r.seq > head.seq { fail sql.Error.Decode }
+        found
+    }?
+    let .Some(found) = row else { return .None }
+    let record = decode_ending(found)?
+    verify_ending(info,record)?
+    .Some(record.ended)
+}
+
+priv fn audit_endings(activations: Activations) needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { BackupError, sql.Error } {
+    let head = sql.tx { mut tx: sql.Tx => ending_tail(tx)? }?
+    let next = head.seq
+    let expected = head.checksum.clone()
+    while next > 0 {
+        let rows = sql.tx { mut tx: sql.Tx =>
+            tx.query_as<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM session_ends WHERE seq<=$next ORDER BY seq DESC LIMIT 16")?
+        }?
+        if rows.is_empty() { fail sql.Error.Decode }
+        for row in rows {
+            if row.seq != next || row.checksum != expected { fail sql.Error.Decode }
+            let record = decode_ending(row)?
+            let id = record.id
+            let login = sql.tx { mut tx: sql.Tx =>
+                decode_login(tx.query_one<LoginRow>(sql"SELECT seq,id,body,previous,checksum FROM check_logins WHERE id=$id")?)?
+            }?
+            if record.proof is .Some(p) {
+                let subject = p.login.check ?? fail refuse("Missing sign-out registration")
+                if !activation_known(activations,subject.registration,subject.activation) {
+                    fail refuse("Missing bulk sign-out activation")
+                }
+            }
+            verify_ending(login.session,record)?
+            expected = row.previous.clone()
+            next -= 1
+        }
+    }
+}

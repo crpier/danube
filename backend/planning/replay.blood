@@ -1,0 +1,60 @@
+namespace planning
+
+/// One fresh instance receives the original input and ordered answers. A
+/// process error cannot establish that the pipeline rejected a pass.
+pub fn replay(wasm: [u8], snap: snapshots.Snapshot, answers: Vec<ci.Answer>) -> Evaluation
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let .Some(pin) = snap.evaluator else { fail problem("Cannot replay a snapshot without an evaluator pin") }
+    if answers.is_empty() || answers.len() > 16 { fail problem("Invalid observation count") }
+    let (result, _) = evaluate(wasm, snap.module, .Replay(pin.clone()), answers,snap.plan.parameters)?
+    if result is .Proposed(p) && snapshots.denied_pass(p.plan,snap) is .Some(reason) { return .Rejected(reason) }
+    result
+}
+
+/// Decide the command size against the canonical key. A client cannot
+/// turn a valid pass into a refusal by padding a request.
+pub fn decision(work: flow.Work, evidence: str, result: Evaluation) -> flow.Command {
+    let key = "expand-${work.id}-${work.revision}"
+    let reason = flow.ReplayFailure.InvalidProposal
+    match result {
+        .Rejected(r) => { reason = r },
+        .Proposed(p) => {
+            if ci.graph(p.plan) is .Some(proposal) {
+                let batch = flow.Expansion { proposal:proposal.clone(), reads:p.plan.reads.clone(),
+                    waiting:p.plan.waiting.clone(), evidence:evidence.clone() }
+                if flow.expand(work.graph,work.revision,batch).is_some() {
+                    let cmd = flow.Command.Expand { key:key.clone(), run:work.id.clone(),
+                        source:work.source.clone(), revision:work.revision, batch }
+                    if std.json.encode(cmd).len() <= 32768 { return cmd }
+                }
+            }
+        },
+    }
+    .Reject { key, run:work.id.clone(), source:work.source.clone(), revision:work.revision, evidence:evidence.clone(), reason }
+}
+
+/// The controller derives the pending decision without accepting an
+/// answer, ordered read list, proposal or rejection reason from the driver.
+pub fn confirms(work: flow.Work, snap: snapshots.Snapshot, wasm: [u8], command: str) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let graph = work.graph
+    if graph.cancelled || graph.image != snap.image || graph.worker != snap.worker ||
+        graph.checkout != snap.checkout || graph.trial != snap.trial || graph.imports != snap.imports || graph.candidate != snap.candidate ||
+        graph.shard != snap.shard || graph.passes.is_empty() || graph.passes.len() > 16 { return false }
+    let first = graph.passes[0]
+    let .Some(initial) = ci.graph(snap.plan) else { return false }
+    if first.waiting != snap.plan.waiting || first.through != initial.stages.len() ||
+        (first.logged ?? 0u64) != initial.messages.len() || !flow.prefix(initial, graph) { return false }
+    let answers: Vec<ci.Answer> = []
+    let proof = ""
+    for pass in graph.passes {
+        let .Some(id) = pass.waiting else { return false }
+        let .Some(job) = flow.producer(graph,id,pass.through) else { return false }
+        let .Some(report) = job.report else { return false }
+        if report.image != snap.image || !flow.passed(report) { return false }
+        proof = flow.evidence(graph,id) ?? return false
+        answers.push(ci.Answer { job:id.clone(),stdout:report.stdout.clone() })
+    }
+    let result = replay(wasm,snap,answers) ?? return false
+    std.json.encode(decision(work,proof,result)) == command
+}

@@ -1,0 +1,38 @@
+namespace controller
+
+test "queue age starts again after a retry and excludes jobs waiting on dependencies" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let graph = flow.example()
+        graph.supervised = true
+        retry_fixture(graph)?
+        let now = instant(LIMIT_RETRY)?
+        let before = metric_gauges(now)?
+        assert before.contains("\ndanube_queued_jobs 1\n")
+        assert before.contains("\ndanube_oldest_queued_job_seconds 60.000000000\n")
+        assert commit(.Assign { key:"peer",run:"r",job:"web",revision:4 },"b",START_RETRY)? is .Accepted { .. }
+        assert commit(decision("retry",.Retry),"","2026-12-23T00:00:59Z")? is .Accepted { .. }
+        let after = metric_gauges(now)?
+        assert after.contains("\ndanube_queued_jobs 1\n")
+        assert after.contains("\ndanube_oldest_queued_job_seconds 1.000000000\n")
+        assert metric_gauges(instant(START_RETRY)?)?.contains("\ndanube_oldest_queued_job_seconds 0.000000000\n")
+    }
+}
+
+test "a large active set omits the queue sample until all runs fit again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        for i in 0..65 {
+            assert commit(.Start { key:"new-$i",source:"local" },"r-$i",START_RETRY)? is .Accepted { .. }
+        }
+        let now = instant(LIMIT_RETRY)?
+        let busy = metric_gauges(now)?
+        assert busy.contains("\ndanube_active_runs 65\n")
+        assert busy.contains("\ndanube_queue_sample_available 0\n")
+        assert !busy.contains("danube_queued_jobs") && !busy.contains("danube_oldest_queued_job_seconds")
+        assert commit(.Cancel { key:"stop",run:"r-0" },"",LIMIT_RETRY)? is .Accepted { .. }
+        let ready = metric_gauges(now)?
+        assert ready.contains("\ndanube_active_runs 64\n") && ready.contains("\ndanube_queue_sample_available 1\n")
+        assert ready.contains("\ndanube_queued_jobs 0\n")
+    }
+}

@@ -1,0 +1,73 @@
+namespace controller
+
+test "duration medians use the latest twenty positive samples before profile selection" {
+    let rows: Vec<DurationSample> = [
+        DurationSample { job:"other",milliseconds:800,same:true },
+        DurationSample { job:"unit",milliseconds:0,same:true },
+        DurationSample { job:"unit",milliseconds:11,same:true },
+        DurationSample { job:"unit",milliseconds:100,same:false },
+        DurationSample { job:"unit",milliseconds:10,same:true },
+        DurationSample { job:"unit",milliseconds:20,same:false },
+    ]
+    assert job_estimate("missing",rows.view_of()).is_none()
+    let .Some(mixed) = job_estimate("unit",rows.view_of()) else { assert false; return }
+    assert mixed.profile == .Similar && mixed.samples == 4 && mixed.milliseconds == 16 && mixed.p95_ms == 100
+    for i in 0..16 { rows.push(DurationSample { job:"unit",milliseconds:i.to_i64()+1,same:false }) }
+    rows.push(DurationSample { job:"unit",milliseconds:40,same:true })
+    let .Some(limited) = job_estimate("unit",rows.view_of()) else { assert false; return }
+    assert limited.profile == .Similar && limited.samples == 20 && limited.milliseconds == 10 && limited.p95_ms == 20
+    rows[3].same = true
+    let .Some(selected) = job_estimate("unit",rows.view_of()) else { assert false; return }
+    assert selected.profile == .Same && selected.samples == 3 && selected.milliseconds == 11
+}
+
+test "branch predictions use only verified earlier completions and survive overlapping work" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        assert route_delivery(branch_tip("a"),"first",START_RETRY)? is .Delivery(_)
+        let begin = "2026-12-23T00:00:01Z"
+        let bind = "2026-12-23T00:00:02Z"
+        assert commit(.Assign { key:"take",run:"first",job:"unit",revision:1 },"attempt",begin)? is .Accepted { .. }
+        let digest = std.text.repeat("d",64)
+        assert commit(.Bind { key:"bind",run:"first",attempt:"attempt",container:digest.clone() },"",bind)? is .Accepted { .. }
+        assert route_delivery(branch_tip("b"),"concurrent",bind)? is .Delivery(_)
+        let .Timing(before) = run_timing("concurrent",true)? else { assert false; return }
+        assert before.estimates == .Some(flow.EstimateWindow {})
+        let result = flow.Report { image:digest,code:0,stdout:"private",stderr:"",memory:.Some(.NoKill) }
+        let finished = "2026-12-23T00:00:03.23456789Z"
+        assert commit(.Report { key:"done",run:"first",job:"unit",attempt:"attempt",result },"",finished)? is .Accepted { .. }
+        let .Timing(first) = run_timing("first")? else { assert false; return }
+        assert flow.valid_timing("first",first)
+        assert first.critical_path == .Some([flow.PathSpan { kind:.Job,job:"unit",from:1,through:4,elapsed_ms:3234 }])
+        assert before.critical_path.is_none()
+        let .Timing(after) = run_timing("concurrent",true)? else { assert false; return }
+        assert before == after
+        assert route_delivery(branch_tip("c"),"next",finished)? is .Delivery(_)
+        let .Timing(next) = run_timing("next",true)? else { assert false; return }
+        let expected = flow.JobEstimate { job:"unit",milliseconds:2234,p95_ms:2234,samples:1,profile:.Same }
+        assert flow.valid_timing("next",next) && next.estimates == .Some(flow.EstimateWindow { jobs:[expected.clone()] })
+        let changed = next.clone()
+        changed.estimates = .Some(flow.EstimateWindow { jobs:[expected.clone(),expected.clone()] })
+        assert !flow.valid_timing("next",changed)
+        sql.exec_script("UPDATE transitions SET recorded='2026-12-23T00:00:00Z' WHERE run='first' AND revision=3")?
+        let .Timing(backward) = run_timing("first")? else { assert false; return }
+        assert backward.clock_regressed && backward.critical_path.is_none()
+        let .Timing(skew) = run_timing("next",true)? else { assert false; return }
+        assert skew.estimates == .Some(flow.EstimateWindow {})
+        sql.exec_script("UPDATE transitions SET attempt='other' WHERE run='first' AND revision=3")?
+        assert (try run_timing("next",true)).is_err()
+        assert run_timing("next")? is .Timing(_)
+    }
+}
+
+test "a bounded estimate window signals omitted admissions" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, UnsignedFixtures } {
+        bootstrap()?
+        for i in 0..65 {
+            assert commit(.Start { key:"start-$i",source:"local" },"r-$i",START_RETRY)? is .Accepted { .. }
+        }
+        assert route_delivery(branch_tip("a"),"latest",START_RETRY)? is .Delivery(_)
+        let .Timing(view) = run_timing("latest",true)? else { assert false; return }
+        assert view.estimates == .Some(flow.EstimateWindow { truncated:true })
+    }
+}

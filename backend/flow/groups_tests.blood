@@ -1,0 +1,44 @@
+namespace flow
+
+test "failure closes only its own stage and prevents binding an interrupted assignment" {
+    let graph = example()
+    graph.stages[0].on_failure = .Some(.StopStarting)
+    graph.stages[1].jobs.push(Job { id: "other", label: "Other", dependencies: [], phase: .Queued })
+    let .Some(a) = advance(graph, 1, .Assign { job: "api", revision: 1 }, "a") else { assert false; return }
+    let .Some(b) = advance(a, 2, .Assign { job: "web", revision: 2 }, "b") else { assert false; return }
+    let .Some(c) = advance_at(b, 3, .Complete { job: "api", attempt: "a", outcome: .Failed }, "", "now") else { assert false; return }
+    assert c.stages[0].jobs[1].phase is .Finished { outcome: .Cancelled, .. }
+    assert c.stages[0].jobs[1].finished == "now"
+    assert bind(c, 4, "b", std.text.repeat("e", 64)).is_none()
+    assert c.stages[1].jobs[0].phase == .Blocked
+    assert c.stages[1].jobs[1].phase == .Queued
+    assert conclusion(c).is_none()
+    c.stages[0].on_failure = .None
+    assert !valid(c, 4)
+}
+
+test "only cancel remaining withholds late success and allows prepared retirement" {
+    for policy in [OnFailure.StopStarting, OnFailure.CancelRemaining] {
+        let graph = example()
+        graph.stages[0].on_failure = .Some(policy)
+        graph.stages[0].jobs[1].recipe = std.text.repeat("b", 64)
+        graph.stages[1].jobs[0].dependencies = ["web"]
+        let id = std.text.repeat("e", 64)
+        let .Some(a) = advance(graph, 1, .Assign { job: "api", revision: 1 }, "a") else { assert false; return }
+        let .Some(b) = advance(a, 2, .Assign { job: "web", revision: 2 }, "b") else { assert false; return }
+        let .Some(c) = bind(b, 3, "b", id) else { assert false; return }
+        let .Some(d) = advance(c, 4, .Complete { job: "api", attempt: "a", outcome: .Failed }, "") else { assert false; return }
+        let .Some(done) = advance(d, 5, .Complete { job: "web", attempt: "b", outcome: .Succeeded }, "") else { assert false; return }
+        if policy == .StopStarting {
+            assert retire(d, 5, "b", id, "now").is_none()
+            assert successful(done.stages[0].jobs[1])
+            assert done.stages[1].jobs[0].phase == .Queued
+        } else {
+            let .Some(stopped) = retire(d, 5, "b", id, "now") else { assert false; return }
+            assert stopped.stages[1].jobs[0].phase == .Blocked
+            assert done.stages[0].jobs[1].phase is .Finished { outcome: .Cancelled, .. }
+            assert done.stages[1].jobs[0].phase == .Blocked
+            assert conclusion(done) == .Some(.Failed)
+        }
+    }
+}

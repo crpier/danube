@@ -1,0 +1,99 @@
+namespace githubapp
+
+/// Unauthenticated reads of the public GitHub REST API share one quota
+/// across repositories. The controller is the sole writer. CLI-only
+/// observations honor the same deadline without changing the installation.
+@derive(Copy)
+priv enum PublicUse { Confirmation, Observation }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RateLimit { observed: i64, until: i64 }
+
+priv const LIMIT_TRAILER: str = "%{onerror}\n%header{x-ratelimit-remaining}\n%header{x-ratelimit-reset}\n%header{retry-after}"
+
+priv fn seconds(value: str) -> Option<i64> {
+    let n = std.num.parse_i64(value) ?? return .None
+    if n < 0 || "$n" != value { return .None }
+    .Some(n)
+}
+
+/// curl --fail suppresses the response body. Only parse this error-only
+/// trailer on exit 22, never by looking for a marker in successful JSON.
+priv fn limited(raw: str, now: i64) -> Option<RateLimit> {
+    if now <= 0 || now > 9223372036-86401 || raw.len() > 128 { return .None }
+    let fields = std.text.split(raw,"\n")
+    if fields.len() != 5 || !fields[0].is_empty() || (fields[1] != "403" && fields[1] != "429") { return .None }
+    let retry = seconds(fields[4]) ?? 0i64
+    if fields[1] == "403" && fields[2] != "0" && retry == 0 { return .None }
+    let until = now
+    if retry > 0 && retry <= 86400 { until = now+retry }
+    if fields[2] == "0" {
+        let reset = seconds(fields[3]) ?? 0i64
+        if reset > until && reset <= now+86400 { until = reset }
+    }
+    if until == now { until += 60 }
+    // Include the entire final second: HTTP dates have second precision.
+    .Some(RateLimit { observed:now,until:until+1 })
+}
+
+priv fn limit_error(limit: RateLimit, scope: str) -> Error {
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns:limit.until*1_000_000_000 })
+    problem("$scope rate limit; retry at $time")
+}
+
+priv fn read_limit(path: str, scope: str, move invalid: Error) -> Option<Error> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? return .Some(problem("Cannot inspect GitHub rate limit"))) { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,128) ?? return .Some(invalid)
+    let body = data.into_str() ?? return .Some(invalid)
+    let value = std.json.decode<RateLimit>(body) ?? return .Some(invalid)
+    if value.observed <= 0 || value.until > 9223372036 || value.until <= value.observed ||
+        value.until-value.observed > 86401 || std.json.encode(value) != body { return .Some(invalid) }
+    let now = std.sys.Clock.wall().ns/1_000_000_000
+    if now < value.observed { return .Some(problem("Clock predates GitHub rate limit observation")) }
+    if now < value.until { return .Some(limit_error(value,scope)) }
+    .None
+}
+
+pub fn public_limit(state: str) -> Option<Error> needs { std.sys.Fs, std.sys.Clock } {
+    read_limit("$state/locks/github-public-limit","Public GitHub API",problem("Invalid public GitHub rate limit"))
+}
+
+priv fn public_get(state: str, purpose: PublicUse, repo: snapshots.GitHubRepository, path: str, limit: u64) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if public_limit(state) is .Some(err) { fail err }
+    let invalid = problem("Cannot read public GitHub reference")
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin","HOME=/nonexistent","LC_ALL=C"])
+    let trailer = "\n%{http_code}$LIMIT_TRAILER"
+    cmd.args = ["-q","--silent","--fail","--proto","=https","--max-time","5","--max-filesize","$limit",
+        "--header","Accept: application/vnd.github+json","--header","Cache-Control: no-cache",
+        "--write-out",trailer,"https://api.github.com/repositories/${repo.id}/$path"]
+    cmd.timeout_ns = 6_000_000_000
+    let out = std.sys.run_bytes(cmd,limit+4) ?? fail invalid
+    if out.timed_out || out.truncated { fail invalid }
+    let response = std.bytes.to_str(out.stdout) ?? fail invalid
+    if out.status is .Code { code:22 } {
+        let .Some(value) = limited(response,std.sys.Clock.wall().ns/1_000_000_000) else { fail invalid }
+        if purpose is .Confirmation {
+            std.sys.Fs.write_durable("$state/locks/github-public-limit",std.json.encode(value),.Stable)
+                ?? fail problem("Cannot persist public GitHub rate limit")
+        }
+        fail limit_error(value,"Public GitHub API")
+    }
+    if !(out.status is .Code { code:0 }) { fail invalid }
+    response.clone()
+}
+
+test "public rate limits distinguish forbidden reads, primary exhaustion and secondary throttling" {
+    assert limited("\n403\n3\n1500\n",1000).is_none()
+    assert limited("\n404\n0\n1500\n",1000).is_none()
+    assert limited("body\n403\n0\n1500\n",1000).is_none()
+    assert limited("\n403\n0\n1500\n",1000) is .Some(a) && a.until == 1501
+    assert limited("\n403\n0\n1500\n600",1000) is .Some(b) && b.until == 1601
+    assert limited("\n403\n3\n1500\n20",1000) is .Some(c) && c.until == 1021
+    assert limited("\n429\n3\n1500\n",1000) is .Some(d) && d.until == 1061
+    assert limited("\n429\n0\n999999999999\n-5",1000) is .Some(e) && e.until == 1061
+    assert limited("\n403\n0\n999\n",1000) is .Some(f) && f.until == 1061
+}

@@ -1,0 +1,406 @@
+{
+  "$id": "https://danube.example/contracts/setup.schema.json",
+  "title": "Danube initial setup commands and isolated recovery evidence",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "setup"
+        },
+        "context": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "revision": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "missing",
+            "enroll",
+            "expired",
+            "used",
+            "second",
+            "recovery",
+            "login",
+            "owner",
+            "project",
+            "worker",
+            "invited",
+            "inventory",
+            "ready",
+            "smoke",
+            "disconnected",
+            "backup",
+            "copying",
+            "incomplete",
+            "restore",
+            "source",
+            "connect",
+            "discovered",
+            "queued",
+            "running",
+            "cleanup",
+            "passed"
+          ]
+        },
+        "deadline": {
+          "$ref": "#/$defs/__schema2"
+        },
+        "replacement": {
+          "type": "boolean"
+        },
+        "secondKey": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "operator": {
+              "$ref": "#/$defs/__schema2"
+            },
+            "host": {
+              "$ref": "#/$defs/__schema2"
+            },
+            "orgName": {
+              "$ref": "#/$defs/__schema2"
+            },
+            "owner": {
+              "type": "boolean"
+            },
+            "maintainer": {
+              "type": "boolean"
+            },
+            "localAvailable": {
+              "type": "boolean"
+            },
+            "worker": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/__schema0"
+                },
+                "remote": {
+                  "type": "boolean"
+                },
+                "cpu": {
+                  "$ref": "#/$defs/__schema1"
+                },
+                "gib": {
+                  "$ref": "#/$defs/__schema1"
+                },
+                "slots": {
+                  "$ref": "#/$defs/__schema1"
+                },
+                "state": {
+                  "type": "string",
+                  "enum": ["invited", "checking", "offline", "ready"]
+                }
+              },
+              "required": ["id", "remote", "cpu", "gib", "slots", "state"],
+              "additionalProperties": false
+            },
+            "smoke": {
+              "type": "boolean"
+            },
+            "backup": {
+              "$ref": "#/$defs/__schema0"
+            },
+            "drilled": {
+              "type": "boolean"
+            },
+            "repo": {
+              "$ref": "#/$defs/__schema2"
+            },
+            "sourceAccess": {
+              "type": "boolean"
+            },
+            "connected": {
+              "type": "boolean"
+            },
+            "definition": {
+              "$ref": "#/$defs/__schema0"
+            },
+            "commit": {
+              "$ref": "#/$defs/__schema0"
+            },
+            "grants": {
+              "maxItems": 64,
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/__schema2"
+              }
+            },
+            "run": {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "$ref": "#/$defs/__schema1"
+                },
+                "jobs": {
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/__schema3"
+                  }
+                },
+                "deployments": {
+                  "type": "number",
+                  "const": 0
+                },
+                "releaseEligible": {
+                  "type": "boolean",
+                  "const": false
+                }
+              },
+              "required": ["number", "jobs", "deployments", "releaseEligible"],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "operator",
+            "host",
+            "orgName",
+            "owner",
+            "maintainer",
+            "localAvailable",
+            "smoke",
+            "drilled",
+            "repo",
+            "sourceAccess",
+            "connected",
+            "definition",
+            "commit",
+            "grants"
+          ],
+          "additionalProperties": false
+        },
+        "offers": {
+          "maxItems": 2,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema4"
+          }
+        }
+      },
+      "required": ["kind", "context", "revision", "phase", "replacement", "secondKey", "offers"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "revision": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "key": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "operation": {
+          "$ref": "#/$defs/__schema5"
+        }
+      },
+      "required": ["context", "revision", "key", "operation"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "revision": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "key": {
+          "$ref": "#/$defs/__schema0"
+        }
+      },
+      "required": ["context", "revision", "key"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "revision": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "key": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "operation": {
+          "$ref": "#/$defs/__schema5"
+        },
+        "result": {
+          "type": "string",
+          "const": "recorded"
+        }
+      },
+      "required": ["context", "revision", "key", "operation", "result"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "isolated_recovery"
+        },
+        "revision": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "viewer": {
+          "type": "string",
+          "const": "recovery_operator"
+        },
+        "ordinarySignIn": {
+          "type": "boolean",
+          "const": false
+        },
+        "dispatch": {
+          "type": "boolean",
+          "const": false
+        },
+        "oldContextAccepted": {
+          "type": "boolean",
+          "const": false
+        },
+        "generation": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "backupAt": {
+          "$ref": "#/$defs/__schema2"
+        },
+        "lastKnownActivity": {
+          "$ref": "#/$defs/__schema2"
+        },
+        "checks": {
+          "minItems": 3,
+          "maxItems": 3,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema6"
+          }
+        },
+        "publication": {
+          "type": "string",
+          "enum": ["unknown", "verified"]
+        },
+        "writes": {
+          "type": "number",
+          "const": 0
+        },
+        "audit": {
+          "type": "string",
+          "enum": ["incomplete", "reconciled"]
+        }
+      },
+      "required": [
+        "kind",
+        "revision",
+        "viewer",
+        "ordinarySignIn",
+        "dispatch",
+        "oldContextAccepted",
+        "generation",
+        "backupAt",
+        "lastKnownActivity",
+        "checks",
+        "publication",
+        "writes",
+        "audit"
+      ],
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "__schema0": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$"
+    },
+    "__schema1": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
+    "__schema2": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "__schema3": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/__schema2"
+        },
+        "attempt": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "worker": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "seconds": {
+          "$ref": "#/$defs/__schema1"
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "__schema4": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/__schema5"
+        },
+        "effects": {
+          "minItems": 1,
+          "maxItems": 8,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema2"
+          }
+        }
+      },
+      "required": ["operation", "effects"],
+      "additionalProperties": false
+    },
+    "__schema5": {
+      "type": "string",
+      "enum": [
+        "organization",
+        "project",
+        "local",
+        "remote",
+        "smoke",
+        "backup",
+        "retry",
+        "connect",
+        "enable"
+      ]
+    },
+    "__schema6": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": ["current_policy", "worker_inventory", "provider_history"]
+        },
+        "verified": {
+          "type": "boolean"
+        }
+      },
+      "required": ["id", "verified"],
+      "additionalProperties": false
+    }
+  }
+}

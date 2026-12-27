@@ -1,0 +1,45 @@
+namespace flow
+
+/// Development only: an explicit loopback port and one repository segment
+/// under danube-lab/. Never accept a URL, tag, auth challenge or credential.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TestRegistry { pub port: u64, pub repository: str }
+
+pub fn valid_registry(registry: TestRegistry) -> bool {
+    registry.port >= 1024 && registry.port <= 65535 && token(registry.repository) &&
+        !registry.repository.ends_with("-") && !registry.repository.contains("--")
+}
+
+pub fn registry_path(registry: TestRegistry) -> str {
+    "127.0.0.1:${registry.port}/danube-lab/${registry.repository}"
+}
+
+/// A pending entry means the network operation may already have taken
+/// effect. Verification never authorizes a second write.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Publication {
+    pub target: str, pub revision: str, pub candidate: str, pub manifest: str,
+    pub registry: TestRegistry, pub verified_once: bool,
+    @std.Json(omit_empty) pub transfer: Option<Transfer> = .None,
+    @std.Json(omit_empty) pub organization: Option<OrganizationId> = .None,
+}
+
+pub fn valid_publication(record: Publication) -> bool {
+    if record.organization is .Some(org) && !token(org.name) { return false }
+    if record.transfer is .Some(t) && !valid_transfer(t,record.manifest) { return false }
+    valid_registry(record.registry) && token(record.target) && digest(record.revision) &&
+        digest(record.candidate) && digest(record.manifest)
+}
+
+test "a test repository cannot select a host, path, tag or alternate protocol" {
+    let dest = TestRegistry { port: 5000, repository: "pair-1" }
+    assert valid_registry(dest)
+    assert registry_path(dest) == "127.0.0.1:5000/danube-lab/pair-1"
+    for bad in ["", "other:latest", "host/name", "a?b", "foo-", "x--y", "x%2fy", ".."] {
+        assert !valid_registry(TestRegistry { port: 5000, repository: bad.clone() })
+    }
+    dest.port = 65536
+    assert !valid_registry(dest)
+}

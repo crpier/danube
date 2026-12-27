@@ -1,0 +1,132 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Verdict { Passed, Failed, Skipped }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Case {
+    pub name: str, pub result: Verdict,
+    @std.Json(omit_empty) pub file: str = "",
+    @std.Json(omit_empty) pub line: Option<u64> = .None,
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Coverage { Complete, Invalid, Missing, Partial }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tests { pub policy: Testing, pub coverage: Coverage, pub cases: Vec<Case> }
+
+pub fn valid_cases(cases: Vec<Case>) -> bool {
+    if cases.is_empty() || cases.len() > 32 { return false }
+    for item in cases {
+        if std.text.trim(item.name).is_empty() || !printable(item.name, 192) ||
+            !printable(item.message, 512) || !printable(item.file, 192) { return false }
+        if item.line is .Some(n) && (n == 0 || n > 2147483647 || item.file.is_empty()) { return false }
+        if !item.file.is_empty() {
+            if item.file.contains("\\") || item.file.contains(":") { return false }
+            for segment in std.text.split(item.file, "/") {
+                if segment.is_empty() || segment == "." || segment == ".." { return false }
+            }
+        }
+    }
+    std.json.encode(cases).len() <= 6144
+}
+
+pub fn valid_testing(policy: Testing) -> bool {
+    let .Some(names) = policy.inventory else { return true }
+    if policy.role != .Required || names.is_empty() || names.len() > 32 { return false }
+    for i in 0..names.len() {
+        if std.text.trim(names[i]).is_empty() || !printable(names[i], 192) { return false }
+        for j in 0..i { if names[j] == names[i] { return false } }
+    }
+    std.json.encode(names).len() <= 4096
+}
+
+/// Compare exact normalized names independently of order. Neither duplicate
+/// occurrences nor unrelated passing cases may stand in for a missing case.
+pub fn coverage_for(policy: Testing, cases: [Case]) -> Coverage {
+    let .Some(names) = policy.inventory else { return .Complete }
+    if names.len() != cases.len() { return .Partial }
+    for name in names {
+        let found = for item in cases { if item.name == name { break true } } else { false }
+        if !found { return .Partial }
+    }
+    .Complete
+}
+
+pub fn valid_tests(tests: Tests) -> bool {
+    if !valid_testing(tests.policy) { return false }
+    if tests.coverage == .Invalid || tests.coverage == .Missing { return tests.cases.is_empty() }
+    valid_cases(tests.cases) && tests.coverage == coverage_for(tests.policy, tests.cases)
+}
+
+pub fn matches_policy(job: Job, report: Report) -> bool {
+    if !report.stdout_log.is_empty() && job.stdout.is_none() { return false }
+    let name = match report.service { .Some(s) => s.name.clone(), .None => "" }
+    if name != job.service || job.scratch != report.scratch { return false }
+    match report.tests {
+        .None => job.testing.is_none(),
+        .Some(t) => job.testing == .Some(t.policy.clone()),
+    }
+}
+
+pub fn passing(tests: Tests) -> bool {
+    if tests.coverage != .Complete || !valid_tests(tests) { return false }
+    let ran = false
+    for item in tests.cases {
+        if item.result == .Failed || (item.result == .Skipped && tests.policy.inventory.is_some()) { return false }
+        if item.result == .Passed { ran = true }
+    }
+    ran
+}
+
+/// Keep the process exit separate from the result of the declared policy.
+pub fn passed(report: Report) -> bool {
+    if report.code != 0 || report.memory == .Some(.OutOfMemory) { return false }
+    if report.service is .Some(service) && service.state != .Ready { return false }
+    if report.tests is .Some(t) && t.policy.role == .Required { return passing(t) }
+    true
+}
+
+test "a memory kill invalidates successful output even when the shell and tests passed" {
+    let report = Report { image: std.text.repeat("d",64), code: 0, stdout: "partial", stderr: "",
+        tests: .Some(Tests { policy: Testing { format: .Json, role: .Required }, coverage: .Complete,
+            cases: [Case { name: "ok", result: .Passed }] }) }
+    assert valid_report(report) && passed(report)
+    report.memory = .Some(.NoKill)
+    assert valid_report(report) && passed(report)
+    report.memory = .Some(.OutOfMemory)
+    assert valid_report(report) && !passed(report)
+    report.artifact = .Some(Artifact { digest: std.text.repeat("a",64), bytes: 42 })
+    assert !valid_report(report)
+}
+
+test "an inventory must be nonempty, bounded, required and unambiguous" {
+    let rule = Testing { role: .Required, format: .Junit, inventory: .Some([]) }
+    assert !valid_testing(rule)
+    rule.inventory = .Some(["a", "a"])
+    assert !valid_testing(rule)
+    rule.inventory = .Some(["a", " "])
+    assert !valid_testing(rule)
+    rule.inventory = .Some([std.text.repeat("a", 193)])
+    assert !valid_testing(rule)
+    rule.inventory = .Some(["a", "b"])
+    assert valid_testing(rule)
+    let tests = Tests { policy: rule.clone(), coverage: .Complete, cases: [
+        Case { name: "b", result: .Passed }, Case { name: "a", result: .Passed },
+    ] }
+    assert valid_tests(tests) && passing(tests)
+    tests.cases[0].result = .Skipped
+    assert valid_tests(tests) && !passing(tests)
+    tests.cases[0].name = "a"
+    assert !valid_tests(tests)
+    tests.coverage = .Partial
+    assert valid_tests(tests) && !passing(tests)
+    rule.role = .Diagnostic
+    assert !valid_testing(rule)
+}

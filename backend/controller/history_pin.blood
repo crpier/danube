@@ -1,0 +1,224 @@
+namespace controller
+
+/// Keep this record and its independently trusted digest outside state.
+/// Only drained runs are eligible: their command streams and sets of
+/// direct producers are closed. Custody and authorizations may grow.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HistoryPin {
+    format: str = "danube-history-v5",
+    roster: str, suspended: bool = false,
+    sign_ins: JournalHead, session_ends: JournalHead, job_access: JournalHead,
+    runs: u64 = 0, commands: str = "", custody: Vec<u64> = [], receipts: str = "",
+    @std.Json(omit_empty) fleet: Option<JournalHead> = .None,
+    @std.Json(omit_empty) retirements: str = "",
+    @std.Json(omit_empty) sources: Option<SourceHistory> = .None,
+    @std.Json(omit_empty) guests: Option<JournalHead> = .None,
+    @std.Json(omit_empty) notices: Option<NoticeHistory> = .None,
+    @std.Json(omit_empty) reports: Option<ReportHistory> = .None,
+    @std.Json(omit_empty) releases: Option<ReleaseHistory> = .None,
+}
+
+priv fn valid_journal(head: JournalHead) -> bool {
+    if head.seq == 0 { return head.checksum.is_empty() }
+    head.seq > 0 && head.seq <= 9007199254740991 && flow.digest(head.checksum)
+}
+
+priv fn valid_pin(pin: HistoryPin) -> bool {
+    let version: u8 = match pin.format {
+        "danube-history-v1" => 1,
+        "danube-history-v2" => 2,
+        "danube-history-v3" => 3,
+        "danube-history-v4" => 4,
+        "danube-history-v5" => 5,
+        _ => return false,
+    }
+    if pin.guests.is_some() != (version >= 4) || pin.sources.is_some() != (version >= 3) { return false }
+    if pin.notices.is_some() != (version >= 5) || pin.runs > 4096 { return false }
+    if pin.reports.is_some() != (version >= 5) { return false }
+    if pin.releases.is_some() != (version >= 5) { return false }
+    if pin.releases is .Some(r) && (!valid_releases(r) || (pin.runs == 0 && !r.reviews.is_empty())) { return false }
+    if pin.reports is .Some(reports) && !valid_report_history(reports,pin.runs) { return false }
+    if pin.notices is .Some(h) && !valid_notice_history(h,pin.runs) { return false }
+    if pin.guests is .Some(g) && (!valid_journal(g) || g.seq > MAX_PROBES) { return false }
+    if pin.sources is .Some(s) && (!valid_source_history(s) || (version < 5 && !s.connections.is_empty())) { return false }
+    if version == 1 {
+        if pin.fleet.is_some() || !pin.retirements.is_empty() { return false }
+    } else {
+        let .Some(fleet) = pin.fleet else { return false }
+        if !valid_journal(fleet) || fleet.seq < 1 || fleet.seq > 1024*129 { return false }
+        if !pin.retirements.is_empty() && (pin.runs == 0 || !flow.digest(pin.retirements)) { return false }
+    }
+    if !valid_journal(pin.sign_ins) ||
+        !valid_journal(pin.session_ends) || !valid_journal(pin.job_access) ||
+        pin.session_ends.seq > pin.sign_ins.seq ||
+        pin.custody.len() > pin.runs*16 { return false }
+    if pin.roster.is_empty() {
+        if pin.sign_ins.seq > 0 || pin.suspended ||
+            (pin.runs == 0 && !(pin.fleet is .Some(f) && f.seq > 1) &&
+                !(pin.sources is .Some(s) && (!s.activations.is_empty() || !s.connections.is_empty()))) { return false }
+    } else if !flow.digest(pin.roster) { return false }
+    if pin.runs == 0 {
+        if !pin.commands.is_empty() || pin.job_access.seq > 0 { return false }
+    } else if !flow.digest(pin.commands) { return false }
+    if pin.custody.is_empty() { return pin.receipts.is_empty() }
+    for revision in pin.custody { if revision > 1024 { return false } }
+    flow.digest(pin.receipts)
+}
+
+/// The offline audit verified every canonical body, index, checksum and
+/// observer proof and refused open reservations. Include standalone probes
+/// and pre-assignment losses, which may have no entry in the run journal.
+priv fn guest_prefix(tx: sql.Tx, expected: Option<JournalHead>) -> Option<JournalHead>
+    needs { sql.Db } fails { sql.Error } {
+    let head = JournalHead { seq:0,checksum:"" }
+    let total = MAX_PROBES-remaining_probes(tx)?.to_i64()
+    while head.seq < total {
+        let after = head.seq
+        let end = probe_page_end(after,total)
+        let rows = tx.query_as<JournalHead>(sql"SELECT seq,checksum FROM guest_probes WHERE held=0 AND seq>$after AND seq<=$end ORDER BY seq")?
+        if rows.len().to_i64() != end-after { fail sql.Error.Decode }
+        for row in rows {
+            if row.seq != head.seq+1 || !flow.digest(row.checksum) { fail sql.Error.Decode }
+            head.seq = row.seq
+            head.checksum = sha("danube-guest-history-v1:${row.seq}:${head.checksum}:${row.checksum}")
+            if expected is .Some(old) && head.seq == old.seq && head.checksum != old.checksum { return .None }
+        }
+    }
+    if expected is .Some(old) && head.seq < old.seq { return .None }
+    .Some(head)
+}
+
+priv fn read_pin(path: str, digest: str) -> HistoryPin needs { std.sys.Fs } fails { BackupError } {
+    let bytes = bounded(path,.Object)?
+    if sha(bytes.view_of()) != digest { fail refuse("History digest mismatch") }
+    let text = bytes.into_str() ?? fail refuse("Invalid history encoding")
+    decode_pin(text)?
+}
+
+priv fn decode_pin(text: str) -> HistoryPin fails { BackupError } {
+    if text.len() > 1048576 { fail refuse("History record exceeds 1 MiB") }
+    let pin = std.json.decode<HistoryPin>(text) ?? fail refuse("Invalid history record")
+    if !valid_pin(pin) || "${std.json.encode(pin)}\n" != text { fail refuse("Invalid history record") }
+    pin
+}
+
+/// Full offline audit has already walked both login chains and all
+/// authorizations. Access events have just one stored head, so rebuild
+/// the exact prefix instead of comparing the current tail to an old one.
+priv fn journal_prefix(tx: sql.Tx, prior: HistoryPin, current: HistoryPin) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let signed = prior.sign_ins.seq
+    let ended = prior.session_ends.seq
+    let access = prior.job_access.seq
+    if signed > current.sign_ins.seq || ended > current.session_ends.seq || access > current.job_access.seq {
+        return false
+    }
+    if signed > 0 && tx.scalar<str>(sql"SELECT checksum FROM check_logins WHERE seq=$signed")? != prior.sign_ins.checksum {
+        return false
+    }
+    if ended > 0 && tx.scalar<str>(sql"SELECT checksum FROM session_ends WHERE seq=$ended")? != prior.session_ends.checksum {
+        return false
+    }
+    access_prefix(tx,access)?.checksum == prior.job_access.checksum
+}
+
+/// Revisions are positional in run admission order, then by job name.
+/// Each checksum binds the actual run, job, attempt and artifact digest.
+priv fn receipt_prefix(row: CustodyRow, events: [ChangeOfCustody], length: u64) -> str {
+    let prefix: Vec<ChangeOfCustody> = []
+    for i in 0..length { prefix.push(events[i].clone()) }
+    let copy = row.clone()
+    copy.history = std.json.encode(prefix)
+    custody_checksum(copy)
+}
+
+priv fn pin_runs(tx: sql.Tx, mut pin: HistoryPin, previous: Option<HistoryPin>) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs ORDER BY number LIMIT 4097")?
+    if keys.len() > 4096 { fail sql.Error.Usage }
+    if previous is .Some(old) && old.runs > keys.len() { return false }
+    let receipts = ""
+    for key in keys {
+        let id = key.id
+        let number = tx.scalar<i64>(sql"SELECT number FROM runs WHERE id=$id")?
+        let rows = tx.query_as<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id ORDER BY revision LIMIT 65")?
+        if rows.len() > 64 || rows.is_empty() || !flow.token(id) { fail sql.Error.Decode }
+        pin.commands = sha("danube-run-v1:${pin.commands}:$number:$id")
+        for row in rows {
+            pin.commands = sha("danube-command-v1:${pin.commands}:${std.json.encode(row)}")
+        }
+        let retired = tx.query_as<Reserved>(sql"SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations WHERE run=$id ORDER BY reserved LIMIT 33")?
+        if retired.len() > 32 { fail sql.Error.Decode }
+        for row in retired {
+            if row.released == 0 { fail sql.Error.Decode }
+            pin.retirements = sha("danube-retirement-v1:${pin.retirements}:${std.json.encode(row)}")
+        }
+        let producers = tx.query_as<CustodyRow>(sql"SELECT run,job,attempt,digest,history FROM custody WHERE run=$id ORDER BY job LIMIT 17")?
+        if producers.len() > 16 { fail sql.Error.Decode }
+        for row in producers {
+            let events = std.json.decode<Vec<ChangeOfCustody>>(row.history) ?? fail sql.Error.Decode
+            let index = pin.custody.len()
+            if previous is .Some(old) && pin.runs < old.runs {
+                if index >= old.custody.len() || old.custody[index] > events.len() { return false }
+                let part = receipt_prefix(row,events.view_of(),old.custody[index])
+                receipts = sha("danube-receipt-v1:$receipts:$part")
+            }
+            pin.receipts = sha("danube-receipt-v1:${pin.receipts}:${custody_checksum(row)}")
+            pin.custody.push(events.len())
+        }
+        pin.runs += 1
+        if previous is .Some(old) && pin.runs == old.runs &&
+            (pin.commands != old.commands || pin.custody.len() != old.custody.len() || receipts != old.receipts ||
+            (old.fleet.is_some() && pin.retirements != old.retirements)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Called only after audit(.Offline), under the same exclusive locks.
+priv fn history_pin(previous: Option<HistoryPin>, activations: Activations) -> HistoryPin
+    needs { sql.Db, std.sys.Fs } fails { BackupError, sql.Error } {
+    let roster = audit_roster(recovery()?)?
+    let suspended = !roster.is_empty() && !roster_pointer()?.suspension.is_empty()
+    if previous is .Some(old) && !old.roster.is_empty() {
+        let index = for i in 0..roster.len() {
+            if roster[i] == old.roster { break i }
+        } else { fail refuse("History divergence: prior roster observation missing") }
+        // A restore deliberately rotates the suspension nonce. Across
+        // revisions only a reset can reopen a suspended directory.
+        if old.suspended && (if index == 0 { !suspended } else { !share_roster(roster[index-1])?.reset }) {
+            fail refuse("History divergence: missing roster suspension or resumption")
+        }
+    }
+    let pin = sql.tx { mut tx: sql.Tx =>
+        let access = access_tail(tx)?
+        HistoryPin { roster:if roster.is_empty() { "" } else { roster[0].clone() },suspended,
+            sign_ins:login_tail(tx)?,session_ends:ending_tail(tx)?,
+            job_access:JournalHead { seq:access.seq,checksum:access.checksum } }
+    }?
+    if previous is .Some(old) && !(sql.tx { mut tx: sql.Tx => journal_prefix(tx,old,pin)? }?) {
+        fail refuse("History divergence: sign-ins, session endings or job authorizations")
+    }
+    let expected: Option<JournalHead> = match previous { .Some(old) => old.fleet.clone(), .None => .None }
+    pin.fleet = sql.tx { mut tx: sql.Tx => fleet_prefix(tx,expected)? }?
+    if pin.fleet.is_none() { fail refuse("History divergence: worker policy") }
+    let guests: Option<JournalHead> = match previous { .Some(old) => old.guests.clone(), .None => .None }
+    pin.guests = sql.tx { mut tx: sql.Tx => guest_prefix(tx,guests)? }?
+    if pin.guests.is_none() { fail refuse("History divergence: guest observations") }
+    let prior: Option<SourceHistory> = match previous { .Some(old) => old.sources.clone(), .None => .None }
+    pin.sources = .Some(source_history(activations,prior)?)
+    if !(sql.tx { mut tx: sql.Tx => pin_runs(tx,mut pin,previous)? }?) {
+        fail refuse("History divergence: completed runs, worker retirement or artifact custody")
+    }
+    pin.notices = sql.tx { mut tx: sql.Tx => pin_notices(tx,previous)? }?
+    if pin.notices.is_none() { fail refuse("History divergence: notifications or inbox acknowledgments") }
+    let reports: Option<ReportHistory> = match previous { .Some(old) => old.reports.clone(), .None => .None }
+    pin.reports = sql.tx { mut tx: sql.Tx => report_prefix(tx,reports)? }?
+    if pin.reports.is_none() { fail refuse("History divergence: GitHub check reports") }
+    let releases: Option<ReleaseHistory> = match previous { .Some(old) => old.releases.clone(), .None => .None }
+    pin.releases = .Some(release_history(releases)?)
+    if !valid_pin(pin) { fail refuse("Expected completed runs, a registration, a repository connection, a roster observation or a restricted fleet") }
+    pin
+}

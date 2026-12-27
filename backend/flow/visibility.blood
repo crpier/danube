@@ -1,0 +1,110 @@
+namespace flow
+
+/// Read-only, per-object evidence. A scan never confirms publication
+/// or changes the original authorization to upload.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum ObjectVisibility { Present, Missing, Invalid, Unavailable }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VisibilityRead { pub state: ObjectVisibility, pub at: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VisibilitySample { pub reads: Vec<VisibilityRead> }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VisibilityHistory {
+    pub binding: str, pub names: Vec<str>, pub samples: Vec<VisibilitySample> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VisibilityJournal { pub history: VisibilityHistory, pub checksum: str }
+
+pub const VISIBILITY_LIMIT: u64 = 128
+pub const VISIBILITY_BYTES: u64 = 262144
+
+pub fn publication_binding(record: Publication) -> str {
+    let immutable = record.clone()
+    immutable.verified_once = false
+    review_hash("danube-publication-v1:${std.json.encode(immutable)}")
+}
+
+pub fn visibility_prefix(history: VisibilityHistory, count: u64) -> Option<str> {
+    if count > history.samples.len() || count > VISIBILITY_LIMIT { return .None }
+    let sum = review_hash("danube-visibility-v1:${history.binding}:${std.json.encode(history.names)}")
+    for i in 0..count {
+        sum = review_hash("danube-visibility-sample-v1:$sum:${std.json.encode(history.samples[i])}")
+    }
+    .Some(sum)
+}
+
+pub fn valid_visibility(history: VisibilityHistory, record: Publication, names: [str]) -> bool {
+    if !valid_publication(record) || history.binding != publication_binding(record) || names.is_empty() ||
+        names.len() > 20 || names[names.len()-1] != record.manifest || history.names.len() != names.len() ||
+        history.samples.is_empty() || history.samples.len() > VISIBILITY_LIMIT { return false }
+    for i in 0..names.len() {
+        if names[i] != history.names[i] || !digest(names[i]) { return false }
+        for j in 0..i { if names[j] == names[i] { return false } }
+    }
+    let last = last_issue(record)
+    for sample in history.samples {
+        if sample.reads.len() != names.len() { return false }
+        for reading in sample.reads {
+            let at = transfer_time(reading.at) ?? return false
+            if at < last { return false }
+            last = at
+        }
+    }
+    true
+}
+
+pub fn visibility_text(history: VisibilityHistory) -> Option<str> {
+    let checksum = visibility_prefix(history,history.samples.len())?
+    let raw = std.json.encode(VisibilityJournal { history:history.clone(),checksum })
+    if raw.len() > VISIBILITY_BYTES { return .None }
+    .Some(raw)
+}
+
+pub fn visibility_history(raw: str, record: Publication, names: [str]) -> Option<VisibilityHistory> {
+    if raw.len() > VISIBILITY_BYTES { return .None }
+    let journal = std.json.decode<VisibilityJournal>(raw) ?? return .None
+    if !valid_visibility(journal.history,record,names) || visibility_text(journal.history)? != raw { return .None }
+    .Some(journal.history)
+}
+
+test "registry visibility binds the exact handoff, object order and every read across reconciliation" {
+    let blob = std.text.repeat("d",64)
+    let stamp = "2026-12-01T01:00:00Z"
+    let p = Publication { target:"stage",revision:std.text.repeat("a",64),candidate:std.text.repeat("b",64),
+        manifest:std.text.repeat("c",64),registry:TestRegistry {port:5000,repository:"app"},verified_once:false,
+        transfer:.Some(Transfer {roster:blob.clone(),at:stamp.clone(),missing:[]}) }
+    let names: Vec<str> = [blob.clone(),p.manifest.clone()]
+    let h = VisibilityHistory { binding:publication_binding(p),names:names.clone() }
+    assert !valid_visibility(h,p,names)
+    let sample = VisibilitySample { reads:[VisibilityRead { state:.Present,at:stamp.clone() },
+        VisibilityRead { state:.Unavailable,at:stamp.clone() }] }
+    h.samples.push(sample.clone())
+    let .Some(raw) = visibility_text(h) else { assert false; return }
+    p.verified_once = true
+    assert visibility_history(raw,p,names) == .Some(h.clone())
+    assert visibility_history(raw,p,[p.candidate.clone(),p.manifest.clone()]).is_none()
+    assert visibility_history("$raw\n",p,names).is_none()
+    let prefix = visibility_prefix(h,1)
+    for _ in 1..VISIBILITY_LIMIT { h.samples.push(sample.clone()) }
+    assert valid_visibility(h,p,names) && visibility_prefix(h,1) == prefix
+    h.samples.push(sample.clone())
+    assert !valid_visibility(h,p,names) && visibility_text(h).is_none()
+    h.samples = [sample.clone()]
+    h.samples[0].reads[0].state = .Missing
+    assert visibility_prefix(h,1) != prefix
+    h.samples[0].reads[1].at = "2026-12-01T00:59:59Z"
+    assert !valid_visibility(h,p,names)
+    h.samples[0].reads = []
+    assert !valid_visibility(h,p,names)
+    p.transfer = .None
+    assert visibility_history(raw,p,names).is_none()
+}

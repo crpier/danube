@@ -1,0 +1,79 @@
+namespace flow
+
+/// This is the only builder whose statements Danube can reconstruct.
+/// A signature on a local statement confers no hosted build level.
+pub const LOCAL_BUILDER: str = "urn:danube:builder:cooperative-local:v1"
+
+/// One statement covers up to 1,024 inputs with 192-byte paths and
+/// individual SHA-256 digests. Reviews carry only its digest and proof.
+pub const PROVENANCE_LIMIT: u64 = 384 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum BuildLevel { Unqualified, L2, L3 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BuilderPin { pub alias: str, pub builder: str, pub signer: str, pub key: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BuildPolicy { pub minimum: BuildLevel, pub builders: Vec<BuilderPin> }
+
+/// The minimum is a target requirement. Only the verifier determines
+/// the actual level; it is never decoded from an artifact or policy.
+priv fn meets_minimum(actual: BuildLevel, minimum: BuildLevel) -> bool {
+    match minimum {
+        .Unqualified => true,
+        .L2 => actual == .L2 || actual == .L3,
+        .L3 => actual == .L3,
+    }
+}
+
+pub fn local_build_allowed(minimum: BuildLevel) -> bool {
+    meets_minimum(.Unqualified,minimum)
+}
+
+/// The roster independently authenticates the signer and its authority.
+/// Pins constrain that choice per component, including identical artifacts.
+pub fn matches_build_policy(policy: BuildPolicy, proofs: [Attestation]) -> bool {
+    if !local_build_allowed(policy.minimum) || proofs.is_empty() || proofs.len() > 8 ||
+        policy.builders.len() != proofs.len() { return false }
+    for i in 0..proofs.len() {
+        let pin = policy.builders[i]
+        let proof = proofs[i]
+        if pin.builder != LOCAL_BUILDER || pin.alias != proof.alias ||
+            pin.signer != proof.signer || pin.key != proof.key { return false }
+    }
+    true
+}
+
+test "a standard builder cannot satisfy a hardened target; local signatures qualify for neither" {
+    assert meets_minimum(.L2,.L2) && !meets_minimum(.L2,.L3)
+    assert meets_minimum(.L3,.L2) && meets_minimum(.L3,.L3)
+    assert local_build_allowed(.Unqualified) && !local_build_allowed(.L2) && !local_build_allowed(.L3)
+    assert std.json.encode(BuildLevel.L2) == "\"l2\"" && std.json.encode(BuildLevel.L3) == "\"l3\""
+}
+
+test "each component requires its independently selected local builder and signing identity" {
+    let api = Attestation { alias:"api",signer:"build",key:"one",digest:"",signature:"" }
+    let web = Attestation { alias:"web",signer:"other",key:"two",digest:"",signature:"" }
+    let proofs = [api.clone(),web.clone()]
+    let policy = BuildPolicy { minimum:.Unqualified,builders:[
+        BuilderPin { alias:"api",builder:LOCAL_BUILDER,signer:"build",key:"one" },
+        BuilderPin { alias:"web",builder:LOCAL_BUILDER,signer:"other",key:"two" },
+    ] }
+    assert matches_build_policy(policy,proofs)
+    assert !matches_build_policy(policy,[api.clone()]) && !matches_build_policy(policy,[web,api])
+    policy.minimum = .L2
+    assert !matches_build_policy(policy,proofs)
+    policy.minimum = .Unqualified
+    policy.builders[1].key = "one"
+    assert !matches_build_policy(policy,proofs)
+    policy.builders[1].key = "two"
+    policy.builders[1].signer = "build"
+    assert !matches_build_policy(policy,proofs)
+    policy.builders[1].signer = "other"
+    policy.builders[1].builder = "urn:danube:builder:other"
+    assert !matches_build_policy(policy,proofs)
+}

@@ -1,0 +1,517 @@
+namespace flow
+
+/// Omitted by default: every admitted check keeps its place.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum BranchQueue { Latest }
+
+pub fn replaces_queued(graph: Graph) -> bool {
+    graph.branch_queue == .Some(.Latest) && branch_validator(graph).is_some()
+}
+
+pub fn replaces_check(next: Graph, prior: Graph) -> bool {
+    if !replaces_queued(next) || !replaces_queued(prior) { return false }
+    let .Some(a) = next.checkout else { return false }
+    let .Some(b) = prior.checkout else { return false }
+    a.registration == b.registration && a.activation == b.activation && a.branch == b.branch &&
+        a.subject != b.subject && validator_digest(next) == validator_digest(prior)
+}
+
+/// A head check is scoped to one reviewed base revision. A new base
+/// requires a new activation even if the PR head did not move.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PullRequest { pub number: i64, pub base: str }
+
+pub fn valid_pull(p: PullRequest) -> bool {
+    p.number > 0 && github_sha(p.base)
+}
+
+pub fn github_sha(value: str) -> bool {
+    value.len() == 40 && std.enc.is_lower_hex(value) && value != std.text.repeat("0",40)
+}
+
+/// An annotated tag can be replaced without changing its peeled commit.
+/// A lightweight tag has the same object and commit IDs.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GitTag { pub reference: str, pub object: str, pub commit: str }
+
+pub fn tag_reference(reference: str) -> bool {
+    let name = std.text.strip_prefix(reference,"refs/tags/") ?? return false
+    branch(name)
+}
+
+pub fn valid_git_tag(tag: GitTag) -> bool {
+    tag_reference(tag.reference) && git_object_id(tag.object) && git_object_id(tag.commit) &&
+        tag.object.len() == tag.commit.len() && tag.object != std.text.repeat("0",tag.object.len()) &&
+        tag.commit != std.text.repeat("0",tag.commit.len())
+}
+
+/// Only one simple path segment may follow the reviewed queue prefix.
+pub fn queue_branch(target: str, group: str) -> Option<str> {
+    if !branch(target) || !token(group) { return .None }
+    let name = "gh-readonly-queue/$target/$group"
+    if !branch(name) { return .None }
+    .Some(name)
+}
+
+/// Local Git provenance is descriptive. It cannot grant access to any
+/// resource or upgrade a cooperative run to a protected builder.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Checkout {
+    pub registration: str, pub activation: str, pub branch: str,
+    pub definition: str, pub subject: str,
+    @std.Json(omit_empty) pub merge_group: str = "",
+    @std.Json(omit_empty) pub intended: str = "",
+    @std.Json(omit_empty) pub provider: str = "",
+    @std.Json(omit_empty) pub pull_request: Option<PullRequest> = .None,
+    @std.Json(omit_empty) pub queue_base: str = "",
+    @std.Json(omit_empty) pub tag: Option<GitTag> = .None,
+}
+
+priv fn valid_checkout(c: Checkout) -> bool {
+    if c.tag is .Some(tag) {
+        if !valid_git_tag(tag) || tag.commit != c.subject || !c.branch.is_empty() || !c.merge_group.is_empty() ||
+            !c.intended.is_empty() || c.pull_request.is_some() || !c.queue_base.is_empty() { return false }
+    } else if !branch(c.branch) { return false }
+    if !c.queue_base.is_empty() && (!github_sha(c.queue_base) || !github_sha(c.subject) || c.subject == c.queue_base ||
+        c.provider.is_empty() || queue_branch(c.branch,c.merge_group).is_none()) { return false }
+    if c.pull_request is .Some(pr) && (!valid_pull(pr) || !c.merge_group.is_empty() || !c.intended.is_empty() ||
+        c.provider.is_empty() || c.subject.len() != 40) { return false }
+    if !c.intended.is_empty() && (!c.merge_group.is_empty() || !utc_minute(c.intended)) { return false }
+    if c.provider.is_empty() {
+        if c.definition.len() != c.subject.len() { return false }
+    } else if !digest(c.provider) || (c.definition.len() != 40 && c.definition.len() != 64) { return false }
+    token(c.registration) && digest(c.activation) && (c.merge_group.is_empty() || token(c.merge_group)) &&
+        (c.subject.len() == 40 || c.subject.len() == 64) &&
+        std.enc.is_lower_hex(c.subject) && std.enc.is_lower_hex(c.definition)
+}
+
+/// A local registration is a single subscription to one repository.
+/// A second transport ID can refer to the same validation intent.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DeliveryId { pub registration: str, pub delivery: str }
+
+/// Explicit connected pushes preserve both sides of the comparison. A
+/// transport retry cannot substitute another branch at the same commit.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BranchMatch { pub pushed: str, pub subscribed: str }
+
+/// A poll can admit the run before the receipt arrives. Retain the
+/// separate sharing decision made when this delivery was recorded.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImportDecision {
+    pub roster: str, pub decided: str, pub resumes: u64, pub generation: str,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SourceEvent {
+    pub id: DeliveryId, pub activation: str, pub subject: str,
+    @std.Json(omit_empty) pub merge_group: str = "",
+    @std.Json(omit_empty) pub branches: Option<BranchMatch> = .None,
+    @std.Json(omit_empty) pub upstream: Option<Import> = .None,
+    @std.Json(omit_empty) pub import_decision: Option<ImportDecision> = .None,
+    @std.Json(omit_empty) pub external: Option<ExternalCheck> = .None,
+    @std.Json(omit_empty) pub tip: Option<TipChange> = .None,
+}
+
+/// One producer job has exactly one final artifact receipt. Neither the
+/// consumer tip nor an alias is a way to repeat that delivery.
+pub fn import_delivery(activation: str, run: str, job: str) -> str {
+    let key = "danube-import-delivery-v1:$activation:$run:$job"
+    "import.${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key)))}"
+}
+
+/// A dot is outside the ordinary token grammar. Removing an upstream
+/// receipt cannot reinterpret its delivery as an old Git push.
+pub fn delivery_id(id: str) -> bool {
+    if token(id) { return true }
+    if id.starts_with("tip.") { return tip_token(id) }
+    if id.starts_with("request.") { return token(std.text.strip_prefix(id,"request.") ?? "") }
+    let suffix = std.text.strip_prefix(id,"import.") ?? return false
+    digest(suffix)
+}
+
+pub fn branch_filtered(event: SourceEvent) -> bool {
+    event.branches is .Some(b) && b.pushed != b.subscribed
+}
+
+pub fn subscription_matches(event: SourceEvent, connected_branch: str) -> bool {
+    let .Some(b) = event.branches else { return true }
+    b.subscribed == connected_branch && !connected_branch.is_empty()
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Routing {
+    pub event: SourceEvent, pub observed: str, pub admission: Option<Command>,
+    @std.Json(omit_empty) pub all_imports: Option<bool> = .None,
+    @std.Json(omit_empty) pub import_expect: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Delivery {
+    pub event: SourceEvent, pub observed: str, pub run: Option<str>,
+}
+
+/// A match at the tip can be shared with a poll or another delivery.
+/// Only a displaced event proves its matching run already existed.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum DeliveryReason { MatchedTip, PreviouslyAdmitted, TipMoved, BranchFiltered, PinnedImport, ExternalCheck, TrackedTip, PathsUnchanged }
+
+pub fn delivery_reason(d: Delivery) -> Option<DeliveryReason> {
+    if !valid_event(d.event) || d.observed.len() != d.event.subject.len() ||
+        !std.enc.is_lower_hex(d.observed) { return .None }
+    if d.event.tip is .Some(t) {
+        if d.observed != d.event.subject || t.decided.is_empty() { return .None }
+        if path_filtered(d.event) {
+            if d.run.is_some() { return .None }
+            return .Some(.PathsUnchanged)
+        }
+        let .Some(id) = d.run else { return .None }
+        if !token(id) { return .None }
+        return .Some(.TrackedTip)
+    }
+    if d.event.external is .Some(proof) {
+        let .Some(id) = d.run else { return .None }
+        if !token(id) || d.observed != d.event.subject || !check_window(proof.request,hold_time(proof.decided)) { return .None }
+        return .Some(.ExternalCheck)
+    }
+    if d.event.upstream.is_some() {
+        let .Some(id) = d.run else { return .None }
+        if !token(id) || d.observed != d.event.subject { return .None }
+        return .Some(.PinnedImport)
+    }
+    if branch_filtered(d.event) {
+        if d.run.is_some() || d.observed != d.event.subject { return .None }
+        return .Some(.BranchFiltered)
+    }
+    if d.run is .Some(id) {
+        if !token(id) { return .None }
+        return if d.observed == d.event.subject { .Some(.MatchedTip) } else { .Some(.PreviouslyAdmitted) }
+    }
+    if d.observed == d.event.subject { .None } else { .Some(.TipMoved) }
+}
+
+@derive(std.Json)
+pub struct DeliveryRun {
+    pub revision: i64, pub source: str, pub conclusion: Option<Outcome>, pub archived: bool,
+}
+
+@derive(std.Json)
+pub struct DeliveryExplanation {
+    pub receipt: Delivery, pub reason: DeliveryReason, pub reference: str, pub definition: str,
+    pub pipeline: str, pub current: RegistrationHead, pub result: Option<DeliveryRun> = .None,
+    @std.Json(omit_empty) pub connection: str = "",
+    @std.Json(omit_empty) pub producer: Option<ComponentSource> = .None,
+    @std.Json(omit_empty) pub product: str = "",
+    /// Latest matching signed delivery through the GitHub intake cursor.
+    @std.Json(omit_empty) pub github_match: Option<str> = .None,
+}
+
+test "a displaced delivery distinguishes an earlier run from a skipped commit" {
+    let d = Delivery { event:SourceEvent { id:DeliveryId { registration:"check",delivery:"one" },
+        activation:std.text.repeat("c",64),subject:std.text.repeat("a",40) },observed:std.text.repeat("b",40),run:.None }
+    assert delivery_reason(d) == .Some(.TipMoved)
+    d.run = .Some("first")
+    assert delivery_reason(d) == .Some(.PreviouslyAdmitted)
+    d.observed = d.event.subject.clone()
+    assert delivery_reason(d) == .Some(.MatchedTip)
+    d.run = .None
+    assert delivery_reason(d).is_none()
+    d.observed = std.text.repeat("b",64)
+    assert delivery_reason(d).is_none()
+}
+
+priv fn git_object_id(value: str) -> bool {
+    (value.len() == 40 || value.len() == 64) && std.enc.is_lower_hex(value)
+}
+
+pub fn valid_event(event: SourceEvent) -> bool {
+    if !git_object_id(event.subject) || !token(event.id.registration) || !digest(event.activation) { return false }
+    if event.import_decision is .Some(d) && (event.upstream.is_none() || !digest(d.roster) ||
+        hold_time(d.decided) <= 0 || d.resumes > 9007199254740991 ||
+        (!d.generation.is_empty() && !digest(d.generation))) { return false }
+    if event.tip is .Some(t) { return valid_tip(event,t) }
+    if event.external is .Some(proof) {
+        let q = proof.request
+        return valid_external_request(q) && observation_signature(proof.signature) &&
+            event.branches.is_none() && event.upstream.is_none() && event.merge_group.is_empty() &&
+            event.id.registration == q.registration && event.id.delivery == "request.${q.id}" &&
+            event.subject == q.subject && event.activation == q.activation
+    }
+    if event.upstream is .Some(entry) {
+        return event.branches.is_none() && event.merge_group.is_empty() && valid_import(entry) &&
+            event.subject != std.text.repeat("0",event.subject.len()) &&
+            event.id.delivery == import_delivery(event.activation,entry.run,entry.job)
+    }
+    if event.branches is .Some(b) && (!event.merge_group.is_empty() || !branch(b.pushed) ||
+        !branch(b.subscribed) || event.subject == std.text.repeat("0",event.subject.len())) { return false }
+    token(event.id.delivery) && (event.merge_group.is_empty() || token(event.merge_group))
+}
+
+/// Preserve existing poll keys. A merge group and a branch at the same
+/// commit are separate validations, even when their inputs are identical.
+pub fn check_key(event: SourceEvent) -> str {
+    let text = if event.merge_group.is_empty() { "${event.activation}:${event.subject}" }
+        else { "merge:${event.activation}:${event.merge_group}:${event.subject}" }
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+    "poll-$digest"
+}
+
+/// Only simple branch polls can use concurrent first-pass verification.
+/// Deliveries, scheduled admissions and imports have additional ordering
+/// and authority checks on the ordinary path.
+pub fn branch_poll(cmd: Command) -> bool {
+    let .Submit { graph, .. } = cmd else { return false }
+    let .Some(c) = graph.checkout else { return false }
+    branch_validator(graph).is_some() && graph.imports.is_empty() && c.provider.is_empty() &&
+        c.tag.is_none() && c.pull_request.is_none() && c.queue_base.is_empty() &&
+        graph.trial.is_none() && graph.shard.is_none() && graph.guest.is_none()
+}
+
+/// All registration-controlled fields, including recipe identities, the
+/// first dynamic wait and placement, are fixed before a Git ref is read.
+pub fn validator_digest(graph: Graph) -> str {
+    let template = graph.clone()
+    template.checkout = .None
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(template))))
+}
+
+pub fn matches_event(event: SourceEvent, graph: Graph) -> bool {
+    if path_filtered(event) { return false }
+    let .Some(c) = graph.checkout else { return false }
+    if event.upstream is .Some(entry) && (c.tag.is_some() || c.pull_request.is_some() ||
+        !c.queue_base.is_empty() || !graph.imports.contains(entry)) { return false }
+    if event.branches is .Some(b) && (b.pushed != c.branch || b.subscribed != c.branch) { return false }
+    graph.supervised && graph.parent.is_empty() && c.intended.is_empty() && c.activation == event.activation &&
+        c.subject == event.subject && c.registration == event.id.registration && c.merge_group == event.merge_group
+}
+
+pub fn valid_routing(route: Routing) -> bool {
+    let event = route.event
+    if event.import_decision.is_some() { return false }
+    if !route.import_expect.is_empty() && (route.all_imports.is_none() || !digest(route.import_expect)) { return false }
+    if route.all_imports.is_some() && (route.all_imports != .Some(true) || event.upstream.is_none()) { return false }
+    if !valid_event(event) || route.observed.len() != event.subject.len() || !std.enc.is_lower_hex(route.observed) {
+        return false
+    }
+    if branch_filtered(event) { return route.admission.is_none() && route.observed == event.subject }
+    if event.tip is .Some(t) && (!t.decided.is_empty() || route.observed != event.subject) { return false }
+    if path_filtered(event) { return route.admission.is_none() }
+    if event.external is .Some(proof) && (!proof.decided.is_empty() || route.observed != event.subject) { return false }
+    if event.upstream.is_some() && route.observed != event.subject { return false }
+    if route.observed != event.subject { return route.admission.is_none() }
+    let .Some(cmd) = route.admission else { return false }
+    let .Submit { key, graph, .. } = cmd else { return false }
+    if route.all_imports.is_some() && import_events(event.id.registration,event.activation,event.subject,graph.imports).is_none() {
+        return false
+    }
+    valid_command(cmd) && key == check_key(event) && matches_event(event, graph)
+}
+
+/// One operator request across retries, even when individual deliveries
+/// arrive in between. The immutable activation already pins every input.
+pub fn import_expect(name: str, activation: str, subject: str, resumes: u64, generation: str) -> str {
+    let raw = "danube-import-batch-v1:$name:$activation:$subject:$resumes:$generation"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+}
+
+test "a pending import batch is scoped to an exact consumer period" {
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",40)
+    let id = import_expect("app",a,b,0,"")
+    assert digest(id) && id != import_expect("app",a,b,1,"") && id != import_expect("app",a,b,0,a)
+    assert id != import_expect("app",a,a,0,"") && id != import_expect("other",a,b,0,"")
+    assert id != import_expect("app",std.text.repeat("c",64),b,0,"")
+}
+
+/// One deterministic delivery per producer run and job. When two grants
+/// name the same receipt under different aliases the operator must choose
+/// one explicitly. Never silently attribute that decision to the first.
+pub fn import_events(name: str, activation: str, subject: str, entries: [Import]) -> Option<Vec<SourceEvent>> {
+    if entries.is_empty() || entries.len() > 8 { return .None }
+    let result: Vec<SourceEvent> = []
+    for entry in entries {
+        let token = import_delivery(activation,entry.run,entry.job)
+        let event = SourceEvent { id:DeliveryId { registration:name.clone(),delivery:token },
+            activation:activation.clone(),subject:subject.clone(),upstream:.Some(entry.clone()) }
+        if !valid_event(event) { return .None }
+        for prior in result {
+            let .Some(input) = prior.upstream else { return .None }
+            if prior.id == event.id || input.alias == entry.alias { return .None }
+        }
+        result.push(event)
+    }
+    .Some(result)
+}
+
+test "a batch derives each delivery from one distinct grant, preserving the approved order" {
+    let a = std.text.repeat("c",64)
+    let b = std.text.repeat("b",40)
+    let x = Import { alias:"pkg",run:"parent",source:a.clone(),job:"pack",
+        attempt:"one",slot:"app",artifact:guest_fixture() }
+    let y = x.clone()
+    y.alias = "docs"
+    assert import_events("app",a,b,[x.clone(),y.clone()]).is_none()
+    y.run = "other"
+    let .Some(events) = import_events("app",a,b,[x.clone(),y.clone()]) else { assert false; return }
+    assert events.len() == 2 && events[0].id != events[1].id && check_key(events[0]) == check_key(events[1])
+    assert events[0].upstream == .Some(x.clone()) && events[1].upstream == .Some(y.clone())
+    y.alias = "pkg"
+    assert import_events("app",a,b,[x.clone(),y.clone()]).is_none()
+    assert import_events("app",a,b,[]).is_none()
+}
+
+test "one upstream receipt selects one pinned consumer commit even if the bytes repeat" {
+    let activation = std.text.repeat("c",64)
+    let entry = Import { alias:"pkg",run:"parent",source:activation.clone(),job:"pack",
+        attempt:"one",slot:"app",artifact:guest_fixture() }
+    let id = import_delivery(activation,entry.run,entry.job)
+    assert delivery_id(id) && !token(id) && delivery_id("import-ordinary") && !delivery_id("import.bad")
+    let event = SourceEvent { id:DeliveryId { registration:"app",delivery:id.clone() },
+        activation:activation.clone(),subject:std.text.repeat("a",40),upstream:.Some(entry.clone()) }
+    let graph = example()
+    graph.supervised = true
+    graph.checkout = .Some(Checkout { registration:"app",activation:activation.clone(),branch:"main",
+        definition:event.subject.clone(),subject:event.subject.clone() })
+    assert valid_event(event) && !matches_event(event,graph)
+    graph.imports.push(entry.clone())
+    assert matches_event(event,graph)
+    graph.imports[0].attempt = "two"
+    assert !matches_event(event,graph)
+    let d = Delivery { event:event.clone(),observed:event.subject.clone(),run:.Some("child") }
+    assert delivery_reason(d) == .Some(.PinnedImport)
+    assert same_delivery(d,event)
+    let decision = ImportDecision { roster:activation.clone(),decided:"2026-12-25T00:00:00Z",resumes:1,generation:"" }
+    d.event.import_decision = .Some(decision.clone())
+    assert same_delivery(d,event) && !same_delivery(d,d.event)
+    decision.resumes = 9007199254740992
+    d.event.import_decision = .Some(decision.clone())
+    assert delivery_reason(d).is_none()
+    d.event.import_decision = .None
+    d.run = .None
+    assert delivery_reason(d).is_none()
+    let route = Routing { event:event.clone(),observed:std.text.repeat("b",40),admission:.None }
+    assert !valid_routing(route)
+    event.merge_group = "group"
+    assert !valid_event(event)
+    event.merge_group = ""
+    event.branches = .Some(BranchMatch { pushed:"other",subscribed:"main" })
+    assert !valid_event(event)
+    event.branches = .None
+    event.upstream = .None
+    assert !valid_event(event)
+    entry.run = "other"
+    event.upstream = .Some(entry.clone())
+    assert !valid_event(event)
+    event.id.delivery = import_delivery(activation,entry.run,entry.job)
+    assert valid_event(event) && event.id.delivery != id
+}
+
+test "a filtered branch can only record an exact observation without a validation" {
+    let event = SourceEvent { id:DeliveryId { registration:"check",delivery:"one" },
+        activation:std.text.repeat("c",64),subject:std.text.repeat("a",40),
+        branches:.Some(BranchMatch { pushed:"feature/new",subscribed:"main" }) }
+    let route = Routing { event:event.clone(),observed:event.subject.clone(),admission:.None }
+    assert valid_routing(route) && subscription_matches(event,"main")
+    route.all_imports = .Some(true)
+    assert !valid_routing(route)
+    route.all_imports = .None
+    assert !subscription_matches(event,"") && !subscription_matches(event,"feature/new")
+    let d = Delivery { event:event.clone(),observed:event.subject.clone(),run:.None }
+    assert delivery_reason(d) == .Some(.BranchFiltered)
+    d.run = .Some("previous")
+    assert delivery_reason(d).is_none()
+    route.observed = std.text.repeat("b",40)
+    assert !valid_routing(route)
+    event.merge_group = "group"
+    assert !valid_event(event)
+    event.merge_group = ""
+    event.branches = .Some(BranchMatch { pushed:"../main",subscribed:"main" })
+    assert !valid_event(event)
+}
+
+test "registration accepts only simple local branch names" {
+    assert branch("feature/ABC-123_test.v2")
+    for ref in ["", "-x", "a//b", "/foo", "a/../b", "a.lock", "a@{1}", "HEAD~2", "main:other", "x\n"] {
+        assert !branch(ref)
+    }
+}
+
+test "only original supervised branch submissions use the poll lane" {
+    let c = Checkout { registration:"check",activation:std.text.repeat("b",64),branch:"main",
+        definition:std.text.repeat("a",40),subject:std.text.repeat("c",40) }
+    let graph = example()
+    graph.checkout = .Some(c.clone())
+    graph.supervised = true
+    let source = std.text.repeat("d",64)
+    assert branch_poll(.Submit { graph:graph.clone(),key:"check",source:source.clone() })
+    assert !branch_poll(.Start { key:"check",source:source.clone() })
+    graph.parent = "prior"
+    assert !branch_poll(.Submit { graph:graph.clone(),key:"check",source:source.clone() })
+    graph.parent = ""
+    graph.supervised = false
+    assert !branch_poll(.Submit { graph:graph.clone(),key:"check",source:source.clone() })
+    graph.supervised = true
+    c.intended = "2026-12-01T00:00:00Z"
+    graph.checkout = .Some(c.clone())
+    assert !branch_poll(.Submit { graph:graph.clone(),key:"check",source:source.clone() })
+    c.intended = ""
+    c.merge_group = "group"
+    graph.checkout = .Some(c.clone())
+    assert !branch_poll(.Submit { graph:graph.clone(),key:"check",source:source.clone() })
+    c.merge_group = ""
+    c.provider = source.clone()
+    graph.checkout = .Some(c.clone())
+    assert !branch_poll(.Submit { graph:graph.clone(),key:"check",source:source.clone() })
+    c.provider = ""
+    c.branch = ""
+    c.tag = .Some(GitTag { reference:"refs/tags/v1",object:c.subject.clone(),commit:c.subject.clone() })
+    graph.checkout = .Some(c)
+    assert !branch_poll(.Submit { graph,key:"check",source })
+}
+
+test "a Git tag pins a complete object and commit in one object format and excludes other triggers" {
+    let id = std.text.repeat("c",40)
+    let tag = GitTag { reference:"refs/tags/releases/v1.0",object:std.text.repeat("a",40),commit:id.clone() }
+    let c = Checkout { registration:"check",activation:std.text.repeat("b",64),branch:"",
+        definition:id.clone(),subject:id.clone(),tag:.Some(tag.clone()) }
+    assert valid_checkout(c)
+    c.branch = "main"
+    assert !valid_checkout(c)
+    c.branch = ""
+    c.merge_group = "group"
+    assert !valid_checkout(c)
+    c.merge_group = ""
+    c.subject = std.text.repeat("d",40)
+    assert !valid_checkout(c)
+    for bad in ["release","refs/tags/","refs/heads/main","refs/tags/../x","refs/tags/v1^{}"] {
+        assert !tag_reference(bad)
+    }
+    tag.object = id
+    assert valid_git_tag(tag)
+    tag.object = std.text.repeat("0",40)
+    assert !valid_git_tag(tag)
+    tag.object = std.text.repeat("e",64)
+    assert !valid_git_tag(tag)
+    tag.commit = tag.object.clone()
+    assert valid_git_tag(tag)
+}
+
+test "a separate validator and the application can use different Git object formats" {
+    let value = Checkout { registration: "check", activation: std.text.repeat("a", 64),
+        branch: "main", definition: std.text.repeat("d", 64), subject: std.text.repeat("b", 40) }
+    assert !valid_checkout(value)
+    value.provider = std.text.repeat("c", 64)
+    assert valid_checkout(value)
+    value.provider = "invalid"
+    assert !valid_checkout(value)
+}

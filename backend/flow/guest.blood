@@ -1,0 +1,79 @@
+namespace flow
+
+/// Cold-boot probe profile only. The signed pair identifies all guest
+/// code and data; the supervisor supplies its own fixed domain definition.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestBundle {
+    pub protocol: str, pub platform: str, pub serial: u64,
+    pub issued: str, pub expires: str, pub kernel: str, pub initrd: str,
+    @std.Json(omit_empty) pub program: Option<GuestProgram> = .None,
+    @std.Json(omit_empty) pub wheel: str = "",
+    @std.Json(omit_empty) pub wheel_files: str = "",
+}
+
+pub fn guest_packet(bundle: GuestBundle) -> str { "${std.json.encode(bundle)}\n" }
+
+@derive(Copy, std.Json)
+pub struct GuestLimits {
+    pub memory_bytes: u64, pub swap_bytes: u64, pub tasks: u64, pub cpu_quota_us: u64, pub cpu_period_us: u64,
+}
+
+pub fn guest_limits() -> GuestLimits {
+    GuestLimits { memory_bytes:1073741824, swap_bytes:0, tasks:128, cpu_quota_us:150000, cpu_period_us:100000 }
+}
+
+pub fn guest_limits_packet() -> str {
+    "${std.json.encode(guest_limits())}\n"
+}
+
+pub fn valid_guest(bundle: GuestBundle) -> bool {
+    if !bundle.wheel_files.is_empty() && (bundle.wheel_files != WHEEL_TOOL ||
+        !bundle.wheel.is_empty() || bundle.program.is_some()) { return false }
+    if !bundle.wheel.is_empty() && (bundle.wheel != WHEEL_TOOL || bundle.program.is_some()) { return false }
+    if bundle.program is .Some(p) && !valid_program(p) { return false }
+    let start = std.time.parse_rfc3339(bundle.issued) ?? return false
+    let end = std.time.parse_rfc3339(bundle.expires) ?? return false
+    bundle.protocol == "danube-vm-probe-v1" && bundle.platform == "linux/amd64" &&
+        bundle.serial > 0 && bundle.serial <= 9007199254740991 &&
+        digest(bundle.kernel) && digest(bundle.initrd) && bundle.kernel != bundle.initrd &&
+        start.ns > 0 && end.ns > start.ns && end.ns-start.ns <= 2_592_000_000_000_000 &&
+        std.time.format_rfc3339(start) == bundle.issued && std.time.format_rfc3339(end) == bundle.expires
+}
+
+pub fn guest_live(bundle: GuestBundle, now: i64) -> bool {
+    if !valid_guest(bundle) { return false }
+    let start = std.time.parse_rfc3339(bundle.issued) ?? return false
+    let end = std.time.parse_rfc3339(bundle.expires) ?? return false
+    start.ns <= now && now < end.ns
+}
+
+test "guest updates require a bounded canonical UTC interval and a supported profile" {
+    let bundle = GuestBundle { protocol:"danube-vm-probe-v1",platform:"linux/amd64",serial:1,
+        issued:"2026-12-01T00:00:00Z",expires:"2026-12-31T00:00:00Z",
+        kernel:std.text.repeat("1",64),initrd:std.text.repeat("2",64) }
+    let start = std.time.parse_rfc3339(bundle.issued)?.ns
+    let end = std.time.parse_rfc3339(bundle.expires)?.ns
+    assert !guest_live(bundle,start-1) && guest_live(bundle,start)
+    assert guest_live(bundle,end-1) && !guest_live(bundle,end)
+    bundle.expires = "2026-12-31T00:00:01Z"
+    assert !valid_guest(bundle)
+    bundle.expires = "2026-12-02T00:00:00+00:00"
+    assert !valid_guest(bundle)
+    bundle.expires = "2026-12-02T00:00:00Z"
+    bundle.wheel = WHEEL_TOOL
+    let single = guest_profile(bundle)
+    assert valid_guest(bundle)
+    bundle.wheel_files = WHEEL_TOOL
+    assert !valid_guest(bundle)
+    bundle.wheel = ""
+    assert valid_guest(bundle) && guest_profile(bundle) != single
+    bundle.wheel_files = bundle.kernel.clone()
+    assert !valid_guest(bundle)
+    bundle.wheel_files = ""
+    bundle.platform = "linux/arm64"
+    assert !valid_guest(bundle)
+    bundle.platform = "linux/amd64"
+    bundle.serial = 0
+    assert !valid_guest(bundle)
+}

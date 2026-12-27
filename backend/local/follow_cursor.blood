@@ -1,0 +1,91 @@
+namespace local
+
+/// Stdout and stderr advance independently. A cursor covers the two
+/// displayed prefixes even when a reconnect observes a different interleave.
+priv struct FollowPosition { count: u64 = 0, digest: str = "" }
+priv struct FollowProgress {
+    enabled: bool, out: FollowPosition = FollowPosition {}, err: FollowPosition = FollowPosition {},
+}
+priv struct FollowCursor { out: u64, err: u64, prefix: str, sealed: bool }
+
+priv fn advance_follow(mut pos: FollowPosition, line: str) {
+    pos.digest = hash("danube-follow-line-v1:${pos.digest}:$line")
+    pos.count += 1
+}
+
+priv fn follow_prefix(progress: FollowProgress) -> str {
+    hash("danube-follow-prefix-v1:${progress.out.digest}:${progress.err.digest}")
+}
+
+/// The checksum detects mistakes and binds the cursor to the attempt.
+/// The operator still needs a fresh authorized read of the actual output.
+priv fn follow_token(target: flow.FollowTarget, body: str) -> str {
+    let check = hash("danube-follow-cursor-v1:${target.run}:${target.job}:${target.attempt}:$body")
+    "$body.$check"
+}
+
+priv fn follow_cursor(target: flow.FollowTarget, progress: FollowProgress) -> str {
+    let origin = if target.committed { "sealed" } else { target.launch }
+    follow_token(target,"$origin.${progress.out.count}.${progress.err.count}.${follow_prefix(progress)}")
+}
+
+priv fn parse_follow_cursor(target: flow.FollowTarget, raw: str) -> Option<FollowCursor> {
+    if raw.len() > 206 { return .None }
+    let fields = std.text.split(raw,".")
+    if fields.len() != 5 || !flow.digest(fields[3]) { return .None }
+    let origin = fields[0]
+    let sealed = origin == "sealed"
+    if (!sealed && !flow.digest(origin)) || (!target.committed && origin != target.launch) { return .None }
+    let out = std.num.parse_u64(fields[1]) ?? return .None
+    let err = std.num.parse_u64(fields[2]) ?? return .None
+    if out > flow.LOG_LINES || err > flow.LOG_LINES || out+err == 0 ||
+        follow_token(target,"$origin.$out.$err.${fields[3]}") != raw { return .None }
+    .Some(FollowCursor { out,err,prefix:fields[3].clone(),sealed })
+}
+
+priv fn replay_follow(mut pos: FollowPosition, count: u64, text: str) -> bool {
+    let lines = std.text.lines_views(text)
+    if count > lines.len() { return false }
+    for i in 0..count { advance_follow(mut pos,lines[i]) }
+    true
+}
+
+priv fn resume_follow(cursor: FollowCursor, data: flow.Preview) -> Option<FollowProgress> {
+    let progress = FollowProgress { enabled:true }
+    if !replay_follow(mut progress.out,cursor.out,data.stdout) ||
+        !replay_follow(mut progress.err,cursor.err,data.stderr) ||
+        follow_prefix(progress) != cursor.prefix { return .None }
+    .Some(progress)
+}
+
+test "a follow cursor binds both numbered streams to one attempt and provisional launch" {
+    let t = flow.FollowTarget { run:"run",job:"build",attempt:"a",launch:std.text.repeat("d",64),committed:false }
+    let p = FollowProgress { enabled:true }
+    advance_follow(mut p.out,"one")
+    advance_follow(mut p.err,"warning")
+    advance_follow(mut p.out,"")
+    let raw = follow_cursor(t,p)
+    let .Some(c) = parse_follow_cursor(t,raw) else { assert false; return }
+    assert !c.sealed && c.out == 2 && c.err == 1
+    let data = flow.Preview { stdout:"one\r\n\nλ\n",stderr:"warning\nmore" }
+    assert resume_follow(c,data).is_some()
+    data.stderr = "warning"
+    assert resume_follow(c,data).is_some()
+    data.stderr = "different\n"
+    assert resume_follow(c,data).is_none()
+    data.stderr = "warning\n"
+    data.stdout = "one\n"
+    assert resume_follow(c,data).is_none()
+    assert parse_follow_cursor(t,"$raw.").is_none()
+    t.launch = std.text.repeat("e",64)
+    assert parse_follow_cursor(t,raw).is_none()
+    t.committed = true
+    assert parse_follow_cursor(t,raw).is_some()
+    let sealed = follow_cursor(t,p)
+    assert parse_follow_cursor(t,sealed) is .Some(FollowCursor { sealed:true,.. })
+    t.attempt = "b"
+    assert parse_follow_cursor(t,sealed).is_none()
+    t.attempt = "a"
+    t.committed = false
+    assert parse_follow_cursor(t,sealed).is_none()
+}

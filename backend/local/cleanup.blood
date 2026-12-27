@@ -1,0 +1,200 @@
+namespace local
+
+priv fn engine(target: Target) -> str needs { std.sys.Fs } fails { Problem } {
+    // The remote endpoint includes an enrollment that checks its engine
+    // under the worker lock on every operation.
+    match target { .Local { root, .. } => engine_id(root)?, _ => identity(target) }
+}
+
+priv fn intent_path(attempt: str) -> str needs { Channel } fails { Problem } {
+    if !flow.token(attempt) { fail problem("Invalid attempt journal name") }
+    "${Channel.storage()?}/locks/cleanup-$attempt"
+}
+
+priv fn record_intent(value: flow.Intent) needs { Channel, std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write_durable(intent_path(value.attempt)?, std.json.encode(value), .Stable)
+        ?? fail problem("Cannot persist Casket cleanup intent")
+}
+
+priv fn clear_intent(attempt: str) needs { Channel, std.sys.Fs } fails { Problem } {
+    let path = intent_path(attempt)?
+    if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect Casket cleanup journal") {
+        discard_assembly(result_staging(attempt)?)?
+        std.sys.Fs.remove(path) ?? fail problem("Cannot close Casket cleanup journal")
+    }
+}
+
+priv fn load_intent(target: Target, b: Binding) -> Option<flow.Intent>
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let path = intent_path(b.attempt)?
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot inspect Casket cleanup journal")) { return .None }
+    let value = std.json.decode<flow.Intent>(read_file(path, 1024)?) ?? fail problem("Invalid Casket cleanup journal")
+    if value.run != b.run || value.source != b.source || value.attempt != b.attempt ||
+        (!value.container.is_empty() && !flow.digest(value.container)) ||
+        (!b.container.is_empty() && value.container != b.container) ||
+        (value.retiring && b.container.is_empty()) || (!value.retiring && !flow.digest(value.request)) ||
+        value.engine != engine(target)? { fail problem("Casket cleanup identity mismatch") }
+    .Some(value)
+}
+
+priv fn request_digest(a: Assignment) -> str {
+    let canonical = a.clone()
+    canonical.recover = false
+    canonical.container = ""
+    hash(std.json.encode(canonical))
+}
+
+priv fn preparing(target: Target, run: str, a: Assignment) -> flow.Intent
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    let request = request_digest(a)
+    let b = Binding { run: run.clone(), source: a.source.clone(), attempt: a.attempt.clone(), container: "" }
+    if load_intent(target, b)? is .Some(prior) {
+        if !a.recover || prior.request != request { fail problem("Prepared assignment mismatch") }
+        return prior
+    }
+    let value = flow.Intent {
+        run: run.clone(), attempt: a.attempt.clone(), source: a.source.clone(), engine: engine(target)?, request,
+    }
+    record_intent(value)?
+    value
+}
+
+priv fn discard_unbound(target: Target, work: flow.Work, attempt: str)
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let b = binding(work, attempt, "")
+    let request = ""
+    if load_intent(target, b)? is .Some(value) {
+        b.container = value.container.clone()
+        request = value.request.clone()
+    }
+    if !(target is .Local { .. }) && flow.retired_container(work.graph,attempt) == .Some("") {
+        let .Ok = exchange(target,.CloseUnbound { bound: b, request })? else {
+            fail problem("Worker did not close the cancelled attempt")
+        }
+        clear_intent(attempt)?
+        return
+    }
+    match exchange(target, .Locate { bound: b.clone(), request: request.clone() })? {
+        .Absent => (),
+        .Located { container, state } => {
+            if request.is_empty() || state != "created" || !flow.digest(container) ||
+                (!b.container.is_empty() && b.container != container) { fail problem("Uncertain unbound container") }
+            b.container = container.clone()
+            remove_unbound(target,b)?
+        },
+        _ => fail problem("Missing Casket cleanup inventory"),
+    }
+    clear_intent(attempt)?
+}
+
+priv enum Disposition { Collect, Unstarted, Rebooted(flow.WorkerReboot) }
+
+/// Only a durable intent written after inspecting a bound, still-created
+/// container can turn confirmed absence into a retirement after a crash.
+priv fn discard_prepared(target: Target, b: Binding, replacing: bool, cancelled: bool) -> Disposition
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let prior = load_intent(target, b)?
+    if replacing && !(prior is .Some(flow.Intent { before_start: true, .. })) { fail problem("Start may have been issued") }
+    let request = match prior { .Some(p) => p.request.clone(), .None => "" }
+    match exchange(target, .Locate { bound: b.clone(), request: request.clone() })? {
+        .Rebooted { evidence,removed } => {
+            if !cancelled || replacing || !flow.valid_reboot(evidence) ||
+                !(target is .Remote { .. } || target is .Enrolled { .. }) ||
+                !(prior is .Some(flow.Intent { before_start:false,retiring:false, .. })) {
+                fail problem("Worker reboot requires a cancelled binding and original driver intent")
+            }
+            if !removed {
+                let .Ok = exchange(target,.RemoveRebooted {
+                    bound:b.clone(),request:request.clone(),evidence:evidence.clone(),
+                })? else { fail problem("Unconfirmed reboot cleanup") }
+                let .Rebooted { evidence:again,removed:true } = exchange(target,.Locate { bound:b.clone(),request })?
+                    else { fail problem("Missing reboot retirement") }
+                if again != evidence { fail problem("Worker reboot evidence changed") }
+            }
+            return .Rebooted(evidence.clone())
+        },
+        .Absent => {
+            if !(prior is .Some(flow.Intent { retiring: true, .. })) { fail problem("Bound container missing without retirement intent") }
+        },
+        .Located { container, state } => {
+            if container != b.container { fail problem("Retirement identity mismatch") }
+            if state == "running" || state == "exited" { return .Collect }
+            if state != "created" { fail problem("Uncertain lifecycle; refusing cleanup") }
+            record_intent(flow.Intent {
+                run: b.run.clone(), source: b.source.clone(), attempt: b.attempt.clone(),
+                container: b.container.clone(), request: request.clone(), engine: engine(target)?, retiring: true, before_start: replacing,
+            })?
+            remove(target, b, true)?
+        },
+        _ => fail problem("Missing Casket cleanup inventory"),
+    }
+    if replacing && !(target is .Local { .. }) {
+        let .Ok = exchange(target,.ConfirmUnstarted { bound: b.clone(), request })? else {
+            fail problem("No worker confirmation for pre-start replacement")
+        }
+    }
+    .Unstarted
+}
+
+priv fn retire_prepared(target: Target, work: flow.Work, b: Binding) -> bool
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let reboot: Option<flow.WorkerReboot> = match discard_prepared(target,b,false,work.graph.cancelled && work.budget.is_some())? {
+        .Collect => return false,
+        .Unstarted => .None,
+        .Rebooted(r) => .Some(r.clone()),
+    }
+    let receipt = send(.Retire {
+        key: "retire-${b.attempt}", run: b.run.clone(), attempt: b.attempt.clone(), container: b.container.clone(), reboot,
+    })?
+    if receipt.run != b.run || receipt.attempt != .Some(b.attempt.clone()) { fail problem("Retirement mismatch") }
+    release_slot(target,work,b.attempt,b.container)?
+    clear_intent(b.attempt)?
+    true
+}
+
+/// Run only under exclusive driver ownership, after replay reconstructs
+/// the original task. A missing start reply is not proof of non-execution.
+priv fn recover_prestart(target: Target, work: flow.Work, snap: snapshots.Snapshot) -> bool
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    for stage in work.graph.stages {
+        for job in stage.jobs {
+            let .Running { attempt } = job.phase else { continue }
+            if job.container.is_empty() { continue }
+            let b = binding(work, attempt, job.container)
+            let .Some(intent) = load_intent(target, b)? else { continue }
+            if !intent.before_start { continue }
+            let .Some(original) = assignment(target, work, job, snap,false)? else { fail problem("Missing original assignment") }
+            if request_digest(original) != intent.request { fail problem("Interrupted preparation mismatch") }
+            if flow.replace_unstarted(work.graph, work.revision, attempt, job.container, job.started).is_none() {
+                fail problem("Automatic replacement limit reached; cancel and drain the run")
+            }
+            if !(discard_prepared(target,b,true,false)? is .Unstarted) { fail problem("Unexpected execution of an unstarted preparation") }
+            let receipt = send(.ReplaceUnstarted {
+                key: "replace-$attempt", run: work.id.clone(), attempt: attempt.clone(), container: job.container.clone(),
+            })?
+            if receipt.run != work.id || receipt.attempt != .Some(attempt.clone()) { fail problem("Replacement mismatch") }
+            release_slot(target,work,attempt,job.container)?
+            clear_intent(attempt)?
+            std.sys.Stdio.eprintln("${job.id}: retired interrupted preparation $attempt")
+            return true
+        }
+    }
+    false
+}
+
+/// Only CancelRemaining interrupts a bound sibling. A stop reply is never
+/// an exit report. Collect the original container even if it won the race.
+priv fn stop_siblings(target: Target, work: flow.Work, pending: [Collection]) -> bool
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process } fails { Problem } {
+    for stage in work.graph.stages {
+        if !flow.draining(stage) { continue }
+        for job in stage.jobs {
+            let .Running { attempt } = job.phase else { continue }
+            let b = binding(work, attempt, job.container)
+            let active = for a in pending { if a.bound.attempt == attempt { break true } } else { false }
+            if !active && retire_prepared(target, work, b)? { return true }
+            let .Ok = exchange(target, .Stop(b))? else { fail problem("Unconfirmed sibling stop") }
+        }
+    }
+    false
+}

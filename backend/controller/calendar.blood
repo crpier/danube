@@ -1,0 +1,208 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct StoredOccurrence { sequence: i64, registration: str, instant: i64, record: str, run: Option<str> }
+
+priv fn occurrence_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE occurrences (registration TEXT NOT NULL, instant INTEGER NOT NULL, record TEXT NOT NULL, run TEXT UNIQUE REFERENCES runs(id), PRIMARY KEY(registration, instant))")?
+}
+
+priv fn utc(ns: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns }) }
+
+priv fn instant(text: str) -> i64 fails { sql.Error } {
+    let t = std.time.parse_rfc3339(text) ?? fail sql.Error.Decode
+    if t.ns <= 0 || utc(t.ns) != text { fail sql.Error.Decode }
+    t.ns
+}
+
+/// Bound the work even after years offline. Search for the last timestamp
+/// whose next scheduled minute has already arrived.
+priv fn last_due(rule: schedule.CronSchedule, first: i64, now: i64) -> i64 {
+    let low = first
+    let high = now
+    while high - low >= 60_000_000_000 {
+        let mid = low + (high - low) / 2
+        if rule.next_after_utc(mid) is .Some(next) && next <= now { low = next }
+        else { high = mid }
+    }
+    low
+}
+
+priv fn checked_occurrence(tx: sql.Tx, row: StoredOccurrence) -> flow.Occurrence needs { sql.Db } fails { sql.Error } {
+    let item = std.json.decode<flow.Occurrence>(row.record) ?? fail sql.Error.Decode
+    let rule = schedule.CronSchedule.parse(item.cron) ?? fail sql.Error.Decode
+    let first = instant(item.first_due)?
+    let now = instant(item.decided)?
+    if !flow.token(item.name) || item.name != row.registration || !flow.digest(item.activation) ||
+        item.run != row.run || !flow.utc_minute(item.first_due) || !flow.utc_minute(item.intended) ||
+        instant(item.intended)? != row.instant || first > row.instant || row.instant > now ||
+        !rule.matches_at_offset(first, 0) || !rule.matches_at_offset(row.instant, 0) ||
+        (rule.next_after_utc(row.instant) is .Some(next) && next <= now) ||
+        (now - row.instant > 900_000_000_000) != (item.decision == .Missed) ||
+        item.run.is_some() != (item.decision == .Enqueued) || item.blocking.is_some() != (item.decision == .Overlap) {
+        fail sql.Error.Decode
+    }
+    if item.run is .Some(id) {
+        let .Some(run) = load(tx, id)? else { fail sql.Error.Decode }
+        let .Some(c) = run.graph.checkout else { fail sql.Error.Decode }
+        let key = tx.scalar<str>(sql"SELECT request_key FROM transitions WHERE run = $id AND revision = 1")?
+        if c.registration != item.name || c.activation != item.activation || c.intended != item.intended ||
+            run.started != item.decided || !run.graph.parent.is_empty() || !run.graph.supervised ||
+            key != flow.tick_key(item.activation, item.intended) { fail sql.Error.Decode }
+    }
+    if item.blocking is .Some(id) {
+        let name = item.name
+        let at = row.instant
+        let prior = tx.scalar_opt<str>(sql"SELECT run FROM occurrences WHERE registration = $name AND instant < $at AND run IS NOT NULL ORDER BY instant DESC LIMIT 1")?
+        if prior != .Some(id.clone()) { fail sql.Error.Decode }
+    }
+    item
+}
+
+priv fn occurrences(q: flow.HistoryRequest) -> flow.Occurrences needs { sql.Db } fails { sql.Error } {
+    if !flow.valid_history_request(q) { fail sql.Error.Usage }
+    let name = q.name
+    let before = if q.before.is_empty() { 9223372036854775807i64 } else { instant(q.before)? }
+    sql.tx { mut tx: sql.Tx =>
+        let rows = tx.query_as<StoredOccurrence>(sql"SELECT rowid AS sequence, registration, instant, record, run FROM occurrences WHERE registration = $name AND instant < $before ORDER BY instant DESC LIMIT 33")?
+        let page = flow.Occurrences { items: [], before: .None }
+        for row in rows {
+            if page.items.len() == 32 {
+                page.before = .Some(page.items[31].intended.clone())
+                break
+            }
+            page.items.push(checked_occurrence(tx, row)?)
+        }
+        page
+    }?
+}
+
+priv fn verify_occurrences(tx: sql.Tx, history: Option<Activations>) needs { sql.Db } fails { sql.Error } {
+    let count = tx.scalar<i64>(sql"SELECT count(*) FROM occurrences")?
+    if count > SOURCE_DECISIONS { fail sql.Error.Usage }
+    let after = 0i64
+    let seen = 0i64
+    while seen < count {
+        let rows = tx.query_as<StoredOccurrence>(sql"SELECT rowid AS sequence,registration,instant,record,run FROM occurrences WHERE rowid>$after ORDER BY rowid LIMIT 32")?
+        if rows.is_empty() { fail sql.Error.Decode }
+        for row in rows {
+            if row.sequence <= after { fail sql.Error.Decode }
+            after = row.sequence
+            seen += 1
+            let item = checked_occurrence(tx,row)?
+            if history is .Some(h) {
+                let reg = h.records.get(item.activation) ?? fail sql.Error.Decode
+                if reg.cron != item.cron || reg.name != item.name { fail sql.Error.Decode }
+            }
+        }
+    }
+}
+
+priv fn audit_occurrences(history: Activations) needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx => verify_occurrences(tx,.Some(history.clone()))? }?
+}
+
+/// The caller checks the activation outside SQL. No Git, network or file
+/// work occurs between checking the prior run and committing this decision.
+priv fn write_tick(tick: flow.Tick, head: flow.RegistrationHead, reg: snapshots.Registration, fresh: str)
+    -> flow.Reply needs { sql.Db, DecisionTime } fails { sql.Error } {
+    if !flow.valid_tick(tick) || tick.name != reg.name || tick.activation != head.activation ||
+        (head.paused && !tick.intended.is_empty()) { return .Conflict }
+    let rule = schedule.CronSchedule.parse(reg.cron) ?? fail sql.Error.Decode
+    let since = instant(head.since)?
+    let name = tick.name
+    sql.tx_write { mut tx: sql.Tx =>
+        let decided = DecisionTime.timestamp()
+        let now = instant(decided) ?? return flow.Reply.Conflict
+        let after = since
+        let latest: Option<flow.Occurrence> = .None
+        if tx.query_opt<StoredOccurrence>(sql"SELECT rowid AS sequence, registration, instant, record, run FROM occurrences WHERE registration = $name ORDER BY instant DESC LIMIT 1")? is .Some(row) {
+            latest = .Some(checked_occurrence(tx, row)?)
+            if row.instant > after { after = row.instant }
+        }
+        let view = flow.Calendar {
+            name: name.clone(), activation: head.activation.clone(), cron: reg.cron.clone(), since: head.since.clone(),
+            paused: head.paused, next: [], latest, due: .None, needs_source: false,
+        }
+        let cursor = if now > after { now } else { after }
+        for _ in 0..5 {
+            let .Some(next) = rule.next_after_utc(cursor) else { break }
+            view.next.push(utc(next))
+            cursor = next
+        }
+        if !tick.intended.is_empty() && view.latest is .Some(prior) &&
+            prior.intended == tick.intended && prior.activation == tick.activation {
+            if tick.admission is .Some(cmd) && prior.run is .Some(id) {
+                let raw = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run = $id AND revision = 1")?
+                if raw != std.json.encode(cmd) { return flow.Reply.Conflict }
+            }
+            return flow.Reply.Calendar(view)
+        }
+        let first = rule.next_after_utc(after) ?? return flow.Reply.Conflict
+        if head.paused || first > now {
+            if !tick.intended.is_empty() { return flow.Reply.Conflict }
+            return flow.Reply.Calendar(view)
+        }
+        let at = last_due(rule, first, now)
+        let intended = utc(at)
+        let decision = flow.TriggerDecision.Enqueued
+        let blocking: Option<str> = .None
+        if now - at > 900_000_000_000 { decision = .Missed }
+        else if tx.scalar_opt<str>(sql"SELECT run FROM occurrences WHERE registration = $name AND run IS NOT NULL ORDER BY instant DESC LIMIT 1")? is .Some(id) {
+            let .Some(prior) = load(tx, id)? else { fail sql.Error.Decode }
+            if flow.conclusion(prior.graph).is_none() {
+                decision = .Overlap
+                blocking = .Some(id.clone())
+            }
+        }
+        if tick.intended.is_empty() {
+            view.due = .Some(intended)
+            view.needs_source = decision == .Enqueued
+            return flow.Reply.Calendar(view)
+        }
+        if tick.intended != intended { return flow.Reply.Conflict }
+        if tx.scalar<i64>(sql"SELECT count(*) FROM occurrences")? >= SOURCE_DECISIONS { return flow.Reply.SourceHistoryFull }
+        let run: Option<str> = .None
+        if decision == .Enqueued {
+            let .Some(cmd) = tick.admission else { return flow.Reply.Conflict }
+            let .Submit { graph, source, .. } = cmd else { return flow.Reply.Conflict }
+            let .Some(c) = graph.checkout else { return flow.Reply.Conflict }
+            if c.definition != reg.definition || c.branch != reg.branch || c.provider != reg.provider { return flow.Reply.Conflict }
+            if !(admit(tx, graph, cmd, fresh, source, decided, .None)? is .Accepted { .. }) { return flow.Reply.Conflict }
+            run = .Some(fresh.clone())
+        }
+        let item = flow.Occurrence {
+            name: name.clone(), activation: head.activation.clone(), cron: reg.cron.clone(), first_due: utc(first),
+            intended, decided, decision, run: run.clone(), blocking,
+        }
+        let record = std.json.encode(item)
+        let _ = tx.exec(sql"INSERT INTO occurrences(registration, instant, record, run) VALUES ($name, $at, $record, $run)")?
+        view.latest = .Some(item)
+        flow.Reply.Calendar(view)
+    }?
+}
+
+priv fn tick_request(tick: flow.Tick, fresh: str) -> flow.Reply
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, PassVerifier, AttemptVerifier, GitReader } fails { sql.Error } {
+    if !flow.valid_tick(tick) { return .Conflict }
+    let reader = registration_reader(tick.name) ?? return .Conflict
+    defer std.sys.Fs.close_quiet(move reader)
+    let (head, reg) = current_registration(tick.name, tick.activation) ?? return .Conflict
+    if head.since.is_empty() { return .Conflict }
+    // Missed and overlapping minutes have no admission to verify. Bind
+    // those decisions and previews to the approved typed request too.
+    if reg.connection.is_some() {
+        let snap = captured_inputs(reg.snapshot) ?? return .Conflict
+        if reg.cron.is_empty() || snapshots.activated_validator(reg,snap).is_none() { return .Conflict }
+    }
+    if tick.admission is .Some(.Submit { graph, source, key, .. }) {
+        if !matches_validator(reg,graph) { return .Conflict }
+        // write_tick compares the original command on replay. A prior
+        // occurrence needs no new source observation.
+        if sql.scalar<i64>("SELECT count(*) FROM transitions WHERE request_key=? AND revision=1",[sql.text(key)])? == 0 &&
+            !confirm_git(reg,source,graph) {
+            return .Conflict
+        }
+    }
+    provide { LiveTime } { write_tick(tick,head,reg,fresh)? }
+}

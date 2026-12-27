@@ -1,0 +1,6 @@
+Package {
+    name: "bridge"
+    caps: []
+    deps: [Dep { name: "pipeline", caps: [] }, Dep { name: "ci", caps: [] }]
+    ffi: Ffi { symbols: ["danube_describe"] }
+}

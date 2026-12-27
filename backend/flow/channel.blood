@@ -1,0 +1,216 @@
+namespace flow
+
+/// Private one-request controller channel for local execution. The same
+/// typed operations are projected onto HTTP when a viewer is running.
+@derive(std.Json)
+pub enum Query {
+    Commit(Command), Work(str), Logs(str), Queue(i64), Route(Routing), Delivery(DeliveryId),
+    Pushes(PushQuery), PushHistory(PushHistoryQuery), Coverage(ValidationSubject), Holds(HoldRequest),
+    ExpireArtifact(ExpireArtifact), PruneArtifact(PruneRequest), ServiceUsage(str),
+    GitHubCheck(CheckRequest), GroupReports(ReportScan), UnknownReports(ReportScan),
+    Tick(Tick), Occurrences(HistoryRequest), Health, Inbox(InboxRequest), Acknowledge(Acknowledge),
+    Verdict(ValidationSubject), Search(LogQuery), Notify(Notify), Messages(str), Workers(Workers),
+    Budget(str), Pool(str), Cleanup(Cleanup), Shares(str), Renew(Lease), Probe(Probe), GuestPreview(GuestPreview),
+    GuestBuild(GuestBuild), Output(LogWindow), Tail { attempt: str, lines: u64 }, Follow(str), Timing(str), Estimates(str),
+    Trials(TrialQuery), ExplainDelivery(DeliveryId), Tips(TipQuery), Previews(TrialQuery),
+    TestHistory { run: str, job: str },
+    Diagnose { run: str, job: str },
+    DiagnoseRun(str),
+    Products(ProductQuery),
+    Updates(UpdateQuery),
+    SuiteTests(SuiteQuery),
+    Evidence(str),
+    Reservations(str),
+    Runs(RunQuery),
+}
+
+/// Live scheduling hints. Only Assign and Bind authorize new work.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum QueueState {
+    Ready, Preparing, Assigned, Bound, Cleanup, WorkerBlocked, ImportsBlocked, Capacity, ValidatorLimit,
+    PoolLimit, BootBackoff, BootSuspended, PreparationLimit, GuestBlocked, SourceBlocked,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SourceIssue { Snapshot, Module, Library, Candidate, Plan, Activation }
+
+@derive(std.Json)
+pub struct Ready {
+    pub run: str, pub number: i64, pub worker: str, pub state: QueueState,
+    @std.Json(omit_empty) pub queue_deadline: str = "",
+    @std.Json(omit_empty) pub image: str = "",
+    @std.Json(omit_empty) pub registration: str = "",
+    @std.Json(omit_empty) pub guest_issue: Option<GuestIssue> = .None,
+    @std.Json(omit_empty) pub source_issue: Option<SourceIssue> = .None,
+    @std.Json(omit_empty) pub pool_issue: Option<PoolIssue> = .None,
+    @std.Json(omit_empty) pub turn: Option<ProjectTurn> = .None,
+    @std.Json(omit_empty) pub oldest: Option<ReadyJob> = .None,
+    @std.Json(omit_empty) pub waiting: Option<WaitingJob> = .None,
+    @std.Json(omit_empty) pub protected_for: Option<WaitingJob> = .None,
+}
+
+@derive(std.Json)
+pub struct Page {
+    pub ready: Vec<Ready>, pub through: i64, pub more: bool,
+    @std.Json(omit_empty) pub last: Option<i64> = .None,
+}
+
+pub fn queue_registration(graph: Graph) -> str {
+    if graph.checkout is .Some(c) { return c.registration.clone() }
+    ""
+}
+
+/// A report, cancellation or interrupted preparation may outlive its
+/// driver. Only an outstanding reservation for this exact run counts.
+pub fn needs_cleanup(work: Work) -> bool {
+    let .Some(b) = work.budget else { return false }
+    if work.archived.is_some() { return false }
+    if b.preparing is .Some(p) && p.run == work.id { return p.fenced || work.withdrawn || work.graph.cancelled }
+    for row in b.held {
+        if row.run == work.id && retired_container(work.graph,row.attempt).is_some() { return true }
+    }
+    false
+}
+
+/// A bound container must be collected even after a policy change. An
+/// existing assignment already owns its reservation and may have lost
+/// the reply from container creation.
+pub fn queue_state(work: Work) -> QueueState {
+    let assigned = false
+    for stage in work.graph.stages {
+        for job in stage.jobs {
+            if job.phase is .Running { .. } {
+                if !job.container.is_empty() { return .Bound }
+                assigned = true
+            }
+        }
+    }
+    if needs_cleanup(work) { return .Cleanup }
+    if work.withdrawn { return .WorkerBlocked }
+    if work.imports_blocked { return .ImportsBlocked }
+    if work.source_issue.is_some() { return .SourceBlocked }
+    if assigned { return .Assigned }
+    if work.budget is .Some(b) {
+        if b.preparing is .Some(p) && p.run == work.id { return .Preparing }
+        if b.boot_blocked == .Some(true) && b.boot_failures is .Some(h) {
+            return if h.suspended { .BootSuspended } else { .BootBackoff }
+        }
+        if b.preparations is .Some(u) && u.used >= u.limit.count { return .PreparationLimit }
+        if b.project_preparations is .Some(u) && u.used >= u.limit.count { return .PreparationLimit }
+        if b.guest is .Some(g) && g.issue.is_some() { return .GuestBlocked }
+        if b.free == 0 { return .Capacity }
+        if pool_full_for(b,work.graph) { return .PoolLimit }
+        if free_for(b,work.graph) == 0 { return .ValidatorLimit }
+        if work.protected_for is .Some(hold) && hold.run != work.id { return .PoolLimit }
+    }
+    if work.guest_issue.is_some() { return .GuestBlocked }
+    .Ready
+}
+
+test "guest availability cannot displace a preparation or its cleanup" {
+    let b = Budget { generation:"g",slots:1,free:0,guest:.Some(GuestCapacity { remaining:0,issue:.Some(.HistoryFull) }) }
+    let w = Work { id:"job",source:"s",revision:1,graph:Graph { stages:[] },budget:.Some(b.clone()) }
+    assert queue_state(w) == .GuestBlocked
+    let p = GuestPreparation { run:"job",domain:"d",reserved:"a",deadline:"b",fenced:false }
+    b.preparing = .Some(p.clone())
+    w.budget = .Some(b.clone())
+    assert queue_state(w) == .Preparing
+    p.fenced = true
+    b.preparing = .Some(p)
+    w.budget = .Some(b)
+    assert queue_state(w) == .Cleanup
+}
+
+test "cleanup is specific to the retired attempt and takes no new authority" {
+    let graph = Graph { supervised: true, stages: [Stage { label: "Build", jobs: [
+        Job { id: "pack", label: "Package", dependencies: [], phase: .Finished { attempt: "a", outcome: .Cancelled } },
+        Job { id: "test", label: "Test", dependencies: [], phase: .Queued },
+    ] }] }
+    let work = Work { id: "one", revision: 3, source: "input", graph, withdrawn: true }
+    let b = Budget { generation: "test", slots: 1, free: 0, held: [Reservation { run: "other", attempt: "a" }] }
+    work.budget = .Some(b.clone())
+    assert queue_state(work) == .WorkerBlocked
+    b.held[0] = Reservation { run: "one", attempt: "b" }
+    work.budget = .Some(b.clone())
+    assert !needs_cleanup(work)
+    b.held[0].attempt = "a"
+    work.budget = .Some(b)
+    assert queue_state(work) == .Cleanup
+    work.graph.stages[0].jobs[1].phase = .Running { attempt: "b" }
+    work.graph.stages[0].jobs[1].container = std.text.repeat("c",64)
+    assert queue_state(work) == .Bound
+    work.archived = .Some("restored")
+    assert !needs_cleanup(work)
+}
+
+test "queue hints preserve collection and distinguish occupied slots from inactive policies" {
+    let graph = Graph { supervised: true, stages: [Stage { label: "Build", jobs: [
+        Job { id: "pack", label: "Package", dependencies: [], phase: .Queued },
+    ] }] }
+    let work = Work { id: "one", revision: 1, source: "input", graph }
+    assert queue_state(work) == .Ready
+    work.budget = .Some(Budget { generation: "test", slots: 1, free: 0 })
+    assert queue_state(work) == .Capacity
+    work.graph.stages[0].jobs[0].phase = .Running { attempt: "attempt" }
+    assert queue_state(work) == .Assigned
+    work.source_issue = .Some(.Module)
+    assert queue_state(work) == .SourceBlocked
+    work.imports_blocked = true
+    assert queue_state(work) == .ImportsBlocked
+    work.withdrawn = true
+    assert queue_state(work) == .WorkerBlocked
+    work.graph.stages[0].jobs[0].container = std.text.repeat("c",64)
+    assert queue_state(work) == .Bound
+}
+
+/// A pending decision alone must not stall later runs. A graph may also
+/// be ready to replay after its last producer committed before a crash.
+pub fn runnable(graph: Graph) -> bool {
+    if !graph.supervised || conclusion(graph).is_some() { return false }
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase == .Queued || job.phase is .Running { .. } { return true }
+        }
+    }
+    if waiting(graph) is .Some(id) { return evidence(graph, id).is_some() }
+    false
+}
+
+@derive(std.Json)
+pub struct Ack {
+    pub run: str, pub revision: i64, pub attempt: Option<str>,
+    @std.Json(omit_empty) pub launch: Option<Launch> = .None,
+    @std.Json(omit_empty) pub launch_signature: str = "",
+}
+
+@derive(std.Json)
+pub enum Reply {
+    Accepted(Ack), Replayed(Ack), Conflict, Missing,
+    Work(Work), Logs(Logs), Queue(Page), Delivery(Delivery), Calendar(Calendar), Occurrences(Occurrences), Health(Health),
+    Pushes(Pushes), PushHistory(PushHistory), Coverage(CheckCoverage), Holds(ArtifactHolds),
+    ServiceUsage(ServiceUsage), PrunePlan(PrunePlan), InventoryBusy, ArchivedVerdict(ArchivedVerdict),
+    GitHubCheck(CheckResult), GroupTurn(ReportTurn), UnknownTurn(ReportTurn),
+    Inbox(InboxPage), Acknowledged(InboxItem), Verdict(ValidationVerdict), Search(LogPage), Notices(Notices), Messages(PipelineLog),
+    Fleet(Fleet), Budget(Budget), Pool(PoolStatus), Cleaned(Cleanup), Shares(ShareHistory), Renewed(Lease), Probe(ProbeReceipt),
+    GuestPreview(ProbeId), GuestBuild(GuestBuild), Output(OutputPage), Tail(LogTail), Follow(FollowTarget), Timing(RunTiming),
+    Trials(TrialPage), ExplainedDelivery(DeliveryExplanation), SourceHistoryFull, Tips(TipPage), Previews(PreviewPage),
+    TestHistory(TestHistory),
+    Diagnosis(JobDiagnosis),
+    RunDiagnosis(RunDiagnosis),
+    Products(ProductPage),
+    Updates(ProductUpdates),
+    SuiteTests(SuitePage),
+    Reservations(WorkerReservations),
+    Runs(RunPage),
+}
+
+/// One controller snapshot. No paths, tokens, source data or job names.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Health {
+    pub format: str, pub runs: i64, pub active: i64, pub transitions: i64,
+    pub deliveries: i64, pub occurrences: i64,
+    @std.Json(omit_empty) pub recovery: Option<Recovery> = .None,
+}

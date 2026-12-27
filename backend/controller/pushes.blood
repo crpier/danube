@@ -1,0 +1,426 @@
+namespace controller
+
+@derive(sql.Row)
+priv struct PushRow {
+    seq: i64, registration: str, delivery: str, activation: str, payload: str, generation: str, record: str, checksum: str,
+}
+
+priv fn push_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE github_pushes (seq INTEGER PRIMARY KEY, registration TEXT NOT NULL, delivery TEXT NOT NULL, activation TEXT NOT NULL, payload TEXT NOT NULL, generation TEXT NOT NULL, record TEXT NOT NULL, checksum TEXT NOT NULL, UNIQUE(registration,delivery), UNIQUE(registration,payload))")?
+    let _ = tx.exec(sql"CREATE INDEX github_queue ON github_pushes(registration,activation,generation,seq)")?
+}
+
+priv fn checked_push(row: PushRow) -> flow.Push fails { sql.Error } {
+    if row.seq < 1 || row.record.len() > 1024 || sha(row.record) != row.checksum { fail sql.Error.Decode }
+    let push = std.json.decode<flow.Push>(row.record) ?? fail sql.Error.Decode
+    if !flow.valid_push(push) || std.json.encode(push) != row.record || row.activation != push.event.activation ||
+        row.registration != push.event.id.registration || row.delivery != push.event.id.delivery ||
+        row.generation != push.generation || row.payload != push.payload { fail sql.Error.Decode }
+    push
+}
+
+priv fn lookup_push(tx: sql.Tx, id: flow.DeliveryId) -> Option<flow.Push> needs { sql.Db } fails { sql.Error } {
+    let name = id.registration
+    let token = id.delivery
+    let .Some(row) = tx.query_opt<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE registration=$name AND delivery=$token")?
+        else { return .None }
+    .Some(verified_push(tx,row)?)
+}
+
+@derive(Copy)
+priv enum Intake { Received, Duplicate, Conflict, Full }
+
+priv fn insert_push(tx: sql.Tx, push: flow.Push) needs { sql.Db } fails { sql.Error } {
+    let name = push.event.id.registration
+    let token = push.event.id.delivery
+    let activation = push.event.activation
+    let payload = push.payload
+    let generation = push.generation
+    let record = std.json.encode(push)
+    if record.len() > 1024 { fail sql.Error.Usage }
+    let checksum = sha(record)
+    let _ = tx.exec(sql"INSERT INTO github_pushes(registration,delivery,activation,payload,generation,record,checksum) VALUES($name,$token,$activation,$payload,$generation,$record,$checksum)")?
+}
+
+priv fn push_available(tx: sql.Tx, push: flow.Push) -> bool needs { sql.Db } fails { sql.Error } {
+    let name = push.event.id.registration
+    let payload = push.payload
+    lookup_delivery(tx,push.event.id)?.is_none() &&
+        tx.scalar<i64>(sql"SELECT count(*) FROM github_pushes WHERE registration=$name AND payload=$payload")? == 0
+}
+
+/// The append-only inbox starts at one. Refuse a damaged tail before
+/// accepting a batch whose positions could exceed the reader's bound.
+priv fn intake_space(tx: sql.Tx, count: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let used = tx.scalar<i64>(sql"SELECT count(*) FROM github_pushes")?
+    let last = tx.scalar_opt<i64>(sql"SELECT seq FROM github_pushes ORDER BY seq DESC LIMIT 1")? ?? 0
+    if used != last || (used > 0 && tx.scalar<i64>(sql"SELECT seq FROM github_pushes ORDER BY seq LIMIT 1")? != 1) {
+        fail sql.Error.Decode
+    }
+    used <= 4096-count
+}
+
+/// GitHub authenticates only the body. Changing an unsigned delivery
+/// header cannot enqueue another copy of a previously signed push.
+priv fn receive_push(request: flow.Push) -> Intake needs { sql.Db } fails { sql.Error } {
+    if request.hook.is_some() { return .Conflict }
+    sql.tx_write { mut tx: sql.Tx =>
+        let generation = recovery_generation(tx)?
+        let push = request.clone()
+        push.generation = generation.clone()
+        if !flow.valid_push(push) { return Intake.Conflict }
+        if lookup_push(tx,push.event.id)? is .Some(old) {
+            push.received = old.received.clone()
+            return if push == old { Intake.Duplicate } else { Intake.Conflict }
+        }
+        if !push_available(tx,push)? { return Intake.Conflict }
+        if !intake_space(tx,1)? { return Intake.Full }
+        insert_push(tx,push)?
+        Intake.Received
+    }?
+}
+
+/// All siblings describe the same signed event. Only the subscription
+/// name and activation differ. Storage order is the reviewed name order.
+priv fn app_siblings(previous: flow.Push, next: flow.Push) -> bool {
+    if previous.event.id.registration.cmp(next.event.id.registration) != .Less { return false }
+    let expected = previous.clone()
+    expected.event.id.registration = next.event.id.registration.clone()
+    expected.event.activation = next.event.activation.clone()
+    expected == next
+}
+
+/// Before routing, check the batch around this subscription's indexed
+/// position. The writer inserts contiguous rows under one transaction.
+/// No other subscription needs to remain active for this one to run.
+priv fn complete_intake(tx: sql.Tx, push: flow.Push, seq: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(hook) = push.hook else { return true }
+    if seq < 1 || seq > 4096 { return false }
+    if hook.count == 1 { return true }
+    let token = push.event.id.delivery
+    let start = seq-hook.count.to_i64()+1
+    let end = seq+hook.count.to_i64()-1
+    let rows = tx.query_as<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE seq BETWEEN $start AND $end AND delivery=$token ORDER BY seq")?
+    let found = 0u64
+    let exact = false
+    let last = 0i64
+    let previous: Option<flow.Push> = .None
+    for row in rows {
+        let current = checked_push(row)?
+        if current.hook != push.hook { continue }
+        if row.seq > 4096 { return false }
+        if row.seq == seq && current == push { exact = true }
+        if previous is .Some(prior) {
+            if row.seq != last+1 || !app_siblings(prior,current) { return false }
+        }
+        last = row.seq
+        previous = .Some(current)
+        found += 1
+    }
+    exact && found == hook.count
+}
+
+priv fn verified_push(tx: sql.Tx, row: PushRow) -> flow.Push needs { sql.Db } fails { sql.Error } {
+    let push = checked_push(row)?
+    if !complete_intake(tx,push,row.seq)? { fail sql.Error.Decode }
+    push
+}
+
+/// The App is the sender even when its subscription list changes.
+/// A lost acknowledgment can replay exactly the same complete set only.
+priv fn receive_app(pushes: [flow.Push]) -> Intake needs { sql.Db } fails { sql.Error } {
+    if pushes.is_empty() { return .Conflict }
+    let first = pushes[0]
+    let .Some(hook) = first.hook else { return .Conflict }
+    if hook.count != pushes.len() { return .Conflict }
+    for i in 0..pushes.len() {
+        if !flow.valid_push(pushes[i]) || (i > 0 && !app_siblings(pushes[i-1],pushes[i])) { return .Conflict }
+    }
+    let token = first.event.id.delivery
+    let payload = first.payload
+    sql.tx_write { mut tx: sql.Tx =>
+        if recovery_generation(tx)? != first.generation { return Intake.Conflict }
+        let rows = tx.query_as<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes WHERE delivery=$token OR payload=$payload ORDER BY seq LIMIT 4097")?
+        if rows.len() > 4096 { fail sql.Error.Decode }
+        let found = 0u64
+        let received = ""
+        let last = 0i64
+        for row in rows {
+            let old = checked_push(row)?
+            let .Some(prior) = old.hook else { continue }
+            if prior.app != hook.app { continue }
+            if found >= pushes.len() || row.seq > 4096 || (found > 0 && row.seq != last+1) { return Intake.Conflict }
+            last = row.seq
+            if found == 0 { received = old.received.clone() }
+            let expected = pushes[found].clone()
+            expected.received = received.clone()
+            if expected != old { return Intake.Conflict }
+            found += 1
+        }
+        if found > 0 { return if found == pushes.len() { Intake.Duplicate } else { Intake.Conflict } }
+        // A conflict is a normal transaction result. Finish every check
+        // before the first insert so it cannot commit a partial delivery.
+        for push in pushes {
+            if lookup_push(tx,push.event.id)?.is_some() || !push_available(tx,push)? { return Intake.Conflict }
+        }
+        if !intake_space(tx,pushes.len().to_i64())? { return Intake.Full }
+        for push in pushes { insert_push(tx,push)? }
+        Intake.Received
+    }?
+}
+
+/// A delivery receipt itself removes the push from the pending view.
+/// Admission and acknowledgement therefore have no separate crash window.
+priv fn pending_pushes(q: flow.PushQuery) -> flow.Pushes needs { sql.Db } fails { sql.Error } {
+    let name = q.registration
+    let active = q.activation
+    sql.tx { mut tx: sql.Tx =>
+        let generation = recovery_generation(tx)?
+        // A cursor can name a processed event. It never selects an event
+        // belonging to another activation or recovery generation.
+        let after = q.after
+        let exact = q.delivery
+        let start = if after.is_empty() { 0i64 } else {
+            tx.scalar_opt<i64>(sql"SELECT seq FROM github_pushes WHERE registration=$name AND activation=$active AND generation=$generation AND delivery=$after")?
+                ?? return flow.Pushes { pending:[] }
+        }
+        let rows = tx.query_as<PushRow>(sql"SELECT p.seq,p.registration,p.delivery,p.activation,p.payload,p.generation,p.record,p.checksum FROM github_pushes p LEFT JOIN deliveries d ON d.registration=p.registration AND d.delivery=p.delivery WHERE p.registration=$name AND p.activation=$active AND p.generation=$generation AND p.seq>$start AND ($exact='' OR p.delivery=$exact) AND d.delivery IS NULL ORDER BY p.seq LIMIT 16")?
+        let pending: Vec<flow.Push> = []
+        // One activation is either entirely observational or routable.
+        for row in rows {
+            let push = verified_push(tx,row)?
+            if push.tag.is_none() { pending.push(push) }
+        }
+        flow.Pushes { pending }
+    }?
+}
+
+priv fn audit_pushes(tx: sql.Tx, history: Activations) needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<PushRow>(sql"SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes ORDER BY seq LIMIT 4097")?
+    if rows.len() > 4096 { fail sql.Error.Usage }
+    let seen = Set.new<str>()
+    let remaining = 0u64
+    let last = 0i64
+    let previous: Option<flow.Push> = .None
+    for row in rows {
+        if row.seq != last+1 { fail sql.Error.Decode }
+        last = row.seq
+        let push = checked_push(row)?
+        let info = history.records.get(push.event.activation) ?? fail sql.Error.Decode
+        if remaining > 0 {
+            let .Some(prior) = previous else { fail sql.Error.Decode }
+            if !app_siblings(prior,push) { fail sql.Error.Decode }
+        } else if push.hook is .Some(h) {
+            if !seen.insert("${h.app}:delivery:${push.event.id.delivery}") ||
+                !seen.insert("${h.app}:payload:${push.payload}") { fail sql.Error.Decode }
+            remaining = h.count
+        }
+        if push.hook is .Some(h) {
+            if info.app != h.app { fail sql.Error.Decode }
+            remaining -= 1
+            previous = .Some(push.clone())
+        }
+        if !info.github || info.tag.is_some() != push.tag.is_some() || info.pull != push.pull_action.is_some() || info.name != push.event.id.registration ||
+            info.queue != !push.event.merge_group.is_empty() {
+            fail sql.Error.Decode
+        }
+        if info.tag is .Some(tag) && push.tag is .Some(notice) && notice.reference != tag.reference { fail sql.Error.Decode }
+        if lookup_delivery(tx,push.event.id)? is .Some(d) && (push.tag.is_some() || d.event != push.event) { fail sql.Error.Decode }
+    }
+    if remaining != 0 { fail sql.Error.Decode }
+}
+
+test "App intake commits the whole reviewed set and refuses to extend a replay" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let id = flow.DeliveryId { registration:"api",delivery:"github-00000000-0000-0000-0000-000000000001" }
+        let event = flow.SourceEvent { id,activation:sha("api"),subject:std.text.repeat("b",40) }
+        let p = flow.Push { event,payload:sha("body"),before:std.text.repeat("0",40),
+            received:"2026-12-23T00:00:00Z",created:true,forced:false,
+            hook:.Some(flow.AppIntake { app:123,binding:sha("route"),count:2 }) }
+        let q = p.clone()
+        q.event.id.registration = "web"
+        q.event.activation = sha("web")
+        let history = Activations { records:Map.new() }
+        for item in [p.clone(),q.clone()] {
+            history.records.insert_str_view(item.event.activation,ActivationInfo {
+                name:item.event.id.registration.clone(),cron:"",worker:"",image:"",github:true,app:123 })
+        }
+        assert receive_push(p)? is .Conflict
+        assert receive_app([p.clone()])? is .Conflict
+        assert receive_app([q.clone(),p.clone()])? is .Conflict
+        assert receive_app([p.clone(),p.clone()])? is .Conflict
+        assert receive_app([p.clone(),q.clone()])? is .Received
+        p.received = "2026-12-23T00:01:00Z"
+        q.received = p.received.clone()
+        assert receive_app([p.clone(),q.clone()])? is .Duplicate
+        let changed = p.clone()
+        changed.event.id.registration = "docs"
+        changed.event.activation = sha("docs")
+        changed.hook = .Some(flow.AppIntake { app:123,binding:sha("new"),count:1 })
+        assert receive_app([changed.clone()])? is .Conflict
+        changed.event.id.delivery = "github-00000000-0000-0000-0000-000000000002"
+        assert receive_app([changed.clone()])? is .Conflict
+        changed.payload = sha("other")
+        changed.generation = sha("stale")
+        assert receive_app([changed])? is .Conflict
+        p.received = "2026-12-23T00:00:00Z"
+        q.received = p.received.clone()
+        sql.tx { mut tx: sql.Tx => audit_pushes(tx,history)? }?
+        sql.tx { mut tx: sql.Tx =>
+            assert complete_intake(tx,p,1)? && complete_intake(tx,q,2)?
+            assert authorized_delivery(tx,p.event,false,true)?
+        }?
+        sql.tx_write { mut tx: sql.Tx => let _ = tx.exec(sql"DELETE FROM github_pushes WHERE seq=2")? }?
+        assert receive_app([p.clone(),q.clone()])? is .Conflict
+        sql.tx { mut tx: sql.Tx =>
+            assert !complete_intake(tx,p,1)?
+            assert (try authorized_delivery(tx,p.event,false,true)).is_err()
+            assert !authorized_delivery(tx,q.event,false,true)?
+        }?
+        assert (try sql.tx { mut tx: sql.Tx => audit_pushes(tx,history)? }).is_err()
+    }
+}
+
+test "a middle App subscription cannot route across a gap in its batch" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let history = Activations { records:Map.new() }
+        let batch: Vec<flow.Push> = []
+        for name in ["api","docs","web"] {
+            let id = flow.DeliveryId { registration:name.clone(),delivery:"github-00000000-0000-0000-0000-000000000001" }
+            let event = flow.SourceEvent { id,activation:sha(name),subject:std.text.repeat("b",40) }
+            history.records.insert_str_view(event.activation,ActivationInfo {
+                name:name.clone(),cron:"",worker:"",image:"",github:true,app:123 })
+            batch.push(flow.Push { event,payload:sha("body"),before:std.text.repeat("0",40),
+                received:"2026-12-23T00:00:00Z",created:true,forced:false,
+                hook:.Some(flow.AppIntake { app:123,binding:sha("route"),count:3 }) })
+        }
+        assert receive_app(batch.view_of())? is .Received
+        let middle = batch[1].event
+        sql.tx { mut tx: sql.Tx =>
+            assert authorized_delivery(tx,middle,false,true)?
+            assert intake_space(tx,4093)? && !intake_space(tx,4094)?
+            audit_pushes(tx,history)?
+        }?
+        // All three still fall inside the middle row's search window.
+        sql.exec_script("UPDATE github_pushes SET seq=4 WHERE seq=3")?
+        assert receive_app(batch.view_of())? is .Conflict
+        sql.tx { mut tx: sql.Tx =>
+            assert (try authorized_delivery(tx,middle,false,true)) is .Err(sql.Error.Decode)
+            assert (try intake_space(tx,1)) is .Err(sql.Error.Decode)
+            assert (try audit_pushes(tx,history)) is .Err(sql.Error.Decode)
+        }?
+        sql.exec_script("UPDATE github_pushes SET seq=3 WHERE seq=4")?
+        assert receive_app(batch.view_of())? is .Duplicate
+    }
+}
+
+test "a later registration conflict cannot commit an earlier App subscription" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let id = flow.DeliveryId { registration:"web",delivery:"github-00000000-0000-0000-0000-000000000001" }
+        let event = flow.SourceEvent { id,activation:sha("web"),subject:std.text.repeat("b",40) }
+        let web = flow.Push { event,payload:sha("body"),before:std.text.repeat("0",40),
+            received:"2026-12-23T00:00:00Z",created:true,forced:false }
+        assert receive_push(web)? is .Received
+        web.hook = .Some(flow.AppIntake { app:123,binding:sha("route"),count:2 })
+        let api = web.clone()
+        api.event.id.registration = "api"
+        api.event.activation = sha("api")
+        for i in 0..2 {
+            if i == 1 {
+                api.event.id.delivery = "github-00000000-0000-0000-0000-000000000002"
+                web.event.id.delivery = api.event.id.delivery.clone()
+            }
+            assert receive_app([api.clone(),web.clone()])? is .Conflict
+            sql.tx { mut tx: sql.Tx =>
+                assert lookup_push(tx,api.event.id)?.is_none()
+                assert tx.scalar<i64>(sql"SELECT count(*) FROM github_pushes")? == 1
+            }?
+        }
+    }
+}
+
+test "tag notices are never routable even if a reported SHA matches a commit" {
+    let at = "2026-12-24T00:00:00Z"
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, RecordedTime(at.clone()) } {
+        bootstrap()?
+        let q = flow.PushQuery { registration:"verify",activation:std.text.repeat("c",64) }
+        let id = flow.DeliveryId { registration:"verify",delivery:"github-00000000-0000-0000-0000-000000000001" }
+        let event = flow.SourceEvent { id,activation:q.activation.clone(),subject:std.text.repeat("b",40) }
+        let notice = flow.TagNotice { reference:"refs/tags/v1",action:.Created }
+        let p = flow.Push { event:event.clone(),payload:sha("tag"),before:std.text.repeat("0",40),
+            received:at,created:true,forced:false,tag:.Some(notice.clone()) }
+        assert receive_push(p)? is .Received
+        assert receive_push(p)? is .Duplicate
+        assert pending_pushes(q)?.pending.is_empty()
+        let route = flow.Routing { event,observed:std.text.repeat("e",40),admission:.None }
+        assert flow.valid_routing(route)
+        assert route_with(route,"unused",.None)? is .Conflict
+        p.event.subject = p.before.clone()
+        assert !flow.valid_push(p)
+        p.before = route.event.subject.clone()
+        p.created = false
+        notice.action = .Deleted
+        p.tag = .Some(notice.clone())
+        assert flow.valid_push(p)
+        p.event.merge_group = "group"
+        assert !flow.valid_push(p)
+        p.event.merge_group = ""
+        p.tag = .None
+        assert !flow.valid_push(p)
+    }
+}
+
+test "push intake deduplicates signed payloads and converges with delivery" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let q = flow.PushQuery { registration:"verify",activation:std.text.repeat("c",64) }
+        let id = flow.DeliveryId { registration:"verify",delivery:"github-00000000-0000-0000-0000-000000000001" }
+        let event = flow.SourceEvent { id,activation:q.activation.clone(),subject:std.text.repeat("b",40) }
+        let p = flow.Push { event:event.clone(),payload:std.text.repeat("a",64),before:std.text.repeat("0",40),
+            received:"2026-12-23T00:00:00Z",created:true,forced:false }
+        assert receive_push(p)? is .Received
+        p.received = "2026-12-23T00:01:00Z"
+        assert receive_push(p)? is .Duplicate
+        p.event.id.delivery = "github-00000000-0000-0000-0000-000000000002"
+        assert receive_push(p)? is .Conflict
+        p.payload = std.text.repeat("d",64)
+        assert receive_push(p)? is .Received
+        assert pending_pushes(q)?.pending.len() == 2
+        let later = flow.PushQuery { registration:q.registration.clone(),activation:q.activation.clone(),
+            after:event.id.delivery.clone() }
+        let exact = flow.PushQuery { registration:q.registration.clone(),activation:q.activation.clone(),
+            delivery:event.id.delivery.clone() }
+        assert pending_pushes(later)?.pending == [p.clone()]
+        assert pending_pushes(exact)?.pending[0].event == event
+        let route = flow.Routing { event, observed:std.text.repeat("e",40),admission:.None }
+        provide { RecordedTime(p.received.clone()) } {
+            assert route_with(route,"unused",.None)? is .Delivery(_)
+            assert pending_pushes(q)?.pending.len() == 1
+            assert pending_pushes(later)?.pending == [p.clone()]
+            assert pending_pushes(exact)?.pending.is_empty()
+            route.event = p.event.clone()
+            route.event.subject = std.text.repeat("f",40)
+            assert route_with(route,"unused",.None)? is .Conflict
+        }
+    }
+}
+
+test "a PR webhook is fenced from a branch push with the same delivery ID" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        bootstrap()?
+        let id = flow.DeliveryId { registration:"review",delivery:"github-00000000-0000-0000-0000-000000000001" }
+        let event = flow.SourceEvent { id,activation:std.text.repeat("d",64),subject:std.text.repeat("a",40) }
+        let p = flow.Push { event,payload:std.text.repeat("b",64),before:"",created:false,forced:false,
+            pull_action:.Some(.Synchronize),received:"2026-12-23T00:00:00Z" }
+        assert receive_push(p)? is .Received && receive_push(p)? is .Duplicate
+        p.pull_action = .Some(.Reopened)
+        assert receive_push(p)? is .Conflict
+        p.before = std.text.repeat("c",40)
+        assert !flow.valid_push(p)
+        p.pull_action = .None
+        assert flow.valid_push(p) && receive_push(p)? is .Conflict
+    }
+}

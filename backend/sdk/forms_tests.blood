@@ -1,0 +1,113 @@
+namespace ci
+
+@derive(Copy, std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum Engine { Full, Lite }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Settings { seconds: u64, engine: Engine }
+
+priv fn settings() -> Definition<Settings> {
+    Definition<Settings> { defaults:Settings { seconds:100,engine:.Full }, fields:[
+        integer("seconds","Run time",5,100), one_of("engine","Backend",["full","lite"])
+    ] }
+}
+
+test "a form validates defaults and supplied values against the same ordered fields" {
+    let def = settings()
+    let form = describe(def)
+    assert valid_form(form) && form.defaults == r#"{"seconds":100,"engine":"full"}"#
+    let raw = r#"{"seconds":5,"engine":"lite"}"#
+    let plan = Plan { stages:[] }
+    provide { Supplied(raw.clone()) } {
+        let value = read_form(mut plan,def)?
+        assert value.seconds == 5 && value.engine is .Lite
+        assert plan.form == .Some(form.clone()) && plan.parameters == raw
+    }
+    for bad in [
+        r#"{"seconds":4,"engine":"lite"}"#, r#"{"seconds":101,"engine":"lite"}"#,
+        r#"{"seconds":05,"engine":"lite"}"#, r#"{"seconds":5,"engine":"missing"}"#,
+        r#"{"seconds":5,"engine":"lite",}"#, r#"{"seconds":5,"engine":"lite","engine":"full"}"#,
+        r#"{"seconds":5,"engine":"lite","extra":0}"#, r#"{"engine":"lite","seconds":5}"#,
+        r#"{"seconds":5,"engine":"lit\u0065"}"#, r#"{"seconds":5,"engine":false}"#,
+    ] { assert !valid_form(form,bad) }
+}
+
+test "form controls reject broken limits, collisions, invisible help and invalid defaults" {
+    let good = describe(settings())
+    for bad in [
+        integer("seconds","Time",1,99), integer("seconds","Time",10,8),
+        integer("seconds","Time",0,9007199254740992), integer("seconds","\t",0,100),
+        integer("seconds","",1,100), integer("seconds",std.text.repeat("x",129),1,100),
+        integer("engine","Time",0,100), integer("seconds\"","Time",1,100),
+    ] {
+        let f = good.clone()
+        f.fields[0] = bad.clone()
+        assert !valid_form(f)
+    }
+    let options: Vec<Vec<str>> = [[],["lite"],["full","full"],["full","a,b"],["full","1"]]
+    for bad in options {
+        let f = good.clone()
+        f.fields[1] = one_of("engine","Choice",bad.clone())
+        assert !valid_form(f)
+    }
+    let f = good.clone()
+    f.fields = []
+    assert !valid_form(f)
+}
+
+test "weekly schedules use explicit weekdays and exclude ambiguous times" {
+    let form = Form { defaults:"{}",fields:[],triggers:weekly("main",[.Fri,.Mon,.Sun],2,5) }
+    assert valid_form(form)
+    assert std.json.encode(form.triggers) == r#"{"branch":"main","weekly":{"days":["fri","mon","sun"],"hour":2,"minute":5}}"#
+    for bad in [weekly("main",[],2,5),weekly("main",[.Tue,.Fri,.Tue],2,5),
+        weekly("main",[.Mon],24,0),weekly("main",[.Sun],0,60)] {
+        form.triggers = bad.clone()
+        assert !valid_form(form)
+    }
+    let both = daily("main",0,1) ?? return
+    assert std.json.encode(both) == r#"{"branch":"main","daily":{"hour":0,"minute":1}}"#
+    both.weekly = .Some(Weekly { days:[.Mon],hour:0,minute:1 })
+    assert !valid_triggers(both)
+}
+
+test "selected hours preserve the declaration and cannot combine with another calendar" {
+    let form = Form { defaults:"{}",fields:[],triggers:at_hours("main",[.Sat,.Sun],[23,0,9],59) }
+    assert valid_form(form)
+    assert std.json.encode(form.triggers) == r#"{"branch":"main","at_hours":{"days":["sat","sun"],"hours":[23,0,9],"minute":59}}"#
+    let both = form.triggers ?? { assert false; return }
+    both.daily = .Some(Daily { hour:0,minute:59 })
+    assert !valid_triggers(both)
+    both.daily = .None
+    both.weekly = .Some(Weekly { days:[.Mon],hour:0,minute:1 })
+    assert !valid_triggers(both)
+    for bad in [at_hours("main",[],[1,2],0),at_hours("main",[.Sun,.Sun],[1,2],0),
+        at_hours("main",[.Mon],[],1),at_hours("main",[.Mon],[0],1),at_hours("main",[.Mon],[3,0,3],0),
+        at_hours("main",[.Tue],[0,24],0),at_hours("main",[.Tue],[0,1],60)] {
+        form.triggers = bad.clone()
+        assert !valid_form(form)
+    }
+}
+
+test "a trigger-only definition accepts no overrides and names one exact direct branch" {
+    let def = Definition<NoInput> { defaults:NoInput {},fields:[],triggers:daily("release/test",23,59) }
+    let form = describe(def)
+    assert valid_form(form) && !valid_form(form,"{}")
+    let plan = Plan { stages:[] }
+    provide { Supplied("") } {
+        let _ = read_form(mut plan,def)?
+        assert plan.form == .Some(form.clone())
+    }
+    for bad in [daily("main",24,0),daily("main",0,60),on_push("a/../b"),on_push(""),on_push("feat/*")] {
+        form.triggers = bad.clone()
+        assert !valid_form(form)
+    }
+    form.triggers = on_push("main")
+    assert valid_form(form)
+    form.defaults = "{\"extra\":1}"
+    assert !valid_form(form)
+    let manual = describe(settings())
+    manual.triggers = daily("main",0,0)
+    assert valid_form(manual,r#"{"seconds":50,"engine":"lite"}"#)
+}

@@ -1,0 +1,93 @@
+namespace local
+
+/// Only the operator selects the route and commit. The guest task may
+/// declare module names, never a repository, job, run or content digest.
+priv fn guest_check_input(plan: ci.Plan, route: flow.GuestRoute, generation: str, commit: str)
+    -> (flow.Import,flow.ValidationVerdict) needs { Channel, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let .Some(v) = flow.guest_validation(route.linked_source) else {
+        fail problem("Expected a guest route qualified for a connected Git check")
+    }
+    if plan.stages.len() != 1 || plan.stages[0].tasks.len() != 1 || !flow.wheel_service(route.service) ||
+        plan.stages[0].tasks[0].guest_service != route.service || !ci.valid_guest_service(plan.stages[0].tasks[0]) {
+        fail problem("Expected one wheel task matching the guest route")
+    }
+    let subject = flow.ValidationSubject { registration:v.validator.registration.clone(),
+        activation:v.validator.activation.clone(),commit:commit.clone() }
+    let .Verdict(result) = Channel.call(.Verdict(subject.clone()))? else {
+        fail problem("Cannot verify a current check on this activation")
+    }
+    if !flow.valid_verdict(subject,result) || result.state != .Succeeded {
+        fail problem("Expected a successful branch check for this exact commit")
+    }
+    let .Some(run) = result.run else { fail problem("Missing check run") }
+    let work = read_evidence(run)?
+    let .Some(entry) = flow.guest_input(work.graph,run,work.source,v.job,route.linked_source) else {
+        fail problem("Check did not produce the approved wheel input")
+    }
+    let .Some(origin) = flow.component_source(entry,work) else { fail problem("Missing check origin") }
+    if work.archived.is_some() || origin.validation != result || !snapshots.matches_mounts(plan,[entry.clone()]) {
+        fail problem("Check origin or module declaration differs from the selected input")
+    }
+    // The existing controller preview verifies the signed retirement,
+    // custody, approval revision, profile and registration period without
+    // installing a grant or reserving a slot. Admission verifies them again.
+    let state = Channel.storage()?
+    let maintenance = hold_state(state)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let publisher = signatures.public_key("$state/guest-publisher.pub") ?? fail problem("Missing guest publisher")
+    let uuid = std.Uuid.v4() ?? fail problem("Cannot allocate preview domain")
+    let id = flow.ProbeId { domain:uuid.text(),generation:generation.clone(),profile:route.profile.clone(),
+        scope:.Some(route.scope.clone()),input:.Some(entry.clone()),service:route.service,linked_source:route.linked_source.clone() }
+    confirm_guest_preview(id,publisher)?
+    (entry,result.clone())
+}
+
+test "eight connected wheel grants fit the batch, boot, handoff and recovery readers" {
+    let attempt = "77777777-7777-7777-7777-777777777777"
+    let nonce = hash(attempt)
+    let hash = std.text.repeat("b",64)
+    let name = std.text.repeat("a",96)
+    let job = std.text.repeat("j",32)
+    let observer = "AAAAC3NzaC1lZDI1NTE5AAAAICoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioq"
+    let start = "2026-12-01T00:00:00.123456789Z"
+    let end = "2026-12-01T00:01:00.123456789Z"
+    let bundle = flow.GuestBundle { protocol:"danube-vm-probe-v1",platform:"linux/amd64",serial:9007199254740991,
+        issued:start.clone(),expires:end.clone(),kernel:hash.clone(),initrd:std.text.repeat("c",64),wheel_files:flow.WHEEL_TOOL }
+    let members: Vec<str> = ["__init__.py"]
+    for i in 0..7 { members.push("module_${i}_abcdefghijkl.py") }
+    let file = flow.Artifact { digest:hash.clone(),bytes:32768 }
+    let input = flow.Import { alias:"probe",run:"11111111-1111-1111-1111-111111111111",source:hash.clone(),
+        job:job.clone(),attempt:"22222222-2222-2222-2222-222222222222",slot:name.clone(),artifact:file.clone(),members:members.clone() }
+    let v = flow.GuestValidation { project:name.clone(),validator:flow.BranchValidator { registration:name,activation:hash.clone() },
+        resumes:9007199254740991,job:job.clone(),recipe:hash.clone() }
+    let batch = flow.GuestBatch { pin:hash.clone(),issued:start.clone(),expires:end.clone(),grants:[] }
+    for i in 0..8 {
+        let grant = flow.ProbeId { domain:"33333333-3333-3333-3333-33333333333$i",generation:hash.clone(),
+            profile:flow.guest_profile(bundle),service:.Some(.WheelFiles),input:.Some(input.clone()),
+            scope:.Some(flow.ProbeScope { observer:observer.clone(),host_boot:"44444444-4444-4444-4444-444444444444",revision:.Some(9007199254740991) }),
+            work:.Some(flow.GuestJob { run:"55555555-5555-5555-5555-55555555555$i",source:hash.clone(),
+                job:job.clone(),recipe:hash.clone(),queue_deadline:end.clone() }),
+            linked_source:.Some(flow.LinkedSource { pin:hash.clone(),approval:128,validation:.Some(v.clone()) }) }
+        assert flow.probe_packet(grant).len() <= 2048
+        batch.grants.push(grant)
+    }
+    let .Some(ids) = flow.batch_ids("${std.json.encode(batch)}\n") else { assert false; return }
+    let offer = flow.ProbeOffer { id:ids[7].clone(),policy:128,reserved:start,deadline:"2026-12-01T00:00:08.123456789Z",
+        observer,batch_through:.Some(4095),boot_policy:.Some(flow.GuestBoot {
+            qualification:"66666666-6666-6666-6666-666666666666",prior_failures:2,
+            preparations:.Some(flow.PreparationUsage { limit:flow.PreparationLimit { scope:.Some(.Fleet),count:32,seconds:3600 },used:31 }) }) }
+    assert flow.valid_offer(offer) && flow.guest_permits(bundle,offer.id)
+    let boot = flow.ScopedBoot { offer:offer.clone(),bundle,deadline_ns:9223372036854775807 }
+    assert std.json.encode(boot).len() <= 4096
+    offer.boot = "88888888-8888-8888-8888-888888888888"
+    offer.attempt = attempt.clone()
+    offer.assigned = "2026-12-01T00:00:04.123456789Z"
+    assert flow.valid_offer(offer)
+    assert std.json.encode(flow.ProbeReceipt { offer:offer.clone(),fresh:true,payload:std.text.repeat("A",43692) }).len() <= 49152
+    let result = flow.GuestObservation { domain:offer.id.domain.clone(),boot:offer.boot.clone(),mode:"exchange",
+        ready_ms:7999,retired_ms:29999,digest:flow.wheel_evidence(nonce,hash,members,file),
+        usage:.Some(flow.GuestUsage { cpu_us:60000000,peak_bytes:1073741824,peak_tasks:128 }),product:.Some(file) }
+    let journal = GuestJournal { id:offer.id,boot:offer.boot,attempt,result:.Some(result),result_signature:std.text.repeat("s",1024) }
+    assert journal_valid(journal)
+    assert std.json.encode(GuestRecord { journal,checksum:hash }).len() <= 4096
+}

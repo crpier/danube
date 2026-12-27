@@ -1,0 +1,11 @@
+namespace bridge
+
+/// No job plan, answers, logging or manual input service is available.
+@export("danube_describe")
+pub fn describe(mut output: [u8]) -> i32 {
+    let form = ci.describe(pipeline.describe())
+    let data = std.json.encode(form)
+    if data.len() > output.len { return -1 }
+    for i in 0..data.len() { output[i] = data.byte(i) }
+    data.len().to_i32()
+}

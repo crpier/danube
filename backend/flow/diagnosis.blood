@@ -1,0 +1,272 @@
+namespace flow
+
+/// Operator-only attribution. The receipt revision may precede the final
+/// worker report. The digest identifies the reviewed stop statement.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StopDiagnosis {
+    pub organization: OrganizationId, pub person: str, pub revision: i64, pub recorded: str, pub digest: str,
+}
+
+/// Preserve the same references as the inbox even after a run has been
+/// acknowledged or archived.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RunDiagnosis {
+    pub run: str, pub revision: i64, pub conclusion: Option<Outcome>, pub archived: bool,
+    pub failures: Vec<Cause>, pub decisions: Vec<Cause>,
+    pub blocked: Vec<str> = [], pub interrupted: Vec<Cause> = [], pub recovered: Vec<Cause> = [],
+    @std.Json(omit_empty) pub queue_expired: str = "",
+    @std.Json(omit_empty) pub superseded_by: str = "",
+    @std.Json(omit_empty) pub browser_stop: Option<StopDiagnosis> = .None,
+}
+
+pub fn matches_run_diagnosis(id: str, view: RunDiagnosis) -> bool {
+    if view.run != id || view.revision < 1 || view.revision > 64 { return false }
+    let .Some(stop) = view.browser_stop else { return true }
+    token(stop.person) && token(stop.organization.name) && digest(stop.digest) &&
+        stop.revision >= 2 && stop.revision <= view.revision && probe_time(stop.recorded) > 0 &&
+        view.conclusion != .Some(.Succeeded) && view.superseded_by.is_empty() &&
+        (view.queue_expired.is_empty() || (stop.revision == 2 && view.queue_expired == stop.recorded))
+}
+
+pub fn run_diagnosis(run: str, revision: i64, graph: Graph, archived: bool) -> RunDiagnosis {
+    let view = RunDiagnosis { run:run.clone(),revision,conclusion:conclusion(graph),archived,
+        failures:causes(graph,.Failure),decisions:causes(graph,.Retry),
+        queue_expired:graph.queue_expired.clone(),superseded_by:graph.superseded_by.clone() }
+    for stage in graph.stages {
+        for job in stage.jobs {
+            if job.phase == .Blocked { view.blocked.push(job.id.clone()) }
+            if job.interrupted is .Some(lost) {
+                view.interrupted.push(Cause { job:job.id.clone(),attempt:lost.attempt.clone() })
+            }
+            if job.phase is .Finished { outcome:.Succeeded,.. } && job.failure is .Some(first) {
+                view.recovered.push(Cause { job:job.id.clone(),attempt:first.attempt.clone() })
+            }
+        }
+    }
+    view
+}
+
+/// Count only verified retained records. A failed read is distinct from
+/// an empty stream. Service logs are always inline in the accepted report.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LogCounts {
+    pub stdout: Option<u64>, pub stderr: Option<u64>,
+    @std.Json(omit_empty) pub service: Option<u64> = .None,
+}
+
+@derive(Copy,Eq,Show,std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum FailureCode {
+    NonzeroExit, RequiredTests, OutOfMemory, LeaseExpired, ServiceFailed, GuestLost, InterruptedPreparation,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AttemptDiagnosis {
+    pub attempt: str,
+    @std.Json(omit_empty) pub reason: Option<FailureCode> = .None,
+    @std.Json(omit_empty) pub exit_code: Option<u8> = .None,
+    @std.Json(omit_empty) pub service: Option<ServiceState> = .None,
+    @std.Json(omit_empty) pub memory: Option<MemoryState> = .None,
+    @std.Json(omit_empty) pub coverage: Option<Coverage> = .None,
+    @std.Json(omit_empty) pub role: Option<Role> = .None,
+    @std.Json(omit_empty) pub lines: Option<LogCounts> = .None,
+    @std.Json(omit_empty) pub log_record: str = "",
+    pub failed_cases: Vec<str> = [],
+}
+
+/// This type deliberately has no revision, deadline, choice or actions.
+/// Only attempts already named by the scoped status may be included.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ObservedDiagnosis {
+    pub status: JobObservation, pub attempts: Vec<AttemptDiagnosis> = [],
+}
+
+/// A report's exit value is the command's, which may be absent on a
+/// service failure and may differ from the worker wrapper's exit.
+priv fn diagnosis_reason(item: AttemptDiagnosis, tests: bool) -> bool {
+    let service_failed = item.service.is_some() && item.service != .Some(.Ready)
+    if item.reason == .Some(.LeaseExpired) {
+        if item.service.is_some() { return item.service == .Some(.Interrupted) && item.exit_code.is_none() }
+        return item.exit_code == .Some(124)
+    }
+    if item.reason == .Some(.OutOfMemory) { return item.memory == .Some(.OutOfMemory) }
+    if item.reason.is_none() { return true }
+    if item.memory == .Some(.OutOfMemory) { return false }
+    if item.reason == .Some(.ServiceFailed) { return service_failed }
+    if service_failed { return false }
+    if item.reason == .Some(.NonzeroExit) {
+        return item.exit_code.is_some() && (item.exit_code != .Some(0) || item.service == .Some(.Ready))
+    }
+    if item.reason == .Some(.RequiredTests) {
+        return item.exit_code == .Some(0) && (!tests || item.role == .Some(.Required))
+    }
+    item.exit_code.is_none() && item.memory.is_none() && item.service.is_none() &&
+        item.coverage.is_none() && item.lines.is_none()
+}
+
+priv fn diagnosis_details(item: AttemptDiagnosis, logs: bool, tests: bool) -> bool {
+    if !diagnosis_reason(item,tests) { return false }
+    if item.role.is_some() != item.coverage.is_some() || (!tests && item.coverage.is_some()) ||
+        item.failed_cases.len() > 32 || (!item.failed_cases.is_empty() &&
+        item.coverage != .Some(.Complete) && item.coverage != .Some(.Partial)) { return false }
+    let next = 0u64
+    for id in item.failed_cases {
+        let suffix = std.text.strip_prefix(id,"case-${item.attempt}-") ?? return false
+        let n = std.num.parse_u64(suffix) ?? return false
+        if suffix != "$n" || n < next || n >= 32 { return false }
+        next = n+1
+    }
+    let .Some(counts) = item.lines else {
+        return item.log_record.is_empty() && (!logs || (item.exit_code.is_none() && item.service.is_none() &&
+            item.memory.is_none() && item.coverage.is_none()))
+    }
+    if !logs || (counts.stdout ?? 0) > LOG_LINES || (counts.stderr ?? 0) > LOG_LINES ||
+        (counts.service ?? 0) > 1024 || counts.service.is_some() != item.service.is_some() { return false }
+    if item.log_record.is_empty() { return true }
+    let line = std.text.strip_prefix(item.log_record,"stderr-") ?? return false
+    let n = std.num.parse_u64(line) ?? return false
+    item.reason == .Some(.NonzeroExit) && line == "$n" && n > 0 && n <= (counts.stderr ?? 0)
+}
+
+priv fn diagnosis_outcome(item: AttemptDiagnosis, result: Option<Outcome>) -> bool {
+    if result == .Some(.Cancelled) { return item.reason.is_none() }
+    if result == .Some(.Failed) {
+        // Historical completions without a report have no reason to infer.
+        return item.reason.is_some() || (item.exit_code.is_none() && item.service.is_none() &&
+            item.memory.is_none() && item.coverage.is_none() && item.lines.is_none())
+    }
+    result == .Some(.Succeeded) && item.reason.is_none() && (item.exit_code ?? 0) == 0 &&
+        item.memory != .Some(.OutOfMemory) && (item.service ?? .Ready) == .Ready &&
+        (item.role != .Some(.Required) || (item.coverage == .Some(.Complete) && item.failed_cases.is_empty()))
+}
+
+pub fn matches_observed_diagnosis(scope: Observation, view: ObservedDiagnosis) -> bool {
+    scope.diagnosis == .Some(true) && valid_observation(scope) && matches_observation(scope,view.status) &&
+        scoped_attempts(view,scope.logs,scope.tests)
+}
+
+/// Check logins disclose only the reason and process evidence, even
+/// when a separate read in this session can retrieve tests and logs.
+pub fn matches_check_diagnosis(run: str, job: str, view: ObservedDiagnosis) -> bool {
+    matches_job_status(run,job,view.status) && scoped_attempts(view,false,false)
+}
+
+priv fn scoped_attempts(view: ObservedDiagnosis, logs: bool, tests: bool) -> bool {
+    if view.attempts.len() > 2 { return false }
+    let index = 0u64
+    if view.status.previous is .Some(id) {
+        if view.attempts.is_empty() || view.attempts[0].attempt != id || view.attempts[0].reason.is_none() { return false }
+        index += 1
+    }
+    if view.status.state == .Finished && view.status.attempt is .Some(id) {
+        if index >= view.attempts.len() || view.attempts[index].attempt != id ||
+            !diagnosis_outcome(view.attempts[index],view.status.outcome) { return false }
+        index += 1
+    }
+    for item in view.attempts {
+        if item.reason == .Some(.InterruptedPreparation) || !diagnosis_details(item,logs,tests) { return false }
+    }
+    index == view.attempts.len()
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DecisionWindow {
+    pub attempt: str, pub decision: i64, pub deadline: str, pub choice: Option<Choice>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JobDiagnosis {
+    pub status: JobObservation, pub revision: i64, pub archived: bool,
+    pub attempts: Vec<AttemptDiagnosis> = [], pub actions: Vec<Choice> = [],
+    @std.Json(omit_empty) pub window: Option<DecisionWindow> = .None,
+}
+
+/// An action can refer only to this job's pending decision. Never accept
+/// an automatic expiry as a user action or use the latest run revision.
+pub fn matches_diagnosis(run: str, job: str, view: JobDiagnosis) -> bool {
+    if !matches_job_status(run,job,view.status) || view.revision < 1 || view.revision > 64 ||
+        view.attempts.len() > 2 || view.actions.len() > 2 { return false }
+    for i in 0..view.attempts.len() {
+        let item = view.attempts[i]
+        if !token(item.attempt) || (i > 0 && item.attempt == view.attempts[0].attempt) || !diagnosis_details(item,true,true) { return false }
+        if item.reason == .Some(.InterruptedPreparation) {
+            if i != 0 || item.lines.is_some() || view.window.is_some() { return false }
+        } else if view.status.previous == .Some(item.attempt.clone()) {
+            if i != 0 || item.reason.is_none() || item.lines.is_none() { return false }
+        } else if view.status.state != .Finished || view.status.attempt != .Some(item.attempt.clone()) ||
+            !diagnosis_outcome(item,view.status.outcome) { return false }
+    }
+    if view.status.state == .Finished && view.status.attempt.is_some() {
+        if view.attempts.is_empty() || view.status.attempt != .Some(view.attempts[view.attempts.len()-1].attempt.clone()) { return false }
+    }
+    let .Some(w) = view.window else { return view.actions.is_empty() && view.status.previous.is_none() }
+    if view.status.previous != .Some(w.attempt.clone()) || w.decision < 4 || w.decision > view.revision ||
+        view.attempts.is_empty() || view.attempts[0].attempt != w.attempt ||
+        (try std.time.parse_rfc3339(w.deadline)).is_err() { return false }
+    if w.choice.is_some() && w.decision == view.revision { return false }
+    match w.choice {
+        .None => if view.status.state != .AwaitingRetry && view.status.state != .Cancelled { return false },
+        .Some(.Retry) => if view.status.state == .AwaitingRetry || (view.status.state == .Finished && view.status.attempt.is_none()) { return false },
+        .Some(.Finish) | .Some(.Expire) => if view.status.state != .Finished || view.status.attempt.is_some() { return false },
+    }
+    if view.actions.is_empty() { return true }
+    !view.archived && view.status.state == .AwaitingRetry && w.choice.is_none() &&
+        !view.actions.contains(.Expire) && (view.actions.len() == 1 || view.actions == [.Retry,.Finish])
+}
+
+test "a decision belongs to the reported failure and only a pending operator can act" {
+    let view = JobDiagnosis {
+        status:JobObservation { run:"r",job:"check",state:.AwaitingRetry,previous:.Some("first"),attempt:.None,outcome:.None },
+        revision:7,archived:false,actions:[.Retry,.Finish],
+        attempts:[AttemptDiagnosis { attempt:"first",reason:.Some(.NonzeroExit),exit_code:.Some(1),lines:.Some(LogCounts { stdout:.Some(0),stderr:.Some(1) }) }],
+        window:.Some(DecisionWindow { attempt:"first",decision:4,deadline:"2026-12-23T00:01:00Z",choice:.None }),
+    }
+    assert matches_diagnosis("r","check",view)
+    view.archived = true
+    assert !matches_diagnosis("r","check",view)
+    view.archived = false
+    view.actions = [.Expire]
+    assert !matches_diagnosis("r","check",view)
+    view.actions = []
+    view.attempts[0].attempt = "other"
+    assert !matches_diagnosis("r","check",view)
+    view.attempts[0].attempt = "first"
+    view.status.state = .Finished
+    view.status.outcome = .Some(.Failed)
+    assert !matches_diagnosis("r","check",view)
+}
+
+test "a scoped diagnosis checks log and test details independently of the failure code" {
+    let q = Observation { client:"agent",run:"r",job:"j",seconds:30,diagnosis:.Some(true) }
+    let view = ObservedDiagnosis {
+        status:JobObservation { run:"r",job:"j",state:.Finished,previous:.None,attempt:.Some("a"),outcome:.Some(.Failed) },
+        attempts:[AttemptDiagnosis { attempt:"a",reason:.Some(.RequiredTests),exit_code:.Some(0) }],
+    }
+    assert matches_observed_diagnosis(q,view)
+    assert matches_check_diagnosis("r","j",view)
+    assert !matches_check_diagnosis("other","j",view) && !matches_check_diagnosis("r","other",view)
+    view.attempts[0].coverage = .Some(.Complete)
+    view.attempts[0].role = .Some(.Required)
+    view.attempts[0].failed_cases = ["case-a-0"]
+    assert !matches_observed_diagnosis(q,view)
+    q.tests = true
+    assert matches_observed_diagnosis(q,view)
+    assert !matches_check_diagnosis("r","j",view)
+    view.attempts[0].lines = .Some(LogCounts { stdout:.None,stderr:.Some(0) })
+    assert !matches_observed_diagnosis(q,view)
+    q.logs = true
+    assert matches_observed_diagnosis(q,view)
+    view.attempts[0].reason = .None
+    assert !matches_observed_diagnosis(q,view)
+    view.status.outcome = .Some(.Succeeded)
+    assert !matches_observed_diagnosis(q,view)
+    view.attempts[0].role = .Some(.Diagnostic)
+    assert matches_observed_diagnosis(q,view)
+}

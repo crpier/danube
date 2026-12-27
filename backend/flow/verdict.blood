@@ -1,0 +1,181 @@
+namespace flow
+
+/// Required validation for one exact commit and context, independent of
+/// transport IDs, UI selection, schedules and later linked reruns.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ValidationSubject {
+    pub registration: str, pub activation: str, pub commit: str,
+    @std.Json(omit_empty) pub merge_group: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ValidationState { Missing, Pending, Succeeded, Failed, Cancelled }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ValidationVerdict {
+    pub subject: ValidationSubject, pub definition: str, pub state: ValidationState,
+    pub run: Option<str> = .None, pub revision: i64 = 0,
+    @std.Json(omit_empty) pub source: str = "",
+}
+
+/// Keep the recorded result intact, but never decode it as a current
+/// success after a restore. The generation identifies the restore fence.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ArchivedVerdict { pub archived: str, pub verdict: ValidationVerdict }
+
+pub fn valid_archived_verdict(q: ValidationSubject, record: ArchivedVerdict) -> bool {
+    digest(record.archived) && valid_verdict(q,record.verdict) &&
+        record.verdict.state != .Missing && record.verdict.state != .Pending
+}
+
+test "a restored check cannot be consumed as a current verdict" {
+    let subject = ValidationSubject { registration:"verify",activation:std.text.repeat("a",64),
+        commit:std.text.repeat("b",40),merge_group:"batch" }
+    let record = ArchivedVerdict { archived:std.text.repeat("f",64),verdict:ValidationVerdict {
+        subject:subject.clone(),definition:subject.commit.clone(),state:.Succeeded,
+        run:.Some("run"),revision:4,source:std.text.repeat("e",64) } }
+    assert valid_archived_verdict(subject,record)
+    assert (try std.json.decode<ValidationVerdict>(std.json.encode(record))).is_err()
+    assert (try std.json.decode<ArchivedVerdict>(std.json.encode(record.verdict))).is_err()
+    record.verdict.state = .Failed
+    assert valid_archived_verdict(subject,record)
+    record.verdict.state = .Pending
+    assert !valid_archived_verdict(subject,record)
+    record.verdict.state = .Cancelled
+    assert valid_archived_verdict(subject,record)
+    let other = subject.clone()
+    other.merge_group = ""
+    assert !valid_archived_verdict(other,record)
+    record.verdict = ValidationVerdict { subject:subject.clone(),definition:subject.commit.clone(),state:.Missing }
+    assert valid_verdict(subject,record.verdict) && !valid_archived_verdict(subject,record)
+    record.verdict.state = .Succeeded
+    record.verdict.run = .Some("run")
+    record.verdict.source = std.text.repeat("e",64)
+    record.verdict.revision = 4
+    record.archived = std.text.repeat("x",64)
+    assert !valid_archived_verdict(subject,record)
+    record.archived = ""
+    assert !valid_archived_verdict(subject,record)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ComponentSource { pub alias: str, pub job: str, pub validation: ValidationVerdict }
+
+/// Reconstruct the historical binding without consulting current authority.
+/// The live controller must independently confirm the identical verdict.
+pub fn component_source(entry: Import, work: Work) -> Option<ComponentSource> {
+    // The local provenance format describes a direct Git build. It has
+    // no transitive verification policy for imported upstream products.
+    if !work.graph.imports.is_empty() { return .None }
+    let .Some(c) = work.graph.checkout else { return .None }
+    // The local v1 statement cannot express a tag's direct object or
+    // establish release authority for a moved or recreated ref.
+    if c.tag.is_some() || c.pull_request.is_some() || !c.queue_base.is_empty() { return .None }
+    let subject = ValidationSubject {
+        registration: c.registration.clone(), activation: c.activation.clone(),
+        commit: c.subject.clone(), merge_group: c.merge_group.clone(),
+    }
+    if !matches_event(validation_event(subject), work.graph) ||
+        receipt_for(entry.alias, work.id, work.source, work.graph, entry.job) != .Some(entry.clone()) { return .None }
+    let validation = ValidationVerdict {
+        subject: subject.clone(), definition: c.definition.clone(), state: .Succeeded,
+        run: .Some(work.id.clone()), revision: work.revision, source: work.source.clone(),
+    }
+    if !valid_verdict(subject, validation) { return .None }
+    .Some(ComponentSource { alias: entry.alias.clone(), job: entry.job.clone(), validation })
+}
+
+/// One hop between distinct branch validators. Status, custody and
+/// registration liveness must also be verified by the caller.
+pub fn upstream_source(consumer: str, entry: Import, work: Work) -> Option<ComponentSource> {
+    let .Some(v) = branch_validator(work.graph) else { return .None }
+    if !token(consumer) || consumer == v.registration || artifact_expired(work,entry.job) { return .None }
+    component_source(entry,work)
+}
+
+pub fn validation_event(q: ValidationSubject) -> SourceEvent {
+    SourceEvent {
+        id: DeliveryId { registration: q.registration.clone(), delivery: "verdict" },
+        activation: q.activation.clone(), subject: q.commit.clone(), merge_group: q.merge_group.clone(),
+    }
+}
+
+pub fn valid_verdict(q: ValidationSubject, result: ValidationVerdict) -> bool {
+    if result.subject != q || !valid_event(validation_event(q)) ||
+        (result.definition.len() != 40 && result.definition.len() != 64) ||
+        !std.enc.is_lower_hex(result.definition) { return false }
+    if result.state == .Missing {
+        return result.run.is_none() && result.revision == 0 && result.source.is_empty()
+    }
+    let .Some(run) = result.run else { return false }
+    token(run) && digest(result.source) && result.revision >= 1 && result.revision <= 64
+}
+
+test "a validation verdict cannot move between branch and merge group or omit its run" {
+    let subject = ValidationSubject { registration: "verify", activation: std.text.repeat("a",64),
+        commit: std.text.repeat("b",40) }
+    let result = ValidationVerdict { subject: subject.clone(), definition: std.text.repeat("d",64), state: .Missing }
+    assert valid_verdict(subject,result)
+    result.state = .Succeeded
+    assert !valid_verdict(subject,result)
+    result.run = .Some("run")
+    result.revision = 4
+    result.source = std.text.repeat("e",64)
+    assert valid_verdict(subject,result)
+    subject.merge_group = "batch"
+    assert !valid_verdict(subject,result)
+    assert check_key(validation_event(subject)) != check_key(validation_event(result.subject))
+}
+
+test "a component binds the original validation, producer and attempt" {
+    let digest = std.text.repeat("d", 64)
+    let c = Checkout { registration: "build", activation: digest.clone(), branch: "main",
+        definition: std.text.repeat("a", 40), subject: std.text.repeat("b", 40), merge_group: "pair" }
+    let report = Report { code: 0, image: digest.clone(), stdout: "", stderr: "",
+        artifact: .Some(Artifact { digest: digest.clone(), bytes: 42 }) }
+    let job = Job { id: "pack", label: "Pack", dependencies: [], artifact: "payload",
+        phase: .Finished { outcome: .Succeeded, attempt: "one" }, report: .Some(report) }
+    let graph = Graph { supervised: true, checkout: .Some(c.clone()), stages: [Stage { label: "Build", jobs: [job] }] }
+    let work = Work { id: "run", revision: 4, source: digest.clone(), graph }
+    let .Some(entry) = receipt_for("api", "run", digest, work.graph, "pack") else { assert false; return }
+    let .Some(pin) = component_source(entry, work) else { assert false; return }
+    assert pin.validation.subject.merge_group == "pair" && pin.validation.subject.commit == c.subject
+    assert upstream_source("consumer",entry,work).is_none()
+    c.merge_group = ""
+    work.graph.checkout = .Some(c.clone())
+    assert upstream_source("consumer",entry,work).is_some()
+    let tagged = c.clone()
+    tagged.branch = ""
+    tagged.tag = .Some(GitTag { reference:"refs/tags/v1",object:c.subject.clone(),commit:c.subject.clone() })
+    work.graph.checkout = .Some(tagged)
+    assert component_source(entry,work).is_none() && upstream_source("consumer",entry,work).is_none()
+    c.pull_request = .Some(PullRequest { number:42,base:std.text.repeat("c",40) })
+    work.graph.checkout = .Some(c.clone())
+    assert component_source(entry,work).is_none() && upstream_source("consumer",entry,work).is_none()
+    c.pull_request = .None
+    work.graph.checkout = .Some(c.clone())
+    assert upstream_source("build",entry,work).is_none()
+    work.expired = ["pack"]
+    assert upstream_source("consumer",entry,work).is_none()
+    work.expired = []
+    work.graph.imports = [entry.clone()]
+    assert upstream_source("consumer",entry,work).is_none() && component_source(entry,work).is_none()
+    work.graph.imports = []
+    entry.attempt = "two"
+    assert component_source(entry, work).is_none()
+    entry.attempt = "one"
+    work.graph.parent = "prior"
+    assert component_source(entry, work).is_none()
+    work.graph.parent = ""
+    c.merge_group = ""
+    c.intended = "2026-12-23T00:00:00Z"
+    work.graph.checkout = .Some(c)
+    assert component_source(entry, work).is_none()
+    work.graph.checkout = .None
+    assert component_source(entry, work).is_none()
+}

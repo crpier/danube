@@ -1,0 +1,283 @@
+namespace controller
+
+/// Only a current, operator-installed registration selects a Git directory.
+/// The request contributes an exact ref observation and retained bytes,
+/// never executable arguments or an alternate repository.
+priv service GitReader {
+    fn confirms(reg: snapshots.Registration, group: str, observed: str, capture: Option<snapshots.Snapshot>) -> bool;
+    fn filtered(c: snapshots.RepositoryConnection, pushed: str, subject: str) -> bool;
+    fn observed_paths(reg: snapshots.Registration, commit: str, paths: flow.PathObservation) -> bool;
+}
+
+priv fn git_read(repository: str, args: [str], limit: u64) -> Option<str> needs { std.sys.Process } {
+    let result = std.sys.run_bytes(gittransport.local_read(repository,args),limit) ?? return .None
+    if result.timed_out || result.truncated || !(result.status is .Code { code: 0 }) { return .None }
+    .Some(std.bytes.to_str(result.stdout) ?? return .None)
+}
+
+priv struct GitSelection { paths: Vec<str> = [], files: Vec<snapshots.Input> = [] }
+
+/// Request the whole directory for every deferred root. Passing the
+/// proposed member list instead would make omissions invisible.
+priv fn git_selection(snap: snapshots.Snapshot, fixed: Vec<str>) -> GitSelection {
+    let selection = GitSelection {}
+    for file in snap.files {
+        if fixed.contains(file.name) { continue }
+        selection.files.push(file.clone())
+        let name = file.name.clone()
+        for tree in snap.trees {
+            if tree.paths.contains(file.name) { name = tree.root.clone(); break }
+        }
+        if !selection.paths.contains(name) { selection.paths.push(name) }
+    }
+    selection
+}
+
+priv struct GitBatch { request: str = "", expected: std.bytes.Bytes }
+
+/// The batch consists only of full object IDs from Git. Compare the entire
+/// length-framed reply, including embedded newlines and empty files.
+priv fn git_batch(raw: str, width: u64, files: [snapshots.Input]) -> Option<GitBatch> {
+    if files.is_empty() || files.len() > snapshots.PROJECT_FILES || !raw.ends_with("\0") { return .None }
+    let entries = std.text.split(raw,"\0")
+    if entries.len() != files.len()+1 { return .None }
+    let seen: Vec<str> = []
+    let batch = GitBatch { expected:std.bytes.Bytes.new() }
+    for i in 0..files.len() {
+        let fields = std.text.split(entries[i],"\t")
+        if fields.len() != 2 || seen.contains(fields[1]) { return .None }
+        let info = std.text.split(fields[0]," ")
+        if info.len() != 4 || (info[0] != "100644" && info[0] != "100755") || info[1] != "blob" ||
+            info[2].len() != width || !std.enc.is_lower_hex(info[2]) { return .None }
+        let found = for file in files {
+            if file.name == fields[1] {
+                let data = snapshots.input_bytes(file) ?? return .None
+                if info[3] != "${data.len()}" { return .None }
+                batch.request.push("contents ${info[2]}\n")
+                batch.expected.push_str("${info[2]} blob ${info[3]}\n")
+                batch.expected.push_bytes(data)
+                batch.expected.push_byte(10)
+                break true
+            }
+        } else { false }
+        if !found { return .None }
+        seen.push(fields[1].clone())
+    }
+    .Some(batch)
+}
+
+/// `info` and `contents` share one cat-file process. A tree or tag can
+/// satisfy ls-tree but must never pass the independent commit type check.
+priv fn git_reply(commit: str, batch: GitBatch, raw: [u8]) -> bool {
+    let end = 0u64
+    while end < raw.len() && end < 96 && raw[end] != 10 { end += 1 }
+    if end >= raw.len() || end == 96 { return false }
+    let header = std.bytes.to_str(raw[0..end]) ?? return false
+    let size = std.text.strip_prefix(header,"$commit commit ") ?? return false
+    let bytes = std.num.parse_u64(size) ?? return false
+    bytes > 0 && size == "$bytes" && raw[end+1..] == batch.expected.view_of()
+}
+
+priv fn confirm_commit(repository: str, commit: str, selected: GitSelection) -> bool needs { std.sys.Process } {
+    if selected.files.is_empty() {
+        return git_read(repository,["cat-file","-t",commit.clone()],128) == .Some("commit\n")
+    }
+    if selected.paths.is_empty() { return false }
+    let args: Vec<str> = ["ls-tree", "-r", "-z", "--full-tree",
+        "--format=%(objectmode) %(objecttype) %(objectname) %(objectsize)%x09%(path)", commit.clone(), "--"]
+    for path in selected.paths {
+        if !flow.repository_path(path) { return false }
+        args.push(path.clone())
+    }
+    let .Some(raw) = git_read(repository,args,320*snapshots.PROJECT_FILES) else { return false }
+    let .Some(batch) = git_batch(raw,commit.len(),selected.files) else { return false }
+    let reply = gittransport.read_batch(repository,"info $commit\n${batch.request}",batch.expected.len()+96) ?? return false
+    git_reply(commit,batch,reply.view_of())
+}
+
+/// Check the exact ref, including the absence of a symbolic target. Peel
+/// the pinned object by ID, never by a second resolution of the name.
+priv fn direct_ref(repo: str, reference: str, object: str) -> bool needs { std.sys.Process } {
+    let args = ["for-each-ref","--format=%(objectname) %(refname) %(symref)",reference.clone()]
+    git_read(repo,args,512) == .Some("$object $reference \n")
+}
+
+/// Read only an exact regular Git blob. A link containing the same text
+/// as a helper, a subtree, or a revision expression cannot stand in for it.
+priv fn trial_blob(repo: str, commit: str, path: str) -> Option<str> needs { std.sys.Process } {
+    let raw = git_read(repo,["ls-tree","-z","--full-tree",commit.clone(),"--",path.clone()],512) ?? return .None
+    let meta = std.text.strip_suffix(raw,"\t$path\0") ?? return .None
+    let info = std.text.split(meta," ")
+    if info.len() != 3 || (info[0] != "100644" && info[0] != "100755") || info[1] != "blob" ||
+        info[2].len() != commit.len() || !std.enc.is_lower_hex(info[2]) { return .None }
+    git_read(repo,["cat-file","blob",info[2].clone()],65536)
+}
+
+priv fn connected_ref(c: snapshots.RepositoryConnection, branch: str, commit: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let repo = c.repository
+    if !flow.branch(branch) || commit.len() != c.initial.len() || !std.enc.is_lower_hex(commit) ||
+        (std.sys.Fs.resolve(repo) ?? return false) != repo || !direct_ref(repo,"refs/heads/$branch",commit) { return false }
+    c.initial == commit || git_read(repo,["merge-base","--is-ancestor",c.initial.clone(),commit.clone()],128) == .Some("")
+}
+
+/// Check the exact source at either the trial or integration commit.
+/// This includes files used only at compile time.
+priv fn trial_files(repo: str, commit: str, pipeline: str, snap: snapshots.Snapshot) -> bool needs { std.sys.Process } {
+    let path = "danube/pipelines/$pipeline.blood"
+    let entry = trial_blob(repo,commit,path) ?? return false
+    if snapshots.definition_digest(path,entry) != snap.definition { return false }
+    for lib in snap.libraries {
+        let text = trial_blob(repo,commit,"danube/lib/${lib.name}.blood") ?? return false
+        if sha(std.bytes.of_str(text)) != lib.digest { return false }
+    }
+    confirm_commit(repo,commit,git_selection(snap,[]))
+}
+
+priv fn confirm_trial(source: str, graph: flow.Graph) -> bool
+    needs { std.sys.Fs, std.sys.Process, PassVerifier } {
+    let .Some(t) = graph.trial else { return false }
+    if (try folder("objects")).is_err() { return false }
+    let snap = captured_inputs(source) ?? return false
+    let c = repository_connection(t.project) ?? return false
+    if snap.trial != graph.trial || !snapshots.trial_matches(c,snap) || !PassVerifier.admits(snap,graph) { return false }
+    let repo = c.repository
+    let reference = "refs/heads/${t.branch}"
+    if !connected_ref(c,t.branch,t.commit) { return false }
+    trial_files(repo,t.commit,t.pipeline,snap) && direct_ref(repo,reference,t.commit)
+}
+
+/// Recheck the approved integration object independently of today's
+/// branch inputs. The proposal branch itself may already be gone.
+priv fn integrated_trial(reg: snapshots.Registration, link: snapshots.TrialLink) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let repo = reg.repository
+    if git_read(repo,["merge-base","--is-ancestor",link.trial.commit.clone(),reg.definition.clone()],128) != .Some("") {
+        return false
+    }
+    if !reg.previous.is_empty() {
+        let raw = object(reg.previous) ?? return false
+        let prior = snapshots.registration(reg.name,raw.into_str() ?? return false) ?? return false
+        let history = gittransport.entry_history(prior,reg.definition) ?? return false
+        if !history.interrupted.is_empty() { return false }
+    }
+    let template = captured_inputs(reg.snapshot) ?? return false
+    trial_files(repo,reg.definition,reg.pipeline,template)
+}
+
+priv layer LocalGit(move wrapping: str, move git_history: str): GitReader needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ControllerTimings, sql.Db, gittransport.Sodium } {
+    fn observed_paths(reg: snapshots.Registration, commit: str, paths: flow.PathObservation) -> bool {
+        let start = std.sys.Clock.now()
+        defer ControllerTimings.elapsed("git",start)
+        if (std.sys.Fs.resolve(reg.repository) ?? return false) != reg.repository { return false }
+        gittransport.observe_paths(reg,commit) == .Some(paths.entries.clone())
+    }
+
+    fn filtered(c: snapshots.RepositoryConnection, pushed: str, subject: str) -> bool {
+        let start = std.sys.Clock.now()
+        defer ControllerTimings.elapsed("git",start)
+        pushed != c.branch && connected_ref(c,pushed,subject) &&
+            confirm_commit(c.repository,subject,GitSelection {}) && direct_ref(c.repository,"refs/heads/$pushed",subject)
+    }
+
+    fn confirms(reg: snapshots.Registration, group: str, observed: str, capture: Option<snapshots.Snapshot>) -> bool {
+        let start = std.sys.Clock.now()
+        defer ControllerTimings.elapsed("git",start)
+        let repo = reg.repository
+        if !repo.starts_with("/") || repo.contains("\0") || repo.len() > 4096 ||
+            (observed.len() != 40 && observed.len() != 64) || !std.enc.is_lower_hex(observed) ||
+            (reg.tag.is_none() && !flow.branch(reg.branch)) || (!group.is_empty() && !flow.token(group)) { return false }
+        if (std.sys.Fs.resolve(repo) ?? return false) != repo { return false }
+        let .Some(reference) = snapshots.git_reference(reg,group) else { return false }
+        if reg.tag is .Some(tag) {
+            if tag.commit != observed || !direct_ref(repo,reference,tag.object) ||
+                git_read(repo,["rev-parse","--verify","--end-of-options","${tag.object}^{commit}"],128) != .Some("$observed\n") {
+                return false
+            }
+        } else if reg.connection is .Some(c) {
+            if !direct_ref(repo,reference,observed) { return false }
+            if c.initial != reg.definition && git_read(repo,["merge-base","--is-ancestor",c.initial.clone(),reg.definition.clone()],128) != .Some("") {
+                return false
+            }
+            if reg.from_trial is .Some(link) && !integrated_trial(reg,link) { return false }
+            let .Some(history) = gittransport.entry_history(reg,observed) else { return false }
+            if !history.interrupted.is_empty() { return false }
+        } else if git_read(repo,["show-ref","--hash","--verify",reference.clone()],128) != .Some("$observed\n") { return false }
+        let selection = if capture is .Some(snap) {
+            if snap.base != observed { return false }
+            git_selection(snap,reg.fixed)
+        } else { GitSelection {} }
+        if !confirm_commit(repo,observed,selection) { return false }
+        if reg.remote.is_some() {
+            let store = if snapshots.private_git_generation(reg) is .Some(approved) {
+                let generation = match recovery() ?? return false { .Some(r) => r.generation.clone(), .None => "" }
+                if generation != approved { return false }
+                gittransport.Store { state:std.sys.Fs.resolve(".") ?? return false,wrapping:wrapping.clone(),history:git_history.clone() }
+            } else { gittransport.Store {} }
+            if !gittransport.confirms(reg,observed,store) { return false }
+        } else if reg.github is .Some(remote) {
+            if reg.tag.is_some() {
+                if !githubapp.confirms_tag(reg) { return false }
+            } else if remote.connection.is_some() {
+                let state = std.sys.Fs.resolve(".") ?? return false
+                let response = githubapp.reference(state,reg,group) ?? return false
+                if !githubapp.app_matches(remote,reg.branch,group,observed,response) { return false }
+            } else if !githubapp.public_confirms(remote,reg.branch,group,observed) { return false }
+        }
+        // Check the local ref again after blob and remote verification.
+        if reg.tag is .Some(tag) { return direct_ref(repo,reference,tag.object) }
+        if reg.connection.is_some() { return direct_ref(repo,reference,observed) }
+        git_read(repo,["show-ref","--hash","--verify",reference],128) == .Some("$observed\n")
+    }
+}
+
+priv fn confirm_git(reg: snapshots.Registration, source: str, graph: flow.Graph) -> bool
+    needs { GitReader, PassVerifier, AttemptVerifier, sql.Db, std.sys.Fs } {
+    let .Some(c) = graph.checkout else { return false }
+    let snap = git_capture(reg,source,graph) ?? return false
+    PassVerifier.admits(snap,graph) && GitReader.confirms(reg,c.merge_group,c.subject,.Some(snap))
+}
+
+priv fn git_capture(reg: snapshots.Registration, source: str, graph: flow.Graph) -> Option<snapshots.Snapshot>
+    needs { AttemptVerifier, sql.Db, std.sys.Fs } {
+    if !matches_validator(reg,graph) || (try folder("objects")).is_err() { return .None }
+    if reg.from_trial is .Some(link) {
+        let .Some(connection) = reg.connection else { return .None }
+        let q = flow.TrialQuery { project:link.trial.project.clone(),pipeline:reg.pipeline.clone(),run:link.run.clone() }
+        let .Trials(page) = trial_history(q) ?? return .None else { return .None }
+        if snapshots.successful_trial(connection,link.run,page) != reg.from_trial { return .None }
+    }
+    let snap = captured_inputs(source) ?? return .None
+    let check = SourceCheck { source: source.clone(), checkout: graph.checkout.clone(), worker: graph.worker.clone(),
+        image: graph.image.clone(), observed: flow.Workspace {}, admission: reg.validator.clone() }
+    if !matches_bindings(check,snap) { return .None }
+    .Some(snap)
+}
+
+test "a Git batch accounts for every selected path and compares complete blob frames" {
+    let id = std.text.repeat("b",40)
+    let files = [snapshots.Input { name: "src/a", text: "a\n" }, snapshots.Input { name: "src/b", text: "" }]
+    let a = "100644 blob $id 2\tsrc/a\0"
+    let b = "100755 blob $id 0\tsrc/b\0"
+    let .Some(batch) = git_batch("$b$a",40,files) else { assert false; return }
+    let expected = "$id blob 0\n\n$id blob 2\na\n\n"
+    assert batch.request == "contents $id\ncontents $id\n" && batch.expected.to_str()? == expected
+    assert git_reply(id,batch,"$id commit 123\n$expected")
+    for bad in ["$id tree 123","$id tag 123","$id commit 0","$id commit 0123","$id commit -1",
+        "$id missing","${id}a commit 123","$id commit 123 extra"] {
+        assert !git_reply(id,batch,"$bad\n$expected")
+    }
+    assert !git_reply(id,batch,"$id commit 123\n$expected\n")
+    assert !git_reply(id,batch,"$id commit 123\n")
+    for bad in [a.clone(),"$a$a","$a$b$b","$a${b}extra","${a}120000 blob $id 0\tsrc/b\0",
+        "${a}100644 blob $id 1\tsrc/b\0","${a}100644 blob $id 0\tsrc/c\0"] {
+        assert git_batch(bad,40,files).is_none()
+    }
+    assert git_batch("$a$b",64,files).is_none()
+    let binary = snapshots.Input { name:"src/a",text:"",base64:.Some("AP8=") }
+    let .Some(raw) = git_batch(a,40,[binary]) else { assert false; return }
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("$id commit 123\n$id blob 2\n")
+    reply.push_bytes([0,255,10])
+    assert git_reply(id,raw,reply.view_of())
+    assert !git_reply(id,raw,"$id commit 123\n$id blob 2\nAP8=\n")
+}

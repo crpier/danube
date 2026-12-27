@@ -1,0 +1,123 @@
+namespace controller
+
+/// One verified final attempt per logical job. Keep subsecond samples;
+/// rounding to whole seconds would discard most short local checks.
+priv struct DurationSample { job: str, milliseconds: i64, same: bool }
+
+priv fn job_estimate(job: str, recent: [DurationSample]) -> Option<flow.JobEstimate> {
+    let all: Vec<i64> = []
+    let exact: Vec<i64> = []
+    for sample in recent {
+        if sample.job != job || sample.milliseconds <= 0 { continue }
+        all.push(sample.milliseconds)
+        if sample.same { exact.push(sample.milliseconds) }
+        if all.len() == 20 { break }
+    }
+    if all.is_empty() { return .None }
+    let same = exact.len() >= 3 || exact.len() == all.len()
+    let pool = if same { exact } else { all }
+    pool.sort_by(|a: i64,b: i64| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let n = pool.len()
+    let milliseconds = (pool[(n-1)/2] + pool[n/2] + 1)/2
+    .Some(flow.JobEstimate { job:job.clone(),milliseconds,p95_ms:pool[(95*n-1)/100],
+        samples:n,profile:if same { .Same } else { .Similar } })
+}
+
+/// No stable cross-checkout identity exists for arbitrary local pipelines.
+/// Use the exact source pin locally and the pinned validator for branch CI.
+priv fn timing_scope(run: Run) -> Option<str> {
+    if run.graph.shard.is_some() || !run.graph.candidate.is_empty() || run.graph.guest.is_some() { return .None }
+    if run.graph.checkout is .Some(c) {
+        if c.tag.is_some() || c.pull_request.is_some() || !c.queue_base.is_empty() ||
+            flow.branch_validator(run.graph).is_none() { return .None }
+        return .Some("branch:${c.registration}:${c.activation}")
+    }
+    if !flow.digest(run.source) { return .None }
+    .Some("local:${run.source}")
+}
+
+priv fn sample_attempts(mut recent: Vec<DurationSample>, target: Run, previous: Run, timing: flow.RunTiming)
+    fails { sql.Error } {
+    if timing.clock_regressed { return }
+    let environment = target.graph.image == previous.graph.image && target.graph.worker == previous.graph.worker
+    let i = 0u64
+    for stage in previous.graph.stages {
+        for job in stage.jobs {
+            let steps = timing.jobs[i].steps
+            i += 1
+            let .Finished { outcome:.Succeeded,attempt } = job.phase else { continue }
+            if job.report.is_none() || job.recipe.is_empty() { continue }
+            let n = steps.len()
+            if n < 3 || steps[n-1].phase != .Finished || steps[n-2].phase != .Bound ||
+                steps[n-3].phase != .Assigned || steps[n-2].attempt != attempt || steps[n-3].attempt != attempt {
+                fail sql.Error.Decode
+            }
+            let begin = instant(timing.recorded[steps[n-3].from-1])?
+            let end = instant(timing.recorded[steps[n-1].from-1])?
+            let milliseconds = (end-begin)/1000000
+            if milliseconds <= 0 { continue }
+            for group in target.graph.stages {
+                for wanted in group.jobs {
+                    if wanted.id != job.id || wanted.recipe.is_empty() || wanted.phase is .Reused { .. } { continue }
+                    let same = environment && wanted.recipe == job.recipe && wanted.service == job.service &&
+                        wanted.scratch == job.scratch && wanted.dependencies == job.dependencies
+                    recent.push(DurationSample { job:job.id.clone(),milliseconds,same })
+                }
+            }
+        }
+    }
+}
+
+priv struct SampleWindow { scope: str, cutoff: i64, keys: Vec<RunKey> }
+
+/// Operator-only. Freeze the horizon at admission, even across a restart
+/// or retry. A concurrent older run that finishes later cannot leak into
+/// a prediction or test comparison. Never sample a previous generation.
+priv fn sample_window(tx: sql.Tx, target: Run, floor: i64) -> Option<SampleWindow> needs { sql.Db } fails { sql.Error } {
+    let .Some(scope) = timing_scope(target) else { return .None }
+    let number = target.number
+    if number <= floor { return .None }
+    let id = target.id
+    let cutoff = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1")?
+    let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number > $floor AND number < $number ORDER BY number DESC LIMIT 65")?
+    .Some(SampleWindow { scope:scope.clone(),cutoff,keys })
+}
+
+priv fn previous_sample(tx: sql.Tx, window: SampleWindow, prior: str) -> Option<Run> needs { sql.Db } fails { sql.Error } {
+    let .Some(run) = load(tx,prior)? else { fail sql.Error.Decode }
+    if flow.conclusion(run.graph).is_none() || timing_scope(run) != .Some(window.scope.clone()) { return .None }
+    let revision = run.revision
+    if tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$prior AND revision=$revision")? >= window.cutoff {
+        return .None
+    }
+    .Some(run.clone())
+}
+
+priv fn estimate_window(tx: sql.Tx, target: Run, mut proofs: Vec<HostProof>)
+    -> flow.EstimateWindow needs { sql.Db } fails { sql.Error } {
+    let window = flow.EstimateWindow {}
+    let .Some(samples) = sample_window(tx,target,recovery_floor(read_recovery(tx)?)?)? else { return window }
+    let revisions = 0i64
+    let added = 0u64
+    let recent: Vec<DurationSample> = []
+    for i in 0..samples.keys.len() {
+        if i == 64 { window.truncated = true; break }
+        let .Some(run) = previous_sample(tx,samples,samples.keys[i].id)? else { continue }
+        revisions += run.revision
+        if revisions > 256 { window.truncated = true; break }
+        let replay = replay_projection(tx,run,false,.Timing)?
+        let .Some(view) = replay.timing else { fail sql.Error.Decode }
+        added += replay.proofs.len()
+        if added > 24 { window.truncated = true; break }
+        for proof in replay.proofs { proofs.push(proof.clone()) }
+        sample_attempts(mut recent,target,run,view)?
+    }
+    for stage in target.graph.stages {
+        for job in stage.jobs {
+            if job_estimate(job.id,recent.view_of()) is .Some(item) { window.jobs.push(item.clone()) }
+        }
+    }
+    window
+}

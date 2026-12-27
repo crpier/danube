@@ -1,0 +1,731 @@
+namespace controller
+
+pub struct Run {
+    pub id: str, pub number: i64, pub source: str, pub started: str,
+    pub revision: i64, pub graph: flow.Graph,
+}
+
+@derive(sql.Row)
+priv struct Stored {
+    id: str, number: i64, source: str, started: str, revision: i64, graph: str, active: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Receipt {
+    pub run: str, pub revision: i64,
+    @std.Json(omit_empty) pub attempt: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct CachedEvent { revision: i64, payload: str }
+
+pub enum Decision {
+    Accepted { receipt: Receipt, payload: str, recorded: str, launch_signature: str },
+    Replayed(Receipt),
+    Missing,
+    Conflict,
+}
+
+pub fn bootstrap() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"CREATE TABLE installation (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), format TEXT NOT NULL)")?
+        let version = flow.STATE_FORMAT
+        let _ = tx.exec(sql"INSERT INTO installation VALUES (1, $version)")?
+        login_tables(tx)?
+        ending_tables(tx)?
+        push_table(tx)?
+        recovery_table(tx)?
+        tables(tx)?
+        check_table(tx)?
+        report_policy(tx)?
+        share_tables(tx)?
+        fleet_table(tx)?
+        probe_table(tx)?
+        access_table(tx)?
+        notification_tables(tx)?
+        delivery_table(tx)?
+        occurrence_table(tx)?
+        inbox_table(tx)?
+        custody_table(tx)?
+        history_heads(tx)?
+    }?
+}
+
+priv fn tables(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE runs (number INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, source TEXT NOT NULL, started TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 64), graph TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)))")?
+    let _ = tx.exec(sql"CREATE INDEX runs_active ON runs(active, number)")?
+    let _ = tx.exec(sql"CREATE TABLE transitions (run TEXT NOT NULL REFERENCES runs(id), revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 64), request_key TEXT NOT NULL UNIQUE, command TEXT NOT NULL, attempt TEXT, recorded TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run, revision))")?
+    let _ = tx.exec(sql"CREATE INDEX transitions_attempt ON transitions(attempt)")?
+}
+
+/// Never reinterpret an old running attempt as permission to prepare a
+/// new container. Finish dev-1 work with the original binaries first.
+pub fn upgrade() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        let version = tx.scalar<str>(sql"SELECT format FROM installation WHERE singleton = 1")?
+        if version == flow.HISTORY_PREDECESSOR { mark_upgraded(tx)?; return }
+        if version != flow.END_PREDECESSOR { login_tables(tx)? }
+        ending_tables(tx)?
+        if flow.supported_predecessor(version) { mark_upgraded(tx)?; return }
+        if version != "danube-dev-1" { check_table(tx)? }
+        if version != "danube-dev-16" { push_table(tx)? }
+        if version == "danube-dev-16" || version == "danube-dev-15" {
+            mark_upgraded(tx)?
+            return
+        }
+        if version == "danube-dev-14" {
+            if tx.scalar<i64>(sql"SELECT count(*) FROM guest_probes WHERE held=1")? != 0 { fail sql.Error.Usage }
+            let _ = tx.exec(sql"ALTER TABLE guest_probes ADD COLUMN observer TEXT NOT NULL DEFAULT ''")?
+            let _ = held_probe(tx)?
+            mark_upgraded(tx)?
+            return
+        }
+        if version == "danube-dev-13" { finish_upgrade(tx)?; return }
+        if version == "danube-dev-12" || version == "danube-dev-11" { require_link_drain(tx)? }
+        if version != "danube-dev-1" { report_policy(tx)? }
+        if version == "danube-dev-12" {
+            finish_upgrade(tx)?
+            return
+        }
+        if version != "danube-dev-1" { share_tables(tx)? }
+        if version == "danube-dev-11" {
+            finish_upgrade(tx)?
+            return
+        }
+        if version == "danube-dev-10" {
+            // Old releases cannot gain a worker signature retroactively.
+            // Freeze an exact boundary per generation after a complete drain.
+            if tx.scalar<i64>(sql"SELECT count(*) FROM reservations WHERE released=0")? != 0 { fail sql.Error.Usage }
+            let _ = tx.exec(sql"ALTER TABLE reservations ADD COLUMN proof TEXT NOT NULL DEFAULT ''")?
+            let _ = tx.exec(sql"ALTER TABLE fleet ADD COLUMN unsigned_through INTEGER NOT NULL DEFAULT 0")?
+            let rows = tx.query_as<FleetRow>(sql"SELECT seq,generation,through_run,body,successor,unsigned_through FROM fleet LIMIT 1025")?
+            if rows.is_empty() || rows.len() > 1024 { fail sql.Error.Decode }
+            for row in rows {
+                let generation = row.generation
+                let last = tx.scalar<i64>(sql"SELECT COALESCE(max(reserved),0) FROM reservations WHERE generation=$generation")?
+                if last > 0 { let _ = tx.exec(sql"UPDATE fleet SET unsigned_through=$last WHERE generation=$generation")? }
+            }
+            finish_upgrade(tx)?
+            return
+        }
+        if version == "danube-dev-9" {
+            fleet_table(tx)?
+            finish_upgrade(tx)?
+            return
+        }
+        recovery_table(tx)?
+        if version != "danube-dev-1" { fleet_table(tx)? }
+        if version == "danube-dev-7" || version == "danube-dev-8" {
+            if version == "danube-dev-7" { access_table(tx)? }
+            finish_upgrade(tx)?
+            return
+        }
+        if version == "danube-dev-2" || version == "danube-dev-3" || version == "danube-dev-4" ||
+            version == "danube-dev-5" || version == "danube-dev-6" {
+            // Additive migration. Preserve running attempts and pending decisions.
+            let rebuild = version != "danube-dev-5" && version != "danube-dev-6"
+            access_table(tx)?
+            notification_tables(tx)?
+            if rebuild { inbox_table(tx)? }
+            if version != "danube-dev-6" { custody_table(tx)? }
+            let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs")?
+            for key in keys {
+                let .Some(run) = load(tx, key.id)? else { fail sql.Error.Decode }
+                if rebuild { sync_inbox(tx, run)? }
+                else { check_inbox(tx, run)? }
+                if version != "danube-dev-6" {
+                    for stage in run.graph.stages { for job in stage.jobs { catalog(tx, run.id, job)? } }
+                }
+            }
+            if version == "danube-dev-2" { delivery_table(tx)? }
+            else {
+                let count = tx.scalar<i64>(sql"SELECT count(*) FROM deliveries")?
+                if count > SOURCE_DECISIONS { fail sql.Error.Usage }
+                let after = 0i64
+                let seen = 0i64
+                while seen < count {
+                    let rows = delivery_rows(tx,after)?
+                    if rows.is_empty() { fail sql.Error.Decode }
+                    for row in rows {
+                        let _ = checked_delivery(tx,row)?
+                        after = row.sequence
+                        seen += 1
+                    }
+                }
+            }
+            if version == "danube-dev-2" || version == "danube-dev-3" { occurrence_table(tx)? }
+            else { verify_occurrences(tx,.None)? }
+            finish_upgrade(tx)?
+            return
+        }
+        if version != "danube-dev-1" ||
+            tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE active = 1")? != 0 { fail sql.Error.Usage }
+        let _ = tx.exec(sql"DROP INDEX runs_active")?
+        let _ = tx.exec(sql"ALTER TABLE transitions RENAME TO old_transitions")?
+        let _ = tx.exec(sql"ALTER TABLE runs RENAME TO old_runs")?
+        tables(tx)?
+        check_table(tx)?
+        fleet_table(tx)?
+        access_table(tx)?
+        let _ = tx.exec(sql"INSERT INTO runs SELECT number, id, source, started, revision, graph, active FROM old_runs")?
+        let _ = tx.exec(sql"INSERT INTO transitions(rowid,run,revision,request_key,command,attempt,recorded,payload) SELECT rowid,run,revision,request_key,command,attempt,recorded,payload FROM old_transitions ORDER BY rowid")?
+        notification_tables(tx)?
+        inbox_table(tx)?
+        custody_table(tx)?
+        let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs")?
+        for key in keys {
+            let .Some(run) = load(tx, key.id)? else { fail sql.Error.Decode }
+            if flow.conclusion(run.graph).is_none() { fail sql.Error.Decode }
+            sync_inbox(tx, run)?
+            for stage in run.graph.stages { for job in stage.jobs { catalog(tx, run.id, job)? } }
+        }
+        let _ = tx.exec(sql"DROP TABLE old_transitions")?
+        let _ = tx.exec(sql"DROP TABLE old_runs")?
+        delivery_table(tx)?
+        occurrence_table(tx)?
+        share_tables(tx)?
+        report_policy(tx)?
+        finish_upgrade(tx)?
+    }?
+}
+
+priv fn finish_upgrade(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    probe_table(tx)?
+    mark_upgraded(tx)?
+}
+
+priv fn mark_upgraded(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    history_heads(tx)?
+    let version = flow.STATE_FORMAT
+    let _ = tx.exec(sql"UPDATE installation SET format = $version WHERE singleton = 1")?
+}
+
+/// Refuse unknown formats. Serving never runs bootstrap or repairs a missing table.
+priv fn verify() needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let version = sql.scalar<str>("SELECT format FROM installation WHERE singleton = 1", [])?
+    if version != flow.STATE_FORMAT { fail sql.Error.Usage }
+    let _ = sql.tx { mut tx: sql.Tx => login_tail(tx)? }?
+    let _ = sql.tx { mut tx: sql.Tx => ending_tail(tx)? }?
+    let _ = sql.tx { mut tx: sql.Tx => access_tail(tx)? }?
+    let _ = sql.query_as<CustodyHead>("SELECT attempt,checksum FROM custody_heads LIMIT 0",[])?
+    verify_shared_state()?
+}
+
+/// dev-17 through dev-20 share these tables and all run replay rules.
+priv fn verify_shared_state() needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let _ = sql.query_as<CheckRow>("SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks LIMIT 0",[])?
+    let _ = sql.query_as<PushRow>("SELECT seq,registration,delivery,activation,payload,generation,record,checksum FROM github_pushes LIMIT 0",[])?
+    let active = sql.tx { mut tx: sql.Tx => held_probe(tx)? }?
+    if active is .Some(record) {
+        if !AttemptVerifier.accepts(probe_proof(record.profile)) { fail sql.Error.Decode }
+        check_observations(record)?
+    } else { let _ = verified_tail(.None)? }
+    let _ = sql.tx { mut tx: sql.Tx => report_boundary(tx)? }?
+    let _ = sql.tx { mut tx: sql.Tx => share_boundary(tx)? }?
+    let _ = sql.query_as<ShareRow>("SELECT revision,roster FROM share_grants LIMIT 0",[])?
+    let _ = sql.tx { mut tx: sql.Tx => current_fleet(tx)? }?
+    let _ = sql.query_as<Reserved>("SELECT generation,pin,run,attempt,reserved,released,container,proof FROM reservations LIMIT 0", [])?
+    let _ = sql.query_as<AccessRow>("SELECT seq,run,grant_id,revision,body FROM access_events LIMIT 0", [])?
+    let _ = sql.tx { mut tx: sql.Tx => notice_route(tx)? }?
+    let _ = sql.query_as<NoticeRow>("SELECT seq,id,run,purpose,revision,route,destination,state,attempts,due FROM notices LIMIT 0", [])?
+    let _ = sql.query_as<CustodyRow>("SELECT run,job,attempt,digest,history FROM custody LIMIT 0", [])?
+    let _ = sql.query_as<InboxRow>("SELECT seq,run,purpose,revision,body,unread FROM inbox LIMIT 0", [])?
+    let _ = sql.query_as<CachedEvent>("SELECT revision, payload FROM transitions LIMIT 0", [])?
+    let _ = sql.query_as<StoredDelivery>("SELECT rowid AS sequence, registration, delivery, event, observed, run FROM deliveries LIMIT 0", [])?
+    let _ = sql.query_as<StoredOccurrence>("SELECT rowid AS sequence, registration, instant, record, run FROM occurrences LIMIT 0", [])?
+    let after = 0i64
+    loop {
+        let page = outstanding_runs(after,true)?
+        if page.is_empty() { break }
+        for run in page {
+            if run.number <= after { fail sql.Error.Decode }
+            let history = sql.tx { mut tx: sql.Tx => replay_run(tx,run,false)? }?
+            verify_attempts(history.proofs)?
+            audit_inbox(run)?
+            after = run.number
+        }
+    }
+}
+
+/// Direct receipts only. Validate each original successful attempt in the
+/// same transaction as admission without recursively following its imports.
+priv fn verified_imports(tx: sql.Tx, graph: flow.Graph, before: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !flow.bound_imports(graph) { return false }
+    for entry in graph.imports {
+        let id = entry.run
+        let .Some(row) = tx.query_opt<Stored>(sql"SELECT id, number, source, started, revision, graph, active FROM runs WHERE id = $id")?
+            else { return false }
+        if row.active != 0 || (before != 0 && row.number >= before) { return false }
+        let prior = std.json.decode<flow.Graph>(row.graph) ?? fail sql.Error.Decode
+        if !flow.valid(prior, row.revision) { fail sql.Error.Decode }
+        if flow.receipt_for(entry.alias, id, row.source, prior, entry.job) != .Some(entry.clone()) { return false }
+        if graph.checkout is .Some(c) {
+            let origin = flow.Work { id: id.clone(), revision: row.revision, source: row.source.clone(), graph: prior.clone() }
+            if flow.upstream_source(c.registration,entry,origin).is_none() { return false }
+        }
+    }
+    true
+}
+
+priv fn load(tx: sql.Tx, id: str) -> Option<Run> needs { sql.Db } fails { sql.Error } {
+    let .Some(run) = load_projection(tx,id)? else { return .None }
+    // Positive, unique revisions plus count and maximum prove a gapless prefix.
+    if tx.scalar<i64>(sql"SELECT count(*) FROM transitions WHERE run = $id")? != run.revision ||
+        tx.scalar<i64>(sql"SELECT max(revision) FROM transitions WHERE run = $id")? != run.revision {
+        fail sql.Error.Decode
+    }
+    .Some(run)
+}
+
+/// Only for callers that also check the complete ordered journal in this
+/// transaction. A projection alone cannot establish revision continuity.
+priv fn load_projection(tx: sql.Tx, id: str) -> Option<Run> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<Stored>(sql"SELECT id, number, source, started, revision, graph, active FROM runs WHERE id = $id")?
+    let .Some(r) = row else { return .None }
+    let graph = std.json.decode<flow.Graph>(r.graph) ?? fail sql.Error.Decode
+    if !flow.valid(graph, r.revision) || !verified_imports(tx, graph, r.number)? { fail sql.Error.Decode }
+    if !graph.parent.is_empty() {
+        let parent = graph.parent
+        let original = tx.query_one<Stored>(sql"SELECT id, number, source, started, revision, graph, active FROM runs WHERE id = $parent")?
+        if original.number >= r.number || original.active != 0 || original.source != r.source { fail sql.Error.Decode }
+        let previous = std.json.decode<flow.Graph>(original.graph) ?? fail sql.Error.Decode
+        let admission = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run = $id AND revision = 1")?
+        let .Rerun { parent: from, revision, source, selected, supervised, .. } =
+            std.json.decode<flow.Command>(admission) ?? fail sql.Error.Decode else { fail sql.Error.Decode }
+        if from != parent || revision != original.revision || source != r.source || !flow.valid(previous, revision) {
+            fail sql.Error.Decode
+        }
+        let .Some(initial) = flow.rerun(parent, previous, selected, supervised) else { fail sql.Error.Decode }
+        if graph.supervised != supervised || !keeps_admission(initial,graph) { fail sql.Error.Decode }
+        for s in 0..initial.stages.len() {
+            for j in 0..initial.stages[s].jobs.len() {
+                let expected = initial.stages[s].jobs[j]
+                let actual = graph.stages[s].jobs[j]
+                if (expected.phase is .Reused { .. } || actual.phase is .Reused { .. }) && actual != expected {
+                    fail sql.Error.Decode
+                }
+            }
+        }
+    }
+    if (r.active == 1) != flow.conclusion(graph).is_none() { fail sql.Error.Decode }
+    .Some(Run { id: r.id, number: r.number, source: r.source, started: r.started, revision: r.revision, graph })
+}
+
+@derive(sql.Row)
+priv struct RunKey { id: str }
+
+@derive(sql.Row)
+priv struct NumberedRun { number: i64, id: str }
+
+/// Enumerate outstanding work after restart without running pipeline code.
+pub fn active_runs(after: i64) -> Vec<Run> needs { sql.Db } fails { sql.Error } {
+    outstanding_runs(after,false)?
+}
+
+/// A terminal run may still own a worker slot. Reconstruct these runs on
+/// startup and page them in admission order alongside live work. Keep the
+/// active-run API and counters specific to unfinished graphs.
+priv fn outstanding_runs(after: i64, cleanup: bool) -> Vec<Run> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let keys = if cleanup {
+            // A cancellation can finish a queued guest job while its
+            // preparation still occupies the slot, before an attempt exists.
+            let preparing = if held_probe(tx)? is .Some(r) && r.offer.id.work is .Some(w) { w.run.clone() } else { "" }
+            tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number > $after AND (active = 1 OR id=$preparing OR id IN (SELECT run FROM reservations WHERE released=0)) ORDER BY number LIMIT 32")?
+        } else {
+            tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE active = 1 AND number > $after ORDER BY number LIMIT 32")?
+        }
+        let runs: Vec<Run> = []
+        for key in keys {
+            let .Some(run) = load(tx, key.id)? else { fail sql.Error.Decode }
+            runs.push(run)
+        }
+        runs
+    }?
+}
+
+pub fn read_run(id: str) -> Option<Run> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx => load(tx, id)? }?
+}
+
+priv fn health() -> flow.Health needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        flow.Health {
+            format: tx.scalar<str>(sql"SELECT format FROM installation WHERE singleton = 1")?,
+            runs: tx.scalar<i64>(sql"SELECT count(*) FROM runs")?,
+            active: tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE active = 1")?,
+            transitions: tx.scalar<i64>(sql"SELECT count(*) FROM transitions")?,
+            deliveries: tx.scalar<i64>(sql"SELECT count(*) FROM deliveries")?,
+            occurrences: tx.scalar<i64>(sql"SELECT count(*) FROM occurrences")?,
+            recovery: read_recovery(tx)?,
+        }
+    }?
+}
+
+/// Advance by every examined row, including manual or paused runs.
+pub fn queue(after: i64) -> flow.Page needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let runs = outstanding_runs(after,true)?
+    let page = work_page()?
+    let ready: Vec<flow.Ready> = []
+    let through = after
+    for run in runs {
+        through = run.number
+        if run.graph.supervised {
+            let work = page_work(mut page,run)?
+            if !flow.runnable(run.graph) && !flow.needs_cleanup(work) { continue }
+            let state = flow.queue_state(work)
+            ready.push(flow.Ready { run: run.id.clone(), number: run.number, worker: run.graph.worker.clone(),
+                image: run.graph.image.clone(), registration: flow.queue_registration(run.graph),
+                state, queue_deadline:work.queue_deadline.clone(),
+                turn:match work.budget { .Some(b) => b.turn.clone(), .None => .None },
+                oldest:if work.ready_jobs.is_empty() { .None } else { .Some(work.ready_jobs[0].clone()) },
+                waiting:work.waiting.clone(),protected_for:work.protected_for.clone(),
+                pool_issue:if state == .PoolLimit { flow.pool_issue(work) } else { .None },
+                guest_issue:work.guest_issue,source_issue:work.source_issue })
+        }
+    }
+    // A continuous stream of submissions cannot extend a supervisor scan.
+    let last: Option<i64> = .None
+    if after == 0 && runs.len() == 32 {
+        last = .Some(sql.scalar<i64>("SELECT max(number) FROM runs", [])?)
+    }
+    flow.Page { ready, through, more: runs.len() == 32, last }
+}
+
+@derive(std.Json)
+pub struct Recent { revision: i64, active: i64, runs: Vec<Snapshot> }
+
+/// One writer, append-only transition rows. Read the watermark, active
+/// count and most recent runs under the same database snapshot.
+pub fn recent(after: i64) -> Recent needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let revision = activity_revision(tx)?
+        let active = tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE active = 1")?
+        let runs: Vec<Snapshot> = []
+        if revision != after {
+            let keys = recent_keys(tx,flow.RunQuery {})?
+            for key in keys {
+                if runs.len() == 32 { break }
+                let .Some(run) = load(tx, key.id)? else { fail sql.Error.Decode }
+                runs.push(snapshot(run))
+            }
+        }
+        Recent { revision, active, runs }
+    }?
+}
+
+priv fn attempt_run(attempt: str) -> Option<Run> needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let found = sql.tx { mut tx: sql.Tx =>
+        tx.query_as<RunKey>(sql"SELECT DISTINCT run AS id FROM transitions WHERE attempt = $attempt LIMIT 2")?
+    }?
+    if found.len() != 1 { return .None }
+    let .Some(run) = diagnostic_run(found[0].id)? else { fail sql.Error.Decode }
+    .Some(run.clone())
+}
+
+pub fn logs(attempt: str) -> Option<flow.Logs> needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    let .Some(run) = attempt_run(attempt)? else { return .None }
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            if flow.observed_report(job,attempt) is .Some(report) {
+                return .Some(report_logs(run.id,job.id,attempt,report))
+            }
+        }
+    }
+    .None
+}
+
+/// Limit only rendering. Verify through the latest command even for a
+/// short page, and check worker proofs after releasing the transaction.
+priv fn event_range(id: str, after: i64, limit: u64) -> Vec<Change> needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    if after < 0 || limit == 0 || limit > 64 { fail sql.Error.Usage }
+    let replay = sql.tx { mut tx: sql.Tx =>
+        let .Some(run) = load(tx,id)? else { return Option.None }
+        if run.revision <= after { return Option.None }
+        Option.Some(replay_projection(tx,run,false,.Events { after,limit })?)
+    }?
+    let .Some(history) = replay else { return [] }
+    verify_attempts(history.proofs)?
+    history.changes.clone()
+}
+
+pub fn events(id: str, after: i64) -> Vec<Change> needs { sql.Db, AttemptVerifier } fails { sql.Error } {
+    event_range(id,after,64)?
+}
+
+priv fn save(tx: sql.Tx, run: Run, key: str, command: str, attempt: Option<str>, now: str)
+    -> Decision needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let revision = run.revision
+    let payload = std.json.encode(change(run))
+    let _ = tx.exec(sql"INSERT INTO transitions(run, revision, request_key, command, attempt, recorded, payload) VALUES ($id, $revision, $key, $command, $attempt, $now, $payload)")?
+    sync_inbox(tx, run)?
+    .Accepted { receipt: Receipt { run: id.clone(), revision, attempt: attempt.clone() }, payload, recorded: now.clone(), launch_signature: "" }
+}
+
+priv fn progress(run: Run, action: flow.Action, fresh: str, now: str, report: Option<flow.Report>)
+    -> Option<flow.Graph> {
+    let previous = run.revision
+    if action is .Complete { job, .. } {
+        let .Some(target) = flow.producer(run.graph, job, run.graph.stages.len()) else { return .None }
+        if report.is_some() && target.container.is_empty() { return .None }
+        if report is .Some(result) {
+            if !run.graph.image.is_empty() && run.graph.image != result.image { return .None }
+            if !flow.matches_policy(target, result) { return .None }
+            if result.artifact is .Some(file) && file.bytes > flow.artifact_limit(run.graph,result) { return .None }
+            if result.artifact.is_some() && target.artifact.is_empty() { return .None }
+            if !run.graph.cancelled && flow.passed(result) && !target.artifact.is_empty() && result.artifact.is_none() {
+                return .None
+            }
+            if !flow.closed_for(run.graph, job) && !flow.passed(result) && target.retry.is_some() &&
+                target.failure.is_none() && target.interrupted.is_none() &&
+                (run.graph.shard.is_none() || (run.graph.shard is .Some(shard) && flow.retryable_shard(result,shard.ordinal))) {
+                let .Complete { attempt, .. } = action else { return .None }
+                return flow.pause(run.graph, previous, job, attempt, result, now)
+            }
+        }
+    }
+    let .Some(next) = flow.advance_at(run.graph, previous, action, fresh, now) else { return .None }
+    for s in 0..next.stages.len() {
+        for j in 0..next.stages[s].jobs.len() {
+            let id_job = next.stages[s].jobs[j].id
+            match action {
+                .Assign { job, .. } => {
+                    if id_job == job { next.stages[s].jobs[j].started = now.clone() }
+                },
+                .Complete { job, .. } => {
+                    if id_job == job {
+                        next.stages[s].jobs[j].finished = now.clone()
+                        let evidence = report.clone()
+                        if next.stages[s].jobs[j].phase is .Finished { outcome: .Cancelled, .. } && evidence is .Some(r) {
+                            let stopped = r.clone()
+                            if stopped.artifact.is_some() { stopped.signature = "" }
+                            stopped.artifact = .None
+                            evidence = .Some(stopped)
+                        }
+                        next.stages[s].jobs[j].report = evidence
+                    }
+                },
+            }
+        }
+    }
+    .Some(next)
+}
+
+priv fn replace(tx: sql.Tx, current: Run, next: flow.Graph, key: str, command: str, attempt: Option<str>, now: str)
+    -> Decision needs { sql.Db } fails { sql.Error } {
+    let id = current.id
+    let previous = current.revision
+    if !flow.valid(next, previous + 1) { fail sql.Error.Internal }
+    let encoded = std.json.encode(next)
+    let active = if flow.conclusion(next).is_none() { 1i64 } else { 0i64 }
+    let n = tx.exec(sql"UPDATE runs SET revision = revision + 1, graph = $encoded, active = $active WHERE id = $id AND revision = $previous")?
+    if n != 1 { fail sql.Error.Internal }
+    if attempt is .Some(finished) {
+        for stage in next.stages {
+            for job in stage.jobs {
+                if job.phase is .Finished { attempt: a, .. } && a == finished { catalog(tx, id, job)? }
+            }
+        }
+    }
+    let run = Run {
+        id: id.clone(), number: current.number, source: current.source.clone(),
+        started: current.started.clone(), revision: previous + 1, graph: next.clone(),
+    }
+    save(tx, run, key, command, attempt, now)?
+}
+
+priv fn admit(tx: sql.Tx, graph: flow.Graph, cmd: flow.Command, fresh: str, source: str, now: str, permit: Option<SharePermit>)
+    -> Decision needs { sql.Db } fails { sql.Error } {
+    if !flow.valid(graph, 1) { fail sql.Error.Internal }
+    if cmd is .Submit { key, .. } && !submission_key(graph,key) { return .Conflict }
+    if graph.queue_seconds is .Some(seconds) && flow.queue_deadline(now,seconds).is_none() { return .Conflict }
+    if !share_authorized(graph,permit,now) { return .Conflict }
+    let fleet = current_fleet(tx)?
+    if !flow.permits_graph(fleet,graph) { return .Conflict }
+    if !verified_imports(tx, graph, 0)? || !available_inputs(tx, graph)? { return .Conflict }
+    let encoded = std.json.encode(graph)
+    let _ = tx.exec(sql"INSERT INTO runs(id, source, started, revision, graph) VALUES ($fresh, $source, $now, 1, $encoded)")?
+    let number = tx.scalar<i64>(sql"SELECT number FROM runs WHERE id = $fresh")?
+    let run = Run {
+        id: fresh.clone(), number, source: source.clone(), started: now.clone(), revision: 1, graph: graph.clone(),
+    }
+    let result = save(tx, run, flow.request_key(cmd), std.json.encode(cmd), .None, now)?
+    record_share(tx,result,permit)?
+    if flow.replaces_queued(graph) { supersede_pending(tx,run)? }
+    result
+}
+
+/// The immutable transition doubles as the command receipt. Check it before
+/// checking revisions so a lost reply can be recovered after later changes.
+pub fn commit(cmd: flow.Command, fresh: str, now: str) -> Decision needs { sql.Db } fails { sql.Error } {
+    commit_checked(cmd, fresh, now, .None, .None, .None, .None)?
+}
+
+priv fn prior_decision(tx: sql.Tx, key: str, command: str) -> Option<Decision> needs { sql.Db } fails { sql.Error } {
+    let .Some(original) = tx.scalar_opt<str>(sql"SELECT command FROM transitions WHERE request_key = $key")?
+        else { return .None }
+    if original != command {
+        // Older receipts can omit newly defaulted fields.
+        let decoded = std.json.decode<flow.Command>(original) ?? fail sql.Error.Decode
+        if std.json.encode(decoded) != command { return .Some(.Conflict) }
+    }
+    let receipt = tx.query_one<Receipt>(sql"SELECT run, revision, attempt FROM transitions WHERE request_key = $key")?
+    .Some(.Replayed(receipt))
+}
+
+priv enum CheckedDecision { None, Pass(CheckedPass), Rerun(CheckedRerun), Imports(CheckedImports), Shard(CheckedShard) }
+
+priv fn commit_checked(cmd: flow.Command, fresh: str, now: str, binding: Option<snapshots.Registration>,
+    permit: Option<SharePermit>, verified: Option<HostProof>, evaluated: CheckedDecision)
+    -> Decision needs { sql.Db } fails { sql.Error } {
+    provide { RecordedTime(now.clone()), Unmeasured } {
+        write_decision(cmd,fresh,binding,permit,verified,evaluated)?
+    }
+}
+
+priv fn write_decision(cmd: flow.Command, fresh: str, binding: Option<snapshots.Registration>,
+    permit: Option<SharePermit>, verified: Option<HostProof>, evaluated: CheckedDecision)
+    -> Decision needs { sql.Db, DecisionTime, ControllerTimings } fails { sql.Error } {
+    if !flow.valid_command(cmd) { return .Conflict }
+    // A delegated decision requires a live lease and an atomic access event.
+    if cmd is .Decide { delegation, .. } && !delegation.is_empty() { return .Conflict }
+    if cmd is .Cancel { replacement, stop, .. } && (!replacement.is_empty() || stop.is_some()) { return .Conflict }
+    if cmd is .Submit { graph, .. } && graph.checkout is .Some(c) && !c.intended.is_empty() { return .Conflict }
+    let key = flow.request_key(cmd)
+    let command = std.json.encode(cmd)
+    let start = ControllerTimings.tick()
+    let written = sql.tx_write { mut tx: sql.Tx =>
+        if prior_decision(tx,key,command)? is .Some(prior) { return prior.clone() }
+        if key.starts_with("guest-") || key.starts_with("supersede-") || flow.reserved_stop_key(key) { return Decision.Conflict }
+        if key.starts_with("qa-retry-") && !(cmd is .Decide { qa:.Some(_), .. }) { return Decision.Conflict }
+        if flow.reserved_shard_key(key) && !(cmd is .Submit { graph, .. } && graph.shard.is_some()) {
+            return Decision.Conflict
+        }
+        // Historical reports predate the Casket memory observation. Keep
+        // their exact receipts replayable, but require it on every new one.
+        if cmd is .Report { result, .. } && result.memory.is_none() { return Decision.Conflict }
+        if cmd is .Bind { proof: .Some(p), .. } && flow.workspace_of(p.inputs).is_none() { return Decision.Conflict }
+        if cmd is .Submit { graph, .. } && graph.checkout is .Some(c) {
+            let .Some(reg) = binding else { return Decision.Conflict }
+            if !matches_validator(reg, graph) || !c.merge_group.is_empty() ||
+                !creation_current(tx,reg,c.activation)? { return Decision.Conflict }
+        } else if key.starts_with("poll-") || key.starts_with("tick-") {
+            return Decision.Conflict
+        }
+        let decision = match cmd {
+            .Start { source, .. } | .Submit { source, .. } | .Rerun { source, .. } => {
+                let graph = match cmd {
+                    .Submit { graph, .. } => {
+                        if !imports_confirmed(tx,graph,evaluated)? { return Decision.Conflict }
+                        graph.clone()
+                    },
+                    .Rerun { parent, .. } => {
+                        let .Rerun(checked) = evaluated else { return Decision.Conflict }
+                        let .Some(prior) = load(tx, parent)? else { return Decision.Missing }
+                        let .Some(expected) = rerun_evidence(tx,cmd,prior)? else { return Decision.Conflict }
+                        if expected != checked { return Decision.Conflict }
+                        expected.next.clone()
+                    },
+                    _ => flow.example(),
+                }
+                let now = DecisionTime.timestamp()
+                if !shard_allowed(graph,"",source,evaluated,now) { return Decision.Conflict }
+                admit(tx, graph, cmd, fresh, source, now, permit)?
+            },
+            _ => {
+                let id = target_run(cmd)
+                let .Some(current) = load(tx, id)? else { return Decision.Missing }
+                if !(cmd is .Cancel { .. }) && current.graph.guest.is_some() { return Decision.Conflict }
+                // The queue clock belongs to the original admission. A
+                // changed projection must not remove or move its deadline.
+                if current.revision == 1 && (cmd is .Assign { .. } || cmd is .Cancel { .. }) {
+                    let _ = reconstruct(tx,current)?
+                }
+                if (cmd is .Expand { .. } || cmd is .Reject { .. }) && flow.needs_snapshot(current.graph) {
+                    let .Pass(pass) = evaluated else { return Decision.Conflict }
+                    if pass.command != command || pass.graph != current.graph { return Decision.Conflict }
+                }
+                let generation = ""
+                if cmd is .Decide { qa:.Some(approval), .. } {
+                    let .Shard(checked) = evaluated else { return Decision.Conflict }
+                    let fleet = current_fleet(tx)?
+                    if checked.cleanup is .Invalid || !imports_confirmed(tx,current.graph,evaluated)? ||
+                        !placement_allowed(tx,fleet,current)? ||
+                        shard_cleanup(tx,fleet,current,activity_revision(tx)?)? != checked.cleanup { return Decision.Conflict }
+                    let .Some(proof) = shard_retry_proof(current,approval) else { return Decision.Conflict }
+                    if verified != .Some(proof) { return Decision.Conflict }
+                }
+                if cmd is .Assign { .. } || cmd is .Bind { .. } {
+                    if !imports_confirmed(tx,current.graph,evaluated)? { return Decision.Conflict }
+                    let fleet = current_fleet(tx)?
+                    if !placement_allowed(tx,fleet,current)? { return Decision.Conflict }
+                    if cmd is .Assign { turn, .. } {
+                        if turn is .Some(observed) {
+                            if !matches_turn(tx,fleet,current.graph,observed,activity_revision(tx)?)? { return Decision.Conflict }
+                        } else {
+                            // Historical commands may omit a turn. Require
+                            // one on every fresh project assignment.
+                            for target in fleet.allowed {
+                                if target.pin == current.graph.worker && target.pool is .Some(pool) &&
+                                    !pool.project.is_empty() { return Decision.Conflict }
+                            }
+                        }
+                    }
+                    let scoped = for target in fleet.allowed {
+                        if target.pin == current.graph.worker && flow.scoped(target) { break true }
+                    } else { false }
+                    if scoped || (current.graph.checkout.is_some() && !current.graph.imports.is_empty()) {
+                        let .Some(reg) = binding else { return Decision.Conflict }
+                        if !available_inputs(tx,current.graph)? { return Decision.Conflict }
+                        let .Submit { graph, key: original, .. } = reconstruct(tx,current)? else { return Decision.Conflict }
+                        let .Some(c) = graph.checkout else { return Decision.Conflict }
+                        let event = flow.SourceEvent {
+                            id: flow.DeliveryId { registration: c.registration.clone(), delivery: "poll" },
+                            activation: c.activation.clone(), subject: c.subject.clone(),
+                        }
+                        if !matches_validator(reg,graph) || original != flow.check_key(event) ||
+                            !flow.matches_event(event,current.graph) { return Decision.Conflict }
+                    }
+                    if !fleet.generation.is_empty() {
+                        let available = budget(tx,fleet,current.graph.worker)?
+                        if cmd is .Assign { .. } {
+                            if flow.free_for(available,current.graph) == 0 { return Decision.Conflict }
+                            generation = fleet.generation.clone()
+                        } else if cmd is .Bind { attempt, .. } {
+                            let held = for entry in available.held {
+                                if entry.run == id && entry.attempt == attempt { break true }
+                            } else { false }
+                            if !held { return Decision.Conflict }
+                        }
+                    }
+                }
+                let worker = false
+                if cmd is .Complete { .. } || cmd is .Report { .. } || cmd is .Reject { .. } {
+                    let first = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run = $id AND revision = 1")?
+                    let admission = std.json.decode<flow.Command>(first) ?? fail sql.Error.Decode
+                    worker = admission is .Submit { .. } || admission is .Rerun { .. }
+                }
+                let now = DecisionTime.timestamp()
+                if (cmd is .Assign { .. } || cmd is .Bind { .. } || cmd is .Decide { qa:.Some(_), .. }) &&
+                    (!share_authorized(current.graph,permit,now) ||
+                    !shard_allowed(current.graph,id,current.source,evaluated,now)) { return Decision.Conflict }
+                let .Some(next) = transition(current, cmd, worker, fresh, now) else { return Decision.Conflict }
+                if cmd is .Report { .. } || cmd is .Bind { .. } || cmd is .Retire { reboot:.Some(_), .. } {
+                    let expected = attempt_proof(tx,policy_for_run(tx,current.number)?,current,cmd)?
+                    let checked: AttemptEvidence = match verified { .Some(p) => .Signed(p.clone()), .None => .Unsigned }
+                    if expected != checked { return Decision.Conflict }
+                }
+                if cmd is .Cancel { .. } && current.graph.guest.is_some() { cancel_preparation(tx,id,now)? }
+                let result = replace(tx, current, next, key, command, transition_attempt(cmd, fresh), now)?
+                record_share(tx,result,permit)?
+                if !generation.is_empty() { reserve(tx,current,generation,fresh)? }
+                result
+            },
+        }
+        if decision is .Accepted { .. } { ControllerTimings.elapsed("writer_body",start) }
+        decision
+    }?
+    if written is .Accepted { .. } { ControllerTimings.elapsed("writer",start) }
+    written
+}

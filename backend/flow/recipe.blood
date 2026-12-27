@@ -1,0 +1,98 @@
+namespace flow
+
+/// Shared by the pipeline compiler and the native controller. Keep these
+/// declarations independent of execution state and controller protocols.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Format { Junit, Json }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Role { Required, Diagnostic }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Testing {
+    pub format: Format, pub role: Role,
+    @std.Json(omit_empty) pub inventory: Option<Vec<str>> = .None,
+}
+
+/// One optional manual decision, shared by every client. The first
+/// unsuccessful attempt is retained even after a later success.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Retry { pub seconds: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Reuse { Verified }
+
+/// Without an explicit mode, stdout is a bounded pipeline value.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Stdout { Log }
+
+/// A stage is a failure group, never an implicit dependency barrier.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum OnFailure { Collect, StopStarting, CancelRemaining }
+
+/// One verified bpack Linux AMD64 scratch manifest and its exact OCI index.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Scratch { pub manifest: str, pub index: str }
+
+/// A fixed service in the signed guest bundle. Only its data crosses
+/// the channel. The pipeline cannot provide a command, SQL or a path.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"snake_case")
+pub enum GuestService { Sqlite, Wheel, WheelFiles }
+
+pub fn wheel_service(service: Option<GuestService>) -> bool {
+    service == .Some(.Wheel) || service == .Some(.WheelFiles)
+}
+
+pub fn token(value: str) -> bool {
+    if value.is_empty() || value.len() > 96 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && c == '-')) { return false }
+    }
+    true
+}
+
+priv fn printable(value: str, bound: u64) -> bool {
+    if value.len() > bound { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Level { Debug, Info, Warn, Error }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Field { pub name: str, pub value: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Message {
+    Line { level: Level, logger: str, text: str, fields: Vec<Field> },
+    Truncated,
+}
+
+/// Bound the payload before copying text inside a guest. Recheck the
+/// same limits independently when admitting a graph or an expansion.
+pub fn valid_message(logger: str, text: str, fields: [Field]) -> bool {
+    if !token(logger) || logger.len() > 32 || text.is_empty() || !printable(text, 192) || fields.len > 4 { return false }
+    let bytes = logger.len() + text.len()
+    for i in 0..fields.len {
+        let pair = fields[i]
+        if !token(pair.name) || pair.name.len() > 32 || !printable(pair.value, 128) { return false }
+        for j in 0..i { if pair.name == fields[j].name { return false } }
+        bytes += pair.name.len() + pair.value.len()
+    }
+    bytes <= 224
+}

@@ -1,0 +1,123 @@
+namespace flow
+
+/// One side of a directory change. Keep the complete rule so changing
+/// the job, lifetime or streams under the same ID is visible.
+@derive(std.Json)
+pub struct RuleRecipients { pub rule: ObserverRule, pub members: Vec<str> }
+
+@derive(std.Json)
+pub struct CheckRecipients { pub rule: CheckReader, pub members: Vec<str> }
+
+@derive(std.Json)
+pub struct StopRecipients { pub rule: StopRule, pub members: Vec<str> }
+
+@derive(std.Json)
+pub struct RosterDelta {
+    pub members: Vec<Member> = [],
+    pub observers: Vec<RuleRecipients> = [],
+    pub shares: Vec<ArtifactShare> = [],
+    @std.Json(omit_empty) pub check_readers: Vec<CheckRecipients> = [],
+    @std.Json(omit_empty) pub check_organizations: Vec<CheckOrganization> = [],
+    @std.Json(omit_empty) pub login_policy: Option<LoginPolicy> = .None,
+    @std.Json(omit_empty) pub stops: Vec<StopRecipients> = [],
+}
+
+/// Compare bindings independently. Losing one team path can leave a
+/// second rule in effect. Every existing invitation still ends on update.
+pub fn roster_delta(side: Roster, other: Roster) -> RosterDelta {
+    let result = RosterDelta {}
+    if side.login_policy != other.login_policy { result.login_policy = side.login_policy }
+    for who in side.members {
+        if !other.members.contains(who) { result.members.push(who.clone()) }
+    }
+    for org in side.check_organizations {
+        if !other.check_organizations.contains(org) { result.check_organizations.push(org.clone()) }
+    }
+    for rule in side.observers {
+        let same = other.observers.contains(rule)
+        let members: Vec<str> = []
+        for who in side.members {
+            if !observer_recipient(side,rule,who) { continue }
+            if same && member(other,who.id) is .Some(prior) && observer_recipient(other,rule,prior) { continue }
+            members.push(who.id.clone())
+        }
+        if !same || !members.is_empty() {
+            result.observers.push(RuleRecipients { rule:rule.clone(),members })
+        }
+    }
+    for rule in side.check_readers {
+        let same = other.check_readers.contains(rule)
+        let members: Vec<str> = []
+        for who in side.members {
+            if !check_recipient(side,rule,who) { continue }
+            if same && member(other,who.id) is .Some(prior) && check_recipient(other,rule,prior) { continue }
+            members.push(who.id.clone())
+        }
+        if !same || !members.is_empty() {
+            result.check_readers.push(CheckRecipients { rule:rule.clone(),members })
+        }
+    }
+    for rule in side.stops {
+        let same = other.stops.contains(rule)
+        let members: Vec<str> = []
+        for who in side.members {
+            if !stop_recipient(side,rule,who) { continue }
+            if same && member(other,who.id) is .Some(prior) && stop_recipient(other,rule,prior) { continue }
+            members.push(who.id.clone())
+        }
+        if !same || !members.is_empty() { result.stops.push(StopRecipients { rule:rule.clone(),members }) }
+    }
+    for grant in side.shares {
+        if !other.shares.contains(grant) { result.shares.push(grant.clone()) }
+    }
+    result
+}
+
+/// Describe only membership. Expiry, source validity, suite generation
+/// and publication conditions are checked separately at each operation.
+@derive(std.Json)
+pub struct ReviewMembership {
+    pub continuous: bool, pub eligible: Vec<Seat> = [], pub votes: Vec<Seat> = [],
+    pub feasible: bool, pub observed_until: str,
+}
+
+pub fn review_membership(policy: ReviewPolicy, tally: Tally, roster: Roster, continuous: bool)
+    -> Option<ReviewMembership> {
+    let .Some(end) = membership_deadline(roster,policy.roster_max_age ?? 86400) else { return .None }
+    let view = ReviewMembership { continuous, feasible:continuous && can_complete(policy,tally),
+        observed_until:std.time.format_rfc3339(std.time.Timestamp { ns:end }) }
+    if continuous {
+        view.votes = tally.seats.clone()
+        for slot in policy.slots {
+            for who in policy.reviewers {
+                if eligible(policy,slot,who.id) {
+                    view.eligible.push(Seat { person:who.id.clone(),slot:slot.id.clone() })
+                }
+            }
+        }
+    }
+    .Some(view)
+}
+
+test "directory previews distinguish eligibility paths, inactive people and changed rule scope" {
+    let direct = ObserverRule { id:"direct",client:"reader",job:"test",seconds:10,
+        subject:.Member { id:"a" },resource:.Run { run:"run" } }
+    let team = direct.clone()
+    team.id = "team"
+    team.subject = .Team { id:"ops" }
+    let prior = Roster { observed:"",members:[
+        Member { id:"a",kind:.Person,key:"",active:true,teams:["ops"] },
+        Member { id:"b",kind:.Service,key:"",active:false,teams:["ops"] },
+    ],observers:[direct,team] }
+    let next = prior.clone()
+    next.members[0].teams = []
+    next.members[1].active = true
+    let lost = roster_delta(prior,next)
+    let gained = roster_delta(next,prior)
+    assert lost.observers.len() == 1 && gained.observers.len() == 1
+    assert lost.observers[0].rule.id == "team" && lost.observers[0].members == ["a"]
+    assert gained.observers[0].members == ["b"]
+    next.observers[0].logs = true
+    assert roster_delta(next,prior).observers.len() == 2
+    assert roster_delta(next,next).observers.is_empty()
+}

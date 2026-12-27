@@ -1,0 +1,160 @@
+namespace flow
+
+/// Each stream has 2 KiB guaranteed. Only bulk shell builds may exceed
+/// the original build transfer budget. Live previews keep that budget.
+pub const LOG_LIMIT: u64 = 131072
+pub const BUILD_LOG_LINES: u64 = 2048
+pub const BULK_LOG_LIMIT: u64 = 1048576
+pub const LOG_LINES: u64 = 16384
+pub const LOG_OBJECT_LIMIT: u64 = BULK_LOG_LIMIT+512
+
+/// Private operator lookup. A launch digest identifies the consumed
+/// authorization without returning a start command or a worker path.
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FollowTarget {
+    pub run: str, pub job: str, pub attempt: str, pub committed: bool,
+    @std.Json(omit_empty) pub container: str = "",
+    @std.Json(omit_empty) pub launch: str = "",
+    @std.Json(omit_empty) pub source: str = "",
+}
+
+pub fn log_sizes(stdout: u64, stderr: u64, limit: u64 = BULK_LOG_LIMIT) -> bool {
+    limit <= BULK_LOG_LIMIT && stdout <= limit && stderr <= limit && stdout + stderr <= limit + 2048
+}
+
+/// Bound the JSON frame even when every byte requires a Unicode escape.
+pub const COMPLETE_LOG_BYTES: u64 = 6*(BULK_LOG_LIMIT+2048+1024)+512
+
+pub fn matches_logs(run: str, job: str, attempt: str, data: Logs) -> bool {
+    if data.run != run || data.job != job || data.attempt != attempt ||
+        !data.stdout_log.is_empty() || !data.stderr_log.is_empty() || !log_sizes(data.stdout.len(),data.stderr.len()) ||
+        data.stdout.contains("\0") || data.stderr.contains("\0") { return false }
+    if data.service is .Some(text) && (text.len() > 1024 || text.contains("\0")) { return false }
+    log_ranges(data.stdout).is_some() && log_ranges(data.stderr).is_some()
+}
+
+test "complete logs preserve stream boundaries and refuse previews and oversized replies" {
+    let data = Logs { run:"a",job:"test",attempt:"first",stdout:"one\r\n",stderr:"last",service:.None }
+    assert matches_logs("a","test","first",data)
+    assert !matches_logs("b","test","first",data) && !matches_logs("a","test","next",data)
+    assert !matches_logs("a","other","first",data)
+    data.stdout_log = std.text.repeat("e",64)
+    assert !matches_logs("a","test","first",data)
+    data.stdout_log = ""
+    data.service = .Some(std.text.repeat("s",1025))
+    assert !matches_logs("a","test","first",data)
+    data.service = .None
+    data.stderr = std.text.repeat("x",2049)
+    assert !matches_logs("a","test","first",data)
+}
+
+/// Private direct-worker file. Readers must independently obtain the
+/// launch digest from the controller and verify the consumed launch.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Preview { pub stdout: str = "", pub stderr: str = "" }
+
+pub const PREVIEW_LIMIT: u64 = 6*(LOG_LIMIT+2048)+256
+
+pub fn preview_packet(launch: str, prefix: Preview) -> str {
+    let data = std.json.encode(prefix)
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-native-preview-v1:$launch:$data")))
+    "$digest\n$data"
+}
+
+pub fn parse_preview(raw: str, launch: str) -> Option<Preview> {
+    let pair = std.text.split_once(raw,"\n") ?? return .None
+    let preview = std.json.decode<Preview>(pair.after) ?? return .None
+    if !log_sizes(preview.stdout.len(),preview.stderr.len(),LOG_LIMIT) || raw != preview_packet(launch,preview) { return .None }
+    for text in [preview.stdout.clone(),preview.stderr.clone()] {
+        if !text.is_empty() && !text.ends_with("\n") { return .None }
+        if text.contains("\0") || (text.len() > 2048 && log_preview(text,BUILD_LOG_LINES).is_none()) { return .None }
+    }
+    .Some(preview)
+}
+
+priv fn sealed_logs(report: Report) -> bool {
+    !report.stderr_log.is_empty() || !report.stdout_log.is_empty()
+}
+
+pub fn stdout_header(run: str, job: str, attempt: str) -> str {
+    "danube-stdout-v1 $run $job $attempt\n"
+}
+
+pub fn stderr_header(run: str, job: str, attempt: str) -> str {
+    "danube-stderr-v1 $run $job $attempt\n"
+}
+
+/// Keep the same line width and page bounds as the original inline protocol.
+/// Only complete initial lines may feed the failure excerpt in a run view.
+pub fn log_preview(text: str, max_lines: u64 = LOG_LINES) -> Option<str> {
+    let log = checked_log(text) ?? return .None
+    if log.lines.len() > max_lines { return .None }
+    .Some(log.preview.clone())
+}
+
+/// Keep byte ranges into the verified stream. A tail read need only copy
+/// the selected records. Stop at the first excess line even on all-LF input.
+pub struct CheckedLog { pub preview: str, pub lines: Vec<(u64,u64)> }
+
+pub fn log_ranges(text: str) -> Option<Vec<(u64,u64)>> {
+    let lines: Vec<(u64,u64)> = []
+    let at = 0u64
+    while at < text.len() {
+        if lines.len() == LOG_LINES { return .None }
+        let start = at
+        let end = std.bytes.next_line(text,mut at)
+        if end-start > 2048 { return .None }
+        lines.push((start,end))
+    }
+    .Some(lines)
+}
+
+pub fn checked_log(text: str) -> Option<CheckedLog> {
+    if text.len() <= 2048 || text.len() > BULK_LOG_LIMIT || text.contains("\0") { return .None }
+    let lines = log_ranges(text) ?? return .None
+    let preview = ""
+    for (start,end) in lines {
+        if preview.len() + (end-start) + 1 > 2048 { break }
+        preview.push(text[start..end])
+        preview.push("\n")
+    }
+    .Some(CheckedLog { preview,lines })
+}
+
+test "log ranges preserve text line numbering and validate past the preview" {
+    for text in ["","\n","\r","\r\n\n","λ☃\r\n\nβ\r\r","one\n\nlast","one\r\ntwo\n",std.text.repeat("λ\r\n",2048)] {
+        let ranges = log_ranges(text) ?? { assert false; return }
+        let expected = std.text.lines(text)
+        assert ranges.len() == expected.len()
+        for i in 0..ranges.len() {
+            let (start,end) = ranges[i]
+            assert text[start..end] == expected[i]
+        }
+    }
+    let full = std.text.repeat("λ",1024)
+    assert log_preview("a\n$full\r\nb\n") == .Some("a\n")
+    assert log_preview("a\n$full\r\nb\n${full}x").is_none()
+    assert log_ranges(std.text.repeat("\n",LOG_LIMIT)).is_none()
+}
+
+test "sealed streams share a budget and preserve complete numbered records" {
+    let line = std.text.repeat("x",63)
+    let text = std.text.repeat("$line\n",2048)
+    assert text.len() == LOG_LIMIT
+    assert log_sizes(2048,LOG_LIMIT) && log_sizes(LOG_LIMIT,2048)
+    assert !log_sizes(LOG_LIMIT+1,0,LOG_LIMIT) && !log_sizes(2049,LOG_LIMIT,LOG_LIMIT)
+    assert log_sizes(BULK_LOG_LIMIT,2048) && !log_sizes(BULK_LOG_LIMIT,2049)
+    assert !log_sizes(0,BULK_LOG_LIMIT+1)
+    assert log_preview(text) == .Some(std.text.repeat("$line\n",32))
+    let full = std.text.repeat(text,8)
+    assert full.len() == BULK_LOG_LIMIT && log_preview(full) == log_preview(text)
+    assert log_preview("$full\n").is_none()
+    assert log_preview(std.text.repeat("x",2049)).is_none()
+    assert log_preview(std.text.repeat("x\n",LOG_LINES+1)).is_none()
+    let short = std.text.repeat("x\n",BUILD_LOG_LINES+1)
+    assert log_preview(short).is_some() && log_preview(short,BUILD_LOG_LINES).is_none()
+    assert parse_preview(preview_packet("launch",Preview { stdout:short }),"launch").is_none()
+    assert log_preview(std.text.repeat("x\0\n",800)).is_none()
+}

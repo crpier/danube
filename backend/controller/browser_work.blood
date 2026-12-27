@@ -1,0 +1,199 @@
+namespace controller
+
+/// Reserve the full allowance at subscribe time. An overlapping check
+/// never steals another reader's capacity or silently falls off a list.
+priv const BRANCH_WORK_LIMIT: u64 = 3
+
+@derive(Eq,std.Json)
+priv struct ActiveCheck {
+    verdict: flow.ValidationVerdict, admitted: str, cancelling: bool,
+    queued: u64 = 0, preparing: u64 = 0, running: u64 = 0, awaiting_retry: u64 = 0,
+}
+
+@derive(Eq,std.Json)
+priv struct BranchWork {
+    active: Vec<ActiveCheck>, completed: Option<flow.ValidationVerdict>,
+}
+
+/// A revision mismatch needs a complete refresh. A contradiction at the
+/// same revision invalidates this stream, including a failed shared read.
+priv fn unchanged_verdict(mut subjects: Vec<CheckedSubject>, value: flow.ValidationVerdict)
+    -> Option<bool> needs { sql.Db } {
+    let index = subject_index(mut subjects,value.subject)
+    if (subject_revision(mut subjects[index]) ?? return .None) != value.revision { return .Some(false) }
+    if subjects[index].checked {
+        let .Some(verified) = subjects[index].result else { return .None }
+        if verified != value { return .None }
+    }
+    .Some(true)
+}
+
+priv fn unchanged_visible(mut subjects: Vec<CheckedSubject>, row: BranchObservation)
+    -> Option<bool> needs { sql.Db } {
+    if row.work is .Some(work) {
+        for item in work.active {
+            if !(unchanged_verdict(mut subjects,item.verdict) ?? return .None) { return .Some(false) }
+        }
+        if work.completed is .Some(value) { return unchanged_verdict(mut subjects,value) }
+    } else if row.latest is .Some(value) { return unchanged_verdict(mut subjects,value) }
+    .Some(true)
+}
+
+test "a quiet work feed checks older active verdicts and its last completion independently" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let v = flow.BranchValidator { registration:"api",activation:sha("activation") }
+        let q = flow.ValidationSubject { registration:"api",activation:v.activation.clone(),commit:std.text.repeat("a",40) }
+        let first = flow.ValidationVerdict { subject:q,definition:std.text.repeat("d",40),
+            state:.Pending,revision:1,source:sha("first"),run:.Some("first") }
+        let other = first.clone()
+        other.subject.commit = std.text.repeat("b",40)
+        other.run = .Some("other")
+        let done = first.clone()
+        done.subject.commit = std.text.repeat("c",40)
+        done.run = .Some("done")
+        done.state = .Succeeded
+        let row = BranchObservation { validator:v,latest:.Some(first.clone()),work:.Some(BranchWork {
+            active:[ActiveCheck { verdict:first.clone(),admitted:"",cancelling:false },
+                ActiveCheck { verdict:other.clone(),admitted:"",cancelling:false }],completed:.Some(done.clone()) }) }
+        let subjects: Vec<CheckedSubject> = []
+        for value in [first.clone(),other.clone(),done.clone()] {
+            subjects.push(CheckedSubject { subject:value.subject.clone(),hint:.Some(1),checked:true,result:.Some(value.clone()) })
+        }
+        assert unchanged_visible(mut subjects,row) == .Some(true)
+        subjects[1].checked = false
+        subjects[1].hint = .Some(2)
+        assert unchanged_visible(mut subjects,row) == .Some(false)
+        subjects[1].hint = .Some(1)
+        subjects[1].checked = true
+        subjects[1].result = .None
+        assert unchanged_visible(mut subjects,row).is_none()
+        subjects[1].checked = false
+        subjects[2].result = .Some(first)
+        assert unchanged_visible(mut subjects,row).is_none()
+        row.work = .None
+        assert unchanged_visible(mut subjects,row) == .Some(true)
+    }
+}
+
+priv fn active_counts(run: Run, value: flow.ValidationVerdict) -> Option<ActiveCheck> {
+    if value.state != .Pending || value.run != .Some(run.id.clone()) || value.source != run.source ||
+        value.revision != run.revision || flow.conclusion(run.graph).is_some() ||
+        !flow.matches_event(flow.validation_event(value.subject),run.graph) { return .None }
+    let _ = instant(run.started) ?? return .None
+    let counts = ActiveCheck { verdict:value.clone(),admitted:run.started.clone(),cancelling:run.graph.cancelled }
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            match job.phase {
+                .Queued => counts.queued += 1,
+                .Running { .. } => {
+                    if job.container.is_empty() { counts.preparing += 1 } else { counts.running += 1 }
+                },
+                .AwaitingRetry => counts.awaiting_retry += 1,
+                _ => (),
+            }
+        }
+    }
+    .Some(counts)
+}
+
+/// Restrict the search to unfinished work. Either copy may match the
+/// filter; a rerun, scheduled receipt or imported digest must not count.
+/// Check the exact first command against the projection before returning
+/// a candidate for full verdict verification outside the transaction.
+priv fn active_checks(v: flow.BranchValidator) -> Vec<Run> needs { sql.Db } fails { sql.Error } {
+    let pattern = "%\"activation\":\"${v.activation}\"%"
+    sql.tx { mut tx: sql.Tx =>
+        let found: Vec<Run> = []
+        let before = last_run_number(tx)?+1
+        loop {
+            let rows = tx.query_as<RunKey>(sql"SELECT r.id AS id FROM runs r LEFT JOIN transitions t ON t.run=r.id AND t.revision=1 WHERE r.active=1 AND r.number<$before AND (r.graph LIKE $pattern OR t.command LIKE $pattern) ORDER BY r.number DESC LIMIT 16")?
+            for key in rows {
+                let id = key.id
+                let .Some(run) = load(tx,id)? else { fail sql.Error.Decode }
+                if run.number <= 0 || run.number >= before { fail sql.Error.Decode }
+                before = run.number
+                let first = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND revision=1")?
+                let matching = flow.branch_validator(run.graph) == .Some(v.clone())
+                let cmd = decode_record(first)?
+                if !matching {
+                    if cmd is .Submit { graph,.. } && flow.branch_validator(graph) == .Some(v.clone()) { fail sql.Error.Decode }
+                    continue
+                }
+                let .Submit { graph,key:request,.. } = cmd else { fail sql.Error.Decode }
+                if flow.branch_validator(graph) != .Some(v.clone()) || graph.checkout != run.graph.checkout ||
+                    !submission_key(graph,request) || found.len() >= BRANCH_WORK_LIMIT { fail sql.Error.Decode }
+                found.push(run.clone())
+            }
+            if rows.len() < 16 { break }
+        }
+        found
+    }?
+}
+
+/// Walk back over the bounded pending suffix in both independent orders.
+/// An older check finishing late cannot displace a newer terminal result.
+priv fn completed_check(v: flow.BranchValidator, selected: Option<BranchReceipt>, active: [ActiveCheck])
+    -> Option<BranchReceipt> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx: sql.Tx =>
+        let cursor = selected.clone()
+        for item in active {
+            let .Some(current) = cursor else { fail sql.Error.Decode }
+            if item.verdict.run != .Some(current.id.clone()) { break }
+            let empty = BranchIndex { validator:v.clone() }
+            cursor = scan_branch(tx,empty,current.number-1,current.sequence-1)?
+        }
+        cursor
+    }?
+}
+
+priv fn branch_work(mut subjects: Vec<CheckedSubject>, entry: BranchObservation, selected: Option<BranchReceipt>)
+    -> Option<BranchWork> needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let work = BranchWork { active:[],completed:.None }
+    let runs = active_checks(entry.validator) ?? return .None
+    for run in runs {
+        let .Some(head) = selected else { return .None }
+        let .Some(c) = run.graph.checkout else { return .None }
+        if run.number > head.number || c.pull_request.is_some() || c.tag.is_some() || !c.queue_base.is_empty() { return .None }
+        let q = flow.ValidationSubject { registration:c.registration.clone(),activation:c.activation.clone(),commit:c.subject.clone() }
+        let index = subject_index(mut subjects,q)
+        let value = verified_subject(mut subjects,index) ?? return .None
+        let counts = active_counts(run,value) ?? return .None
+        work.active.push(counts)
+    }
+    let completed = completed_check(entry.validator,selected,work.active.view_of()) ?? return .None
+    if completed is .Some(row) {
+        let index = subject_index(mut subjects,row.subject)
+        let value = verified_subject(mut subjects,index) ?? return .None
+        if value.run != .Some(row.id.clone()) || value.state == .Pending { return .None }
+        work.completed = .Some(value)
+    }
+    .Some(work)
+}
+
+/// A disappearing active check must have a verified terminal verdict.
+/// Check this even when a newer completion occupies the one visible slot.
+priv fn follows_work(mut subjects: Vec<CheckedSubject>, before: BranchObservation, after: BranchObservation)
+    -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    let .Some(old) = before.work else { return after.work.is_none() }
+    let .Some(next) = after.work else { return false }
+    if old.completed is .Some(prior) && next.completed != old.completed {
+        let .Some(done) = next.completed else { return false }
+        let first = prior.run ?? return false
+        let last = done.run ?? return false
+        let a = sql.scalar<i64>("SELECT number FROM runs WHERE id=?",[sql.text(first)]) ?? return false
+        let b = sql.scalar<i64>("SELECT number FROM runs WHERE id=?",[sql.text(last)]) ?? return false
+        if b <= a { return false }
+    }
+    for item in old.active {
+        let index = subject_index(mut subjects,item.verdict.subject)
+        let current = verified_subject(mut subjects,index) ?? return false
+        if !follows_verdict(item.verdict,current) { return false }
+        if current.state == .Pending {
+            let kept = for row in next.active {
+                if row.verdict == current { break row.admitted == item.admitted && (current != item.verdict || row == item) }
+            } else { false }
+            if !kept { return false }
+        }
+    }
+    true
+}

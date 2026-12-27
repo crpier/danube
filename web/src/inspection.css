@@ -1,0 +1,182 @@
+.inspector:focus {
+  outline: none;
+}
+.inspector .facts .facts {
+  margin: 14px 0;
+}
+.tabs,
+.attempts,
+.controls,
+.member {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+}
+.tabs {
+  padding: 0 var(--pad);
+  gap: 0 22px;
+  border-bottom: 1px solid var(--border);
+}
+.tabs > a {
+  padding: 11px 0;
+  color: var(--sub);
+  font-weight: 560;
+  border-bottom: 2px solid transparent;
+}
+.tabs > a[aria-current],
+.tabs > a:hover {
+  color: var(--accent);
+  border-color: var(--focus);
+}
+.attempts {
+  margin-left: auto;
+  padding: 6px 0;
+}
+.attempts .button[aria-current],
+.sources .button[aria-current] {
+  background: var(--tint);
+  color: var(--accent);
+}
+.attempts .dot,
+.member .dot,
+.case .dot {
+  width: 18px;
+  height: 18px;
+}
+.inspector .error a {
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.inspector .error,
+.inspector .command {
+  margin-block: 16px;
+}
+.specs {
+  margin: 0 var(--pad);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  gap: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.specs dt {
+  font-size: 12px;
+  color: var(--sub);
+}
+.specs dd {
+  margin: 4px 0;
+  font-size: 13px;
+  font-weight: 520;
+}
+.controls {
+  color: var(--sub);
+  margin-block: 12px;
+}
+.controls input,
+.controls select {
+  padding: 6px 10px;
+  max-width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--ink);
+}
+.controls input {
+  width: 200px;
+}
+.controls input::placeholder {
+  color: var(--sub);
+}
+.member {
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+}
+.member code {
+  color: var(--ink);
+  min-width: min(168px, 65%);
+}
+.case {
+  border-top: 1px solid var(--border);
+  padding-block: 6px;
+}
+.case .button {
+  margin-top: 14px;
+}
+.case .controls a {
+  font-size: 15px;
+  font-weight: 580;
+}
+.sources,
+.output {
+  margin-inline: var(--pad);
+}
+.output .controls span {
+  font-weight: 600;
+}
+.terminal {
+  border-radius: 9px;
+  background: var(--terminal);
+  color: #f4f6f6;
+  padding: 12px 0;
+  font: 12px/1.7 var(--mono);
+}
+.line {
+  display: grid;
+  grid-template-columns: minmax(36px, auto) 66px 54px 1fr;
+  gap: 8px;
+  padding: 6px 16px;
+}
+.line[data-selected] {
+  background: var(--chosen);
+  box-shadow: inset 3px 0 var(--nav-accent);
+}
+.output {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.output .controls {
+  margin: 0 0 8px;
+}
+.terminal {
+  width: 100%;
+  min-width: 0;
+  max-height: 48vh;
+  overflow: auto;
+}
+.line a {
+  color: var(--chosen-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  min-height: 24px;
+}
+.line time,
+.line span {
+  color: #cbd3d6;
+}
+.line code {
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+}
+@media (max-width: 650px) {
+  .attempts {
+    margin-left: 0;
+  }
+  .line {
+    grid-template-columns: auto 72px 1fr;
+    padding: 8px 12px;
+    gap: 4px 10px;
+  }
+  .line code {
+    grid-column: 1/-1;
+  }
+  .specs {
+    grid-template-columns: 1fr 1fr;
+  }
+  .tabs {
+    gap: 0 16px;
+  }
+}

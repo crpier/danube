@@ -1,0 +1,86 @@
+namespace local
+
+@derive(std.Json)
+priv struct WorkerHealth {
+    transport: str, image: str, pin: str, capacity: Capacity, authorized: bool, available: bool,
+    @std.Json(omit_empty) enrollment: str = "",
+    @std.Json(omit_empty) budget: Option<flow.Budget> = .None,
+    @std.Json(omit_empty) local_limits: Option<NativeLimits> = .None,
+    @std.Json(omit_empty) clock: Option<WorkerClock> = .None,
+}
+
+@derive(std.Json)
+priv struct Diagnostics { transport: str, controller: flow.Health, worker: Option<WorkerHealth> }
+
+/// Registration and roster setup may precede the first database write.
+/// Once initialized, read the recovery fence under maintenance ownership.
+priv fn current_recovery() -> Option<flow.Recovery> needs { Channel, std.sys.Fs } fails { Problem } {
+    let state = Channel.storage()?
+    if !(std.sys.Fs.exists("$state/danube.db") ?? fail problem("Cannot inspect recovery state")) &&
+        !(std.sys.Fs.exists("$state/controller.lock") ?? fail problem("Cannot inspect controller state")) {
+        return .None
+    }
+    let .Health(summary) = Channel.call(.Health)? else { fail problem("Recovery state unavailable") }
+    if summary.format != flow.STATE_FORMAT || (summary.recovery is .Some(r) && !flow.valid_recovery(r)) {
+        fail problem("Unexpected controller recovery state")
+    }
+    summary.recovery.clone()
+}
+
+priv fn current_generation() -> str needs { Channel, std.sys.Fs } fails { Problem } {
+    match current_recovery()? { .Some(rec) => rec.generation.clone(), .None => "" }
+}
+
+/// A successful read establishes controller reachability. Probe the
+/// configured worker only when requested, without reserving any capacity.
+priv fn doctor(args: [str]) -> u8
+    needs { std.sys.Clock, Channel, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let worker = args.len() == 2 && args[1] == "--worker"
+    let wait = args.len() == 2 && args[1] == "--wait"
+    if args.len() != 1 && !worker && !wait { fail problem("Usage: danube doctor [--worker | --wait]") }
+    if wait && std.sys.Env.var("DANUBE_PORT") != .Some("auto") { fail problem("Expected DANUBE_PORT=auto for --wait") }
+    let .Health(summary) = Channel.call(.Health)? else { fail problem("Controller unavailable") }
+    if summary.format != flow.STATE_FORMAT || summary.active < 0 || summary.runs < summary.active ||
+        summary.transitions < summary.runs || summary.occurrences < 0 || summary.deliveries < 0 {
+        fail problem("Unexpected controller version or counters")
+    }
+    if summary.recovery is .Some(r) && !flow.valid_recovery(r) { fail problem("Invalid recovery receipt") }
+    let view = Diagnostics {
+        transport: if Channel.origin().is_some() { "loopback" } else { "stdio" },
+        controller: summary.clone(), worker: .None,
+    }
+    if worker {
+        let target = destination()?
+        let transport = match target {
+            .Local { .. } => "direct", .Enrolled { .. } => "enrolled", .Remote { .. } => "ssh", .Linked { .. } => "linked",
+        }
+        freeze_worker_host(target)?
+        let (info,clock) = measure_capacity(target,true)?
+        let fleet = worker_policy(.Show)?
+        let authorized = flow.permits_worker(fleet,identity(target),target_image(target))
+        let available = authorized && info.state == .Ready && info.free > 0 && clock_ready(clock)
+        let budget: Option<flow.Budget> = .None
+        if !fleet.generation.is_empty() && !identity(target).is_empty() {
+            let .Budget(b) = Channel.call(.Budget(identity(target)))? else { fail problem("Missing worker budget") }
+            if b.generation != fleet.generation || b.free > b.slots || b.slots > 2 || b.held.len() > 2 {
+                fail problem("Invalid worker budget")
+            }
+            if (b.validation.is_some() || !b.validators.is_empty()) && b.active != .Some(true) { authorized = false }
+            if !b.enrollment.is_empty() && b.enrollment != enrollment_id(target) { authorized = false }
+            if b.daemon != info.daemon { authorized = false }
+            if target is .Linked { .. } && b.linked != .Some(true) { authorized = false }
+            available = available && authorized && flow.has_available_scope(b) && b.slots == info.slots
+            budget = .Some(b.clone())
+        }
+        view.worker = .Some(WorkerHealth {
+            transport, image: target_image(target), pin: identity(target), capacity: info, enrollment: enrollment_id(target),
+            local_limits:match target {
+                .Local { budget:profile, .. } => .Some(worker_limits(profile,target_image(target))),
+                .Enrolled { .. } | .Remote { .. } | .Linked { .. } => .Some(worker_limits(enrolled_budget(info.budget),target_image(target))),
+            },
+            authorized, available, budget, clock,
+        })
+    }
+    std.sys.Stdio.write_out("${std.json.encode(view)}\n") ?? fail problem("Cannot write diagnostics")
+    0
+}

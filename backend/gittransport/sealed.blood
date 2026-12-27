@@ -1,0 +1,199 @@
+namespace gittransport
+
+/// The trusted driver and controller supply paths only. Neither path
+/// enters the Git sandbox or the canonical registration.
+pub struct Store { pub state: str = "", pub wrapping: str = "", pub history: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Envelope { issued: i64, history: str, wrapped: str, value: str }
+
+priv fn location(dir: str) -> str { std.enc.hex_32(std.crypto.sha256(dir)) }
+
+/// Never initialize a new history over an installed binding. Only the
+/// original pre-history format can be explicitly replaced or removed.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyEnvelope { issued: i64, wrapped: str, value: str }
+
+pub fn legacy_read(raw: str) -> bool {
+    let envelope = std.json.decode<LegacyEnvelope>(raw) ?? return false
+    std.json.encode(envelope) == raw
+}
+
+/// Combined mode: prepend the 24-byte nonce to each ciphertext. The
+/// associated data separates the data-key and credential operations.
+pub extern service Sodium {
+    fn init() -> i32 = "sodium_init";
+    fn seal(@ptr mut out: [u8], mut written: u64, message: [u8], context: [u8],
+        reserved: Option<std.ffi.Ptr<()>>, @ptr nonce: [u8], @ptr key: [u8]) -> i32 = "crypto_aead_xchacha20poly1305_ietf_encrypt";
+    fn open(@ptr mut out: [u8], mut written: u64, reserved: Option<std.ffi.Ptr<()>>,
+        ciphertext: [u8], context: [u8], @ptr nonce: [u8], @ptr key: [u8]) -> i32 = "crypto_aead_xchacha20poly1305_ietf_decrypt";
+}
+
+priv fn encrypt(key: [u8], context: str, input: [u8]) -> Option<str> needs { std.sys.Random, Sodium } {
+    if key.len() != 32 || input.len() < 1 || input.len() > 4096 { return .None }
+    let nonce = std.sys.Random.bytes(24) ?? return .None
+    if nonce.len() != 24 { return .None }
+    let cipher = Vec.filled<u8>(input.len()+16,0)
+    let written = 0u64
+    if Sodium.seal(mut cipher,mut written,input,context,.None,nonce.view_of(),key) != 0 ||
+        written != cipher.len() { return .None }
+    let result = std.bytes.Bytes.new()
+    result.push_bytes(nonce.view_of())
+    result.push_bytes(cipher)
+    .Some(std.enc.base64_str(result.view_of(),.Standard))
+}
+
+priv fn decrypt(key: [u8], context: str, box: str, mut out: [u8]) -> bool needs { Sodium } {
+    let data = std.enc.base64_decode_vec(box,.Standard) ?? return false
+    if key.len() != 32 || out.len() == 0 || out.len() > 4096 || data.len() != out.len()+40 ||
+        std.enc.base64_str(data,.Standard) != box { return false }
+    let written = 0u64
+    Sodium.open(mut out,mut written,.None,data[24..],context,data[0..24],key) == 0 && written == out.len()
+}
+
+priv fn external(store: Store, path: str) -> bool needs { std.sys.Fs } {
+    let state = std.sys.Fs.resolve(store.state) ?? return false
+    path.starts_with("/") && path != state && !path.starts_with("$state/") &&
+        !store.history.is_empty() && !path.starts_with("${store.history}/") &&
+        (std.sys.Fs.resolve(path) ?? return false) == path
+}
+
+priv fn wrapping_key(store: Store, mut key: [u8]) -> bool needs { std.sys.Fs } {
+    if !external(store,store.wrapping) || key.len() != 32 { return false }
+    let hex = statefiles.private_text(store.wrapping,64) ?? return false
+    defer std.text.zeroize(mut hex)
+    hex.len() == 64 && std.enc.is_lower_hex(hex) && (std.enc.hex_decode(hex,mut key) ?? 0u64) == 32 &&
+        !std.crypto.ct_eq(key,[0u8;32])
+}
+
+pub fn seal_read(store: Store, reg: snapshots.Registration, source: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Sodium } {
+    if !external(store,source) || source == store.wrapping { return .None }
+    let raw = statefiles.private_text(source,4096) ?? return .None
+    defer std.text.zeroize(mut raw)
+    seal_input(store,reg,raw)
+}
+
+pub fn seal_input(store: Store, reg: snapshots.Registration, raw: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Sodium } {
+    let .Some(remote) = reg.remote else { return .None }
+    if snapshots.private_git_generation(reg).is_none() || snapshots.remote_ref(reg).is_none() ||
+        raw.is_empty() || raw.len() > 4096 { return .None }
+    let id = read_id(reg)
+    let c = std.json.decode<ReadCredential>(raw) ?? return .None
+    defer std.text.zeroize(mut c.token)
+    let issued = std.sys.Clock.wall().ns/1_000_000_000
+    if !usable(c,id,remote.url,issued) { return .None }
+    let key = [0u8;32]
+    defer std.mem.volatile_zero(mut key)
+    if !wrapping_key(store,mut key) { return .None }
+    let data = std.sys.Random.bytes(32) ?? return .None
+    defer data.zeroize()
+    let history = location(store.history)
+    let scope = "danube-git-basic-v2:$id:$issued:$history"
+    if Sodium.init() < 0 { return .None }
+    let wrapped = encrypt(key,"wrap:$scope",data.view_of()) ?? return .None
+    let value = encrypt(data.view_of(),"value:$scope",raw) ?? return .None
+    .Some(std.json.encode(Envelope { issued,history,wrapped,value }))
+}
+
+pub fn sealed_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = statefiles.private_bytes(path,6144) ?? return .None
+    .Some(bytes.into_str() ?? return .None)
+}
+
+/// Selecting a revision is a separate durable operation. Losing the
+/// selection, or restoring just a superseded envelope, disables the read.
+priv fn selected(store: Store, id: str, raw: str) -> bool needs { std.sys.Fs } {
+    let revision = statefiles.private_text("${store.state}/git-read-$id.current",64) ?? return false
+    if revision != std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw))) { return false }
+    let path = history_path(store.state,store.history,id) ?? return false
+    let log = read_history(path,id) ?? return false
+    active_read(log) == revision
+}
+
+/// Inspect the deadline locally. This never grants a read: every use
+/// separately checks the current clock, registration and sealed bytes.
+pub fn read_expiry(store: Store, reg: snapshots.Registration, raw: str, now: i64) -> Option<i64> needs { std.sys.Fs, Sodium } {
+    let .Some(remote) = reg.remote else { return .None }
+    if snapshots.private_git_generation(reg).is_none() || snapshots.remote_ref(reg).is_none() { return .None }
+    let id = read_id(reg)
+    if !selected(store,id,raw) { return .None }
+    let envelope = std.json.decode<Envelope>(raw) ?? return .None
+    if envelope.issued <= 0 || envelope.issued > now { return .None }
+    let c = open_envelope(store,id,raw,envelope) ?? return .None
+    defer std.text.zeroize(mut c.token)
+    if !usable(c,id,remote.url,envelope.issued) { return .None }
+    .Some(c.expires)
+}
+
+priv fn unlock(store: Store, id: str, raw: str, now: i64) -> Option<ReadCredential> needs { std.sys.Fs, Sodium } {
+    if !selected(store,id,raw) { return .None }
+    let envelope = std.json.decode<Envelope>(raw) ?? return .None
+    if envelope.issued <= 0 || envelope.issued > now || now-envelope.issued >= 86400 { return .None }
+    open_envelope(store,id,raw,envelope)
+}
+
+/// Rotate the wrapping key only. Authenticate the selected credential
+/// under the old key and verify the result under the new key before use.
+pub fn rewrap_read(store: Store, reg: snapshots.Registration, raw: str, next: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Sodium } {
+    let now = std.sys.Clock.wall().ns/1_000_000_000
+    let expires = read_expiry(store,reg,raw,now) ?? return .None
+    if now >= expires { return .None }
+    let id = read_id(reg)
+    let envelope = std.json.decode<Envelope>(raw) ?? return .None
+    let old = [0u8;32]
+    defer std.mem.volatile_zero(mut old)
+    let key = [0u8;32]
+    defer std.mem.volatile_zero(mut key)
+    let data = [0u8;32]
+    defer std.mem.volatile_zero(mut data)
+    let target = Store { state:store.state.clone(),wrapping:next.clone(),history:store.history.clone() }
+    let scope = "wrap:danube-git-basic-v2:$id:${envelope.issued}:${envelope.history}"
+    if !wrapping_key(store,mut old) || !wrapping_key(target,mut key) || std.crypto.ct_eq(old,key) ||
+        !decrypt(old,scope,envelope.wrapped,mut data) { return .None }
+    envelope.wrapped = encrypt(key,scope,data) ?? return .None
+    let result = std.json.encode(envelope)
+    let check = open_envelope(target,id,result,envelope) ?? return .None
+    defer std.text.zeroize(mut check.token)
+    if check.expires != expires || std.sys.Clock.wall().ns/1_000_000_000 >= expires { return .None }
+    .Some(result)
+}
+
+priv fn open_envelope(store: Store, id: str, raw: str, envelope: Envelope) -> Option<ReadCredential> needs { std.sys.Fs, Sodium } {
+    if std.json.encode(envelope) != raw || envelope.history != location(store.history) { return .None }
+    let key = [0u8;32]
+    defer std.mem.volatile_zero(mut key)
+    if !wrapping_key(store,mut key) { return .None }
+    let data = [0u8;32]
+    defer std.mem.volatile_zero(mut data)
+    let scope = "danube-git-basic-v2:$id:${envelope.issued}:${envelope.history}"
+    let n = (std.enc.base64_decode_vec(envelope.value,.Standard) ?? return .None).len()
+    if n <= 40 || n > 4136 { return .None }
+    let plain = Vec.filled<u8>(n-40,0)
+    defer std.mem.volatile_zero(mut plain)
+    if Sodium.init() < 0 || !decrypt(key,"wrap:$scope",envelope.wrapped,mut data) ||
+        !decrypt(data,"value:$scope",envelope.value,mut plain) { return .None }
+    let text = std.bytes.to_str(plain) ?? return .None
+    defer std.text.zeroize(mut text)
+    .Some(std.json.decode<ReadCredential>(text) ?? return .None)
+}
+
+test "sealed Git reads bind the activation, issue time and encryption purpose" {
+    provide { std.sys.Random.Live, Sodium } {
+        assert Sodium.init() >= 0
+        let key = [7u8;32]
+        let box = encrypt(key,"value:git:1","data") ?? { assert false; return }
+        let out = [0u8;4]
+        assert decrypt(key,"value:git:1",box,mut out)
+        assert std.crypto.ct_eq(out,"data")
+        for context in ["wrap:git:1","value:other:1","value:git:2"] {
+            assert !decrypt(key,context,box,mut out)
+        }
+        assert !decrypt([1u8;32],"value:git:1",box,mut out)
+        assert !decrypt(key,"value:git:1","",mut out)
+    }
+}

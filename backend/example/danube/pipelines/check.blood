@@ -1,0 +1,32 @@
+namespace example
+
+/// Both checks read a snapshot of a version file. Their typed stdout slots
+/// become positional arguments to the final job, in declaration order.
+priv fn version(name: str) -> ci.Task {
+    ci.Task {
+        id: name.clone(), label: "Check $name", input: name.clone(),
+        script: r#"version=$(printf '%s' "$1"); test "$(printf '%s\n' "$version" | wc -l)" = 1 && printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo 'Expected major.minor.patch' >&2; exit 1; }; printf '%s' "$version""#,
+    }
+}
+
+pub fn check() -> ci.Plan {
+    let api = version("api")
+    let web = version("web")
+    let verify = ci.Task {
+        id: "verify", label: "Version agreement",
+        dependencies: ci.inputs([ci.stdout(api), ci.stdout(web)]),
+        script: r#"test "$2" = "$3" || { echo "API $2 and web $3 disagree" >&2; exit 1; }; echo "Release $2""#,
+    }
+    ci.Plan { stages: [
+        ci.Stage { label: "Check", tasks: [api, web] },
+        ci.Stage { label: "Verify", tasks: [verify] },
+    ] }
+}
+
+test "selecting one producer omits the other; selecting verify retains both" {
+    let plan = check()
+    let .Some(api) = ci.select(plan, "api") else { assert false; return }
+    assert api.stages.len() == 1 && api.stages[0].tasks.len() == 1
+    assert ci.select(plan, "missing").is_none()
+    assert ci.select(plan, "verify") == .Some(plan)
+}

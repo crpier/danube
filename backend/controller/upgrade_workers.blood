@@ -1,0 +1,115 @@
+namespace controller
+
+/// Signed renewals are delivered directly to a linked worker. Until
+/// collection the controller can establish only the absolute upper bound.
+@derive(std.Json)
+priv struct UpgradeHold {
+    pin: str, approved: bool, observed: str, slot: flow.SlotHistory,
+    @std.Json(omit_empty) lease_not_after: str = "",
+    @std.Json(omit_empty) max_remaining_ms: Option<i64> = .None,
+}
+
+priv fn upgrade_hold(row: Occupant, approved: bool, move slot: flow.SlotHistory, now: i64)
+    -> UpgradeHold fails { sql.Error } {
+    if now <= 0 || slot.run != row.run || slot.attempt != row.attempt { fail sql.Error.Decode }
+    let result = UpgradeHold { pin:row.pin.clone(),approved,observed:utc(now),slot }
+    if result.slot.clock_regressed { return result }
+    if result.slot.lease_limit_seconds is .Some(seconds) {
+        let bound = instant(result.slot.bound)?
+        if seconds <= 0 || seconds > (9223372036854775807i64-bound)/1000000000 || now < bound {
+            fail sql.Error.Decode
+        }
+        let end = bound + seconds*1000000000
+        result.lease_not_after = utc(end)
+        // Round the remaining upper bound up, even for one nanosecond.
+        result.max_remaining_ms = .Some(if end <= now { 0i64 } else { 1+(end-now-1)/1000000 })
+    }
+    result
+}
+
+/// Keep the physical domain visible during qualification and before the
+/// first assignment. An assigned pipeline job also appears in worker_holds.
+@derive(std.Json)
+priv struct UpgradeGuest {
+    domain: str, reserved: str, observed: str, phase: GuestPhase,
+    @std.Json(omit_empty) run: str = "",
+    @std.Json(omit_empty) attempt: str = "",
+}
+
+priv struct UpgradeWorkers {
+    fleet: flow.Fleet, rows: Vec<Occupant>, observed: i64, restored_through: i64,
+}
+
+/// The installation locks cover the entire preflight. Use one snapshot
+/// and timestamp for all reservations, including withdrawn approvals.
+priv fn upgrade_workers(tx: sql.Tx, mut plan: UpgradePlan, now: i64)
+    -> UpgradeWorkers needs { sql.Db } fails { sql.Error } {
+    let (fleet,restored) = fleet_state(tx)?
+    let generation = fleet.generation
+    let rows = tx.query_as<Occupant>(sql"SELECT pin,run,attempt,reserved FROM reservations WHERE generation=$generation AND released=0 ORDER BY reserved LIMIT 129")?
+    if rows.len() > 128 || rows.len().to_i64() != plan.reservations || now <= 0 { fail sql.Error.Decode }
+    if held_probe(tx)? is .Some(record) {
+        let offer = record.offer
+        let phase = guest_phase(offer,fleet.revision.to_i64(),now)?
+        let guest = UpgradeGuest { domain:offer.id.domain.clone(),reserved:offer.reserved.clone(),
+            observed:utc(now),phase,attempt:offer.attempt.clone() }
+        if offer.id.work is .Some(work) { guest.run = work.run.clone() }
+        plan.guest_hold = .Some(guest)
+    }
+    UpgradeWorkers { fleet,rows,observed:now,restored_through:recovery_floor(restored)? }
+}
+
+/// Reuse the complete upgrade replay, including the independent access
+/// and signature checks. A terminal run may still hold cleanup capacity.
+priv fn collect_upgrade_holds(mut plan: UpgradePlan, workers: UpgradeWorkers, run: Run, timing: flow.RunTiming)
+    fails { sql.Error } {
+    for row in workers.rows {
+        if row.run != run.id { continue }
+        if run.number <= workers.restored_through || row.pin != run.graph.worker { fail sql.Error.Decode }
+        let placement = flow.placement_at(workers.fleet,run.graph,row.reserved) ?? fail sql.Error.Decode
+        let phase = flow.holder_phase(run.graph,row.attempt) ?? fail sql.Error.Decode
+        let slot = flow.slot_history(timing,row.attempt,phase,placement,workers.observed) ?? fail sql.Error.Decode
+        let approved = approved_pin(workers.fleet,row.pin)
+        plan.worker_holds.push(upgrade_hold(row,approved,move slot,workers.observed)?)
+    }
+}
+
+test "upgrade lease ceilings never imply renewal or free a past-due reservation" {
+    let row = Occupant { pin:sha("worker"),run:"run",attempt:"a",reserved:2 }
+    let start = "2026-01-01T00:00:00Z"
+    let slot = flow.SlotHistory { run:"run",attempt:"a",revision:3,job:"job",phase:.Bound,
+        assigned:start.clone(),bound:start.clone(),clock_regressed:false,lease_limit_seconds:.Some(32) }
+    let end = instant(start)? + 32_000_000_000
+    let before = slot.clone()
+    let hold = upgrade_hold(row,false,move before,end-1)?
+    assert hold.lease_not_after == utc(end) && hold.max_remaining_ms == .Some(1) && !hold.approved
+    let due = slot.clone()
+    assert upgrade_hold(row,true,move due,end)?.max_remaining_ms == .Some(0)
+    slot.lease_limit_seconds = .Some(144)
+    let extended = slot.clone()
+    assert upgrade_hold(row,true,move extended,end)?.max_remaining_ms == .Some(112000)
+    slot.clock_regressed = true
+    let unknown = upgrade_hold(row,true,move slot,end)?
+    assert unknown.max_remaining_ms.is_none() && unknown.lease_not_after.is_empty()
+}
+
+test "upgrade omits lease estimates for assignment and cleanup and refuses deadline overflow" {
+    let row = Occupant { pin:sha("worker"),run:"run",attempt:"a",reserved:2 }
+    let now = 9223372036854775807i64
+    let slot = flow.SlotHistory { run:"run",attempt:"a",revision:2,job:"job",phase:.Assigned,
+        assigned:utc(now-1),clock_regressed:false }
+    let fresh = slot.clone()
+    let pending = upgrade_hold(row,true,move fresh,now)?
+    assert pending.lease_not_after.is_empty() && pending.max_remaining_ms.is_none()
+    slot.phase = .Cleanup
+    slot.revision = 3
+    slot.cleanup = utc(now)
+    let retired = slot.clone()
+    let cleanup = upgrade_hold(row,true,move retired,now)?
+    assert cleanup.lease_not_after.is_empty() && cleanup.max_remaining_ms.is_none()
+    slot.phase = .Bound
+    slot.bound = utc(now)
+    slot.cleanup = ""
+    slot.lease_limit_seconds = .Some(32)
+    assert (try upgrade_hold(row,true,move slot,now)).is_err()
+}

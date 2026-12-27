@@ -1,0 +1,13 @@
+Package {
+    name: "gittransport"
+    ffi: Ffi {
+        symbols: ["sodium_init", "crypto_aead_xchacha20poly1305_ietf_encrypt", "crypto_aead_xchacha20poly1305_ietf_decrypt"]
+        linux: Link { libs: ["sodium"] }
+    }
+    caps: [.Clock, .Fs, .Process]
+    test_caps: [.Random]
+    deps: [
+        Dep { name: "snapshots", caps: [] }
+        Dep { name: "statefiles", caps: [.Fs] }
+    ]
+}

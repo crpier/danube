@@ -1,0 +1,62 @@
+namespace controller
+
+/// Only the host operator can span organizations. A reader signs for the
+/// precise directory context of an authorized check. Unscoped checks form
+/// their own context; no organization is a wildcard.
+priv enum SessionTarget {
+    Handle(str),
+    Person(flow.PersonId),
+    Context { person: flow.PersonId, organization: Option<flow.OrganizationId> },
+    Selected { person: flow.PersonId, organization: Option<flow.OrganizationId>, id: str },
+}
+
+priv fn ends_session(target: SessionTarget, login: flow.CheckLogin) -> bool {
+    match target {
+        .Handle(_) | .Selected { .. } => false,
+        .Person(person) => person.name == login.person,
+        .Context { person,organization } => person.name == login.person && organization == login.organization,
+    }
+}
+
+/// The loopback reactor serializes claims. End pending proofs and issued
+/// credentials together so an earlier challenge cannot undo a sign-out.
+priv fn end_sessions(state: std.sync.Mutex<CheckSessions>, target: SessionTarget, revision: str, tick: u64, wall: i64) -> Vec<str> {
+    std.sync.Mutex.with<CheckSessions,Vec<str>>(state,|mut store: CheckSessions| -> Vec<str> {
+        let ids: Vec<str> = []
+        for i in 0..store.pending.len() {
+            if ends_session(target,store.pending[i].packet.login) { store.pending[i].window.until = 0 }
+        }
+        for i in 0..store.active.len() {
+            let entry = store.active[i]
+            let id = session_id(entry.scope)
+            let matches = match target {
+                .Handle(handle) => handle == id,
+                .Selected { person,organization,id:handle } => handle == id &&
+                    person.name == entry.login.person && organization == entry.login.organization,
+                _ => ends_session(target,entry.login),
+            }
+            if !matches { continue }
+            if entry.issued && (revision.is_empty() || revision == entry.window.roster) &&
+                within_check(entry.window,entry.window.roster,tick,wall) { ids.push(id) }
+            store.active[i].window.until = 0
+        }
+        ids
+    })
+}
+
+test "reader sign-out stays inside the signed context and operator revocation spans only one person" {
+    let person = flow.PersonId { name:"ana" }
+    let north = flow.OrganizationId { name:"north" }
+    let login = flow.CheckLogin { person:"ana",check:.Some(flow.ValidationSubject {
+        registration:"build",activation:std.text.repeat("e",64),commit:std.text.repeat("a",40) }) }
+    let local = SessionTarget.Context { person:person.clone(),organization:.None }
+    let scoped = SessionTarget.Context { person:person.clone(),organization:.Some(north.clone()) }
+    let all = SessionTarget.Person(person)
+    assert ends_session(local,login) && ends_session(all,login) && !ends_session(scoped,login)
+    login.organization = .Some(north)
+    assert ends_session(scoped,login) && ends_session(all,login) && !ends_session(local,login)
+    login.organization = .Some(flow.OrganizationId { name:"south" })
+    assert !ends_session(scoped,login) && !ends_session(local,login) && ends_session(all,login)
+    login.person = "ben"
+    assert !ends_session(all,login)
+}

@@ -1,0 +1,49 @@
+namespace flow
+
+/// Preview and apply both inspect every producer of this exact digest.
+/// Only a supplied, valid generation can request deletion.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PruneRequest {
+    pub digest: str,
+    @std.Json(omit_empty) pub expect: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PrunePlan {
+    pub digest: str, pub generation: str, pub references: u64, pub live: u64, pub present: bool,
+}
+
+pub fn valid_prune(q: PruneRequest) -> bool {
+    digest(q.digest) && (q.expect.is_none() || digest(q.expect ?? ""))
+}
+
+pub fn valid_prune_plan(q: PruneRequest, plan: PrunePlan) -> bool {
+    if !valid_prune(q) || plan.digest != q.digest || !digest(plan.generation) ||
+        plan.references == 0 || plan.references > 4096 || plan.live > plan.references ||
+        (plan.live > 0 && !plan.present) { return false }
+    if q.expect is .Some(expected) { return expected == plan.generation && !plan.present && plan.live == 0 }
+    true
+}
+
+test "a deletion response proves absence under the pinned generation" {
+    let q = PruneRequest { digest:std.text.repeat("a",64) }
+    let p = PrunePlan { digest:q.digest.clone(),generation:std.text.repeat("b",64),references:2,live:1,present:true }
+    assert valid_prune_plan(q,p)
+    p.present = false
+    assert !valid_prune_plan(q,p)
+    p.live = 0
+    q.expect = .Some("")
+    assert !valid_prune(q)
+    q.expect = .Some(p.generation.clone())
+    assert valid_prune_plan(q,p)
+    p.present = true
+    assert !valid_prune_plan(q,p)
+    p.present = false
+    p.generation = q.digest.clone()
+    assert !valid_prune_plan(q,p)
+    q.expect = .None
+    p.references = 0
+    assert !valid_prune_plan(q,p)
+}

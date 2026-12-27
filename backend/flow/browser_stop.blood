@@ -1,0 +1,92 @@
+namespace flow
+
+/// A separate operator grant. It cannot grant verdict reads or select a
+/// replacement run, even under the same activation and commit.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StopRule {
+    pub organization: OrganizationId, pub subject: ObserverSubject,
+    pub validator: BranchValidator, pub run: str,
+}
+
+priv fn stop_recipient(roster: Roster, rule: StopRule, who: Member) -> bool {
+    check_owner(roster,rule.validator.registration) == .Some(rule.organization.clone()) &&
+        organization_period(roster,rule.organization,rule.subject,who).is_some()
+}
+
+priv fn valid_stops(roster: Roster) -> bool {
+    if roster.stops.len() > 64 { return false }
+    for i in 0..roster.stops.len() {
+        let rule = roster.stops[i]
+        if !token(rule.run) || !digest(rule.validator.activation) ||
+            check_owner(roster,rule.validator.registration) != .Some(rule.organization.clone()) { return false }
+        match rule.subject {
+            .Member { id } => {
+                let who = member(roster,id) ?? return false
+                if !stop_recipient(roster,rule,who) { return false }
+            },
+            .Team { id } => if !token(id) { return false },
+        }
+        for j in 0..i { if roster.stops[j] == rule { return false } }
+    }
+    true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BrowserStop { pub login: CheckLogin, pub scope: str, pub run: str, pub revision: i64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SignedBrowserStop { pub request: BrowserStop, pub signature: str }
+
+/// Only the public session handle and decision signature enter history.
+/// The session journal supplies the original, separately signed login.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StopSeal { pub session: str, pub revision: i64, pub signature: str }
+
+@derive(Eq, std.Json)
+pub struct StopStatement { pub login: CheckLogin, pub session: str, pub run: str, pub revision: i64 }
+
+pub fn valid_stop(q: StopStatement) -> bool {
+    let login = q.login
+    let check = login.check ?? return false
+    valid_check_login(login) && !login.browser.is_empty() && login.organization.is_some() &&
+        login.watch.is_empty() && login.follow.is_empty() && login.diagnostic.is_none() &&
+        check.merge_group.is_empty() && digest(q.session) && token(q.run) && q.revision >= 1 && q.revision < 64
+}
+
+pub fn stop_statement(q: BrowserStop) -> Option<StopStatement> {
+    if !digest(q.scope) { return .None }
+    let value = StopStatement { login:q.login.clone(),session:check_session_id(q.scope),run:q.run.clone(),revision:q.revision }
+    if !valid_stop(value) { return .None }
+    .Some(value)
+}
+
+pub fn stop_signer(roster: Roster, q: StopStatement) -> Option<str> {
+    if !valid_stop(q) || check_account(roster,q.login).is_none() { return .None }
+    let check = q.login.check ?? return .None
+    let who = member(roster,q.login.person) ?? return .None
+    for rule in roster.stops {
+        if rule.run == q.run && rule.validator.registration == check.registration &&
+            rule.validator.activation == check.activation && q.login.organization == .Some(rule.organization.clone()) &&
+            stop_recipient(roster,rule,who) { return .Some(who.key.clone()) }
+    }
+    .None
+}
+
+pub fn stop_packet(q: StopStatement) -> str { "danube-browser-stop-v1\n${std.json.encode(q)}\n" }
+
+pub fn stop_digest(q: StopStatement) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(stop_packet(q))))
+}
+
+pub fn reserved_stop_key(key: str) -> bool {
+    digest(std.text.strip_prefix(key,"stop-signed-") ?? return false)
+}
+
+pub fn stop_command(q: StopStatement, signature: str) -> Command {
+    let seal = StopSeal { session:q.session.clone(),revision:q.revision,signature:signature.clone() }
+    .Cancel { key:"stop-signed-${stop_digest(q)}",run:q.run.clone(),stop:.Some(seal) }
+}

@@ -1,0 +1,169 @@
+namespace local
+
+/// Git is a local host operation. The evaluator receives neither a checkout
+/// nor the changed paths. Disable optional index writes, lazy fetching,
+/// replacement objects, hooks and external diff drivers.
+priv fn git(args: [str], limit: u64) -> str needs { std.sys.Process } fails { Problem } {
+    git_at("", args, limit)?
+}
+
+priv fn git_at(root: str, args: [str], limit: u64) -> str needs { std.sys.Process } fails { Problem } {
+    let data = git_bytes(root,args,limit)?
+    std.bytes.to_str(data) ?? fail problem("Git returned non-UTF-8 data")
+}
+
+priv fn git_bytes(root: str, args: [str], limit: u64) -> Vec<u8> needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("/usr/bin/git")
+    if !root.is_empty() { cmd.cwd = root.clone() }
+    cmd.args = [
+        "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "--literal-pathspecs",
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+    ]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some([
+        "PATH=/usr/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C",
+    ])
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, limit) ?? fail problem("Cannot run Git ${args[0]}")
+    if out.timed_out || out.truncated { fail problem("Git ${args[0]} exceeded time or size limit") }
+    if !(out.status is .Code { code: 0 }) { fail problem("Git ${args[0]} failed; check the repository and revision") }
+    out.stdout
+}
+
+priv fn oid(s: str) -> bool { (s.len() == 40 || s.len() == 64) && std.enc.is_lower_hex(s) }
+
+priv fn mirror_format() -> snapshots.GitFormat needs { std.sys.Process } fails { Problem } {
+    let format = git(["rev-parse","--show-object-format"],32)?
+    if format == "sha1\n" { return .Sha1 }
+    if format == "sha256\n" { return .Sha256 }
+    fail problem("Unsupported mirror object format")
+}
+
+priv fn commit_id(name: str) -> str needs { std.sys.Process } fails { Problem } {
+    commit_at("", name)?
+}
+
+priv fn commit_at(root: str, name: str) -> str needs { std.sys.Process } fails { Problem } {
+    if name.is_empty() || name.len() > 256 || name.starts_with("-") || name.contains("\n") {
+        fail problem("Expected a Git reference")
+    }
+    let value = std.text.trim(git_at(root, ["rev-parse", "--verify", "--end-of-options", "${name}^{commit}"], 128)?)
+    if !oid(value) { fail problem("Cannot pin Git commit") }
+    value
+}
+
+priv struct Entry { name: str, mode: str, object: str }
+priv struct View {
+    base: str = "", paths: Vec<str> = [], staged: Vec<Entry> = [],
+    definition_root: str = "", deferred: Vec<str> = [],
+    branch_trees: Vec<str> = [],
+}
+
+/// --no-renames gives each change exactly one metadata record and one
+/// NUL-terminated path. Pin the new IDs from this same index read.
+priv fn index_view(base: str, data: str) -> View fails { Problem } {
+    let view = View { base: base.clone() }
+    let fields = std.text.split(data, "\0")
+    if fields.len() % 2 != 1 || !fields[fields.len() - 1].is_empty() { fail problem("Incomplete Git change list") }
+    let i = 0u64
+    while i + 1 < fields.len() {
+        let meta = std.text.split(fields[i], " ")
+        let name = fields[i + 1]
+        if meta.len() != 5 || !meta[0].starts_with(":") || !oid(meta[3]) || name.is_empty() ||
+            (meta[4] != "A" && meta[4] != "M" && meta[4] != "D" && meta[4] != "T") {
+            fail problem("Unmerged or unsupported index entry")
+        }
+        view.paths.push(name.clone())
+        view.staged.push(Entry { name: name.clone(), mode: meta[1].clone(), object: meta[3].clone() })
+        i += 2
+    }
+    view
+}
+
+priv fn git_view(options: Options) -> View needs { std.sys.Process } fails { Problem } {
+    if options.scope == .Local { return View {} }
+    if git(["rev-parse", "--show-prefix"], 4096)? != "\n" {
+        fail problem("Run Git selection from the repository root")
+    }
+    if options.scope == .Commit {
+        if !oid(options.since) || commit_id(options.since)? != options.since { fail problem("Expected a complete Git commit ID") }
+        return View { base: options.since.clone() }
+    }
+    let head = commit_id("HEAD")?
+    if options.scope == .Staged {
+        let raw = git(["diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames",
+            "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--ita-invisible-in-index", head.clone(), "--"], 1048576)?
+        return index_view(head, raw)?
+    }
+    let base = head.clone()
+    if options.scope == .Since {
+        let other = commit_id(options.since)?
+        base = std.text.trim(git(["merge-base", "--all", head, other], 256)?)
+        if !oid(base) { fail problem("Expected a unique Git merge base") }
+    }
+    let tracked = git(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=none", base.clone(), "--"], 1048576)?
+    let untracked = git(["ls-files", "--others", "--exclude-standard", "-z", "--"], 1048576)?
+    let paths: Vec<str> = []
+    for list in [tracked, untracked] {
+        if !list.is_empty() && !list.ends_with("\0") { fail problem("Incomplete change list") }
+        for path in std.text.split(list, "\0") {
+            if !path.is_empty() { paths.push(path.clone()) }
+        }
+    }
+    View { base, paths }
+}
+
+priv fn original(base: str, name: str) -> Option<Entry> needs { std.sys.Process } fails { Problem } {
+    original_at("", base, name)?
+}
+
+priv fn original_at(root: str, base: str, name: str) -> Option<Entry> needs { std.sys.Process } fails { Problem } {
+    let line = git_at(root, ["ls-tree", "-z", base.clone(), "--", name.clone()], 512)?
+    if line.is_empty() { return .None }
+    let metadata = std.text.strip_suffix(line, "\t$name\0") ?? fail problem("Invalid Git tree entry")
+    let parts = std.text.split(metadata, " ")
+    if parts.len() != 3 || !oid(parts[2]) { fail problem("Invalid Git object") }
+    .Some(Entry { name: name.clone(), mode: parts[0].clone(), object: parts[2].clone() })
+}
+
+priv fn blob(entry: Entry, limit: u64) -> str needs { std.sys.Process } fails { Problem } {
+    blob_at("", entry, limit)?
+}
+
+priv fn blob_at(root: str, entry: Entry, limit: u64) -> str needs { std.sys.Process } fails { Problem } {
+    blob_input(root,entry,limit,false)?.text
+}
+
+priv fn blob_input(root: str, entry: Entry, limit: u64, binary: bool) -> snapshots.Input needs { std.sys.Process } fails { Problem } {
+    if entry.mode != "100644" && entry.mode != "100755" {
+        fail problem("Expected a regular staged file: ${entry.name}")
+    }
+    let data = git_bytes(root, ["cat-file", "blob", entry.object.clone()], limit)?
+    if binary { return binary_input(entry.name,data) }
+    let text = std.bytes.to_str(data) ?? fail problem("Git returned non-UTF-8 data for ${entry.name}")
+    if text.contains("\0") { fail problem("NUL in ${entry.name}") }
+    snapshots.Input { name:entry.name.clone(),text }
+}
+
+priv fn staged_file(view: View, name: str, limit: u64) -> str needs { std.sys.Process } fails { Problem } {
+    staged_input(view,name,limit,false)?.text
+}
+
+priv fn staged_input(view: View, name: str, limit: u64, binary: bool) -> snapshots.Input needs { std.sys.Process } fails { Problem } {
+    for entry in view.staged { if entry.name == name { return blob_input("",entry,limit,binary)? } }
+    let .Some(entry) = original_at(view.definition_root, view.base, name)? else { fail problem("Missing staged file: $name") }
+    blob_input(view.definition_root,entry,limit,binary)?
+}
+
+test "index changes retain exact names, reject incomplete pairs and refuse conflict entries" {
+    let id = std.text.repeat("a", 40)
+    let row = ":100644 100755 $id $id M\0path\nwith\ttab\0"
+    let result = index_view(id, row)?
+    assert result.staged.len() == 1 && result.staged[0].mode == "100755"
+    assert result.paths[0] == "path\nwith\ttab"
+    assert (try index_view(id, ":100644 100644 $id $id U\0path\0")).is_err()
+    assert (try index_view(id, ":100644 100644 $id $id M\0path")).is_err()
+    assert index_view(id, "")?.paths.is_empty()
+}

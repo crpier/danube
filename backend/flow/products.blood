@@ -1,0 +1,177 @@
+namespace flow
+
+/// Read a producer's original branch results in completion order. There
+/// is no caller-selected alias, consumer, download right or start request.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProductQuery {
+    pub registration: str, pub activation: str, pub job: str,
+    @std.Json(omit_empty) pub after: str = "",
+    @std.Json(omit_empty) pub run: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProductEvent {
+    pub id: str, pub sequence: i64, pub archived: bool,
+    pub validation: ValidationVerdict, pub receipt: Import,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProductPage {
+    pub items: Vec<ProductEvent> = [], pub after: str = "", pub more: bool = false,
+}
+
+/// Follow the original stream from the completion selected by a consumer.
+/// The caller supplies neither a producer identity nor a starting sequence.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpdateQuery {
+    pub registration: str, pub activation: str, pub alias: str,
+    @std.Json(omit_empty) pub after: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProductUpdates {
+    pub consumer: BranchValidator, pub alias: str, pub pinned: ProductEvent,
+    pub start: str, pub products: ProductPage,
+}
+
+pub fn valid_update_query(q: UpdateQuery) -> bool {
+    token(q.registration) && digest(q.activation) && token(q.alias) && product_offset(q.after).is_some()
+}
+
+pub fn matches_updates(q: UpdateQuery, input: Import, view: ProductUpdates) -> bool {
+    if !valid_update_query(q) || view.consumer.registration != q.registration || view.consumer.activation != q.activation ||
+        view.alias != q.alias || input.alias != q.alias { return false }
+    let pinned = view.pinned
+    let v = pinned.validation.subject
+    let start = product_offset(view.start) ?? return false
+    if v.registration == q.registration || start < pinned.sequence ||
+        (if q.after.is_empty() { start != pinned.sequence } else { view.start != q.after }) { return false }
+    let original = input.clone()
+    original.alias = input.job.clone()
+    let stream = ProductQuery { registration:v.registration.clone(),activation:v.activation.clone(),
+        job:input.job.clone(),run:.Some(input.run.clone()) }
+    if original != pinned.receipt || !matches_products(stream,ProductPage { items:[pinned.clone()] }) { return false }
+    stream.run = .None
+    stream.after = view.start.clone()
+    for item in view.products.items {
+        if item.receipt.run == input.run || item.receipt.slot != input.slot || item.receipt.members != input.members {
+            return false
+        }
+    }
+    matches_products(stream,view.products)
+}
+
+pub fn product_offset(cursor: str) -> Option<i64> {
+    if cursor.is_empty() { return .Some(0) }
+    let pair = std.text.split_once(cursor,".") ?? return .None
+    let n = std.num.parse_i64(pair.before) ?? return .None
+    if n < 1 || n > 9007199254740991 || pair.before != "$n" || !digest(pair.after) { return .None }
+    .Some(n)
+}
+
+pub fn valid_product_query(q: ProductQuery) -> bool {
+    if q.run is .Some(id) && (!q.after.is_empty() || !token(id)) { return false }
+    token(q.registration) && digest(q.activation) && token(q.job) && q.job.len() <= 32 && product_offset(q.after).is_some()
+}
+
+/// The same historical receipt keeps its identity across recovery and
+/// custody changes. A different run producing equal bytes has a distinct ID.
+pub fn product_id(validation: ValidationVerdict, receipt: Import) -> str {
+    // Each consumer chooses its own alias for the original producer job.
+    let original = receipt.clone()
+    original.alias = receipt.job.clone()
+    let body = "danube-product-v1:${std.json.encode(validation)}:${std.json.encode(original)}"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body)))
+}
+
+pub fn matches_product_link(view: DeliveryExplanation) -> bool {
+    let .Some(input) = view.receipt.event.upstream else { return view.producer.is_none() && view.product.is_empty() }
+    let .Some(origin) = view.producer else { return false }
+    let v = origin.validation
+    valid_verdict(v.subject,v) && v.state == .Succeeded && v.subject.merge_group.is_empty() &&
+        v.subject.registration != view.receipt.event.id.registration && v.run == .Some(input.run.clone()) &&
+        v.source == input.source && origin.job == input.job && origin.alias == input.alias &&
+        view.product == product_id(v,input)
+}
+
+pub fn matches_products(q: ProductQuery, page: ProductPage) -> bool {
+    if !valid_product_query(q) || page.items.len() > 4 { return false }
+    let start = product_offset(q.after) ?? return false
+    let end = product_offset(page.after) ?? return false
+    if q.run.is_some() {
+        if page.items.len() > 1 || page.more || !page.after.is_empty() { return false }
+    } else if end < start || end-start > 32 || (end == start && page.after != q.after) ||
+        (page.more && end-start != 32 && page.items.len() != 4) { return false }
+    let last = start
+    let runs: Vec<str> = []
+    for item in page.items {
+        let v = item.validation
+        let r = item.receipt
+        if q.run is .Some(id) && id != r.run { return false }
+        if item.sequence <= last || item.sequence > 9007199254740991 || (q.run.is_none() && item.sequence > end) ||
+            !valid_verdict(v.subject,v) || v.state != .Succeeded ||
+            v.subject.registration != q.registration || v.subject.activation != q.activation || !v.subject.merge_group.is_empty() ||
+            v.run != .Some(r.run.clone()) || v.source != r.source || !valid_import(r) || r.job != q.job || r.alias != q.job ||
+            item.id != product_id(v,r) || runs.contains(r.run) { return false }
+        runs.push(r.run.clone())
+        last = item.sequence
+    }
+    true
+}
+
+test "a product stream advances through unrelated work but cannot substitute a producer or repeat a receipt" {
+    let a = std.text.repeat("a",64)
+    let q = ProductQuery { registration:"lib",activation:a.clone(),job:"pack" }
+    let v = ValidationVerdict { subject:ValidationSubject { registration:"lib",activation:a.clone(),commit:std.text.repeat("b",40) },
+        definition:std.text.repeat("c",40),state:.Succeeded,run:.Some("first"),source:a.clone(),revision:4 }
+    let r = Import { alias:"pack",job:"pack",run:"first",attempt:"a",source:a.clone(),slot:"payload",
+        artifact:Artifact { bytes:3,digest:a.clone() } }
+    let page = ProductPage { after:"32.$a",more:true }
+    assert matches_products(q,page)
+    let item = ProductEvent { id:product_id(v,r),sequence:4,archived:false,validation:v,receipt:r }
+    page.items.push(item.clone())
+    assert matches_products(q,page)
+    q.run = .Some("first")
+    assert !matches_products(q,page)
+    let exact = ProductPage { items:page.items.clone() }
+    assert matches_products(q,exact)
+    let updates = UpdateQuery { registration:"app",activation:a.clone(),alias:"dependency" }
+    let input = item.receipt.clone()
+    input.alias = updates.alias.clone()
+    let view = ProductUpdates { consumer:BranchValidator { registration:"app",activation:a.clone() },
+        alias:updates.alias.clone(),pinned:item.clone(),start:"4.$a",products:ProductPage { after:"4.$a" } }
+    assert matches_updates(updates,input,view)
+    updates.after = "3.$a"
+    assert !matches_updates(updates,input,view)
+    updates.after = "4.$a"
+    view.products.after = "5.$a"
+    view.products.items.push(item.clone())
+    view.products.items[0].sequence = 5
+    assert !matches_updates(updates,input,view)
+    view.products.items[0].receipt.run = "second"
+    view.products.items[0].validation.run = .Some("second")
+    view.products.items[0].id = product_id(view.products.items[0].validation,view.products.items[0].receipt)
+    assert matches_updates(updates,input,view)
+    input.attempt = "other"
+    assert !matches_updates(updates,input,view)
+    q.after = "32.$a"
+    assert !valid_product_query(q)
+    q.after = ""
+    q.run = .Some("second")
+    assert !matches_products(q,exact)
+    q.run = .None
+    page.items[0].archived = true
+    assert matches_products(q,page)
+    page.items[0].receipt.run = "other"
+    assert !matches_products(q,page)
+    page.items[0] = item.clone()
+    item.sequence = 8
+    page.items.push(item)
+    assert !matches_products(q,page)
+    assert product_offset("01.$a").is_none() && product_offset("0.$a").is_none()
+}

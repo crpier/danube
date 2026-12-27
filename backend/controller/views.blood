@@ -1,0 +1,399 @@
+namespace controller
+
+/// Wire types for the existing web runView and run.changed contracts.
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Entity {
+    Run {
+        id: str, state: str,
+        @std.Json(rename: "sourceCheck") check: str,
+        @std.Json(omit_empty) conclusion: Option<flow.Outcome>,
+        @std.Json(omit_empty) parent: Option<str>,
+    },
+    Job {
+        id: str, label: str, state: str, attempts: Vec<str>,
+        @std.Json(omit_empty) conclusion: Option<str>,
+        @std.Json(rename: "decisionRevision", omit_empty) decision: Option<i64>,
+        @std.Json(rename: "retryDeadline", omit_empty) deadline: Option<str>,
+        @std.Json(rename: "reservedAttemptNumber", omit_empty) reserved: Option<i64>,
+        @std.Json(rename: "reusedFrom", omit_empty) reused: Option<Origin>,
+    },
+    Attempt {
+        id: str, number: i64, state: str,
+        @std.Json(omit_empty) outcome: Option<str>,
+        @std.Json(omit_empty) inspection: Option<Inspection>,
+        @std.Json(omit_empty) reason: Option<Reason>,
+    },
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Origin { run_id: str, job_id: str, attempt_id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Inspection {
+    job_id: str, worker: str, input: str, image: str, started_at: str,
+    @std.Json(omit_empty) finished_at: Option<str>,
+    output_receipts: Vec<str>, services: Vec<str>, read_logs: bool, coverage: str, tests: Vec<TestRow>,
+    @std.Json(omit_empty) report_role: Option<flow.Role>,
+    @std.Json(omit_empty) report_status: Option<flow.Coverage>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TestRow {
+    id: str, attempt_id: str, name: str, result: flow.Verdict,
+    @std.Json(omit_empty) file: str,
+    @std.Json(omit_empty) line: Option<u64>,
+    @std.Json(omit_empty) message: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Reason {
+    code: flow.FailureCode,
+    @std.Json(omit_empty) exit_code: Option<u8>,
+    @std.Json(omit_empty) message: Option<str>,
+    @std.Json(omit_empty) log_record: Option<str> = .None,
+}
+
+/// Detailed output still requires a log read.
+priv fn diagnostic(stderr: str) -> Option<(str,str)> {
+    let lines = std.text.lines(stderr)
+    for i in 0..lines.len() {
+        let text = std.text.trim(lines[i])
+        if text.is_empty() { continue }
+        if text.len() > 256 { return .None }
+        for i in 0..text.len() {
+            if text.byte(i) < 32 || text.byte(i) == 127 { return .None }
+        }
+        return .Some((text,"stderr-${i+1}"))
+    }
+    .None
+}
+
+priv fn reason_for(report: flow.Report) -> Reason {
+    if report.execution is .Some(e) && e.expired {
+        return Reason { code: .LeaseExpired, exit_code: .Some(report.code),
+            message: .Some("The worker stopped the job when its execution lease expired") }
+    }
+    if report.memory == .Some(.OutOfMemory) {
+        return Reason { code: .OutOfMemory, exit_code: .Some(report.code),
+            message: .Some("A process in the job container was killed for running out of memory") }
+    }
+    if report.service is .Some(s) && s.state != .Ready {
+        let message = match s.state {
+            .SetupFailed => "setup failed", .NotReady => "readiness check failed",
+            .Exited => "exited early", .Interrupted => "was interrupted", .Ready => "ready",
+        }
+        return Reason { code: .ServiceFailed, exit_code: s.command_exit, message: .Some("Service ${s.name}: $message") }
+    }
+    if report.code != 0 {
+        let reason = Reason { code: .NonzeroExit, exit_code: .Some(report.code), message:.None }
+        if diagnostic(report.stderr) is .Some(pair) {
+            let (message,record) = pair
+            reason.message = .Some(message.clone())
+            reason.log_record = .Some(record.clone())
+        }
+        return reason
+    }
+    let message = "Required tests did not pass"
+    if report.tests is .Some(t) {
+        if t.coverage == .Invalid { message = "Invalid required test report" }
+        if t.coverage == .Missing { message = "Missing required test report" }
+        if t.coverage == .Partial { message = "Report does not match the required test inventory" }
+    }
+    Reason { code: .RequiredTests, exit_code: .Some(0), message: .Some(message) }
+}
+
+priv fn inspect_job(job: flow.Job, source: str, graph: flow.Graph) -> Option<Inspection> {
+    if job.started.is_empty() { return .None }
+    let worker = if graph.guest.is_some() { "guest-${graph.worker}" }
+        else if graph.worker.is_empty() { "local" } else { "ssh-${graph.worker}" }
+    let image = match job.report {
+        .Some(report) => report.image.clone(),
+        .None => if graph.guest.is_some() { graph.image.clone() } else { "unknown" },
+    }
+    let finished: Option<str> = if job.finished.is_empty() { .None } else { .Some(job.finished.clone()) }
+    let receipts: Vec<str> = []
+    if job.phase is .Finished { outcome: .Succeeded, .. } && job.report is .Some(result) &&
+        result.artifact is .Some(file) {
+        receipts.push(file.digest.clone())
+    }
+    let tests: Vec<TestRow> = []
+    let coverage = if job.finished.is_empty() { "pending" } else { "missing" }
+    let status: Option<flow.Coverage> = .None
+    if job.phase is .Finished { attempt, .. } && job.report is .Some(r) && r.tests is .Some(t) {
+        status = .Some(t.coverage)
+        if t.coverage == .Complete { coverage = "complete" }
+        if t.coverage == .Partial { coverage = "partial"; status = .None }
+        for item in t.cases {
+            tests.push(TestRow {
+                id: "case-$attempt-${tests.len()}", attempt_id: attempt.clone(), result: item.result,
+                name: item.name.clone(), file: item.file.clone(), line: item.line, message: item.message.clone(),
+            })
+        }
+    }
+    .Some(Inspection {
+        job_id: job.id.clone(), worker, input: source.clone(), image,
+        started_at: job.started.clone(), finished_at: finished, output_receipts: receipts,
+        services: if job.service.is_empty() { [] } else { [job.service.clone()] },
+        read_logs: job.report.is_some(), coverage, tests, report_status: status,
+        report_role: match job.testing { .Some(p) => .Some(p.role), .None => .None },
+    })
+}
+
+@derive(std.Json)
+pub struct Node {
+    id: str,
+    @std.Json(rename: "needs") dependencies: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Column { label: str, nodes: Vec<Node> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct About {
+    project_id: str, pipeline_id: str, definition: str, trigger: str,
+    @std.Json(rename: "ref") source_ref: str,
+    source_revision: str, started_at: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Snapshot {
+    run_id: str, number: i64, revision: i64, cursor: str,
+    entities: Vec<Entity>, stages: Vec<Column>, about: About,
+    @std.Json(omit_empty) rejected_expansion: Option<RejectedExpansion> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Change {
+    @std.Json(rename: "type") event: str,
+    cursor: str, revision: i64, base_revision: i64, upsert: Vec<Entity>,
+    @std.Json(omit_empty) stages: Option<Vec<Column>>,
+    @std.Json(omit_empty) rejected_expansion: Option<RejectedExpansion> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RejectedExpansion { evaluation: str, input_revision: i64, operation: str, message: str }
+
+priv fn rejected(graph: flow.Graph) -> Option<RejectedExpansion> {
+    let .Some(fault) = flow.rejection(graph) else { return .None }
+    let message = match fault.reason {
+        .InvalidOutput => "The output did not match the pipeline's declared type.",
+        .InvalidProposal => "The proposed expansion was invalid or changed earlier work.",
+        .Trapped => "The pipeline trapped or exceeded its evaluation budget.",
+        .InputDenied => "A new task requested a file outside the admitted snapshot.",
+        .RuntimeDenied => "A new task requires a different runtime image.",
+    }
+    .Some(RejectedExpansion {
+        evaluation: "pass-${graph.passes.len()}", input_revision: fault.input_revision,
+        operation: fault.after.clone(), message,
+    })
+}
+
+pub fn cursor(id: str, revision: i64) -> str { "${id}.${revision}" }
+
+priv fn outcome_text(value: flow.Outcome) -> str {
+    match value { .Succeeded => "succeeded", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+priv fn run_state(graph: flow.Graph, conclusion: Option<flow.Outcome>) -> str {
+    if conclusion.is_some() { "finished" } else if graph.cancelled { "stopping" } else { "active" }
+}
+
+priv fn entities(id: str, graph: flow.Graph, source: str) -> Vec<Entity> {
+    let conclusion = flow.conclusion(graph)
+    let check = match conclusion {
+        .None => "pending",
+        .Some(.Succeeded) => "passed",
+        .Some(.Failed) | .Some(.Cancelled) => "failed",
+    }
+    let rows: Vec<Entity> = [Entity.Run {
+        id: id.clone(), state: run_state(graph,conclusion),
+        check, conclusion, parent: if graph.parent.is_empty() { .None } else { .Some(graph.parent.clone()) },
+    }]
+    for stage in graph.stages {
+        let stopping = graph.cancelled || flow.draining(stage)
+        for job in stage.jobs {
+            let attempts: Vec<str> = []
+            let result: Option<str> = .None
+            let decision: Option<i64> = .None
+            let deadline: Option<str> = .None
+            let reserved: Option<i64> = .None
+            let reused: Option<Origin> = .None
+            if job.interrupted is .Some(lost) {
+                attempts.push(lost.attempt.clone())
+                let old = job.clone()
+                old.started = lost.started.clone()
+                old.finished = lost.finished.clone()
+                old.report = .None
+                rows.push(.Attempt {
+                    id: lost.attempt.clone(), number: 1, state: "finished", outcome: .Some("lost"),
+                    inspection: inspect_job(old, source, graph),
+                    reason: .Some(Reason {
+                        code: .InterruptedPreparation, exit_code: .None, message: .Some("Interrupted before Casket start"),
+                    }),
+                })
+            }
+            if job.failure is .Some(first) {
+                attempts.push(first.attempt.clone())
+                let old = job.clone()
+                old.started = first.started.clone()
+                old.finished = first.finished.clone()
+                old.report = .Some(first.report.clone())
+                old.phase = .Finished { attempt: first.attempt.clone(), outcome: .Failed }
+                rows.push(.Attempt {
+                    id: first.attempt.clone(), number: attempts.len().to_i64(), state: "finished", outcome: .Some("failed"),
+                    inspection: inspect_job(old, source, graph),
+                    reason: .Some(reason_for(first.report)),
+                })
+                if job.phase == .AwaitingRetry {
+                    decision = .Some(first.decision)
+                    deadline = .Some(first.deadline.clone())
+                }
+            }
+            let number = attempts.len().to_i64() + 1
+            if job.phase == .Queued && number > 1 { reserved = .Some(number) }
+            let state = match job.phase {
+                .AwaitingRetry => "awaiting_retry",
+                .Exhausted => { result = .Some("failed"); "finished" },
+                .Reused { attempt } => {
+                    reused = .Some(Origin { run_id: graph.parent.clone(), job_id: job.id.clone(), attempt_id: attempt.clone() })
+                    result = .Some("succeeded")
+                    "finished"
+                },
+                .Queued => "queued",
+                .Waiting => "waiting",
+                .Cancelled => {
+                    result = .Some("cancelled")
+                    "finished"
+                },
+                .Blocked => {
+                    result = .Some("blocked")
+                    "finished"
+                },
+                .Running { attempt } => {
+                    attempts.push(attempt.clone())
+                    rows.push(.Attempt {
+                        id: attempt.clone(), number,
+                        state: if stopping { "stopping" } else if !job.recipe.is_empty() && job.container.is_empty() { "preparing" } else { "running" },
+                        outcome: .None,
+                        inspection: inspect_job(job, source, graph), reason: .None,
+                    })
+                    if stopping { "stopping" } else { "executing" }
+                },
+                .Finished { attempt, outcome } => {
+                    attempts.push(attempt.clone())
+                    let reason: Option<Reason> = .None
+                    if outcome == .Failed && job.report is .Some(report) {
+                        reason = .Some(reason_for(report))
+                    } else if outcome == .Failed && graph.guest.is_some() {
+                        reason = .Some(Reason { code:.GuestLost,exit_code:.None,
+                            message:.Some("The disposable guest retired without an accepted result") })
+                    }
+                    rows.push(.Attempt {
+                        id: attempt.clone(), number, state: "finished", outcome: .Some(outcome_text(outcome)),
+                        inspection: inspect_job(job, source, graph), reason,
+                    })
+                    result = .Some(outcome_text(outcome))
+                    "finished"
+                },
+            }
+            rows.push(.Job { id: job.id.clone(), label: job.label.clone(), state, attempts, conclusion: result, decision, deadline, reserved, reused })
+        }
+    }
+    rows
+}
+
+priv fn columns(graph: flow.Graph) -> Vec<Column> {
+    let stages: Vec<Column> = []
+    for stage in graph.stages {
+        let nodes: Vec<Node> = []
+        for job in stage.jobs {
+            nodes.push(Node { id: job.id.clone(), dependencies: job.dependencies.clone() })
+        }
+        stages.push(Column { label: stage.label.clone(), nodes })
+    }
+    stages
+}
+
+priv fn about_run(run: Run) -> About {
+    // The local viewer groups by the recorded admission, even after a
+    // replacement or rerun. Dots cannot occur in any of these tokens.
+    // Keep existing links to the unregistered local pipeline working.
+    let about = About {
+        project_id: "local", pipeline_id: "two-services", definition: "v1", trigger: "manual",
+        source_ref: "local", source_revision: run.source.clone(), started_at: run.started.clone(),
+    }
+    if run.graph.trial is .Some(t) {
+        about.pipeline_id = "trial.${t.project}.${t.pipeline}"
+        about.definition = t.commit.clone()
+        about.trigger = "Trial: ${t.project}/${t.pipeline}"
+        about.source_ref = t.branch.clone()
+        about.source_revision = t.commit.clone()
+    }
+    if run.graph.checkout is .Some(c) {
+        about.pipeline_id = "git.${c.registration}"
+        about.definition = c.definition.clone()
+        about.trigger = "Git: ${c.registration}"
+        if !c.intended.is_empty() { about.trigger = "Schedule: ${c.registration}" }
+        about.source_ref = c.branch.clone()
+        if c.tag is .Some(tag) {
+            about.trigger = "Tag: ${c.registration}"
+            about.source_ref = tag.reference.clone()
+        }
+        if c.pull_request is .Some(pr) {
+            about.trigger = "Pull request: ${c.registration}"
+            about.source_ref = "refs/pull/${pr.number}/head"
+        }
+        if !c.merge_group.is_empty() {
+            about.trigger = "Merge group: ${c.registration}"
+            about.source_ref = if c.queue_base.is_empty() { "refs/danube/merge/${c.merge_group}" }
+                else { "refs/heads/gh-readonly-queue/${c.branch}/${c.merge_group}" }
+        }
+        about.source_revision = c.subject.clone()
+    }
+    if run.graph.shard is .Some(shard) {
+        about.trigger = "Suite: ${shard.target} ${shard.ordinal}/${shard.count}"
+        about.source_ref = shard.generation.clone()
+        about.source_revision = run.graph.candidate.clone()
+    }
+    if !run.graph.parent.is_empty() { about.trigger = "rerun" }
+    about
+}
+
+pub fn snapshot(run: Run) -> Snapshot {
+    let stages = columns(run.graph)
+    let about = about_run(run)
+    Snapshot {
+        run_id: run.id.clone(), number: run.number, revision: run.revision,
+        cursor: cursor(run.id, run.revision), entities: entities(run.id, run.graph, run.source), stages,
+        about, rejected_expansion: rejected(run.graph),
+    }
+}
+
+pub fn change(run: Run) -> Change {
+    if rejected(run.graph) is .Some(fault) && fault.input_revision == run.revision - 1 {
+        // A rejection never changes the graph. Only the run itself can
+        // become terminal here; siblings may still have work to finish.
+        let rows: Vec<Entity> = []
+        if flow.conclusion(run.graph).is_some() {
+            rows.push(entities(run.id, run.graph, run.source)[0].clone())
+        }
+        return Change {
+            event: "run.changed", cursor: cursor(run.id, run.revision), revision: run.revision,
+            base_revision: run.revision - 1, upsert: rows, stages: .None, rejected_expansion: .Some(fault.clone()),
+        }
+    }
+    Change {
+        event: "run.changed", cursor: cursor(run.id, run.revision), revision: run.revision,
+        base_revision: run.revision - 1, upsert: entities(run.id, run.graph, run.source),
+        stages: if run.graph.passes.is_empty() { .None } else { .Some(columns(run.graph)) },
+    }
+}

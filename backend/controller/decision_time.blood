@@ -1,0 +1,23 @@
+namespace controller
+
+/// Live commands sample the clock inside the writer, after verification.
+/// A request queued before expiry cannot use its arrival time to reserve
+/// a retry or claim a first assignment. Replay uses the recorded time.
+priv service DecisionTime {
+    fn timestamp() -> str;
+}
+
+priv layer RecordedTime(move at: str): DecisionTime {
+    fn timestamp() -> str { at.clone() }
+}
+
+priv layer LiveTime: DecisionTime needs { std.sys.Clock } {
+    fn timestamp() -> str { utc(std.sys.Clock.wall().ns) }
+}
+
+priv fn timed_commit(cmd: flow.Command, fresh: str, verified: Option<HostProof>, checked: CheckedDecision)
+    -> Decision needs { sql.Db, std.sys.Clock, ControllerTimings } fails { sql.Error } {
+    provide { LiveTime } {
+        write_decision(cmd,fresh,.None,.None,verified,checked)?
+    }
+}

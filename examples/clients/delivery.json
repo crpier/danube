@@ -1,0 +1,67 @@
+{
+  "kind": "client-scenario",
+  "version": 1,
+  "case": "Coordinated rollout after review p9. The provider lost the reply for Billing.",
+  "base": "/api/v1/orgs/o1",
+  "clock": "2026-12-20T14:10:00Z",
+  "timeline": [
+    {"at": "2026-12-20T14:10:00Z", "operator": "rel1", "observer": "pub1"},
+    {"at": "2026-12-20T14:11:00Z", "command": "reconcile", "operator": "rel2"},
+    {"at": "2026-12-20T14:12:00Z", "operator": "rel3", "observer": "pub2"}
+  ],
+  "operator": {
+    "viewer": "release_operator",
+    "snapshot": {
+      "revision": 1, "cursor": "rel1",
+      "entities": [
+        {"kind": "release", "id": "R17", "approvalId": "p9", "bindingId": "b9", "publication": "verified", "deployment": "partial", "required": ["do", "db"], "targetClaim": "held", "allowedActions": []},
+        {"kind": "operation", "id": "do", "subject": "orders-O17", "state": "verified", "observed": "orders-O17", "receipt": "ro17", "allowedActions": []},
+        {"kind": "operation", "id": "db", "subject": "billing-B9", "revision": 3, "state": "unknown", "reason": "reply_lost", "allowedActions": ["reconcile"]}
+      ]
+    },
+    "events": [
+      {
+        "type": "release.changed", "baseRevision": 1, "revision": 2, "cursor": "rel2",
+        "upsert": [{"kind": "operation", "id": "db", "subject": "billing-B9", "revision": 4, "state": "reconciling", "allowedActions": []}]
+      },
+      {
+        "type": "release.changed", "baseRevision": 2, "revision": 3, "cursor": "rel3",
+        "upsert": [
+          {"kind": "operation", "id": "db", "subject": "billing-B9", "revision": 5, "state": "verified", "observed": "billing-B9", "receipt": "rb9", "allowedActions": []},
+          {"kind": "release", "id": "R17", "approvalId": "p9", "bindingId": "b9", "publication": "verified", "deployment": "verified", "required": ["do", "db"], "targetClaim": "released", "allowedActions": []}
+        ]
+      }
+    ],
+    "finalSnapshot": {
+      "revision": 3, "cursor": "rel3",
+      "entities": [
+        {"kind": "release", "id": "R17", "approvalId": "p9", "bindingId": "b9", "publication": "verified", "deployment": "verified", "required": ["do", "db"], "targetClaim": "released", "allowedActions": []},
+        {"kind": "operation", "id": "do", "subject": "orders-O17", "state": "verified", "observed": "orders-O17", "receipt": "ro17", "allowedActions": []},
+        {"kind": "operation", "id": "db", "subject": "billing-B9", "revision": 5, "state": "verified", "observed": "billing-B9", "receipt": "rb9", "allowedActions": []}
+      ]
+    }
+  },
+  "observer": {
+    "viewer": "status_only",
+    "snapshot": {"revision": 1, "cursor": "pub1", "entities": [{"kind": "release", "id": "R17", "deployment": "partial"}]},
+    "events": [
+      {"type": "release.changed", "baseRevision": 1, "revision": 2, "cursor": "pub2", "upsert": [{"kind": "release", "id": "R17", "deployment": "verified"}]}
+    ],
+    "finalSnapshot": {"revision": 2, "cursor": "pub2", "entities": [{"kind": "release", "id": "R17", "deployment": "verified"}]}
+  },
+  "reconcile": {
+    "at": "rel1", "viewer": "release_operator",
+    "method": "POST", "path": "/operations/db/reconcile",
+    "headers": {"Idempotency-Key": "\"k-read-db\""},
+    "body": {"context": "ctx-release", "expectedRevision": 3},
+    "response": {"status": 202, "body": {"commandId": "cmd10", "result": "observation_queued", "operationId": "db", "revision": 4}},
+    "lostReply": {"repeatAt": "rel3", "sameResponse": true, "additionalWrites": 0}
+  },
+  "alternatives": [
+    {"at": "rel1", "change": "operator tries general retry while unknown", "status": 409, "code": "reconciliation_required", "writes": 0},
+    {"at": "rel2", "change": "observation times out or digest missing", "state": "unknown", "deployment": "partial", "targetClaim": "held", "writes": 0},
+    {"at": "rel2", "change": "provider verifies rollback to billing-B8", "state": "rolled_back", "deployment": "partial", "observed": "billing-B8", "freshDecisionRequired": true, "writes": 0},
+    {"at": "rel2", "change": "target generation changed outside the plan", "state": "conflict", "deployment": "partial", "targetClaim": "held", "writes": 0},
+    {"at": "rel3", "change": "historic receipt remains but release is now unavailable to caller", "status": 404, "code": "not_found", "clearView": true}
+  ]
+}

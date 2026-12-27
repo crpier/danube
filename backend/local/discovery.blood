@@ -1,0 +1,78 @@
+namespace local
+
+/// Inventory only: never load an entry as a program or infer a trigger.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Exclusion { InvalidName, NotRegular, Oversized }
+
+@derive(std.Json)
+priv struct Discovered {
+    name: str, path: str, blob: str, bytes: i64,
+}
+
+@derive(std.Json)
+priv struct Excluded { path: str, reason: Exclusion }
+
+@derive(std.Json)
+priv struct Discovery { commit: str, entries: Vec<Discovered>, excluded: Vec<Excluded> }
+
+priv fn candidates_at(commit: str, raw: str) -> Discovery fails { Problem } {
+    let result = Discovery { commit: commit.clone(), entries: [], excluded: [] }
+    if !raw.is_empty() && !raw.ends_with("\0") { fail problem("Incomplete Git inventory") }
+    for row in std.text.split(raw, "\0") {
+        if row.is_empty() { continue }
+        let pair = std.text.split_once(row, "\t") ?? fail problem("Invalid Git inventory")
+        let file = std.text.strip_prefix(pair.after, "danube/pipelines/") ?? fail problem("Unexpected Git path")
+        if file.contains("/") { fail problem("Unexpected nested Git path") }
+        if !file.ends_with(".blood") { continue }
+        if result.entries.len() + result.excluded.len() >= 128 { fail problem("Too many pipeline entries") }
+        let name = std.text.strip_suffix(file, ".blood") ?? fail problem("Invalid pipeline extension")
+        let meta = std.text.split(pair.before, " ")
+        if meta.len() != 4 || !oid(meta[2]) || meta[2].len() != commit.len() { fail problem("Invalid Git metadata") }
+        if !flow.token(name) {
+            result.excluded.push(Excluded { path: pair.after.clone(), reason: .InvalidName })
+            continue
+        }
+        if meta[1] != "blob" || (meta[0] != "100644" && meta[0] != "100755") {
+            result.excluded.push(Excluded { path: pair.after.clone(), reason: .NotRegular })
+            continue
+        }
+        let size = std.num.parse_i64(meta[3]) ?? fail problem("Unknown Git blob size")
+        if size < 0 { fail problem("Invalid Git blob size") }
+        if size > 65536 {
+            result.excluded.push(Excluded { path: pair.after.clone(), reason: .Oversized })
+            continue
+        }
+        for earlier in result.entries { if earlier.name == name { fail problem("Duplicate pipeline name") } }
+        result.entries.push(Discovered { name: name.clone(), path: pair.after.clone(), blob: meta[2].clone(), bytes: size })
+    }
+    result
+}
+
+priv fn pipeline_inventory(id: str) -> Discovery needs { std.sys.Process } fails { Problem } {
+    let raw = git(["ls-tree", "-z", "--format=%(objectmode) %(objecttype) %(objectname) %(objectsize)%x09%(path)",
+        id.clone(), "--", "danube/pipelines/"], 262144)?
+    candidates_at(id,raw)?
+}
+
+priv fn discover(args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    if args.len() != 1 && (args.len() != 3 || args[1] != "--commit" || !oid(args[2])) {
+        fail problem("Usage: danube discover [--commit FULL_COMMIT]")
+    }
+    if git(["rev-parse", "--show-prefix"], 4096)? != "\n" { fail problem("Expected repository root") }
+    let id = commit_id(if args.len() == 1 { "HEAD" } else { args[2].clone() })?
+    if args.len() == 3 && id != args[2] { fail problem("Expected exact discovery commit") }
+    let result = pipeline_inventory(id)?
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot write Git inventory")
+    0
+}
+
+test "discovery refuses incomplete or ambiguous inventories and never follows links" {
+    let id = std.text.repeat("b", 40)
+    let row = "100644 blob $id 25\tdanube/pipelines/check.blood"
+    assert (try candidates_at(id, row)).is_err()
+    assert (try candidates_at(id, "$row\0$row\0")).is_err()
+    let result = candidates_at(id, "$row\0120000 blob $id 1\tdanube/pipelines/other.blood\0")?
+    assert result.entries.len() == 1 && result.excluded.len() == 1
+    assert result.excluded[0].reason is .NotRegular
+}

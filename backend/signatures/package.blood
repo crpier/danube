@@ -1,0 +1,5 @@
+Package {
+    name: "signatures"
+    caps: [.Fs, .Process]
+    deps: [Dep { name: "flow", caps: [] }]
+}

@@ -1,0 +1,9 @@
+namespace pipeline
+
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let task = ci.Task {
+        id:"pack",label:"Package catalog",files:["prices.tsv"],artifact:"prices",
+        script:r#"cat prices.tsv > "$DANUBE_ARTIFACT""#,
+    }
+    plan.stages.push(ci.Stage { label:"Build",tasks:[task] })
+}

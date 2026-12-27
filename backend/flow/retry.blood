@@ -1,0 +1,101 @@
+namespace flow
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Choice { Retry, Finish, Expire }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Failure {
+    pub attempt: str, pub container: str, pub started: str, pub finished: str,
+    pub report: Report, pub decision: i64, pub deadline: str, pub choice: Option<Choice>,
+}
+
+priv fn deadline(now: str, policy: Retry) -> Option<str> {
+    if policy.seconds < 1 || policy.seconds > 3600 { return .None }
+    let t = std.time.parse_rfc3339(now) ?? return .None
+    let delta = policy.seconds.to_i64() * 1000000000
+    if t.ns > 9223372036854775807 - delta { return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: t.ns + delta }))
+}
+
+pub fn due(failure: Failure, now: str) -> bool {
+    let end = std.time.parse_rfc3339(failure.deadline) ?? return true
+    let current = std.time.parse_rfc3339(now) ?? return true
+    current.ns >= end.ns
+}
+
+priv fn valid_history(job: Job, revision: i64) -> bool {
+    if job.retry is .Some(policy) && (policy.seconds < 1 || policy.seconds > 3600 || !digest(job.recipe)) {
+        return false
+    }
+    let .Some(first) = job.failure else { return job.phase != .AwaitingRetry && job.phase != .Exhausted }
+    let .Some(policy) = job.retry else { return false }
+    if first.decision < 4 || first.decision > revision || !token(first.attempt) || !digest(first.container) ||
+        !valid_report(first.report) || !matches_policy(job, first.report) || passed(first.report) || first.started.is_empty() ||
+        deadline(first.finished, policy) != .Some(first.deadline.clone()) { return false }
+    if !(job.phase is .Running { .. }) && !(job.phase is .Finished { .. }) &&
+        (!job.started.is_empty() || !job.finished.is_empty() || job.report.is_some() || !job.container.is_empty()) {
+        return false
+    }
+    if first.choice.is_some() && first.decision >= revision { return false }
+    match first.choice {
+        .None => job.phase == .AwaitingRetry || job.phase == .Cancelled,
+        .Some(.Finish) | .Some(.Expire) => job.phase == .Exhausted,
+        .Some(.Retry) => job.phase == .Queued || job.phase == .Cancelled ||
+            job.phase is .Running { .. } || job.phase is .Finished { .. },
+    }
+}
+
+pub fn pause(graph: Graph, revision: i64, id: str, attempt: str, report: Report, now: str) -> Option<Graph> {
+    if closed_for(graph, id) || passed(report) || !valid_report(report) { return .None }
+    let next = graph.clone()
+    for s in 0..graph.stages.len() {
+        for j in 0..graph.stages[s].jobs.len() {
+            let job = graph.stages[s].jobs[j]
+            if job.id != id || job.failure.is_some() { continue }
+            let .Running { attempt: active } = job.phase else { return .None }
+            if active != attempt || job.container.is_empty() { return .None }
+            let .Some(policy) = job.retry else { return .None }
+            let .Some(end) = deadline(now, policy) else { return .None }
+            let paused = job.clone()
+            paused.failure = .Some(Failure {
+                attempt: attempt.clone(), container: job.container.clone(), report: report.clone(),
+                started: job.started.clone(), finished: now.clone(), decision: revision + 1,
+                deadline: end, choice: .None,
+            })
+            paused.phase = .AwaitingRetry
+            paused.started = ""
+            paused.container = ""
+            next.stages[s].jobs[j] = paused
+            if !valid(next, revision + 1) { return .None }
+            return .Some(next)
+        }
+    }
+    .None
+}
+
+/// The deadline and original decision revision belong to this job.
+/// Completing an unrelated sibling cannot invalidate an open decision.
+pub fn decide(graph: Graph, revision: i64, id: str, attempt: str, decision: i64, choice: Choice, now: str) -> Option<Graph> {
+    if graph.cancelled { return .None }
+    let next = graph.clone()
+    let changed = false
+    for s in 0..graph.stages.len() {
+        for j in 0..graph.stages[s].jobs.len() {
+            let job = graph.stages[s].jobs[j]
+            if job.id == id && job.phase == .AwaitingRetry {
+                let .Some(first) = job.failure else { return .None }
+                if first.attempt != attempt || first.decision != decision || first.choice.is_some() ||
+                    due(first, now) != (choice == .Expire) { return .None }
+                let record = first.clone()
+                record.choice = .Some(choice)
+                next.stages[s].jobs[j].failure = .Some(record)
+                next.stages[s].jobs[j].phase = if choice == .Retry { .Queued } else { .Exhausted }
+                changed = true
+            }
+        }
+    }
+    if !changed || !settle(mut next, now) || !valid(next, revision + 1) { return .None }
+    .Some(next)
+}
