@@ -717,6 +717,16 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
             }
             let start = std.sys.Clock.now()
             let response = CheckReaders.browser(meta,req,host,browser_origin,access.port)
+            // Fixed labels only: never record a user, path, selector or credential.
+            if meta.route_id == WEB_SESSION || meta.route_id == WEB_CHECK || meta.route_id == WEB_EVIDENCE {
+                let phase = if meta.route_id == WEB_SESSION { "web_session" } else if meta.route_id == WEB_CHECK { "web_check" } else { "web_evidence" }
+                let stop = std.sys.Clock.now()
+                ControllerTimings.interval(phase,start,stop)
+                if response.status == 200 && stop >= start {
+                    let elapsed = (stop-start)/1000000
+                    response = response.with_header("Server-Timing","controller;dur=$elapsed")
+                }
+            }
             if meta.route_id == 84 && response.status == 200 { ControllerTimings.elapsed("activity",start) }
             if meta.route_id == 89 && response.status == 200 { ControllerTimings.elapsed("browser_output",start) }
             if browser_stream(meta.route_id) {

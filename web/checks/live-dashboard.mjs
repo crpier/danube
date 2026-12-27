@@ -113,6 +113,11 @@ try {
             () => document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth,
           ),
         )
+        // An unchanged refresh must leave the open inspector and evidence intact.
+        const same = await page.locator(".inspector").elementHandle()
+        await page.waitForResponse(r => r.url().endsWith("/views/check"), { timeout: 8000 })
+        await page.getByText("expected case", { exact: false }).waitFor()
+        assert(await same.evaluate(el => el === document.querySelector(".inspector")))
         changed = true
         await page.getByText("This check is not among", { exact: false }).waitFor({ timeout: 8000 })
         assert.equal(await page.locator(".inspector").count(), 0)

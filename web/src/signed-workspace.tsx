@@ -55,7 +55,9 @@ export function SignedWorkspace(p: {
             { follow: p.viewer.follow, organization: { name: p.viewer.organizations[0]!.id } },
             branches(),
           )
-          if (!p.signal.aborted) setBranches(view)
+          // Validate every response, but don't re-render an unchanged directory
+          // or graph. Compare the full projection, not only the selected tip.
+          if (!p.signal.aborted && JSON.stringify(view) !== JSON.stringify(branches())) setBranches(view)
         } catch {
           setBranches(undefined)
           setMessage("Branch results unavailable")

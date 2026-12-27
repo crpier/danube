@@ -288,3 +288,42 @@ test "a structurally valid but different materialized graph cannot survive recov
         assert (try audit_history(run)) is .Err(sql.Error.Decode)
     }
 }
+
+test "warm branch evidence binds the full signature tuple and still checks each workspace" {
+    let snap = snapshots.Snapshot { scope:.Commit, plan:ci.Plan { stages:[] },files:[snapshots.Input { name:"x",text:"ok" }],
+        worker:"host",image:"image",module:"module",base:"head" }
+    let .Some(index) = snapshots.material_index(snap,false) else { assert false; return }
+    let check = SourceCheck { source:"src",checkout:.None,worker:"host",image:"image",observed:flow.Workspace {},admission:"validator" }
+    let proof = HostProof { purpose:.Preparation,key:"key",packet:"packet",signature:"signature" }
+    let verified: Vec<HostProof> = [proof.clone()]
+    let source = check.clone()
+    source.admission = ""
+    source.observed.files = [flow.source_mark("x","ok")]
+    proof.sources = .Some(source.clone())
+    provide { UnsignedFixtures } {
+        assert verify_capture_proofs([proof.clone()],check,index,mut verified)
+        source.observed.files = [flow.source_mark("x","changed")]
+        proof.sources = .Some(source.clone())
+        assert !verify_capture_proofs([proof.clone()],check,index,mut verified)
+        source.observed.files = [flow.source_mark("x","ok")]
+        source.source = "another"
+        proof.sources = .Some(source.clone())
+        assert !verify_capture_proofs([proof.clone()],check,index,mut verified)
+        proof.sources = .None
+        proof.key = "rotated"
+        assert !historical_signature(proof,mut verified)
+        proof.key = "key"
+        proof.execution = .Some(ExecutionProof { purpose:.Launch,packet:"p",signature:"s" })
+        assert !historical_signature(proof,mut verified)
+        proof.execution = .None
+        proof.packet = "different"
+        assert !historical_signature(proof,mut verified)
+        proof.packet = "packet"
+        proof.signature = "different"
+        assert !historical_signature(proof,mut verified)
+        proof.signature = "signature"
+        proof.purpose = .BrowserLogin
+        verified.push(proof.clone())
+        assert !historical_signature(proof,mut verified)
+    }
+}
