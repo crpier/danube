@@ -367,3 +367,50 @@ test "a local rerun can share only its own validated capture index" {
     prior.graph = sha(std.json.encode(evidence.graph))
     assert local_parent_index(prior,evidence).is_none()
 }
+
+/// Simulate pool checkout contention, then a different error. Neither a
+/// non-busy failure nor an expired grant may start another transaction.
+priv layer RenewalContention(count: std.sync.Mutex<u64>, busy: u64): sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail .Internal }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { fail .Internal }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let n = std.sync.Mutex.with<u64,u64>(count,|mut value: u64| { value += 1; value })
+        if n <= busy { fail sql.Error.Busy }
+        fail sql.Error.Decode
+    }
+    fn commit(_id: u64) fails { sql.Error } { fail .Internal }
+    fn rollback(_id: u64) fails { sql.Error } { fail .Internal }
+}
+
+priv layer RenewalClock(at: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns:at } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "renewal retries only transient snapshot contention within the signed lifetime" {
+    let launch = flow.Launch { run:"r",attempt:"a",revision:3,container:std.text.repeat("c",64),issued:"2026-12-01T00:00:00Z" }
+    let start = std.time.parse_rfc3339(launch.issued)?.ns
+    let grant = flow.Lease { launch,step:0,signature:"-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n" }
+    for busy in [0u64,1u64,2u64,3u64] {
+        let count = std.sync.Mutex.new(0u64)
+        let checked = try exercise_contention(count,busy,start,grant)
+        let attempts = std.sync.Mutex.into_inner<u64>(move count)
+        assert checked is .Ok(_)
+        assert attempts == (if busy == 3 { 3u64 } else { busy+1 })
+    }
+}
+
+priv fn exercise_contention(count: std.sync.Mutex<u64>, busy: u64, start: i64, grant: flow.Lease) fails { sql.Error } {
+    provide { RenewalClock(start+flow.LEASE_STEP_NS), RenewalContention(count,busy) } {
+        let result = try renewal_snapshot(grant)
+        if busy == 3 { assert result is .Err(.Busy) }
+        else { assert result is .Err(.Decode) }
+    }
+    provide { RenewalClock(start+2*flow.LEASE_STEP_NS), RenewalContention(count,busy) } {
+        assert renewal_snapshot(grant)?.is_none()
+    }
+}

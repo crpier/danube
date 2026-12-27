@@ -1892,7 +1892,9 @@ signatures, final reservation checks and denial on timeout are unchanged.
 The live supervisor forwards each signed extension directly over a fresh
 private relay socket, without starting a CLI subprocess. The relay and
 worker still validate the route and request. Transient database contention
-during a deadline run read allows two more reads, never a repeated write.
+during a deadline run read or a renewal snapshot allows two more reads,
+never a repeated write. A renewal retries only the affected SQL read while
+the previous permit is live, not signing or worker dispatch.
 A fatal deadline sweep now exits nonzero for `Restart=on-failure`.
 
 Dedicated mode gives ordinary SELECTs two WAL readers in the same pool;
