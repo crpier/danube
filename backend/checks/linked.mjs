@@ -760,6 +760,26 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
   assert.equal(extend(renewed), "refused")
   assert.deepEqual(watch(stoppedDriver), renewed)
   assert.equal(status(run).revision, 3)
+  if (dedicated) {
+    // Change one byte without changing the size while the early request
+    // waits for its boundary. A preflight digest alone cannot authorize it.
+    const sourcePath = join(state, "objects", stoppedDriver.bound.source)
+    const original = readFileSync(sourcePath)
+    const changed = Buffer.from(original)
+    changed[changed.length - 1] ^= 1
+    const issued = Date.parse(renewed.launch.issued)
+    await until(() => Date.now() >= issued + 6250)
+    const pending = renew(renewed)
+    await until(() => Date.now() >= issued + 7250)
+    assert.ok(Date.now() < issued + 8000)
+    try {
+      writeFileSync(sourcePath, changed)
+      await pending
+      assert.deepEqual(watch(stoppedDriver), renewed)
+    } finally {
+      writeFileSync(sourcePath, original)
+    }
+  }
   // Recover the applied grant from the worker after a driver crash. The
   // next interval must be renewed automatically to finish this job.
   cli(["supervise", "--once"])

@@ -34,8 +34,25 @@ priv fn same_capture(prior: LeaseCapture, source: str, graph: flow.Graph, prepar
         prior.graph == sha(std.json.encode(graph))
 }
 
+/// Request-local only: hash large snapshots during the wait, then reopen
+/// them after the boundary. Byte equality with the freshly hashed object
+/// is required, not matching metadata or a previously seen filename.
+priv struct RenewalBytes { id: str, data: std.bytes.Bytes }
+
+priv fn preflight_bytes(id: str) -> RenewalBytes needs { std.sys.Fs } fails { BackupError } {
+    RenewalBytes { id:id.clone(), data:object(id,snapshots.SNAPSHOT_BYTES)? }
+}
+
+priv fn fresh_snapshot(id: str, checked: Option<RenewalBytes>) -> bool needs { std.sys.Fs } {
+    let .Some(prior) = checked else { return (try object(id,snapshots.SNAPSHOT_BYTES)).is_ok() }
+    if id != prior.id || !flow.digest(id) { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("objects/$id",snapshots.SNAPSHOT_BYTES) ?? return false
+    std.bytes.eq(bytes.view_of(),prior.data.view_of())
+}
+
 /// A signed preparation can only share the checks for its own exact capture.
-priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option<SourceCheck>, mut prior: LeaseCapture) -> Option<flow.SourceIssue>
+priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option<SourceCheck>, mut prior: LeaseCapture,
+    origin: Option<RenewalBytes> = .None, template: Option<RenewalBytes> = .None) -> Option<flow.SourceIssue>
     needs { std.sys.Fs, AttemptVerifier } {
     if !flow.needs_snapshot(graph) || graph.guest.is_some() {
         if preparation.is_some() { return .Some(.Snapshot) }
@@ -43,7 +60,7 @@ priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option
     }
     if (try folder("objects")).is_err() { return .Some(.Snapshot) }
     if same_capture(prior,source,graph,preparation) {
-        let _ = object(source,snapshots.SNAPSHOT_BYTES) ?? return .Some(.Snapshot)
+        if !fresh_snapshot(source,origin) { return .Some(.Snapshot) }
         let _ = object(prior.module) ?? return .Some(.Module)
         if graph.checkout.is_none() && prior.local_index.is_some() { return .None }
         let .Some(c) = graph.checkout else { return .Some(.Activation) }
@@ -51,7 +68,7 @@ priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option
         let text = raw.into_str() ?? return .Some(.Activation)
         let reg = activation_record(c.registration,text) ?? return .Some(.Activation)
         if reg.snapshot != prior.template { return .Some(.Activation) }
-        let _ = object(reg.snapshot,snapshots.SNAPSHOT_BYTES) ?? return .Some(.Activation)
+        if !fresh_snapshot(reg.snapshot,template) { return .Some(.Activation) }
         return .None
     }
     let snap = captured_inputs(source) ?? return .Some(.Snapshot)

@@ -1900,8 +1900,10 @@ A fatal deadline sweep now exits nonzero for `Restart=on-failure`.
 Dedicated mode gives ordinary SELECTs two WAL readers in the same pool;
 transactions still use the one writer. The supervisor can send the previous
 permit 1.8 seconds ahead of the boundary. The listener accepts at most two
-seconds of lead for signature preflight and waits without holding a SQL
-transaction. It checks the signed boundary and current reservation again
+seconds of lead for signature and snapshot preflight. It may hash the source
+and template during this request, then reopen each after the boundary and
+require exact byte equality. No snapshot bytes survive the request, and the
+listener waits without holding a SQL transaction. It checks the signed boundary and current reservation again
 before checking live inputs and signing. The worker never receives a grant
 early. The ordinary endpoint still rejects early requests. Upgrade the
 controller before enabling preflight on the supervisor.
