@@ -632,7 +632,7 @@ export function App(p: AppProps) {
               <Show when={location.hash === "#github-return"}>
                 <p role="alert">Your workspace access couldn’t be confirmed. Ask your operator to check your membership.</p>
               </Show>
-              <a class="button github-continue" href="/auth/github/start">Continue with GitHub</a>
+              <a class="github-continue" href="/auth/github/start">Continue with GitHub</a>
               <details>
                 <summary>Use a signing key instead</summary>
                 <SignedLogin source={p.source} signal={lifetime.signal} reset={reset} />
