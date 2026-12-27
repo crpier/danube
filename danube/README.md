@@ -208,3 +208,21 @@ new pins. Staging does not unpack the archive, change a running installation,
 grant deployment authority or prove that a later deployment is still current.
 Keep the inbox private and outside Git. A deployment supervisor must separately
 check authorization, freshness, compatibility, backups and rollback readiness.
+
+## Repeat only affected jobs on an identical snapshot
+
+Use `danube rerun RUN_ID --job browser --plan` to inspect the split before
+`danube rerun RUN_ID --job browser --enqueue`. This requires a controller
+and driver that preserve log-only stdout on linked reruns. The original
+recipe must opt in: this does not retrofit older runs.
+
+1. A successful direct parent supplies the six build and test products;
+   `browser`, `package` and `verify` run again. A frontend selection also
+   rebuilds the frontend. Selecting `verify` alone repeats installation and
+   recovery on the exact candidate, not on rebuilt bytes.
+2. Failed, blocked or previously reused jobs are not cache hits. Consumers
+   rebuild when any prerequisite rebuilds. Missing evidence or changed
+   artifact bytes must stop reuse; do not substitute a workspace cache.
+3. Omit `--job` for a full rebuild. New commits and original branch or PR
+   verdicts still require fresh checks. A linked result never replaces a
+   GitHub check or grants deployment authority.

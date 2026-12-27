@@ -525,7 +525,8 @@ async function workflow(width) {
 async function scanPage(p, width, name) {
   await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
   const r = await p.evaluate(async () => {
-    const { incomplete, violations } = await window.axe.run()
+    // Run all rules. Only serialize full node lists for the result types we inspect.
+    const { incomplete, violations } = await window.axe.run({ resultTypes: ["incomplete", "violations"] })
     return {
       manual: incomplete.map((i) => i.id),
       violations: violations.map((v) => [v.id, v.nodes[0].target, v.nodes[0].failureSummary]),
