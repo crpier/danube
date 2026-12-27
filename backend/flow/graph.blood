@@ -171,7 +171,11 @@ priv fn readiness(graph: Graph, stage: u64, deps: [str]) -> Option<Phase> {
 }
 
 pub fn valid_report(result: Report) -> bool {
-    if result.native is .Some(usage) && (result.memory.is_none() || !valid_native_usage(usage)) { return false }
+    if result.native is .Some(usage) {
+        // Only a signed lease beyond the normal build window can carry extended timings.
+        let extended = result.execution is .Some(e) && e.step > lease_limit(.Some(.BulkBuild))
+        if result.memory.is_none() || !valid_native_usage(usage,extended) { return false }
+    }
     if !result.stdout_log.is_empty() && (!digest(result.stdout_log) || !result.stdout.is_empty()) { return false }
     if !result.stderr_log.is_empty() && !digest(result.stderr_log) { return false }
     if result.bulk_logs.is_some() && (result.bulk_logs != .Some(true) || !sealed_logs(result)) { return false }
