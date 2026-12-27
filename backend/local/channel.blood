@@ -184,7 +184,7 @@ priv fn git_request(state: str, expected: flow.Connection, move request: http.Cl
     http.Client.execute(request) ?? fail problem("Cannot reach the local controller")
 }
 
-pub layer Loopback(port: i64, move state: str): Channel needs { http.Client, std.sys.Fs, std.sys.Clock } {
+pub layer Loopback(port: i64, move state: str, dedicated: bool): Channel needs { http.Client, std.sys.Fs, std.sys.Clock } {
     fn origin() -> Option<str> { .Some("http://127.0.0.1:$port") }
     fn sessions(action: flow.SessionAction) -> flow.SessionReceipt fails { Problem } {
         let current = connection(state)?
@@ -217,7 +217,18 @@ pub layer Loopback(port: i64, move state: str): Channel needs { http.Client, std
         }
         let access = connection(state)?
         if port != access.port { fail problem("DANUBE_PORT does not match the controller in DANUBE_STATE") }
-        let host = "http://127.0.0.1:$port"
+        let destination = port
+        let token = access.worker.clone()
+        if dedicated && query is .Renew(_) {
+            let path = "$state/${flow.renewal_file(access)}"
+            let text = statefiles.private_text(path,5) ?? fail problem("Missing dedicated lease listener")
+            destination = std.num.parse_i64(text) ?? fail problem("Invalid lease listener")
+            if destination <= 0 || destination > 65535 || destination == port || text != "$destination" {
+                fail problem("Invalid lease listener")
+            }
+            token = flow.renewal_token(access,destination)
+        }
+        let host = "http://127.0.0.1:$destination"
         let poll = query is .Commit(command) && flow.branch_poll(command)
         let req = match query {
             .Commit(cmd) => http.ClientRequest.post(if poll { "$host/dev/polls" } else { "$host/dev/commands" }).with_json(cmd),
@@ -284,7 +295,7 @@ pub layer Loopback(port: i64, move state: str): Channel needs { http.Client, std
         if query is .GitHubCheck(_) { req.timeout = http.ClientTimeout { total_ms:90000 } }
         if query is .ServiceUsage(_) || query is .SuiteTests(_) { req.max_response_bytes = 524288 }
         if query is .Logs(_) || query is .Tail { .. } { req.max_response_bytes = 7 * 1024 * 1024 }
-        let authenticated = req.with_header("Authorization", "Bearer ${access.worker}") ?? fail problem("Invalid authorization header")
+        let authenticated = req.with_header("Authorization", "Bearer $token") ?? fail problem("Invalid authorization header")
         let response = if inventory_wait != 0 { wait_inventory(state,access,authenticated,inventory_wait)? }
             else if git_decision(query) { git_request(state,access,move authenticated,poll)? }
             else { http.Client.execute(authenticated) ?? fail problem("Cannot reach the local controller") }

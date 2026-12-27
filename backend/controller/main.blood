@@ -121,7 +121,13 @@ priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow
     // Leave CPU and temporary storage for live reads and inline admissions.
     let workers = std.num.min(2u64,std.num.min(std.tasks.Tasks.width(),http.WorkerPool.max_workers()))
     if std.tasks.Tasks.carrier_limit() < 2 { std.sys.Stdio.eprintln("No thread available for Git verification"); return 1 }
-    std.sys.Stdio.write_out("http://$host/dev\n")?
+    let dedicated = std.sys.Env.var("DANUBE_RENEWALS") == .Some("dedicated")
+    let ready = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.close_drain<bool>(move ready,|move _item: bool| { () })
+    if dedicated && std.tasks.Tasks.carrier_limit() < 3 {
+        std.sys.Stdio.eprintln("No thread available for dedicated renewals")
+        return 1
+    }
     provide {
         std.sys.Env.Fixed(move paths),
         http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }),
@@ -131,11 +137,22 @@ priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow
     } {
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+            if dedicated {
+                let lane = fork { serve_renewals(access,browser.database,requests,ready) }
+                if !(ready.recv() ?? false) {
+                    lane.join_ok()
+                    for task in move tasks { task.join_ok() }
+                    std.sys.Stdio.eprintln("Cannot start dedicated lease listener")
+                    return 1
+                }
+                tasks.push_linear(move lane)
+            }
             for _ in 0..workers {
                 let task = fork { poll_worker(requests) }
                 tasks.push_linear(move task)
             }
             let result = try {
+                std.sys.Stdio.write_out("http://$host/dev\n")?
                 http.serve_exchange_on(listener, http.ServeOptions {
                     max_conns: HTTP_CONNECTIONS, tick_ms: .Some(if browser.previews.is_empty() { 500 } else { 100 }),
                     config: http.Config { max_body: GITHUB_BODY_LIMIT, idle_ms: 10000 },

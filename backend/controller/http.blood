@@ -217,21 +217,7 @@ priv fn dispatch(meta: http.RequestMeta, req: http.Request, captures: std.sync.M
             _ => http.Response.status(503),
         })
     }
-    if meta.route_id == 35 {
-        if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
-        let q = req.json<flow.Lease>() ?? return .Reply(http.Response.status(400))
-        if !flow.valid_lease(q) { return .Reply(http.Response.status(400)) }
-        let prior = std.sync.Mutex.with<RenewalMemo,RenewalMemo>(captures,|mut last: RenewalMemo| { last.clone() })
-        let result = renew_capture(q,mut prior)?
-        if result is .Renewed(_) {
-            std.sync.Mutex.with<RenewalMemo,()>(captures,|mut last: RenewalMemo| { last = prior.clone() })
-        }
-        return .Reply(match result {
-            .Renewed(grant) => http.Response.json(200,grant).with_header("Cache-Control", "no-store"),
-            .Conflict => http.Response.status(409),
-            _ => http.Response.status(503),
-        })
-    }
+    if meta.route_id == 35 { return .Reply(renewal_reply(req,captures)?) }
     if meta.route_id == 94 || meta.route_id == 96 {
         if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
         let q = req.json<flow.TrialQuery>() ?? return .Reply(http.Response.status(400))

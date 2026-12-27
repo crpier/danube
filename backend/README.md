@@ -1881,6 +1881,23 @@ The controller records `lease_renew` and `lease_refused` request timings;
 the driver logs refusals, controller round trips of at least one second
 and worker polls or confirmations taking at least half a second.
 
+On a busy controller, set `DANUBE_RENEWALS=dedicated` on both the
+controller and its **local supervisor** (not the SSH worker). Restart them
+while idle. The supervisor sends only renewal requests to a second
+loopback listener in the same controller process. Its separate HTTP loop
+has eight connection slots and a 4 KiB body limit. It shares the existing
+SQL pool and verification path, not the dashboard or polling request queue.
+It cannot eliminate contention on the database, CPU or worker. Lease times,
+signatures, final reservation checks and denial on timeout are unchanged.
+
+Keep the announcement private in controller state. Never proxy the listener
+or send its credential to the worker. The port is scoped to the current
+controller lifetime, and the renewal bearer cannot access the regular API.
+An opted-in supervisor fails closed if discovery or the listener fails. The
+ordinary endpoint remains available for older clients. To revert, remove
+both settings while idle and restart. Exercise the dedicated path with
+`node checks/linked.mjs --renewal-lane` using the linked fixture setup below.
+
 For an unchanged linked workspace, the controller can reuse one comparison
 of the exact graph and preparation. It rereads and hashes the snapshot,
 module, activation and template on every renewal. The worker similarly

@@ -16,3 +16,26 @@ pub struct RotateViewer { pub expected: str }
 pub fn viewer_id(secret: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-local-viewer-v1:$secret")))
 }
+
+/// Bind private discovery and a separate renewal-only credential to one
+/// controller lifetime. Never send the general worker bearer to this port.
+pub fn renewal_file(access: Connection) -> str {
+    let id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-renewal-file-v1:${access.worker}")))
+    ".renewal-$id"
+}
+
+pub fn renewal_token(access: Connection, port: i64) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("danube-renewal-v1:${access.port}:$port:${access.worker}")))
+}
+
+test "renewal discovery survives viewer rotation but not controller rotation" {
+    let c = Connection { port:9090, worker:std.text.repeat("a",64), viewer:std.text.repeat("b",64) }
+    let token = renewal_token(c,8080)
+    let file = renewal_file(c)
+    assert digest(token) && token != c.worker && token != c.viewer && !file.contains(token)
+    assert token != renewal_token(c,8081)
+    c.viewer = std.text.repeat("c",64)
+    assert token == renewal_token(c,8080) && file == renewal_file(c)
+    c.worker = std.text.repeat("d",64)
+    assert token != renewal_token(c,8080) && file != renewal_file(c)
+}

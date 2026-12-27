@@ -532,6 +532,8 @@ PermitRootLogin no
   // The persisted challenge works across a controller restart. Only the
   // authenticated operator can submit a proof, even with a public challenge.
   const metrics = meter(home)
+  const dedicated = process.argv[2] === "--renewal-lane"
+  if (dedicated) driver.DANUBE_RENEWALS = verifier.DANUBE_RENEWALS = "dedicated"
   api = spawn(controller, ["serve"], {
     cwd: state,
     env: { ...verifier, DANUBE_METRICS_FILE: metrics.file },
@@ -540,6 +542,28 @@ PermitRootLogin no
   const [base] = await onceLine(api.stdout)
   driver.DANUBE_PORT = "auto"
   const tokens = JSON.parse(readFileSync(join(state, ".connection.json")))
+  const hash = (s) => createHash("sha256").update(s).digest("hex")
+  let lane, leaseToken
+  if (dedicated) {
+    const file = join(state, `.renewal-${hash(`danube-renewal-file-v1:${tokens.worker}`)}`)
+    await until(() => existsSync(file))
+    const port = Number(readFileSync(file, "utf8"))
+    assert.ok(port > 0 && port <= 65535 && port !== tokens.port)
+    lane = `http://127.0.0.1:${port}/dev`
+    leaseToken = hash(`danube-renewal-v1:${tokens.port}:${port}:${tokens.worker}`)
+    const check = async (target, path, token, code, extra = {}) => {
+      const res = await fetch(target + path, { method: "POST", body: "{}",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...extra } })
+      assert.equal(res.status, code)
+      await res.body.cancel()
+    }
+    await check(lane, "/commands", leaseToken, 404)
+    await check(lane, "/workers/renew", tokens.worker, 401)
+    await check(lane, "/workers/renew", tokens.viewer, 401)
+    await check(lane, "/workers/renew", leaseToken, 403, { origin: lane })
+    await check(lane, "/workers/renew", leaseToken, 400)
+    await check(base, "/workers/renew", leaseToken, 401)
+  }
   const reservations = () => json("workers", "reservations", pin)
   const requestSlots = async (worker, token, code) => {
     const r = await fetch(`${base}/workers/${worker}/reservations`, {
@@ -554,8 +578,8 @@ PermitRootLogin no
   await requestSlots(pin, metrics.token, 401)
   await requestSlots("unknown", tokens.worker, 400)
   await requestSlots(pin, tokens.worker, 404)
-  const post = async (q, code = 409, token = tokens.worker, path = "/workers") => {
-    const r = await fetch(base + path, {
+  const post = async (q, code = 409, token = tokens.worker, path = "/workers", target = base) => {
+    const r = await fetch(target + path, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
@@ -689,7 +713,8 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     await stop(supervisor)
     return admin("attempt", status(run).jobs[0].attempt)
   }
-  const renew = (q, code = 409, token = tokens.worker) => post(q, code, token, "/workers/renew")
+  const renew = (q, code = 409, token = leaseToken ?? tokens.worker) =>
+    post(q, code, token, "/workers/renew", lane ?? base)
   const stoppedDriver = await interrupt()
   const watch = (record) => JSON.parse(linkCall({ Watch: { 0: record.bound } })).answer.Lease[0]
   const initial = watch(stoppedDriver)
@@ -801,6 +826,12 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
   )
   assert.equal(longReport.result.execution.step, 2)
   assert.equal(longReport.result.execution.expired, false)
+  if (dedicated) {
+    collected.close()
+    execFileSync(controller, ["audit"], { cwd: state, env: verifier })
+    console.log("Passed: dedicated renewal scope, signed successors, supervisor recovery, expiry and audit")
+    return
+  }
   const full = collected
     .prepare("SELECT command FROM transitions WHERE request_key=?")
     .get(`result-${escaped.jobs[0].attempt}`).command
