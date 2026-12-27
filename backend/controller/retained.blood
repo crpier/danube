@@ -18,22 +18,37 @@ priv fn keeps_admission(first: flow.Graph, graph: flow.Graph) -> bool {
 /// graph. Reruns may change execution mode and reuse prior results.
 priv fn retained_issue(source: str, graph: flow.Graph) -> Option<flow.SourceIssue>
     needs { std.sys.Fs, AttemptVerifier } {
-    if !flow.needs_snapshot(graph) || graph.guest.is_some() { return .None }
+    retained_preparation(source,graph,.None)
+}
+
+/// Reuse one freshly read snapshot within a renewal, never across renewals.
+/// A signed preparation can only share the checks for its own exact capture.
+priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option<SourceCheck>) -> Option<flow.SourceIssue>
+    needs { std.sys.Fs, AttemptVerifier } {
+    if !flow.needs_snapshot(graph) || graph.guest.is_some() {
+        if preparation.is_some() { return .Some(.Snapshot) }
+        return .None
+    }
     if (try folder("objects")).is_err() { return .Some(.Snapshot) }
     let snap = captured_inputs(source) ?? return .Some(.Snapshot)
     if (try object(snap.module)).is_err() { return .Some(.Module) }
     if !library_signatures(snap.libraries) { return .Some(.Library) }
     if !graph.candidate.is_empty() && (try object(graph.candidate)).is_err() { return .Some(.Candidate) }
-    if snapshots.denied_pass(snap.plan,snap).is_some() || !snapshots.matches_inventory(snap,flow.Workspace {}) {
+    let check = SourceCheck { source:source.clone(),checkout:graph.checkout.clone(),worker:graph.worker.clone(),
+        image:graph.image.clone(),observed:flow.Workspace {},trial:graph.trial.clone() }
+    if preparation is .Some(p) {
+        check.observed = p.observed.clone()
+        if check != p { return .Some(.Snapshot) }
+    }
+    if snapshots.denied_pass(snap.plan,snap).is_some() || !matches_materials(check,snap) {
         return .Some(.Plan)
     }
     let mode: snapshots.Execution = if graph.supervised || !graph.parent.is_empty() { .Supervised } else { .Retained }
     let .Some(first) = snapshots.submission(snap,mode) else { return .Some(.Plan) }
     if !keeps_admission(first,graph) { return .Some(.Plan) }
     if graph.checkout.is_some() || graph.trial.is_some() {
-        let check = SourceCheck { source:source.clone(),checkout:graph.checkout.clone(),worker:graph.worker.clone(),
-            image:graph.image.clone(),observed:flow.Workspace {},admission:flow.validator_digest(first),trial:graph.trial.clone() }
-        if !matches_bindings(check,snap) { return .Some(.Activation) }
+        check.admission = flow.validator_digest(first)
+        if !capture_binding(check,snap) { return .Some(.Activation) }
     }
     .None
 }

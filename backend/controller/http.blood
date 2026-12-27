@@ -829,6 +829,9 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
         if meta.route_id == 56 { return .Reply(CheckReaders.manage(req).with_header("Cache-Control","no-store")) }
         let start = std.sys.Clock.now()
         let response = dispatch(meta, req) ?? http.Outcome.Reply(http.Response.status(503))
+        if meta.route_id == 35 && response is .Reply(r) {
+            ControllerTimings.elapsed(if r.status == 200 { "lease_renew" } else { "lease_refused" },start)
+        }
         if response is .Reply(r) && r.status == 200 {
             if meta.route_id == 5 { ControllerTimings.elapsed("work",start) }
             if meta.route_id == 41 { ControllerTimings.elapsed("log_page",start) }

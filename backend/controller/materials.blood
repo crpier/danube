@@ -53,6 +53,11 @@ priv fn matches_capture(reg: snapshots.Registration, c: flow.Checkout, snap: sna
 /// hash snap.module, either for evaluation or for retained evidence.
 priv fn matches_bindings(check: SourceCheck, snap: snapshots.Snapshot) -> bool needs { std.sys.Fs } {
     if !matches_materials(check,snap) { return false }
+    capture_binding(check,snap)
+}
+
+/// The caller has already checked the complete inventory and source identity.
+priv fn capture_binding(check: SourceCheck, snap: snapshots.Snapshot) -> bool needs { std.sys.Fs } {
     if check.trial is .Some(t) {
         let c = repository_connection(t.project) ?? return false
         return snapshots.trial_matches(c,snap)

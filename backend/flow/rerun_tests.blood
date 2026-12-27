@@ -7,6 +7,7 @@ test "selective rerun invalidates the chosen producer and its consumers, preserv
         for j in 0..old.stages[s].jobs.len() {
             let job = old.stages[s].jobs[j].clone()
             job.recipe = image.clone()
+            if s == 0 { job.stdout = .Some(.Log) }
             job.reuse = .Some(.Verified)
             job.phase = .Finished { attempt: "attempt-${job.id}", outcome: .Succeeded }
             job.container = std.text.repeat(if s == 1 { "a" } else if j == 0 { "b" } else { "c" }, 64)
@@ -27,6 +28,9 @@ test "selective rerun invalidates the chosen producer and its consumers, preserv
     assert advance(test_only, 1, .Assign { job: "api", revision: 1 }, "forged").is_none()
     let .Some(full) = rerun("original", old, "", true) else { assert false; return }
     assert full.stages[0].jobs[1].phase == .Queued
+    assert prefix(old,full) && prefix(old,next) && prefix(old,test_only)
+    assert full.stages[0].jobs[0].stdout == .Some(.Log) && next.stages[0].jobs[1].stdout == .Some(.Log)
+    assert full.stages[1].jobs[0].stdout.is_none()
     next.stages[0].jobs[1].reuse = .None
     assert !valid(next, 1)
 }

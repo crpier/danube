@@ -60,7 +60,11 @@ priv fn renew(q: flow.Lease) -> flow.Reply
     if !flow.renewable(q,std.sys.Clock.wall().ns) { return .Conflict }
     let prior = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
     let .Some(evidence) = prior else { return .Conflict }
-    let proof = evidence.proof
+    // Check the signature now and validate its inputs together with the
+    // retained plan below. Preserve the unmodified proof for the final SQL fence.
+    let proof = evidence.proof.clone()
+    if proof.purpose != .Preparation || proof.retry.is_some() || proof.stop.is_some() { return .Conflict }
+    let preparation = std.mem.replace(mut proof.sources,.None)
     let purpose: signatures.Purpose = if q.step == 0 { .Launch } else { .Renewal }
     if !verify_host(purpose,proof.launch_key,flow.lease_packet(q,proof.packet),q.signature) ||
         !AttemptVerifier.accepts(proof) || !signatures.launch_ready(proof.launch_key) { return .Conflict }
@@ -68,7 +72,7 @@ priv fn renew(q: flow.Lease) -> flow.Reply
     // does: verify every direct producer outside the SQL reader.
     if evidence.imports is .Some(checked) && !check_origins(checked) { return .Conflict }
     let .Some(run) = read_run(q.launch.run)? else { return .Conflict }
-    if retained_issue(run.source,run.graph).is_some() { return .Conflict }
+    if retained_preparation(run.source,run.graph,preparation).is_some() { return .Conflict }
     let next = q.clone()
     next.step += 1
     next.signature = signatures.sign(".",.Renewal,flow.lease_packet(next,proof.packet)) ?? return .Conflict
