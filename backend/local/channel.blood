@@ -4,6 +4,7 @@ pub shareable service Channel {
     fn request(query: flow.Query, inventory_wait: u64) -> flow.Reply fails { Problem };
     fn access(change: flow.AccessChange) -> flow.AccessReceipt fails { Problem };
     fn sessions(action: flow.SessionAction) -> flow.SessionReceipt fails { Problem };
+    fn preflight_ms() -> i64;
     fn extension(dir: str, pin: str, request: str) -> str fails { Problem };
     fn origin() -> Option<str>;
     fn storage() -> str fails { Problem };
@@ -51,6 +52,7 @@ priv fn git_decision(query: flow.Query) -> bool {
 /// client speaks to the controller on private pipes and opens no listener.
 pub layer Standalone(move backend: str, move state: str, move evaluator: str, move library: str,
     move scratch: str, move previous: str, move wrapping: str, move git_history: str): Channel needs { std.sys.Fs, std.sys.Process } {
+    fn preflight_ms() -> i64 { 0 }
     fn extension(dir: str, pin: str, request: str) -> str fails { Problem } {
         link_process(dir,pin,request)?
     }
@@ -189,6 +191,7 @@ priv fn git_request(state: str, expected: flow.Connection, move request: http.Cl
 }
 
 pub layer Loopback(port: i64, move state: str, dedicated: bool): Channel needs { http.Client, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    fn preflight_ms() -> i64 { if dedicated { 1800 } else { 0 } }
     // Open one bounded socket only for a lease successor. Keep the same
     // route, frame and response checks without spawning another CLI.
     fn extension(dir: str, pin: str, request: str) -> str fails { Problem } {

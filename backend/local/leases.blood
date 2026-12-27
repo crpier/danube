@@ -212,9 +212,12 @@ priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, i
             return false
         }
         if prior.step < limit {
-            let delay = renewal_delay_ms(prior,now)
+            let lead = Channel.preflight_ms()
+            let delay = renewal_delay_ms(prior,now)-lead
             if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay)) }
-            if !flow.renewable(prior,std.sys.Clock.wall().ns) { return false }
+            let sent_at = std.sys.Clock.wall().ns
+            let wait = renewal_delay_ms(prior,sent_at)
+            if !flow.lease_live(prior,sent_at) || wait > lead { return false }
             let start = std.sys.Clock.now()
             let response = Channel.call(.Renew(prior.clone()))?
             let ms = (std.sys.Clock.now()-start)/1000000
@@ -222,7 +225,7 @@ priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, i
                 std.sys.Stdio.eprintln("Lease renewal refused: step ${prior.step}, controller round trip $ms ms")
                 return false
             }
-            if ms >= 1000 { std.sys.Stdio.eprintln("Slow lease renewal: step ${prior.step}, controller round trip $ms ms") }
+            if ms >= 1000+wait.to_u64() { std.sys.Stdio.eprintln("Slow lease renewal: step ${prior.step}, controller round trip $ms ms including $wait ms preflight window") }
             let .Renewed(grant) = response else { fail problem("Missing lease renewal") }
             let sent = launch_clock()
             if !flow.successor(prior,grant,sent.wall) { fail problem("Unexpected renewal") }

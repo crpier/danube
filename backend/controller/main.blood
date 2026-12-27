@@ -334,7 +334,11 @@ pub fn main() -> u8 {
             }
             let wrapping = std.sys.Env.var("DANUBE_GIT_WRAP_KEY") ?? ""
             let git_history = std.sys.Env.var("DANUBE_GIT_HISTORY") ?? ""
-            let code = provide { sql.sqlite.Open(DATABASE, busy_ms: 250), ProcessTimings, HostVerifier, gittransport.Sodium,
+            // The deadline scan is a standalone SELECT. Give it a WAL reader
+            // instead of queuing it behind the dedicated reactor's SQL fences.
+            let concurrent = args[0] == "serve" && std.sys.Env.var("DANUBE_RENEWALS") == .Some("dedicated")
+            let readers = if concurrent { 2u64 } else { 0u64 }
+            let code = provide { sql.sqlite.Open(DATABASE, busy_ms: 250, readers: readers), ProcessTimings, HostVerifier, gittransport.Sodium,
                 LocalGit(move wrapping,move git_history), RetainedPass } {
                 require_database_settings()?
                 if create { bootstrap()? }

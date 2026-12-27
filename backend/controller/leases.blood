@@ -91,9 +91,11 @@ priv fn renewal_inputs(checked: CheckedImports, evidence: RenewalEvidence, mut m
     true
 }
 
-priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo) -> flow.Reply
+priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo, preflight: bool = false) -> flow.Reply
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier } fails { sql.Error } {
-    if !flow.renewable(q,std.sys.Clock.wall().ns) { return .Conflict }
+    let entered = std.sys.Clock.wall().ns
+    let early = !flow.renewable(q,entered)
+    if early && (!preflight || !flow.lease_live(q,entered) || !flow.renewable(q,entered+2_000_000_000)) { return .Conflict }
     let prior = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
     let .Some(evidence) = prior else { return .Conflict }
     // Check the signature now and validate its inputs together with the
@@ -103,7 +105,20 @@ priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo) -> flow.Reply
     let preparation = std.mem.replace(mut proof.sources,.None)
     let purpose: signatures.Purpose = if q.step == 0 { .Launch } else { .Renewal }
     if !verify_host(purpose,proof.launch_key,flow.lease_packet(q,proof.packet),q.signature) ||
-        !historical_signature(proof,mut memo.verified) || !signatures.launch_ready(proof.launch_key) { return .Conflict }
+        !historical_signature(proof,mut memo.verified) { return .Conflict }
+    // Only immutable signature work crosses the boundary. Never hold a
+    // transaction while waiting, sign early, or reuse preflight authority.
+    if early {
+        let issued = std.time.parse_rfc3339(q.launch.issued) ?? return .Conflict
+        let due = issued.ns+(q.step.to_i64()+1)*flow.LEASE_STEP_NS
+        let now = std.sys.Clock.wall().ns
+        if now < entered { return .Conflict }
+        if now < due { std.sys.Clock.sleep(std.time.millis((due-now+999999)/1000000)) }
+        if !flow.renewable(q,std.sys.Clock.wall().ns) { return .Conflict }
+        let current = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
+        if current != prior { return .Conflict }
+    }
+    if !signatures.launch_ready(proof.launch_key) { return .Conflict }
     if memo.verified.len() > 1 { memo.verified = [proof.clone()] }
     // Collecting a result needs no new input grant. Extending an execution
     // does: verify every direct producer outside the SQL reader.

@@ -725,6 +725,19 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
   })
   await renew(initial, 401, tokens.viewer)
   await renew(initial)
+  if (dedicated) {
+    // The main listener still refuses early requests. The dedicated lane
+    // may start signature work, but cannot issue a grant before it is due.
+    const issued = Date.parse(initial.launch.issued)
+    await until(() => Date.now() >= issued + 2250)
+    await post(initial, 409, tokens.worker, "/workers/renew", base)
+    assert.ok(Date.now() < issued + 4000)
+    const pending = renew(initial, 200)
+    const grant = await pending
+    assert.ok(Date.now() >= issued + 4000)
+    assert.equal(grant.step, 1)
+    assert.deepEqual(watch(stoppedDriver), initial)
+  }
   await until(() => Date.now() >= Date.parse(initial.launch.issued) + 4100)
   await renew({ ...initial, signature: approved.allowed[0].signature })
   await renew({ ...initial, launch: { ...initial.launch, revision: 4 } })

@@ -1878,7 +1878,7 @@ so the link can service renewals even while hashing a large toolchain.
 The scan has an 18-second limit, not extra lease or job time. A mismatch,
 interruption, stop or expired lease prevents the job from starting.
 The controller records `lease_renew` and `lease_refused` request timings;
-the driver logs refusals, controller round trips of at least one second
+the driver logs refusals, controller round trips at least one second beyond any planned wait
 and worker polls or confirmations taking at least half a second.
 
 On a busy controller, set `DANUBE_RENEWALS=dedicated` on both the
@@ -1894,6 +1894,15 @@ private relay socket, without starting a CLI subprocess. The relay and
 worker still validate the route and request. Transient database contention
 during a deadline run read allows two more reads, never a repeated write.
 A fatal deadline sweep now exits nonzero for `Restart=on-failure`.
+
+Dedicated mode gives ordinary SELECTs two WAL readers in the same pool;
+transactions still use the one writer. The supervisor can send the previous
+permit 1.8 seconds ahead of the boundary. The listener accepts at most two
+seconds of lead for signature preflight and waits without holding a SQL
+transaction. It checks the signed boundary and current reservation again
+before checking live inputs and signing. The worker never receives a grant
+early. The ordinary endpoint still rejects early requests. Upgrade the
+controller before enabling preflight on the supervisor.
 
 Keep the announcement private in controller state. Never proxy the listener
 or send its credential to the worker. The port is scoped to the current

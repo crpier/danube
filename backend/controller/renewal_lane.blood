@@ -17,7 +17,7 @@ priv layer RenewalLane(move host: str, move secret: str, database: std.sys.FileI
         let token = bearer_token(req.header("authorization") ?? "") ?? return http.Response.status(401)
         if !std.crypto.ct_eq(token,secret) { return http.Response.status(401) }
         let start = std.sys.Clock.now()
-        let result = if checkpoint_file(database) { renewal_reply(req,captures) ?? http.Response.status(503) }
+        let result = if checkpoint_file(database) { renewal_reply(req,captures,true) ?? http.Response.status(503) }
             else { http.Response.status(503) }
         ControllerTimings.elapsed(if result.status == 200 { "lease_renew" } else { "lease_refused" },start)
         result.with_header("Cache-Control","no-store")
@@ -50,13 +50,13 @@ priv fn serve_renewals(access: flow.Connection, database: std.sys.FileId, reques
     }
 }
 
-priv fn renewal_reply(req: http.Request, captures: std.sync.Mutex<RenewalMemo>) -> http.Response
+priv fn renewal_reply(req: http.Request, captures: std.sync.Mutex<RenewalMemo>, preflight: bool = false) -> http.Response
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier } fails { sql.Error } {
     if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
     let q = req.json<flow.Lease>() ?? return http.Response.status(400)
     if !flow.valid_lease(q) { return http.Response.status(400) }
     let prior = std.sync.Mutex.with<RenewalMemo,RenewalMemo>(captures,|mut last: RenewalMemo| { last.clone() })
-    let result = renew_capture(q,mut prior)?
+    let result = renew_capture(q,mut prior,preflight)?
     if result is .Renewed(_) {
         std.sync.Mutex.with<RenewalMemo,()>(captures,|mut last: RenewalMemo| { last = prior.clone() })
     }
