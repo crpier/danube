@@ -72,7 +72,7 @@ priv fn follow(conn: http.ConnId, run: Run, position: str, polling: bool) -> htt
     local_stream()
 }
 
-priv fn dispatch(meta: http.RequestMeta, req: http.Request, captures: std.sync.Mutex<LeaseCapture>) -> http.Outcome
+priv fn dispatch(meta: http.RequestMeta, req: http.Request, captures: std.sync.Mutex<RenewalMemo>) -> http.Outcome
     needs { sql.Db, sql.sqlite.Sqlite, http.SseHub, CheckReaders, InboxFeed, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, PassVerifier, AttemptVerifier, GitReader } fails { sql.Error } {
     if meta.route_id == 64 {
         if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
@@ -221,10 +221,10 @@ priv fn dispatch(meta: http.RequestMeta, req: http.Request, captures: std.sync.M
         if req.header("content-type") != .Some("application/json") { return .Reply(http.Response.status(415)) }
         let q = req.json<flow.Lease>() ?? return .Reply(http.Response.status(400))
         if !flow.valid_lease(q) { return .Reply(http.Response.status(400)) }
-        let prior = std.sync.Mutex.with<LeaseCapture,LeaseCapture>(captures,|mut last: LeaseCapture| { last.clone() })
+        let prior = std.sync.Mutex.with<RenewalMemo,RenewalMemo>(captures,|mut last: RenewalMemo| { last.clone() })
         let result = renew_capture(q,mut prior)?
         if result is .Renewed(_) {
-            std.sync.Mutex.with<LeaseCapture,()>(captures,|mut last: LeaseCapture| { last = prior.clone() })
+            std.sync.Mutex.with<RenewalMemo,()>(captures,|mut last: RenewalMemo| { last = prior.clone() })
         }
         return .Reply(match result {
             .Renewed(grant) => http.Response.json(200,grant).with_header("Cache-Control", "no-store"),
@@ -570,7 +570,7 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
     needs { sql.Db, sql.sqlite.Sqlite, http.SseHub, CheckReaders, InboxFeed, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, PassVerifier, AttemptVerifier, GitReader, ControllerTimings } {
     let grants: std.sync.Mutex<Permissions> = std.sync.Mutex.new(Permissions {})
     let viewers: std.sync.Mutex<ViewerState> = viewer_state(access)
-    let captures: std.sync.Mutex<LeaseCapture> = std.sync.Mutex.new(LeaseCapture {})
+    let captures: std.sync.Mutex<RenewalMemo> = std.sync.Mutex.new(RenewalMemo {})
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_endpoint(http.post_route("/dev/commands"), 1)?
