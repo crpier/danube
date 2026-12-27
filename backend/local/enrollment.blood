@@ -121,10 +121,17 @@ priv fn worker_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem 
 
 priv fn authorize_worker(dir: str, root: str, request: Request) -> (Enrollment,str)
     needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let (current,daemon) = enrolled_identity(dir,root,request)?
+    preflight(root,current.image)?
+    (current,daemon)
+}
+
+/// Identity only. All callers must also complete runtime preflight.
+priv fn enrolled_identity(dir: str, root: str, request: Request) -> (Enrollment,str)
+    needs { std.sys.Fs } fails { Problem } {
     let current = enrollment(dir)?
     if current.id != request.worker || current.state == .Revoked { fail problem("Inactive worker identity") }
     if current.image != request.image { fail problem("Worker image differs from enrollment") }
-    preflight(root, current.image)?
     let (pin,daemon) = engine_pins(root)?
     if pin != current.engine || (!current.daemon.is_empty() && current.daemon != daemon) { fail problem("Worker engine changed") }
     (current,daemon)
