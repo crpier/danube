@@ -17,7 +17,7 @@ priv fn capture_enabled(s: Sandbox) -> bool {
         s.assignment.task is .Some(ci.Task { scratch:.Some(_), .. }) { return false }
     match s.budget {
         .Some(.LargeBuild) | .Some(.BulkBuild) => s.worker.is_empty() && s.leased.is_none(),
-        .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) => flow.digest(s.worker) && s.leased == .Some(true) && s.assignment.task.is_some(),
+        .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) | .Some(.LinkedLongBuild) => flow.digest(s.worker) && s.leased == .Some(true) && s.assignment.task.is_some(),
         _ => false,
     }
 }

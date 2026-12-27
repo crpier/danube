@@ -1737,7 +1737,8 @@ transport, review and provenance keys. Backups exclude both key files.
    For larger builds append `--budget build` at initialization. Use
    `--budget build-artifacts` for the same compute limits plus
    [1 MiB transfers](#artifact-limits-and-transfer), `--budget large-build`
-   for up to 8 MiB or `--budget bulk-build` for up to 32 MiB. Every link has one
+   for up to 8 MiB or `--budget bulk-build` for up to 32 MiB. For slower hosts,
+   `--budget long-build` retains the 32 MiB limits and allows 600 seconds. Every link has one
    slot. Enrollment pins the controller key and
    disables the other transports for the enrollment. In a separate
    private `CONTROLLER_DIR`, provision a dedicated noninteractive Ed25519
@@ -1752,7 +1753,8 @@ transport, review and provenance keys. Backups exclude both key files.
    Use `id`, `daemon` and `launch_key` from initialization and the base64 field of
    `identity.pub`, confirmed independently. Copy the exact `budget` field
    from enrollment into `route.json`: `"budget":"build"`,
-   `"budget":"build_artifacts"`, `"budget":"large_build"` or `"budget":"bulk_build"`.
+   `"budget":"build_artifacts"`, `"budget":"large_build"`, `"budget":"bulk_build"`
+   or `"budget":"long_build"`.
    Each profile changes the pin and
    adds `link_budget` to the signed placement. A mismatch prevents the
    connection. Omit the field for the original profile. `danube link-pin LINK_DIR`
@@ -1860,7 +1862,11 @@ renewals. A draining worker can finish its
 current job. A retry during the overlap returns the same deadline. The
 default six-renewal limit caps the lease at 32 seconds from binding.
 The signed build profile allows 34 renewals (144 seconds from binding)
-for a 120-second command with startup and shutdown time. The initial
+for a 120-second command with startup and shutdown time. Only `long-build`
+allows 154 renewals (624 seconds from binding) for a 600-second command.
+Upgrade controller, driver, relay and worker together before opting in.
+Drain active work, create a fresh enrollment and route, and approve the new
+pin independently. Changing a recipe cannot extend an existing lease. The initial
 lease and renewal interval stay the same. The controller checks the
 original placement at renewal and again when verifying the final report.
 The worker and its native supervisor enforce the same ceiling.

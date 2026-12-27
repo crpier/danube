@@ -17,7 +17,7 @@ priv struct LinkRoute {
 priv fn preparation_limit(budget: Option<flow.EnrollmentBudget>) -> u64 {
     match budget {
         .Some(.LargeBuild) => LARGE_PREPARE_LIMIT,
-        .Some(.BuildArtifacts) | .Some(.BulkBuild) => PREPARE_LIMIT,
+        .Some(.BuildArtifacts) | .Some(.BulkBuild) | .Some(.LongBuild) => PREPARE_LIMIT,
         .None | .Some(.Build) => 1048576,
     }
 }
@@ -33,7 +33,7 @@ priv fn link_request(route: LinkRoute, text: str) -> Request fails { Problem } {
     if (req.op is .WitnessParts(_) || req.op is .ResultBlock { .. } || input_operation(req.op)) && !flow.block_transfer(route.budget) {
         fail problem("Worker blocks require a large build link")
     }
-    if route.budget == .Some(.BulkBuild) && req.op is .Witness(Collection { exporting:true, .. }) {
+    if flow.bulk_transfer(route.budget) && req.op is .Witness(Collection { exporting:true, .. }) {
         fail problem("Bulk build products require block collection")
     }
     if req.worker != route.worker || req.version != WORKER_VERSION || !supported_image(req.image) ||
@@ -45,7 +45,7 @@ priv fn link_request(route: LinkRoute, text: str) -> Request fails { Problem } {
 
 /// Only a signed collection carries escaped stderr, binary output and tests.
 priv fn link_reply_limit(route: LinkRoute, op: Operation) -> u64 {
-    if route.budget == .Some(.BulkBuild) && (op is .WitnessParts(_) || op is .Witness(_)) {
+    if flow.bulk_transfer(route.budget) && (op is .WitnessParts(_) || op is .Witness(_)) {
         return BULK_COLLECT_LIMIT
     }
     if flow.block_transfer(route.budget) {
@@ -55,7 +55,7 @@ priv fn link_reply_limit(route: LinkRoute, op: Operation) -> u64 {
     if !(op is .Witness(_)) { return 131072 }
     match route.budget {
         .None => 131072, .Some(.Build) => 1048576, .Some(.BuildArtifacts) => COLLECT_LIMIT,
-        .Some(.LargeBuild) => LARGE_COLLECT_LIMIT, .Some(.BulkBuild) => COLLECT_LIMIT,
+        .Some(.LargeBuild) => LARGE_COLLECT_LIMIT, .Some(.BulkBuild) | .Some(.LongBuild) => COLLECT_LIMIT,
     }
 }
 

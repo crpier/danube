@@ -426,6 +426,7 @@ priv fn native_execute(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys
             .Some(.EnrolledArtifacts) => .Some(.BuildArtifacts),
             .Some(.LinkedLargeBuild) => .Some(.LargeBuild),
             .Some(.LinkedBulkBuild) => .Some(.BulkBuild),
+            .Some(.LinkedLongBuild) => .Some(.LongBuild),
             .None => .None,
             .Some(.Build) | .Some(.LiveBuild) | .Some(.LargeBuild) | .Some(.BulkBuild) => fail problem("Direct builds cannot use a worker lease"),
         }

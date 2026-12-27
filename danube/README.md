@@ -30,6 +30,12 @@ has private scratch and loopback, a 6 GiB memory ceiling, four CPU equivalents,
 768 tasks and a 120-second command timeout. No external imports or services.
 The 32 MiB artifact and aggregate mount limits still apply.
 
+For slower hosts use a [worker-initiated SSH link](../backend/README.md#worker-initiated-ssh)
+with `--budget long-build` and `"budget":"long_build"` on the signed route.
+This increases the command timeout to 600 seconds without changing compute,
+transfer or sandbox limits. It requires a newly approved pin; it is not a
+`DANUBE_LOCAL_BUDGET` option. Submit a new check, not a retry on a different worker.
+
 ## Direct execution
 
 From the repository root, configure the [usual driver toolchain](../backend/README.md),
