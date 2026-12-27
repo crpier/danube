@@ -14,6 +14,25 @@ priv fn find_task(plan: ci.Plan, job: str) -> ci.Task fails { Problem } {
     fail problem("Unknown job in controller response")
 }
 
+/// The workspace runner copies every recipe tree from /source, even if a
+/// registration froze all its files under ordinary (non-project) limits.
+/// Change transport only; never widen the snapshot or binary grants.
+priv fn stage_workspace(project: bool, image: str, task: ci.Task) -> bool {
+    project || (image == snapshots.WORKSPACE && snapshots.workspace_task(task))
+}
+
+test "a fixed-only workspace job stages its small recipe tree without increasing input limits" {
+    let t = ci.Task { id:"verify",label:"Verify",script:"true",runtime:.Some(.Workspace0023),
+        stdout:ci.log_only(),trees:["tools"] }
+    let trees = [snapshots.Tree { root:"tools",paths:["tools/check"] }]
+    assert snapshots.workspace_limit(t,trees) == 64
+    assert stage_workspace(false,snapshots.WORKSPACE,t)
+    assert !stage_workspace(false,snapshots.BLOOD_NATIVE,t)
+    t.runtime = .None
+    assert !stage_workspace(false,snapshots.WORKSPACE,t)
+    assert stage_workspace(true,snapshots.BLOOD_NATIVE,t)
+}
+
 priv fn assignment(target: Target, work: flow.Work, job: flow.Job, snap: snapshots.Snapshot, idle: bool)
     -> Option<Assignment> needs { Channel, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let task = find_task(snap.plan, job.id)?
@@ -152,6 +171,7 @@ priv fn assignment(target: Target, work: flow.Work, job: flow.Job, snap: snapsho
     if !flow.token(attempt) { fail problem("Invalid attempt ID") }
     let name = "danube-${work.id}-$attempt"
     let linked = target is .Linked { .. }
+    let staged = stage_workspace(project,snap.image,task)
     let recipe: Option<ci.Task> = if linked || sets || project || task.scratch.is_some() || task.stdout.is_some() {
         .Some(task.clone())
     } else { .None }
@@ -160,7 +180,7 @@ priv fn assignment(target: Target, work: flow.Work, job: flow.Job, snap: snapsho
         recover: job.phase is .Running { .. }, source: work.source.clone(),
         container: job.container.clone(), files, exporting: !task.artifact.is_empty(), testing: job.testing.clone(),
         service: task.service.clone(), task: recipe, header, shard: if linked || sets || project || task.stdout.is_some() { snap.shard.clone() } else { .None },
-        project:if project { .Some(true) } else { .None },
+        project:if staged { .Some(true) } else { .None },
     })
 }
 
