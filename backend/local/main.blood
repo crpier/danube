@@ -866,7 +866,7 @@ pub fn main() -> u8 {
                 access.port
             } else { std.num.parse_i64(value) ?? 0i64 }
             if port < 1 || port > 65535 { std.sys.Stdio.eprintln("Invalid DANUBE_PORT"); return 2 }
-            provide { ImageExport, KeyStore, gittransport.Sodium, std.tasks.PoolTasks, http.LiteralLookup, std.sys.TlsRoots.Empty,
+            provide { std.os.Libc, ImageExport, KeyStore, gittransport.Sodium, std.tasks.PoolTasks, http.LiteralLookup, std.sys.TlsRoots.Empty,
                 http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
                 Loopback(port, local_state(),std.sys.Env.var("DANUBE_RENEWALS") == .Some("dedicated")) } {
                 invoke()

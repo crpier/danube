@@ -134,6 +134,10 @@ priv fn link_call(dir: str, pin: str, request: str, limit: u64) -> str needs { s
 /// Keep the OS socket capability at the entry point. Jobs, the evaluator
 /// and the controller database process never inherit the connection.
 priv fn link_exchange(dir: str, pin: str, request: str) -> Answer needs { std.sys.Process } fails { Problem } {
+    link_answer(request,link_process(dir,pin,request)?)?
+}
+
+priv fn link_process(dir: str, pin: str, request: str) -> str needs { std.sys.Process } fails { Problem } {
     let cmd = std.sys.command("/proc/self/exe")
     cmd.args = ["link-call",dir.clone(),pin.clone()]
     cmd.env = .Some([])
@@ -146,7 +150,10 @@ priv fn link_exchange(dir: str, pin: str, request: str) -> Answer needs { std.sy
     }
     let out = child.close() ?? fail problem("Worker link unavailable")
     if out.timed_out || !(out.status is .Code { code: 0 }) { fail problem("Worker not connected or link interrupted") }
-    let raw = out.stdout
+    out.stdout
+}
+
+priv fn link_answer(request: str, raw: str) -> Answer fails { Problem } {
     if raw == "refused" { fail problem("Linked worker refused operation") }
     let response = std.json.decode<Response>(raw) ?? fail problem("Invalid linked worker response")
     if response.request != hash(request) { fail problem("Linked worker response mismatch") }

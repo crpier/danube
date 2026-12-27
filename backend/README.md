@@ -1889,6 +1889,11 @@ has eight connection slots and a 4 KiB body limit. It shares the existing
 SQL pool and verification path, not the dashboard or polling request queue.
 It cannot eliminate contention on the database, CPU or worker. Lease times,
 signatures, final reservation checks and denial on timeout are unchanged.
+The live supervisor forwards each signed extension directly over a fresh
+private relay socket, without starting a CLI subprocess. The relay and
+worker still validate the route and request. Transient database contention
+during a deadline run read allows two more reads, never a repeated write.
+A fatal deadline sweep now exits nonzero for `Restart=on-failure`.
 
 Keep the announcement private in controller state. Never proxy the listener
 or send its credential to the worker. The port is scoped to the current

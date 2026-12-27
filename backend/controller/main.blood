@@ -105,11 +105,13 @@ priv fn serve_listener(listener: std.os.Fd, host: str, web: str, access: flow.Co
     defer release_polls(move queue)
     let requests = std.sync.Channel.new<PollJob>(POLL_LIMIT)
     defer std.sync.Channel.close_drain<PollJob>(move requests,|move item: PollJob| { cancel_poll(move item) })
-    listen_with_polls(listener,host,web,access,browser,queue,requests)?
+    let failed = std.sync.Mutex.new(false)
+    defer { let _ = std.sync.Mutex.into_inner<bool>(move failed) }
+    listen_with_polls(listener,host,web,access,browser,queue,requests,failed)?
 }
 
 priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow.Connection, browser: ListenerConfig,
-    queue: std.sync.Mutex<PollQueue>, requests: std.sync.Channel<PollJob>) -> u8
+    queue: std.sync.Mutex<PollQueue>, requests: std.sync.Channel<PollJob>, failed: std.sync.Mutex<bool>) -> u8
     needs { sql.Db, sql.sqlite.Sqlite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, PassVerifier, AttemptVerifier, GitReader, ControllerTimings }
     fails { std.sys.IoError } {
     let paths = std.sys.EnvMap.from([
@@ -131,7 +133,7 @@ priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow
     provide {
         std.sys.Env.Fixed(move paths),
         http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }),
-        http.PipeLane.None, LiveReaders(browser.previews.clone()), LiveInbox, Deadlines(browser.database),
+        http.PipeLane.None, LiveReaders(browser.previews.clone()), LiveInbox, Deadlines(browser.database,failed),
         PollLane(queue,requests,host,access.worker),
         Development(host.clone(), web.clone(), access.clone(),browser.origin.clone(),browser.metrics.clone()),
     } {
@@ -170,7 +172,8 @@ priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow
             }
             requests.close()
             for task in move tasks { task.join_ok() }
-            result
+            // Ticker Stop is a normal HTTP shutdown, not a successful controller exit.
+            if std.sync.Mutex.with<bool,bool>(failed,|mut flag: bool| { flag }) { 1u8 } else { result }
         }
     }
 }

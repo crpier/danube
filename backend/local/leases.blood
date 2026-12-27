@@ -184,7 +184,7 @@ priv fn renewal_delay_ms(grant: flow.Lease, now: i64) -> i64 {
 /// Only an observed exit permits yielding during result transfer.
 priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, inventory: bool) -> bool
     needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, Channel } fails { Problem } {
-    let .Linked { budget, .. } = target else { fail problem("Expected signed worker link") }
+    let .Linked { budget, dir, pin, .. } = target else { fail problem("Expected signed worker link") }
     let limit = flow.lease_limit(budget)
     // Only this driver can forward grants. Observe the worker on entry or
     // recovery; thereafter Extend itself checks for exit and confirms the
@@ -226,7 +226,9 @@ priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, i
             let .Renewed(grant) = response else { fail problem("Missing lease renewal") }
             let sent = launch_clock()
             if !flow.successor(prior,grant,sent.wall) { fail problem("Unexpected renewal") }
-            let applied = exchange(target,.Extend { bound: bound.clone(), grant: grant.clone() })?
+            let request = std.json.encode(Request { version: WORKER_VERSION, image: target_image(target),
+                worker: enrollment_id(target), op: .Extend { bound: bound.clone(), grant: grant.clone() } })
+            let applied = link_answer(request,Channel.extension(dir,pin,request)?)?
             let ack_ms = (std.sys.Clock.now()-sent.tick)/1000000
             if ack_ms >= 500 { std.sys.Stdio.eprintln("Slow worker lease confirmation: step ${prior.step}, $ack_ms ms") }
             if applied is .Exited { return true }

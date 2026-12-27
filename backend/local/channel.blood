@@ -4,6 +4,7 @@ pub shareable service Channel {
     fn request(query: flow.Query, inventory_wait: u64) -> flow.Reply fails { Problem };
     fn access(change: flow.AccessChange) -> flow.AccessReceipt fails { Problem };
     fn sessions(action: flow.SessionAction) -> flow.SessionReceipt fails { Problem };
+    fn extension(dir: str, pin: str, request: str) -> str fails { Problem };
     fn origin() -> Option<str>;
     fn storage() -> str fails { Problem };
 }
@@ -50,6 +51,9 @@ priv fn git_decision(query: flow.Query) -> bool {
 /// client speaks to the controller on private pipes and opens no listener.
 pub layer Standalone(move backend: str, move state: str, move evaluator: str, move library: str,
     move scratch: str, move previous: str, move wrapping: str, move git_history: str): Channel needs { std.sys.Fs, std.sys.Process } {
+    fn extension(dir: str, pin: str, request: str) -> str fails { Problem } {
+        link_process(dir,pin,request)?
+    }
     fn origin() -> Option<str> { .None }
     fn storage() -> str fails { Problem } { state.clone() }
     fn access(_change: flow.AccessChange) -> flow.AccessReceipt fails { Problem } {
@@ -184,7 +188,16 @@ priv fn git_request(state: str, expected: flow.Connection, move request: http.Cl
     http.Client.execute(request) ?? fail problem("Cannot reach the local controller")
 }
 
-pub layer Loopback(port: i64, move state: str, dedicated: bool): Channel needs { http.Client, std.sys.Fs, std.sys.Clock } {
+pub layer Loopback(port: i64, move state: str, dedicated: bool): Channel needs { http.Client, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    // Open one bounded socket only for a lease successor. Keep the same
+    // route, frame and response checks without spawning another CLI.
+    fn extension(dir: str, pin: str, request: str) -> str fails { Problem } {
+        let route = link_route(dir)?
+        if link_pin(route)? != pin { fail problem("Worker link pin mismatch") }
+        let req = link_request(route,request)?
+        if !(req.op is .Extend { .. }) { fail problem("Expected linked lease extension") }
+        link_call(dir,pin,request,link_reply_limit(route,req.op))?
+    }
     fn origin() -> Option<str> { .Some("http://127.0.0.1:$port") }
     fn sessions(action: flow.SessionAction) -> flow.SessionReceipt fails { Problem } {
         let current = connection(state)?
