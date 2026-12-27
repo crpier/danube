@@ -111,7 +111,7 @@ priv enum AppRequest {
     Installation(str), Issue { installation: i64, repository: i64, scope: Scope }, Repositories,
     Checks { name: str, commit: str, app: i64, context: str }, Create { name: str, body: str },
     Reference { repository: i64, branch: str }, Tag { repository: i64, name: str },
-    Pull { repository: i64, number: i64 }, Revoke,
+    Pull { repository: i64, number: i64 }, OpenPulls { repository: i64, page: u64 }, Revoke,
 }
 
 /// All App operations use the same fixed host, curl options and header
@@ -150,6 +150,7 @@ priv fn app_command(request: AppRequest, limit: u64, inspection: bool) -> Option
         .Reference { repository,branch } => "repositories/$repository/git/ref/heads/$branch",
         .Tag { repository,name } => "repositories/$repository/git/ref/tags/$name",
         .Pull { repository,number } => "repositories/$repository/pulls/$number",
+        .OpenPulls { repository,page } => "repositories/$repository/pulls?state=open&sort=created&direction=asc&per_page=10&page=$page",
         .Revoke => {
             cmd.args.push("--request")
             cmd.args.push("DELETE")
@@ -164,7 +165,7 @@ priv fn app_command(request: AppRequest, limit: u64, inspection: bool) -> Option
 /// credential helper, ambient config, token in argv, or configurable host.
 priv fn app_request(request: AppRequest, bearer: str) -> Option<str> needs { std.sys.Process } {
     if !valid_bearer(bearer) { return .None }
-    let limit = if request is .Pull { .. } { 262144u64 } else { 65536u64 }
+    let limit = if request is .OpenPulls { .. } { 2097152u64 } else if request is .Pull { .. } { 262144u64 } else { 65536u64 }
     let cmd = app_command(request,limit,false) ?? return .None
     let status = match request { .Issue { .. } | .Create { .. } => "201", .Revoke => "204", _ => "200" }
     let header = "Authorization: Bearer $bearer\n"

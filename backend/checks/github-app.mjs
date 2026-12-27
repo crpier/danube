@@ -23,7 +23,14 @@ if (import.meta.filename === "/provider.mjs") {
   const args = process.argv.slice(2)
   const url = args.at(-1)
   const mode = readFileSync("/input/mode", "utf8")
-  const checks = mode.startsWith("publish-") ? "write" : mode.startsWith("inspect-") ? "read" : undefined
+  const cycle = mode.startsWith("cycle-")
+  const turn = cycle && readFileSync("/out/requests", "utf8").split("installation/token\n").length - 1
+  const checks =
+    (mode === "cycle-report" && turn === 1) || mode.startsWith("publish-")
+      ? "write"
+      : mode.startsWith("inspect-")
+        ? "read"
+        : undefined
   const header = readFileSync(0, "utf8")
   assert.ok(header.startsWith("Authorization: Bearer ") && header.endsWith("\n"))
   const token = header.slice("Authorization: Bearer ".length, -1)
@@ -94,6 +101,7 @@ if (import.meta.filename === "/provider.mjs") {
       // provider both before and after the isolated Git transfer.
       const revocations = readFileSync("/out/requests", "utf8").split("installation/token\n").length - 1
       const pull =
+        (cycle && (turn !== 1 || mode === "cycle-report")) ||
         mode.startsWith("publish-pull-") ||
         mode.startsWith("refresh-pull-") ||
         (mode.startsWith("track-pull-") && revocations !== 1) ||
@@ -168,6 +176,18 @@ if (import.meta.filename === "/provider.mjs") {
       appendFileSync("/out/posts", body.external_id + "\n")
       writeFileSync(`/out/check-${body.name}-${body.head_sha}`, JSON.stringify(item), { flag: "wx" })
       emit(item, mode.endsWith("-lost") ? 502 : 201)
+    } else if (path === "repositories/465/pulls?state=open&sort=created&direction=asc&per_page=10&page=1") {
+      assert.ok(cycle && !checks)
+      const pr = JSON.parse(readFileSync("/input/pr"))
+      const fork = structuredClone(pr)
+      fork.number = 43
+      fork.url = fork.url.replace("42", "43")
+      fork.head.repo.id++
+      const deleted = structuredClone(fork)
+      deleted.number = 44
+      deleted.url = deleted.url.replace("43", "44")
+      deleted.head.repo = null
+      emit(mode === "cycle-duplicate" ? [pr, pr] : [fork, pr, deleted])
     } else if (path === "repositories/465/pulls/42") {
       assert.equal(args[args.indexOf("--max-filesize") + 1], "262144")
       const pr = JSON.parse(readFileSync("/input/pr"))

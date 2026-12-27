@@ -1032,6 +1032,7 @@ priv fn registration(args: [str]) -> u8
         private_dir(dir,false)?
         return inspect_tip(args[1],path,args[2])?
     }
+    if args[0] == "pulls" { return sync_pulls(args,dir,path)? }
     if args[0] == "refresh-base" {
         private_dir(dir,false)?
         return refresh_base(args,path)?

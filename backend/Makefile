@@ -38,6 +38,7 @@ endif
 	if test "$${WITH_TOOLS:-0}" = 1; then bash native/pipeline-tools.sh; fi
 	if test "$${WITH_WORKER:-0}" != 0; then bash native/worker-kit.sh; fi
 	install -m 0755 -t "$$OUT" danube danube-controller danube-report danube-evaluate
+	install -m 0755 -t "$$OUT" ci/pull-cycle
 	if test "$${WITH_GUEST:-0}" = 1; then install -m 0755 -t "$$OUT" danube-vm-probe; fi
 	install -m 0644 -t "$$OUT" package.lock README.md
 	install -Dm0644 checks/repository/version "$$OUT/example/version"
@@ -66,7 +67,7 @@ endif
 	install -m 0644 -t "$$OUT/units" units/danube-controller.service units/danube-supervisor.service units/danube-notify.service \
 		units/danube-notify@.service units/danube-git@.service units/danube-track@.service units/danube-schedule@.service \
 		units/danube-import@.service units/danube-adopt@.service units/danube-team-adopt@.service units/danube-product@.service \
-		units/danube-follow@.service units/danube-delegate@.service units/danube-github@.service units/danube-github-check@.service
+		units/danube-follow@.service units/danube-delegate@.service units/danube-github@.service units/danube-github-check@.service units/danube-pulls@.service
 	install -m 0644 -t "$$OUT/web" $(viewer)/index.html $(viewer)/danube.svg
 	install -m 0644 -t "$$OUT/web/assets" $(addprefix $(viewer)/assets/,$(assets) im-fell-dw-pica-latin-400-italic.woff2)
 	install -m 0644 -t "$$OUT/licenses" ../web/src/fonts/IM-Fell-DW-Pica-LICENSE.txt

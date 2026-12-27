@@ -1,0 +1,67 @@
+namespace githubapp
+
+@derive(std.Json)
+priv struct ListedHead { repo: Option<PushRepo>, sha: str }
+
+@derive(std.Json)
+priv struct ListedPull { number: i64, state: str, url: str, head: ListedHead, base: PullSide }
+
+@derive(std.Json)
+pub struct OpenPull { pub number: i64, pub base: str, pub head: str }
+
+/// Listing is only a discovery hint. Admission and reporting must still
+/// inspect the individual PR and independently verify the live subject.
+priv fn selected(repo: snapshots.GitHubRepository, branch: str, row: ListedPull) -> Option<OpenPull> {
+    let source = row.head.repo ?? return .None
+    let pin = flow.PullRequest { number:row.number,base:row.base.sha.clone() }
+    let value = GitHubPull { number:row.number,state:row.state.clone(),url:row.url.clone(),base:row.base.clone(),
+        head:PullSide { repo:source.clone(),reference:"",sha:row.head.sha.clone() } }
+    if !flow.valid_pull(pin) || !same_pull(repo,pin,branch,value) { return .None }
+    .Some(OpenPull { number:row.number,base:row.base.sha.clone(),head:row.head.sha.clone() })
+}
+
+priv fn pages(repo: snapshots.GitHubRepository, branch: str, token: str) -> Option<Vec<OpenPull>> needs { std.sys.Process } {
+    let found: Vec<OpenPull> = []
+    let seen: Vec<i64> = []
+    for page in 1..=11 {
+        let data = app_request(.OpenPulls { repository:repo.id,page },token) ?? return .None
+        let rows = std.json.decode<Vec<ListedPull>>(data) ?? return .None
+        if rows.len() > 10 || seen.len()+rows.len() > 100 { return .None }
+        for row in rows {
+            if seen.contains(row.number) { return .None }
+            seen.push(row.number)
+            if selected(repo,branch,row) is .Some(item) { found.push(item) }
+        }
+        if rows.len() < 10 { return .Some(found) }
+    }
+    .None
+}
+
+pub fn open_pulls(state: str, reg: snapshots.Registration) -> Vec<OpenPull>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let repo = reg.github ?? fail problem("Missing GitHub activation")
+    if !snapshots.valid_github(repo) || repo.connection.is_none() || repo.pull_request.is_some() ||
+        !repo.queue_base.is_empty() || !flow.branch(reg.branch) { fail problem("Expected GitHub App branch") }
+    let raw = issue(repo,key_path(state,reg),.Pull)?
+    defer std.text.zeroize(mut raw)
+    let access = std.json.decode<AppAccess>(raw) ?? fail problem("Unconfirmed GitHub token; it may remain active until expiry")
+    defer std.text.zeroize(mut access.token)
+    let scope = app_scope(repo,raw,access.token,std.sys.Clock.wall().ns/1_000_000_000,.Pull)
+    let result: Option<Vec<OpenPull>> = if scope.is_some() { pages(repo,reg.branch,access.token) } else { .None }
+    revoke(access.token)?
+    result ?? fail problem("Cannot verify GitHub open PR listing (limit 100); token revoked")
+}
+
+test "discovery requires an open, canonical, same-repository head on the selected base branch" {
+    let repo = snapshots.GitHubRepository { id:1,name:"org/repo" }
+    let identity = PushRepo { id:1,full_name:"org/repo" }
+    let row = ListedPull { number:42,state:"open",url:"https://api.github.com/repos/org/repo/pulls/42",
+        head:ListedHead { repo:.Some(identity.clone()),sha:std.text.repeat("a",40) },
+        base:PullSide { repo:identity,reference:"main",sha:std.text.repeat("b",40) } }
+    assert selected(repo,"main",row).is_some()
+    assert selected(repo,"dev",row).is_none()
+    row.head.repo = .Some(PushRepo { id:2,full_name:"org/repo" })
+    assert selected(repo,"main",row).is_none()
+    row.head.repo = .None
+    assert selected(repo,"main",row).is_none()
+}

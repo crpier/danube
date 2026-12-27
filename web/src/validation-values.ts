@@ -4,6 +4,19 @@ export const digest = z.string().regex(/^[a-f0-9]{64}$/)
 export const commit = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 export const token = z.string().regex(/^[a-z0-9][a-z0-9-]{0,95}$/)
 export const subject = z.strictObject({ registration: token, activation: digest, commit })
+// A provider link can suggest a check, never an identity, scope or action.
+export function linkedCheck(hash: string) {
+  const match = /^#check\/([a-z0-9][a-z0-9-]{0,95})\/([0-9a-f]{64})\/([0-9a-f]{40})$/.exec(hash)
+  if (!match || match[0] !== hash || /^0+$/.test(match[3]!)) return undefined
+  return { registration: match[1]!, activation: match[2]!, commit: match[3]! }
+}
+export function matchesLink(link: z.output<typeof subject>, current: z.output<typeof subject>) {
+  return (
+    link.registration === current.registration &&
+    link.activation === current.activation &&
+    link.commit === current.commit
+  )
+}
 export const verdict = z.strictObject({
   subject,
   definition: commit,

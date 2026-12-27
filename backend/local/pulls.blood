@@ -1,0 +1,63 @@
+namespace local
+
+@derive(std.Json)
+priv struct PullTarget { registration: str, activation: str, pull: githubapp.OpenPull, paused: bool }
+
+/// No remote value can supply flags, a definition, grants, worker or key.
+/// A changed base gets a separate validation context; a new head reuses it.
+priv fn pull_registration(parent: snapshots.Registration, active: str, pull: githubapp.OpenPull) -> snapshots.Registration
+    fails { Problem } {
+    let repo = parent.github.clone() ?? fail problem("Missing GitHub binding")
+    let pin = flow.PullRequest { number:pull.number,base:pull.base.clone() }
+    if !flow.valid_pull(pin) || !flow.github_sha(pull.head) { fail problem("Invalid PR observation") }
+    let child = parent.clone()
+    let suffix = hash("danube-pull-v1:$active:${pin.number}:${pin.base}")
+    child.name = "pr-${pin.number}-$suffix"
+    child.previous = ""
+    child.prior_period = ""
+    repo.pull_request = .Some(pin)
+    child.github = .Some(repo)
+    child
+}
+
+priv fn sync_pulls(args: [str], dir: str, path: str) -> u8
+    needs { Channel, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Problem } {
+    if args.len() != 4 || !flow.digest(args[2]) || args[3] != "--same-repository" {
+        fail problem("Usage: danube pulls NAME ACTIVATION --same-repository")
+    }
+    let active = args[2]
+    let period = observation_period(args[1],path,active)?
+    let parent = registered(args[1],active)?
+    let snap = activated_snapshot(parent)?
+    if parent.repository != repository()? || parent.connection.is_some() || parent.tag.is_some() ||
+        parent.renewal.is_some() || !parent.cron.is_empty() || !snap.imports.is_empty() ||
+        parent.approval_generation != current_generation()? { fail problem("Expected a current standalone branch validator without imports or schedules") }
+    let state = Channel.storage()?
+    let pulls = try { githubapp.open_pulls(state,parent)? } catch { e => fail problem(e.message) }
+    let guard = state_lock("registration-${args[1]}",false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    if flow.reading_period(pointer(path)?,active) != .Some(period) { fail problem("Registration changed during PR discovery") }
+    let targets: Vec<PullTarget> = []
+    for pull in pulls {
+        let child = pull_registration(parent,active,pull)?
+        let record = std.json.encode(child)
+        if child.name == parent.name || snapshots.registration(child.name,record).is_none() ||
+            snapshots.activated_validator(child,snap).is_none() { fail problem("Invalid derived PR validator") }
+        let activation = hash(record)
+        let lock = exclusive("registration-${child.name}")?
+        defer std.sys.Fs.close_quiet(move lock)
+        let target = "$dir/${child.name}"
+        let paused = false
+        if std.sys.Fs.exists(target) ?? fail problem("Cannot inspect PR registration") {
+            let head = pointer(target)?
+            if head.activation != activation { fail problem("PR registration has been replaced") }
+            paused = head.paused || head.suspension.is_some()
+        } else {
+            publish(objects(false)?,activation,record)?
+            let _ = publish_pointer(target,flow.RegistrationHead { activation:activation.clone(),paused:false })?
+        }
+        targets.push(PullTarget { registration:child.name.clone(),activation,pull:pull.clone(),paused })
+    }
+    std.sys.Stdio.write_out("${std.json.encode(targets)}\n") ?? fail problem("Cannot print PR targets")
+    0
+}

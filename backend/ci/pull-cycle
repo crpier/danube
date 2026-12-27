@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# One operator-authorized reconciliation. Run in the dedicated mirror, never
+# in the incoming checkout. No compiler, build steps or approvals here.
+set -euo pipefail
+umask 077
+if [[ $# != 3 || ! $2 =~ ^[0-9a-f]{64}$ || ( $3 != --check && $3 != --publish ) ]]; then
+  echo 'Usage: pull-cycle BRANCH_REGISTRATION ACTIVATION (--check | --publish)' >&2
+  exit 2
+fi
+bin=${DANUBE_BACKEND:?}/danube
+state=${DANUBE_STATE:?}
+[[ $state == /* && $bin == /* ]]
+exec 9>"$state/pull-cycle-$2.lock"
+flock -n 9 || exit 3
+parent=$2
+mode=$3
+targets=$("$bin" pulls "$1" "$parent" --same-repository)
+# Only the trusted CLI generates these local names. Never interpolate a
+# provider branch, URL, author, title or body into commands or filenames.
+rows=$(jq -r '.[] | select(.paused == false) | [.registration,.activation,.pull.head] | @tsv' <<<"$targets")
+[[ -n $rows ]] || exit 0
+
+with_key() (
+  local source="$state/github-$1-$parent.pem" target="$state/github-$1-$activation.pem"
+  shift
+  [[ -f $source && ! -L $source && -O $source && $(stat -c '%a:%h' "$source") =~ ^(400|600):1$ ]] || exit 2
+  # Do not silently adopt a pre-existing key or overwrite operator files.
+  set -C
+  : >"$target" || exit 2
+  trap 'rm -f -- "$target"' EXIT
+  cat "$source" >>"$target" || exit 2
+  "$bin" "$@"
+)
+
+reconcile() {
+  local code=0 verdict
+  verdict=$("$bin" verdict "$name" "$activation" "$head") || code=$?
+  case $code in
+    3)
+      case $(jq -er .state <<<"$verdict") in
+        missing) with_key app poll "$name" --fetch "$activation" --expect "$head" ;;
+        pending) echo "$verdict" ;;
+        *) return 2 ;;
+      esac ;;
+    0|1)
+      if [[ $mode == --publish ]]; then
+        with_key check github-check "$name" "$activation" "$head" --publish
+      else
+        echo "$verdict"
+      fi ;;
+    *) return 2 ;;
+  esac
+}
+failed=0
+while IFS=$'\t' read -r name activation head; do
+  [[ $name =~ ^pr-[0-9]+-[0-9a-f]{64}$ && $activation =~ ^[0-9a-f]{64}$ && $head =~ ^[0-9a-f]{40}$ ]] || exit 2
+  if ! reconcile; then
+    echo "Cannot reconcile $name at $head" >&2
+    failed=1
+  fi
+done <<<"$rows"
+exit "$failed"

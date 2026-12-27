@@ -7,7 +7,9 @@ pub service CheckGate {
 }
 
 @derive(std.Json)
-priv struct CreateCheck { name: str, head_sha: str, external_id: str, status: str, conclusion: str }
+priv struct CreateCheck { name: str, head_sha: str, external_id: str, status: str, conclusion: str,
+    @std.Json(omit_empty) details_url: str = "",
+}
 
 @derive(Copy, std.Json)
 priv struct CheckApp { id: i64 }
@@ -27,12 +29,28 @@ priv fn matching_check(run: CheckRun, expected: CreateCheck, name: str, app: i64
     .Some(run.id)
 }
 
-priv fn exchange(repo: snapshots.GitHubRepository, branch: str, receipt: flow.CheckReceipt, token: str)
+/// The optional viewer link is a selector, never an access grant. Neither
+/// the Git checkout nor the App response controls the browser origin.
+priv fn viewer_origin(state: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = "$state/github-details-origin"
+    let invalid = "Expected a dedicated HTTPS GitHub details origin"
+    if !(std.sys.Fs.exists(path) ?? fail problem(invalid)) { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,268) ?? fail problem(invalid)
+    let raw = bytes.into_str() ?? fail problem(invalid)
+    let origin = raw.trim()
+    if !flow.check_origin(origin) { fail problem(invalid) }
+    origin
+}
+
+priv fn exchange(repo: snapshots.GitHubRepository, branch: str, receipt: flow.CheckReceipt, token: str, origin: str)
     -> Option<i64> needs { std.sys.Process, CheckGate } {
     let .Some(c) = repo.connection else { return .None }
     let subject = receipt.verdict.subject
     let expected = CreateCheck { name:"Danube-${subject.activation}",head_sha:subject.commit.clone(),
         external_id:receipt.external_id.clone(),status:"completed",
+        details_url:if origin.is_empty() || !subject.merge_group.is_empty() { "" } else {
+            "$origin/#check/${subject.registration}/${subject.activation}/${subject.commit}"
+        },
         conclusion:flow.check_conclusion(receipt.verdict.state) ?? return .None }
     let data = app_request(.Checks { name:repo.name.clone(),commit:subject.commit.clone(),
         app:c.app,context:expected.name.clone() },token) ?? return .None
@@ -63,12 +81,13 @@ pub fn report(state: str, reg: snapshots.Registration, receipt: flow.CheckReceip
         .Pending => if repo.pull_request.is_some() { .CreatePull } else { .Create },
         .Unknown => .Inspect, _ => fail problem("Unexpected GitHub reporting phase"),
     }
+    let origin = if receipt.phase == .Pending { viewer_origin(state)? } else { "" }
     let raw = issue(repo,"$state/github-check-$id.pem",scope)?
     defer std.text.zeroize(mut raw)
     let access = std.json.decode<AppAccess>(raw) ?? fail problem("Unconfirmed GitHub token; it may remain active until expiry")
     defer std.text.zeroize(mut access.token)
     let verified = app_scope(repo,raw,access.token,std.sys.Clock.wall().ns/1_000_000_000,scope)
-    let result: Option<i64> = if verified.is_none() { .None } else { exchange(repo,reg.branch,receipt,access.token) }
+    let result: Option<i64> = if verified.is_none() { .None } else { exchange(repo,reg.branch,receipt,access.token,origin) }
     revoke(access.token)?
     if verified.is_none() { fail problem("Cannot verify repository and check permissions; token revoked") }
     result ?? fail problem("GitHub check could not be confirmed; token revoked")

@@ -5,6 +5,8 @@ import { Retry, save } from "./signed-actions"
 import { committedPage } from "./logs"
 import {
   activity,
+  linkedCheck,
+  matchesLink,
   latestJobs,
   type LatestJobs,
   validateActivity,
@@ -26,6 +28,7 @@ export function SignedWorkspace(p: {
   signal: AbortSignal
   reset: () => void
 }) {
+  const linked = linkedCheck(location.hash)
   const [rows, setRows] = createSignal<Registration[]>()
   const [branches, setBranches] = createSignal<Activity>()
   const [check, setCheck] = createSignal<SignedCheck>()
@@ -99,6 +102,9 @@ export function SignedWorkspace(p: {
       </Show>
       <Show when={!rows() && !check() && !branches()}>
         <p>{message()}</p>
+      </Show>
+      <Show when={linked && (rows() || (check() && !matchesLink(linked, check()!.verdict.subject)))}>
+        <p role="status">This session shows a different selection. Sign out to request the linked check.</p>
       </Show>
       <Show when={branches()}>
         {(view) => <BranchList view={view()} viewer={p.viewer} source={p.source} signal={p.signal} />}
@@ -271,7 +277,10 @@ function Evidence(p: {
 // the listing, never the commit selected for a separate diagnostic request.
 type Tip = NonNullable<Activity["branches"][number]["latest"]>
 function BranchList(p: { view: Activity; viewer: Session; source: Source; signal: AbortSignal }) {
-  const [selected, select] = createSignal<Tip>()
+  const linked = linkedCheck(location.hash)
+  const initial =
+    linked && p.view.branches.find((b) => b.latest && matchesLink(linked, b.latest.subject))?.latest
+  const [selected, select] = createSignal<Tip | undefined>(initial ?? undefined)
   const current = (run: Tip) =>
     p.view.branches.find(
       (b) =>
@@ -284,6 +293,9 @@ function BranchList(p: { view: Activity; viewer: Session; source: Source; signal
   return (
     <section>
       <h1>{org().name} · Pipelines</h1>
+      <Show when={linked && !initial}>
+        <p role="status">The linked check is not among your current branch results.</p>
+      </Show>
       <p>Latest admitted checks · refreshes every five seconds</p>
       <For each={p.view.directory.registrations} keyed={(v) => v.registration}>
         {(v) => {

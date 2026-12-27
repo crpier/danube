@@ -446,6 +446,7 @@ try {
     "danube-delegate@.service",
     "danube-github@.service",
     "danube-github-check@.service",
+    "danube-pulls@.service",
   ]
   for (const name of units) {
     const text = readFileSync(join(bundle, "units", name), "utf8")

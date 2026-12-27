@@ -319,7 +319,7 @@ function call(args, code = 0, mode = "", watch = false) {
         "--chdir",
         repo,
         "--",
-        ...(watch ? ["/node", "/watch.mjs"] : [bin]),
+        ...(watch === "cycle" ? ["/usr/bin/bash", "/input/cycle"] : watch ? ["/node", "/watch.mjs"] : [bin]),
       ]
     : [bin]
   const child = spawnSync(command[0], [...command.slice(1), ...args], {
@@ -346,7 +346,7 @@ function unknownTurn(registration, activation, after = 0) {
   })
   return JSON.parse(response).UnknownTurn[0]
 }
-try {
+async function exercise() {
   for (const dir of [repo, defs, source, state, out, input]) mkdirSync(dir, { mode: 0o700 })
   for (const dir of [repo, defs, source]) git(dir, "init", "-q", "-b", "main")
   mkdirSync(join(defs, "danube/pipelines"), { recursive: true })
@@ -434,6 +434,86 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
   assert.match(call(track, 2, "ok"), /private RSA key/)
   assert.deepEqual(call(observations).items, [])
   writeFileSync(key, pair.privateKey.export({ format: "pem", type: "pkcs1" }), { mode: 0o600 })
+  function expectPost(verdict, conclusion) {
+    const external_id = createHash("sha256")
+      .update(`danube-github-check-v1 \n${JSON.stringify(verdict)}`)
+      .digest("hex")
+    writeFileSync(
+      join(input, "expected"),
+      JSON.stringify({
+        name: `Danube-${verdict.subject.activation}`,
+        head_sha: verdict.subject.commit,
+        ...(process.env.DANUBE_TEST_PULL_SYNC === "1" && {
+          details_url: `https://ci.example.test/#check/${verdict.subject.registration}/${verdict.subject.activation}/${verdict.subject.commit}`,
+        }),
+        external_id,
+        status: "completed",
+        conclusion,
+      }),
+    )
+    return external_id
+  }
+  if (process.env.DANUBE_TEST_PULL_SYNC === "1") {
+    execFileSync(controller, ["bootstrap"], { cwd: state, env })
+    writeFileSync(join(input, "cycle"), readFileSync(join(import.meta.dirname, "../ci/pull-cycle")))
+    writeFileSync(join(state, `github-check-${activation}.pem`), readFileSync(key), { mode: 0o600 })
+    const identity = { id: 465, full_name: "example/project" }
+    function update(sha, base = original) {
+      git(source, "update-ref", "refs/pull/42/head", sha)
+      writeFileSync(
+        join(input, "pr"),
+        JSON.stringify({
+          number: 42,
+          state: "open",
+          url: "https://api.github.com/repos/example/project/pulls/42",
+          base: { ref: "main", sha: base, repo: identity },
+          head: { ref: "feature", sha, repo: identity },
+        }),
+      )
+    }
+    writeFileSync(join(state, "github-details-origin"), "https://ci.example.test\n", { mode: 0o600 })
+    update(head)
+    const discover = ["pulls", "private", activation, "--same-repository"]
+    assert.match(call(discover, 2, "cycle-duplicate"), /token revoked/)
+    assert.match(call(discover, 2, "cycle-broad"), /token revoked/)
+    assert.deepEqual(readdirSync(join(state, "registrations")), ["private"])
+    const cycle = (mode = "cycle-check", flag = "--check") =>
+      call(["private", activation, flag], 0, mode, "cycle")
+    const passed = cycle()
+    const targets = call(discover, 0, "cycle-check")
+    assert.equal(targets.length, 1)
+    const [target] = targets
+    assert.equal(target.pull.head, head)
+    assert.deepEqual(passed.checkout.pull_request, { number: 42, base: original })
+    assert.equal(cycle().run, passed.receipt.run)
+    const child = [target.registration, target.activation]
+    call(["pause", ...child])
+    assert.equal(call(discover, 0, "cycle-check")[0].paused, true)
+    call(["unpause", ...child])
+    function finish(sha, expected, code) {
+      execFileSync(bin, ["supervise", "--once"], { env, cwd: repo, timeout: 60000 })
+      const verdict = call(["verdict", ...child, sha], code)
+      assert.deepEqual(cycle(), verdict)
+      expectPost(verdict, expected)
+      const published = cycle("cycle-report", "--publish")
+      assert.equal(published.receipt.phase, "confirmed")
+      assert.deepEqual(cycle("cycle-report", "--publish"), published)
+      for (const kind of ["app", "check"])
+        assert.ok(!existsSync(join(state, `github-${kind}-${target.activation}.pem`)))
+    }
+    finish(head, "success", 0)
+    writeFileSync(join(source, "version"), "rejected\n")
+    const next = commit(source)
+    update(next)
+    assert.notEqual(cycle().receipt.run, passed.receipt.run)
+    finish(next, "failure", 1)
+    assert.equal(readFileSync(join(out, "posts"), "utf8").trim().split("\n").length, 2)
+    update(next, head)
+    assert.notEqual(call(discover, 0, "cycle-check")[0].activation, target.activation)
+    execFileSync(controller, ["audit"], { cwd: state, env })
+    console.log("Automatic PR discovery, admission, update, reporting and audit passed")
+    return
+  }
   const { branchDeliveries, pullDeliveries, missingGroup, groupDeliveries, tagDeliveries } =
     await import("./github-deliveries.mjs")
   const gap = branchDeliveries({ call, input, key, activation, record, state })
@@ -742,22 +822,6 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
   assert.equal(result.state, "succeeded")
   const failed = call(["verdict", "private", activation, bad], 1)
   assert.equal(failed.state, "failed")
-  function expectPost(verdict, conclusion) {
-    const external_id = createHash("sha256")
-      .update(`danube-github-check-v1 \n${JSON.stringify(verdict)}`)
-      .digest("hex")
-    writeFileSync(
-      join(input, "expected"),
-      JSON.stringify({
-        name: `Danube-${verdict.subject.activation}`,
-        head_sha: verdict.subject.commit,
-        external_id,
-        status: "completed",
-        conclusion,
-      }),
-    )
-    return external_id
-  }
   const success = expectPost(result, "success")
   const before = call(check, 3)
   assert.equal(before.receipt.phase, "unsent")
@@ -1120,6 +1184,9 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
   console.log(
     `Passed: offline GitHub App branch, annotated tag, PR and merge groups, tracked heads, late and missing intake, isolated fetch, confirmation, revocation, checkout removal, terminal checks, lost create, HTTP watcher rotation, SHA collision, reconciliation, base refresh and restore: ${result.run}, ${tagged.run}, ${failed.run}, ${stopped.run}, ${prVerdict.run}, ${groupVerdict.run}`,
   )
+}
+try {
+  await exercise()
 } finally {
   rmSync(home, { recursive: true, force: true })
 }

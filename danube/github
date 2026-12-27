@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Invoke from the private mirror, using this script from a trusted checkout.
+set -euo pipefail
+umask 077
+if [[ $# -lt 4 || ! $1 =~ ^[0-9a-f]{40}$ || ! $2 =~ ^[1-9][0-9]*$ || ! $3 =~ ^[1-9][0-9]*$ ]] ||
+   ! { [[ $# == 4 && $4 == --plan ]] || [[ $# == 5 && $4 == --expect && $5 =~ ^[0-9a-f]{64}$ ]]; }; then
+  echo 'Usage: danube/github DEFINITION_SHA APP_ID INSTALLATION_ID (--plan | --expect ACTIVATION)' >&2
+  exit 2
+fi
+: "${DANUBE_STATE:?Set DANUBE_STATE to the controller state directory}"
+definitions=$(cd "$(dirname "$0")/.." && pwd -P)
+source "$definitions/danube/inputs.sh"
+exec "${DANUBE_BACKEND:?}/danube" activate self "$1" main --definitions "$definitions" \
+  --github 1513179002 crpier/danube --github-app "$2" "$3" --pipeline danube \
+  --fixed backend/Makefile --fixed-tree backend/ci "${inputs[@]}" "${@:4}"

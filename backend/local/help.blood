@@ -14,6 +14,7 @@ From the repository root (default: danube/pipelines/check.blood):
 On the server:
   connect --repository      Review and enroll a Git repository
   activate / poll           Pin a definition and watch a branch
+  pulls NAME ACTIVATION --same-repository  Register open PRs using a pinned GitHub App branch validator
   supervise [--once]        Execute queued runs
   doctor [--worker]         Inspect the controller and optional worker
 

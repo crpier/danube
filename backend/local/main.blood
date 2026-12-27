@@ -464,7 +464,7 @@ priv fn cli(args: Vec<str>) -> u8
     }
     if args.len() >= 4 && args[0] == "pushes" && args[3] == "--watch" { return watch_github(args)? }
     if args.len() == 4 && args[0] == "github-check" && args[3] == "--watch" { return watch_checks(args[1],args[2])? }
-    if !args.is_empty() && (args[0] == "activate" || args[0] == "replace" || args[0] == "refresh-base" || args[0] == "poll" || args[0] == "pushes" ||
+    if !args.is_empty() && (args[0] == "activate" || args[0] == "replace" || args[0] == "pulls" || args[0] == "refresh-base" || args[0] == "poll" || args[0] == "pushes" ||
         args[0] == "request-check" || args[0] == "deliver-check" ||
         args[0] == "deliver" || args[0] == "deliver-import" || args[0] == "delivery" || args[0] == "verdict" || args[0] == "tick" || args[0] == "schedule" ||
         args[0] == "registration" || args[0] == "pause" || args[0] == "unpause" || args[0] == "github-check") { return registration(args)? }

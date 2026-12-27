@@ -3,7 +3,7 @@ import { parseJSON } from "./json-input"
 import { z } from "zod"
 import type { Source } from "./feed"
 import type { Session } from "./contracts"
-import { digest, token, subject, validator, type SignedCheck } from "./validation-values"
+import { digest, linkedCheck, token, subject, validator, type SignedCheck } from "./validation-values"
 
 const org = z.strictObject({ name: token })
 const login = z
@@ -166,7 +166,8 @@ function Countdown(p: { expires: string }) {
   )
 }
 export function SignedLogin(p: Props & { reset: () => void }) {
-  const [draft, setDraft] = createSignal(blank)
+  const linked = linkedCheck(location.hash)
+  const [draft, setDraft] = createSignal({ ...blank, ...linked })
   const [packet, setPacket] = createSignal<z.output<typeof challenge>>()
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal("")
@@ -229,6 +230,9 @@ export function SignedLogin(p: Props & { reset: () => void }) {
   }
   return (
     <section class="signed-login">
+      <Show when={linked}>
+        <p>Check selected from a link. Verify the registration and commit before signing.</p>
+      </Show>
       <details>
         <summary>First time here? Enroll a login key</summary>
         <p>
