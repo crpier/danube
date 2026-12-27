@@ -1887,6 +1887,11 @@ module, activation and template on every renewal. The worker similarly
 rehashes the entire prepared request on each lease exchange. Neither side
 caches live authorization, lifecycle state, the reservation or a lease.
 
+The driver reads the worker's grant on entry and recovery, then schedules
+renewals from the binding timestamp and last acknowledged step. Each
+extension checks the worker's live state and can report an exit directly.
+This avoids waiting on another SSH poll inside the four-second overlap.
+A completed job can wait until the next boundary for collection.
 The worker checks the signature and sequence before persisting a renewal.
 The [native supervisor](local/leases.blood) checks UTC and elapsed time
 independently of either SSH process and starts stopping Casket 250 ms before
