@@ -8,7 +8,17 @@ import { edgeState } from "./edge-state"
 import { linkedCheck, matchesLink, type Activity, type LatestJobs } from "./validation-values"
 import type { Session } from "./contracts"
 import type { Source } from "./feed"
-import { fetchJobs, OverviewCard, pullUrl, runHref as href, SourceLinks, tipKey } from "./live-overview"
+import {
+  fetchJobs,
+  OverviewCard,
+  pipelineTitle,
+  runsHref,
+  RunList,
+  pastHref,
+  runHref as href,
+  SourceLinks,
+  tipKey,
+} from "./live-overview"
 import { Evidence } from "./signed-evidence"
 
 type Tip = NonNullable<Activity["branches"][number]["latest"]>
@@ -36,22 +46,55 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
         return { ...v, tip: branch?.latest, title: name(v.registration), listedOnly: !branch }
       }) ?? [],
   )
-  const current = () => rows().find((r) => link() && r.tip && matchesLink(link()!, r.tip.subject))?.tip
+  const latest = () => rows().find((r) => link() && r.tip && matchesLink(link()!, r.tip.subject))?.tip
   const [retry, reload] = createSignal(0)
   const [details, setDetails] = createSignal(new Map<string, LatestJobs | null>())
   const active = createMemo(() => rows().flatMap((r) => (r.tip ? [{ title: r.title, tip: r.tip }] : [])))
-  const other = createMemo(() => rows().filter((r) => !r.tip))
-  const external = (r: { registration: string; activation: string }) => {
-    for (const { tip } of active()) {
-      const url = pullUrl(details().get(tipKey(tip))?.graph, r)
-      if (url) return url
-    }
+  const route = () =>
+    /^#runs\/([a-z0-9-]+)(?:\/before\/([1-9]\d{0,14}))?(?:\/run\/([a-z0-9-]+))?$/.exec(
+      hash().replace(jobSuffix, ""),
+    )
+  const before = () => Number(route()?.[2] ?? 0)
+  const pageCursor = createMemo(before)
+  const pageFor = (tip: Tip) => details().get(tipKey(tip)) ?? undefined
+  const title = (tip: Tip) =>
+    pipelineTitle(pageFor(tip), details().has(tipKey(tip)) ? name(tip.subject.registration) : "Pipeline")
+  const pipeline = () => active().find((r) => r.tip.subject.registration === route()?.[1])?.tip
+  const anchor = () =>
+    pipeline() ??
+    active().find((r) =>
+      pageFor(r.tip)?.history?.items.some(
+        (row) => !row.retry && link() && matchesLink(link()!, row.tip.subject),
+      ),
+    )?.tip
+  const past = () => {
+    const tip = anchor()
+    if (!tip || latest()) return
+    return pageFor(tip)?.history?.items.find((row) =>
+      route()?.[3]
+        ? row.tip.run === route()![3]
+        : !row.retry && link() && matchesLink(link()!, row.tip.subject),
+    )
   }
+  const current = () => latest() ?? past()?.tip
+  const selectedPipeline = () => latest() ?? anchor()
+  const selection = () => (past() && anchor() ? pastHref(anchor()!, past()!, before()) : href(current()!))
+  const selectedPage = createMemo(() => {
+    const row = past()
+    if (row) return { run: row.tip.run, graph: row.graph, jobs: row.jobs }
+    const tip = latest()
+    return tip ? details().get(tipKey(tip)) : undefined
+  })
+  const sidebar = createMemo(() =>
+    rows()
+      .filter((r) => !r.listedOnly)
+      .map((r) => ({ ...r, title: r.tip ? title(r.tip) : r.title })),
+  )
   // Fetch only the latest scoped job lists, never reports or logs. Keep the
   // number of concurrent requests bounded even in a large directory.
   createEffect(
-    () => [active(), retry()] as const,
-    ([items]) => {
+    createMemo(() => [active(), retry(), pageCursor()] as const),
+    ([items, , cursor]) => {
       if (!p.viewer.inspectLatest) return
       const request = new AbortController()
       const signal = AbortSignal.any([p.signal, request.signal])
@@ -62,13 +105,29 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
       async function load() {
         while (!signal.aborted && pending.length) {
           const { tip } = pending.shift()!
-          const value = await fetchJobs(p.source, tip, signal).catch(() => null)
-          if (!signal.aborted) setDetails((previous) => new Map(previous).set(tipKey(tip), value))
+          const value = await fetchJobs(p.source, tip, signal, cursor).catch(() => null)
+          if (!signal.aborted)
+            setDetails((previous) =>
+              JSON.stringify(previous.get(tipKey(tip))) === JSON.stringify(value)
+                ? previous
+                : new Map(previous).set(tipKey(tip), value),
+            )
         }
       }
-      void load()
-      void load()
-      return () => request.abort()
+      let timer: ReturnType<typeof setTimeout>
+      async function cycle() {
+        await Promise.all([load(), load()])
+        if (!signal.aborted && items.length)
+          timer = setTimeout(() => {
+            pending.push(...items)
+            void cycle()
+          }, 30000)
+      }
+      void cycle()
+      return () => {
+        clearTimeout(timer)
+        request.abort()
+      }
     },
   )
   function close() {
@@ -118,24 +177,26 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
             <Icon name="close" />
           </button>
         </div>
-        <a class="home" href="#overview" data-area={!link() ? "current" : undefined}>
+        <a class="home" href="#overview" data-area={!link() && !route() ? "current" : undefined}>
           <Icon name="overview" />
           Overview
         </a>
         <div class="filter">
           <h2>
-            Pipelines <span>{rows().length}</span>
+            Pipelines <span>{sidebar().length}</span>
           </h2>
-          <label>
-            <Icon name="search" />
-            <input
-              type="search"
-              placeholder="Filter pipelines"
-              aria-label="Filter pipelines"
-              value={filter()}
-              onInput={(e) => setFilter(e.currentTarget.value)}
-            />
-          </label>
+          <Show when={sidebar().length > 4}>
+            <label>
+              <Icon name="search" />
+              <input
+                type="search"
+                placeholder="Filter pipelines"
+                aria-label="Filter pipelines"
+                value={filter()}
+                onInput={(e) => setFilter(e.currentTarget.value)}
+              />
+            </label>
+          </Show>
         </div>
         <nav aria-label="Pipelines">
           <details open>
@@ -145,49 +206,24 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
               {org()}
             </summary>
             <For
-              each={rows().filter((r) => r.title.toLowerCase().includes(filter().trim().toLowerCase()))}
+              each={sidebar().filter((r) => r.title.toLowerCase().includes(filter().trim().toLowerCase()))}
               keyed={(r) => r.activation}
               fallback={<p>{p.view ? "No matching pipelines" : p.message}</p>}
             >
               {(r) => (
                 <div class="tree">
-                  <Show
-                    when={r().tip}
-                    fallback={
-                      <Show
-                        when={external(r())}
-                        fallback={
-                          <div
-                            class="leaf"
-                            title={r().listedOnly ? "Only the pipeline name is shared" : "No check yet"}
-                          >
-                            {r().title}
-                          </div>
-                        }
-                      >
-                        {(url) => (
-                          <a
-                            class="leaf"
-                            href={url()}
-                            target="_blank"
-                            rel="noreferrer"
-                            title="Open pull request on GitHub"
-                          >
-                            {r().title} <Icon name="external" />
-                          </a>
-                        )}
-                      </Show>
-                    }
-                  >
+                  <Show when={r().tip} fallback={<div class="leaf">{r().title}</div>}>
                     {(tip) => (
                       <a
                         class="leaf"
-                        href={href(tip())}
-                        data-active={current()?.run === tip().run ? "" : undefined}
+                        href={pageFor(tip())?.history ? runsHref(tip()) : href(tip())}
+                        data-active={selectedPipeline()?.run === tip().run ? "" : undefined}
                       >
-                        <Dot state={tip().state} />
+                        <Icon name="graph" />
                         {r().title}
-                        <span>{tip().subject.commit.slice(0, 7)}</span>
+                        <Show when={pageFor(tip())?.history}>
+                          <span>Runs</span>
+                        </Show>
                       </a>
                     )}
                   </Show>
@@ -214,13 +250,15 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
               <DanubeMark width={25} />
               Overview
             </a>
-            <Icon name="right" />
-            <a href="#overview">{org()}</a>
-            <Show when={current()}>
+            <Show when={selectedPipeline()}>
               {(tip) => (
                 <>
                   <Icon name="right" />
-                  <a href={href(tip())}>{name(tip().subject.registration)}</a>
+                  <a href={pageFor(tip())?.history ? runsHref(tip()) : href(tip())}>{title(tip())}</a>
+                  <Show when={current()}>
+                    <Icon name="right" />
+                    <a href={selection()}>Run {past() ? `#${past()!.number}` : current()!.run.slice(0, 8)}</a>
+                  </Show>
                 </>
               )}
             </Show>
@@ -267,49 +305,58 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
               when={current()}
               fallback={
                 <section class="page browse">
-                  <div class="scope">
-                    <h1>Overview</h1>
-                  </div>
-                  <Show when={link()}>
-                    <p role="status">This check is not among your current branch results.</p>
-                  </Show>
-                  <Show when={active().length}>
-                    <h2>Latest checks</h2>
-                    <For each={active()} keyed={(r) => r.tip.subject.activation}>
-                      {(row) => (
-                        <OverviewCard
-                          title={row().title}
-                          tip={row().tip}
-                          page={details().get(tipKey(row().tip)) ?? undefined}
-                          retry={() => reload((n) => n + 1)}
-                          inspect={!!p.viewer.inspectLatest}
-                          unavailable={details().get(tipKey(row().tip)) === null}
-                        />
-                      )}
-                    </For>
-                  </Show>
-                  <Show when={other().length}>
-                    <h2>Other pipelines</h2>
-                    <div class="other-pipelines">
-                      <For each={other()} keyed={(r) => r.activation}>
-                        {(r) => (
-                          <div>
-                            <Icon name={r().title.startsWith("Pull request #") ? "pull" : "graph"} />
-                            <Show when={external(r())} fallback={<strong>{r().title}</strong>}>
-                              {(url) => (
-                                <a href={url()} target="_blank" rel="noreferrer">
-                                  {r().title} <Icon name="external" />
-                                </a>
-                              )}
-                            </Show>
-                            <span>{r().listedOnly ? "Run details not shared" : "No check yet"}</span>
-                          </div>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
-                  <Show when={!rows().length}>
-                    <p>No pipelines shared yet.</p>
+                  <Show
+                    when={pipeline()}
+                    fallback={
+                      <>
+                        <div class="scope">
+                          <h1>Overview</h1>
+                        </div>
+                        <Show when={link() || route()}>
+                          <p role="status">This check is not among your current branch results.</p>
+                        </Show>
+                        <For each={active()} keyed={(r) => r.tip.subject.activation}>
+                          {(row) => (
+                            <OverviewCard
+                              title={title(row().tip)}
+                              tip={row().tip}
+                              page={pageFor(row().tip)}
+                              retry={() => reload((n) => n + 1)}
+                              inspect={!!p.viewer.inspectLatest}
+                              unavailable={details().get(tipKey(row().tip)) === null}
+                            />
+                          )}
+                        </For>
+                        <For each={sidebar().filter((r) => !r.tip)} keyed={(r) => r.activation}>
+                          {(r) => <p>{r().title} · No check yet</p>}
+                        </For>
+                        <Show when={!sidebar().length}>
+                          <p>No pipelines to follow.</p>
+                        </Show>
+                      </>
+                    }
+                  >
+                    {(tip) => (
+                      <>
+                        <div class="scope">
+                          <h1 class="pipeline-name">{title(tip())}</h1>
+                        </div>
+                        <h2>All runs</h2>
+                        <Show
+                          when={pageFor(tip())?.history}
+                          fallback={
+                            <p role="status">
+                              {details().has(tipKey(tip())) ? "Run history unavailable" : "Loading runs…"}
+                            </p>
+                          }
+                        >
+                          <Show when={route()?.[3]}>
+                            <p role="status">This run is not on the current page.</p>
+                          </Show>
+                          <RunList tip={tip()} data={pageFor(tip())!} before={before()} />
+                        </Show>
+                      </>
+                    )}
                   </Show>
                 </section>
               }
@@ -323,9 +370,19 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
                       source={p.source}
                       tip={t()}
                       job={hash().match(jobSuffix)?.[1]}
-                      data={p.viewer.inspectLatest ? details().get(tipKey(t())) : null}
+                      data={p.viewer.inspectLatest ? selectedPage() : null}
+                      title={title(selectedPipeline()!)}
+                      base={selection()}
+                      number={past()?.number}
+                      pull={past()?.pull}
+                      retry={past()?.retry}
+                      runs={
+                        pageFor(selectedPipeline()!)?.history
+                          ? runsHref(selectedPipeline()!, before())
+                          : undefined
+                      }
                       closeJob={() => {
-                        history.replaceState(null, "", href(t()))
+                        history.replaceState(null, "", selection())
                         setHash(location.hash)
                       }}
                     />
@@ -388,7 +445,18 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
 }
 
 function LiveRun(
-  p: Viewer & { tip: Tip; job?: string; closeJob: () => void; data: LatestJobs | null | undefined },
+  p: Viewer & {
+    tip: Tip
+    title: string
+    base: string
+    runs?: string
+    number?: number
+    pull?: number
+    retry?: boolean
+    job?: string
+    closeJob: () => void
+    data: LatestJobs | null | undefined
+  },
 ) {
   const page = () => p.data
   const message = () =>
@@ -416,7 +484,7 @@ function LiveRun(
   const picked = () => jobs().get(selected() ?? "")
   const graph = createMemo(() => page()?.graph && layout(page()!.graph!.stages))
   function pick(id: string) {
-    location.hash = `${href(p.tip)}/job/${id}`
+    location.hash = `${p.base}/job/${id}`
   }
   function close() {
     const previous = selected()
@@ -443,12 +511,25 @@ function LiveRun(
     >
       <section class="run-head">
         <div class="title">
-          <h1>{name(p.tip.subject.registration)}</h1>
+          <h1 class="pipeline-name">{p.title}</h1>
           <Badge state={p.tip.state} />
+          <Show when={p.runs}>
+            {(url) => (
+              <a class="button history-back" href={url()}>
+                All runs
+              </a>
+            )}
+          </Show>
         </div>
         <div class="meta">
-          <SourceLinks tip={p.tip} graph={page()?.graph} />
-          <span title={p.tip.run}>Run {p.tip.run.slice(0, 8)}</span>
+          <Show when={p.retry}>
+            <span>Rerun</span>
+          </Show>
+          <Show when={p.pull} fallback={<SourceLinks tip={p.tip} graph={page()?.graph} />}>
+            <span>PR #{p.pull}</span>
+            <code>{p.tip.subject.commit.slice(0, 8)}</code>
+          </Show>
+          <span title={p.tip.run}>Run {p.number ? `#${p.number}` : p.tip.run.slice(0, 8)}</span>
           <Show when={page()}>
             {(data) => (
               <span>

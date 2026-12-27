@@ -1,6 +1,6 @@
 import { createSignal, For, onSettled, Show } from "solid-js"
 import { Badge, Dot, Icon, label } from "./ui"
-import { latestJobs, type Activity, type LatestJobs } from "./validation-values"
+import { latestJobs, type Activity, type LatestJobs, type PastRun } from "./validation-values"
 import type { Source } from "./feed"
 import "./live-overview.css"
 
@@ -9,10 +9,13 @@ type Graph = NonNullable<LatestJobs["graph"]>
 export const runHref = (tip: Tip) =>
   `#check/${tip.subject.registration}/${tip.subject.activation}/${tip.subject.commit}`
 export const tipKey = (tip: Tip) => `${tip.run}/${tip.revision}`
-export async function fetchJobs(source: Source, tip: Tip, signal: AbortSignal) {
+export async function fetchJobs(source: Source, tip: Tip, signal: AbortSignal, before = 0) {
   const { subject, run } = tip
   const page = latestJobs.parse(
-    await source.signedEvidence?.({ subject, job: "", read: { kind: "jobs", run }, overview: true }, signal),
+    await source.signedEvidence?.(
+      { subject, job: "", read: { kind: "jobs", run }, overview: true, before },
+      signal,
+    ),
   )
   const context = page.graph?.context
   if (page.run !== run || (context && context.revision !== tip.revision)) throw Error("Check moved")
@@ -21,15 +24,72 @@ export async function fetchJobs(source: Source, tip: Tip, signal: AbortSignal) {
 
 // Links never use a checkout path, arbitrary remote URL, or inferred owner.
 const repoUrl = (repo: string) => `https://github.com/${repo}`
-export function pullUrl(graph: Graph | undefined, row: { registration: string; activation: string }) {
-  const c = graph?.context
-  const pr = c?.pulls?.find(
-    ({ validator: v, number }) =>
-      v.registration === row.registration &&
-      v.activation === row.activation &&
-      v.registration.startsWith(`pr-${number}-`),
+export function pipelineTitle(page: LatestJobs | undefined, fallback: string) {
+  const id = page?.graph?.context?.pipeline
+  return id ? id[0]!.toUpperCase() + id.slice(1) : fallback
+}
+export function runsHref(tip: Tip, before = 0) {
+  return `#runs/${tip.subject.registration}${before ? `/before/${before}` : ""}`
+}
+export function pastHref(tip: Tip, row: PastRun, before = 0) {
+  return row.tip.run === tip.run ? runHref(tip) : `${runsHref(tip, before)}/run/${row.tip.run}`
+}
+export function RunList(p: { tip: Tip; data: LatestJobs; preview?: boolean; before: number }) {
+  const history = () => p.data.history!
+  return (
+    <>
+      <div class="past-runs">
+        <For
+          each={p.preview ? history().items.slice(0, 4) : history().items}
+          keyed={(r) => r.tip.run}
+          fallback={<p>No runs yet.</p>}
+        >
+          {(row) => (
+            <a href={pastHref(p.tip, row(), p.before)}>
+              <strong>#{row().number}</strong>
+              <Badge state={row().tip.state} />
+              <span class="run-event">
+                {row().retry ? "Rerun" : row().pull ? "Pull request" : "Branch update"}
+              </span>
+              <span class="run-ref">
+                <Icon name={row().pull ? "pull" : "branch"} />
+                {row().pull ? `PR #${row().pull}` : row().branch}
+              </span>
+              <code>{row().tip.subject.commit.slice(0, 8)}</code>
+              <span class="history-duration">
+                {row().finished
+                  ? elapsed(Date.parse(row().finished) - Date.parse(row().started))
+                  : "In progress"}
+              </span>
+              <time datetime={row().started} title={new Date(row().started).toString()}>
+                {new Date(row().started).toLocaleString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                  hour: "numeric",
+                  minute: "2-digit",
+                })}
+              </time>
+              <Icon name="right" />
+            </a>
+          )}
+        </For>
+      </div>
+      <Show when={!p.preview && (p.before || history().before)}>
+        <div class="paging">
+          <Show when={p.before}>
+            <a class="button" href={runsHref(p.tip)}>
+              Newest runs
+            </a>
+          </Show>
+          <Show when={history().before}>
+            <a class="button" href={runsHref(p.tip, history().before)}>
+              Older runs
+            </a>
+          </Show>
+        </div>
+      </Show>
+    </>
   )
-  return c?.repository && pr ? `${repoUrl(c.repository)}/pull/${pr.number}` : undefined
 }
 export function SourceLinks(p: { tip: Tip; graph?: Graph }) {
   const repo = () => p.graph?.context?.repository
@@ -37,39 +97,12 @@ export function SourceLinks(p: { tip: Tip; graph?: Graph }) {
   const sha = () => p.tip.subject.commit
   return (
     <div class="source-links">
-      <Show when={repo()}>
-        {(r) => (
-          <a href={repoUrl(r())} target="_blank" rel="noreferrer" title="Open repository on GitHub">
-            {r()} <Icon name="external" />
-          </a>
-        )}
-      </Show>
       <Show when={branch()}>
         {(b) => (
-          <Show
-            when={
-              repo() &&
-              b()
-                .split("/")
-                .every((part) => part && part !== "." && part !== "..")
-            }
-            fallback={
-              <span>
-                <Icon name="branch" />
-                {b()}
-              </span>
-            }
-          >
-            <a
-              href={`${repoUrl(repo()!)}/tree/${b().split("/").map(encodeURIComponent).join("/")}`}
-              target="_blank"
-              rel="noreferrer"
-              title="Open branch on GitHub"
-            >
-              <Icon name="branch" />
-              {b()}
-            </a>
-          </Show>
+          <span>
+            <Icon name="branch" />
+            {b()}
+          </span>
         )}
       </Show>
       <Show when={repo()} fallback={<code title={sha()}>{sha().slice(0, 12)}</code>}>
@@ -144,6 +177,14 @@ export function OverviewCard(p: {
   const graph = () => p.page?.graph
   const context = () => graph()?.context
   const link = () => runHref(p.tip)
+  const number = () => p.page?.history?.items.find((i) => i.tip.run === p.tip.run)?.number
+  const rerun = () =>
+    p.page?.history?.items.find(
+      (i) =>
+        i.retry &&
+        i.tip.subject.activation === p.tip.subject.activation &&
+        i.tip.subject.commit === p.tip.subject.commit,
+    )
   const jobs = () => {
     const page = p.page
     if (!page) return []
@@ -163,85 +204,103 @@ export function OverviewCard(p: {
       .join(" · ")
   }
   return (
-    <article class="check-card" data-result={p.tip.state}>
-      <div class="check-lead">
-        <div class="check-origin">
-          <div class="check-title">
-            <a href={link()}>{p.title}</a>
-            <a href={link()} aria-label={`View ${p.title} run: ${label(p.tip.state)}`}>
-              <Badge state={p.tip.state} />
-            </a>
-            <a class="run-number" href={link()} title={p.tip.run}>
-              Run {p.tip.run.slice(0, 8)}
-            </a>
-          </div>
-          <Show when={context()?.repository && context()?.title}>
-            {(title) => (
-              <a
-                class="change-title"
-                href={`${repoUrl(context()!.repository!)}/commit/${p.tip.subject.commit}`}
-                target="_blank"
-                rel="noreferrer"
-              >
-                <bdi>{title()}</bdi> <Icon name="external" />
-              </a>
-            )}
-          </Show>
-          <div class="trigger">
-            <Show when={context()}>
-              {(c) => <span>{c().tracked ? "Branch update" : "Branch check"}</span>}
-            </Show>
-            <SourceLinks tip={p.tip} graph={graph()} />
-          </div>
-        </div>
-        <Show when={context()}>{(c) => <RunTime context={c()} pending={p.tip.state === "pending"} />}</Show>
-        <a class="button" href={link()}>
-          View run <Icon name="right" />
-        </a>
+    <article class="pipeline-entry">
+      <div class="pipeline-bar">
+        <h2>
+          <a href={p.page?.history ? runsHref(p.tip) : link()}>{p.title}</a>
+        </h2>
+        <span>{context()?.repository}</span>
+        <Show when={p.page?.history}>
+          <a class="button" href={runsHref(p.tip)}>
+            All runs <Icon name="right" />
+          </a>
+        </Show>
       </div>
-      <Show
-        when={jobs().length}
-        fallback={
-          <p role="status">
-            {!p.inspect
-              ? "Job details not shared"
-              : p.unavailable
-                ? "Job details unavailable"
-                : p.page
-                  ? "No jobs shared"
-                  : "Loading jobs…"}{" "}
-            <Show when={p.unavailable}>
-              <button class="button" onClick={p.retry}>
-                Reload details
-              </button>
+      <div class="check-card">
+        <div class="check-lead">
+          <div class="check-origin">
+            <div class="check-title">
+              <a href={link()}>Original check</a>
+              <Badge state={p.tip.state} />
+              <span class="run-number" title={p.tip.run}>
+                Run {number() ? `#${number()}` : p.tip.run.slice(0, 8)}
+              </span>
+              <Show when={rerun()}>
+                {(r) => (
+                  <a class="retry-link" href={pastHref(p.tip, r())}>
+                    Latest rerun #{r().number} <Badge state={r().tip.state} />
+                    <Icon name="right" />
+                  </a>
+                )}
+              </Show>
+            </div>
+            <Show when={context()?.title}>
+              {(title) => (
+                <div class="change-title">
+                  <bdi>{title()}</bdi>
+                </div>
+              )}
             </Show>
-          </p>
-        }
-      >
-        <div class="job-rollup">
-          <strong>{graph() ? "Jobs" : "Shared jobs"}</strong>
-          <span>{counts()}</span>
+            <div class="trigger">
+              <Show when={context()?.tracked}>
+                <span>Branch update</span>
+              </Show>
+              <SourceLinks tip={p.tip} graph={graph()} />
+            </div>
+          </div>
+          <Show when={context()}>{(c) => <RunTime context={c()} pending={p.tip.state === "pending"} />}</Show>
+          <a class="button" href={link()}>
+            View run <Icon name="right" />
+          </a>
         </div>
-        <nav class="job-links" aria-label={`${p.title} jobs`}>
-          <For each={jobs()} keyed={(j) => j.job}>
-            {(j) => {
-              const state = () => j().outcome ?? j().state
-              return (
-                <a
-                  href={`${link()}/job/${j().job}`}
-                  data-result={state()}
-                  title={`${j().job} · ${label(state())}`}
-                  aria-label={`${j().job}: ${label(state())}`}
-                >
-                  <Show when={state() !== "blocked"} fallback={<span class="blocked-mark" />}>
-                    <Dot state={state()} />
-                  </Show>
-                  {j().job}
-                </a>
-              )
-            }}
-          </For>
-        </nav>
+        <Show
+          when={jobs().length}
+          fallback={
+            <p role="status">
+              {!p.inspect
+                ? "Job details not shared"
+                : p.unavailable
+                  ? "Job details unavailable"
+                  : p.page
+                    ? "No jobs shared"
+                    : "Loading jobs…"}{" "}
+              <Show when={p.unavailable}>
+                <button class="button" onClick={p.retry}>
+                  Reload details
+                </button>
+              </Show>
+            </p>
+          }
+        >
+          <div class="job-rollup">
+            <strong>{graph() ? "Jobs" : "Shared jobs"}</strong>
+            <span>{counts()}</span>
+          </div>
+          <nav class="job-links" aria-label={`${p.title} jobs`}>
+            <For each={jobs()} keyed={(j) => j.job}>
+              {(j) => {
+                const state = () => j().outcome ?? j().state
+                return (
+                  <a
+                    href={`${link()}/job/${j().job}`}
+                    data-result={state()}
+                    title={`${j().job} · ${label(state())}`}
+                    aria-label={`${j().job}: ${label(state())}`}
+                  >
+                    <Show when={state() !== "blocked"} fallback={<span class="blocked-mark" />}>
+                      <Dot state={state()} />
+                    </Show>
+                    {j().job}
+                  </a>
+                )
+              }}
+            </For>
+          </nav>
+        </Show>
+      </div>
+      <Show when={p.page?.history}>
+        <h3>Recent runs</h3>
+        <RunList tip={p.tip} data={p.page!} preview before={0} />
       </Show>
     </article>
   )

@@ -126,6 +126,16 @@ pub fn latest_job_access(roster: Roster, login: CheckLogin, validator: BranchVal
     job: str, recipe: str) -> Option<DiagnosticAccess> {
     if login.inspect_latest != .Some(true) || !valid_check_login(login) || !login.follow.contains(validator) ||
         !token(job) || job.len() > 32 || !digest(recipe) { return .None }
+    listed_diagnostic(roster,login,validator,job,recipe)
+}
+
+/// Intersection only. A separate local owner history grant is required.
+pub fn listed_history_job(roster:Roster, login:CheckLogin, validator:BranchValidator, job:str, recipe:str) -> bool {
+    login.inspect_latest == .Some(true) && valid_check_login(login) && token(job) && job.len() <= 32 && digest(recipe) &&
+        listed_diagnostic(roster,login,validator,job,recipe).is_some()
+}
+
+priv fn listed_diagnostic(roster:Roster, login:CheckLogin, validator:BranchValidator, job:str, recipe:str) -> Option<DiagnosticAccess> {
     let who = member(roster,login.person) ?? return .None
     if enrolled_login(who).is_none() { return .None }
     let allowed: Option<DiagnosticAccess> = .None

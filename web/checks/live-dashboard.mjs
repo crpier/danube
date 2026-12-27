@@ -29,6 +29,7 @@ const jobs = ["build", "test"].map((job) => ({
 const pull = { registration: "pr-1-" + "e".repeat(64), activation: "e".repeat(64) }
 const context = {
   tracked: true,
+  pipeline: "project",
   title: "Merge pull request #1 from example/ci-improvements",
   repository: "example/project",
   revision: 3,
@@ -44,6 +45,29 @@ const graph = {
     { label: "Verify", nodes: [{ id: "test", needs: ["build"] }] },
   ],
 }
+const past = (number, id, pr = 0, retry = false) => ({
+  number,
+  started: context.started,
+  finished: context.finished,
+  retry,
+  branch: "main",
+  pull: pr,
+  tip: { ...latest, run: id, subject: pr ? { ...pull, commit: "d".repeat(40) } : subject },
+  jobs: jobs.map((j) => ({ status: { ...j.status, run: id }, access: "status" })),
+  graph: { branch: "main", stages: graph.stages },
+})
+const history = {
+  items: [past(21, "retry", 0, true), past(20, run), past(19, "review", 1), past(18, "review-old", 1)],
+  before: 18,
+}
+assert(
+  !latestJobs.safeParse({
+    run,
+    jobs,
+    graph,
+    history: { ...history, items: [history.items[0], history.items[0]] },
+  }).success,
+)
 assert(!latestJobs.safeParse({ run, jobs: jobs.slice(1), graph }).success)
 assert(!latestJobs.safeParse({ run, jobs, graph: { ...graph, stages: [...graph.stages].reverse() } }).success)
 for (const repository of [
@@ -118,7 +142,13 @@ try {
               json: {},
             })
           assert.deepEqual(body.subject, subject)
-          if (body.read.kind === "jobs") return respond({ run, jobs, graph })
+          if (body.read.kind === "jobs")
+            return respond({
+              run,
+              jobs,
+              graph,
+              history: body.before ? { items: [past(17, "earlier", 1)], before: 0 } : history,
+            })
           assert.equal(body.job, "test")
           return respond({
             coverage: "complete",
@@ -135,21 +165,17 @@ try {
       })
       await page.goto("https://ci.example.org/")
       try {
-        await page.getByText("Branch update").waitFor()
+        await page.locator(".trigger").getByText("Branch update").waitFor()
         const checks = page.locator(".check-card")
         assert.equal(
           await checks.locator("a:has(code)").getAttribute("href"),
           `https://github.com/example/project/commit/${subject.commit}`,
         )
-        assert.equal(
-          await checks.getByText("main").getAttribute("href"),
-          "https://github.com/example/project/tree/main",
-        )
-        assert.equal(
-          await page.locator(".other-pipelines a").getAttribute("href"),
-          "https://github.com/example/project/pull/1",
-        )
-        await page.getByText("16m 24s").waitFor()
+        assert.equal(await page.locator("a[target=_blank]").count(), 1)
+        assert.equal(await page.locator(".pipeline-bar h2").innerText(), "Project")
+        assert.equal(await page.getByText("Other pipelines").count(), 0)
+        assert.equal(await page.locator(".past-runs a").count(), 4)
+        await page.locator(".check-time").getByText("16m 24s").waitFor()
         await page.getByText("Merge pull request", { exact: false }).waitFor()
         await page.getByRole("button", { name: "Dashboard updates" }).click()
         await page

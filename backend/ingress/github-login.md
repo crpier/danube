@@ -88,3 +88,26 @@ This shares the public repository name, the first subject line if available
 from the local mirror, and matching public pull request links for registrations
 in the reader's directory. It does not grant PR run access. No GitHub query,
 commit body, email, installation credential or local path goes to the client.
+
+### Owner-only pipeline history
+
+For a personal installation, `dashboard-history.json` is a separate, optional
+status-only grant (regular controller state file, owner-only mode 0600, max
+4096 bytes). The operator must explicitly approve the account, installation,
+roster revision, pipeline and every registration plus activation. Example
+(placeholders stand for complete approved digests):
+
+```json
+{"user":123,"installation":"INSTALLATION","roster":"ROSTER","pipeline":"build","validators":[{"registration":"ci","activation":"ACTIVATION"}]}
+```
+
+This requires `local_owner`, a matching public repository opt-in, a followed
+branch with full graph access and live directory membership for every entry.
+All jobs must independently match listed recipe rules. Only the exact pinned
+registrations in the current recovery generation are included. No discovery
+of unrelated local runs, inherited runs or automatically created PRs. Review
+additional PR registrations individually. Remove the file to stop new reads.
+`overview` jobs responses can include 16 run summaries with status-only graphs;
+`before` pages backward by admission number. These are stored run projections,
+not reissued verdicts. The original followed check remains the only source of
+latest-job reports and logs. No new mutation rights or public endpoint.

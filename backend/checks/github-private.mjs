@@ -441,7 +441,7 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
     writeFileSync(
       join(input, "expected"),
       JSON.stringify({
-        name: `Danube-${verdict.subject.activation}`,
+        name: `Danube CI - check - ${verdict.subject.merge_group ? "Merge queue" : verdict.subject.registration === "private" ? "main" : "PR #42"}`,
         head_sha: verdict.subject.commit,
         ...(process.env.DANUBE_TEST_PULL_SYNC === "1" && {
           details_url: `https://ci.example.test/#check/${verdict.subject.registration}/${verdict.subject.activation}/${verdict.subject.commit}`,

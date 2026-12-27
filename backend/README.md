@@ -6761,7 +6761,9 @@ The command reports the **original terminal branch, PR or group verdict** for an
 active App registration without imported artifacts. It excludes schedules,
 linked reruns and runs inherited from a backup. The controller determines
 the verdict and destination. The request to GitHub contains the check name
-`Danube-ACTIVATION`, commit, opaque correlation digest, completed status
+`Danube CI - main` or `Danube CI - PR #42` (with the pipeline name
+inserted when it differs from the repository name), commit, opaque
+activation-bound correlation digest, completed status
 and `success`, `failure` or `cancelled`. It includes no logs or checkout
 paths. The CLI exit code describes delivery: 0 confirmed (including a
 failed build), 3 unconfirmed, 2 invalid or unavailable. Read
@@ -6780,7 +6782,10 @@ branch tip or exact PR or queue head and base, and the original verdict. It
 commits `unknown` before the POST.
 The branch can move after observation; the create always names the tested
 SHA. Recovery requires one completed check with the expected App, canonical
-URL, SHA, name, correlation digest and conclusion. An empty listing after a
+URL, SHA, name, correlation digest and conclusion. Existing confirmed checks
+are not renamed. Recovery can still inspect an old `Danube-ACTIVATION` name.
+An existing check on the same SHA with a matching display name blocks a
+second creation, even across activations. An empty listing after a
 possible write never authorizes another POST. This can leave a receipt
 unknown indefinitely, including a crash immediately before sending.
 GitHub limits listings to the latest 1,000 check suites per ref. A confirmed

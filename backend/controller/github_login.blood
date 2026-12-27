@@ -235,7 +235,7 @@ priv fn remembered_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Reque
         kept.push(GithubReader { binding:binding.clone(),reader:reader.clone() })
         store.github = kept
     })
-    let response = workspace_read(state,reader,roster,b.roster,req,browser.workspace,true).with_header("Danube-Login","github")
+    let response = workspace_read(state,reader,roster,b.roster,req,browser.workspace,true,if b.local_owner { b.user } else { 0 }).with_header("Danube-Login","github")
     if !cookie.is_empty() { return .Some(response.with_header("Set-Cookie",cookie)) }
     .Some(response)
 }

@@ -162,6 +162,7 @@ const dashboardGraph = z.strictObject({
     .strictObject({
       started: timestamp,
       finished: timestamp.optional(),
+      pipeline: token.optional(),
       tracked: z.boolean(),
       revision: z.int().positive().max(64),
       title: z.string().min(1).max(256).optional(),
@@ -190,7 +191,7 @@ const dashboardGraph = z.strictObject({
     .max(16),
 })
 
-export const latestJobs = z
+const runJobs = z
   .strictObject({
     run: token,
     graph: dashboardGraph.optional(),
@@ -214,4 +215,32 @@ export const latestJobs = z
     }
     return seen.size === visible.size
   })
+const pastRun = z
+  .strictObject({
+    number: z.int().positive(),
+    started: timestamp,
+    finished: z.union([timestamp, z.literal("")]),
+    retry: z.boolean(),
+    branch: z.string().min(1).max(160),
+    pull: z.int().nonnegative(),
+    tip: verdict,
+    jobs: runJobs.shape.jobs,
+    graph: dashboardGraph,
+  })
+  .refine(
+    (row) =>
+      row.graph.branch === row.branch &&
+      row.jobs.every((j) => j.access === "status") &&
+      runJobs.safeParse({ run: row.tip.run, graph: row.graph, jobs: row.jobs }).success,
+  )
+const historyPage = z
+  .strictObject({ items: z.array(pastRun).max(16), before: z.int().nonnegative() })
+  .refine(
+    ({ items, before }) =>
+      items.every((r, i) => !i || items[i - 1]!.number > r.number) &&
+      new Set(items.map((r) => r.tip.run)).size === items.length &&
+      (!before || items.at(-1)?.number === before),
+  )
+export const latestJobs = runJobs.safeExtend({ history: historyPage.optional() })
+export type PastRun = z.output<typeof pastRun>
 export type LatestJobs = z.output<typeof latestJobs>
