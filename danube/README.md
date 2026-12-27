@@ -106,3 +106,99 @@ This tests intake, not permission to run incoming code. The PR can still
 change tests, application code and build configuration. The workspace profile
 is for trusted inputs only. Never expose the development API publicly, point
 this fixture at a real installation, or treat an intake receipt as a verdict.
+
+## Automatic same-repository checks
+
+Use only with **trusted push access**. This mode checks the latest observed
+head, not every intermediate commit. It polls GitHub through a dedicated App;
+it does not require public ingress, GitHub Actions, or an exposed controller.
+The [offline App exercise](../backend/checks/github-private.mjs) uses a local
+provider, synthetic keys, real Git, controller, worker and check receipts:
+
+```bash
+# In backend/ with the development executables and Alpine worker installed:
+DANUBE_TEST_PULL_SYNC=1 node checks/github-private.mjs
+```
+
+### Bind the validator once
+
+1. Prepare a dedicated controller, supervisor and workspace worker. Keep the
+   trusted definition checkout separate from an empty private Git mirror.
+   For a remote worker, use a [worker-initiated SSH link](../backend/README.md#worker-initiated-ssh)
+   enrolled for the workspace image with `--budget bulk-build`. Select the
+   approved link and image when registering; do not combine link and local
+   worker settings. Test the actual server before enabling polling.
+2. Use an authorized single-repository App installation for `crpier/danube`
+   with Contents read and Pull requests read. Checks write is optional. Set
+   the usual trusted `DANUBE_BACKEND`, state and worker settings. In the
+   **mirror**, run the launcher from a reviewed, immutable checkout:
+
+   ```bash
+   /trusted/danube/github DEFINITION_SHA APP_ID INSTALLATION_ID --plan
+   # Review the registration, grants, worker, evaluator and all nine jobs.
+   /trusted/danube/github DEFINITION_SHA APP_ID INSTALLATION_ID --expect ACTIVATION
+   ```
+
+3. Install the [App read key](../backend/README.md#check-a-branch-through-a-github-app)
+   for the `self` activation. Only if publishing is authorized, install a
+   separate [reporting key](../backend/README.md#report-a-github-app-check).
+   Use regular, single-link mode 0600 files. The controller and operator
+   must share the same private state. Never copy these keys to workers.
+4. From the mirror, run `"$DANUBE_BACKEND/pull-cycle" self ACTIVATION --check`.
+   This **can start builds**. The first cycle discovers and admits new heads;
+   subsequent cycles reuse pending and terminal verdicts. Use `--publish`
+   instead to also send terminal results to GitHub. Requires Bash, jq and
+   flock. The script briefly stages the corresponding parent key at the
+   child activation's expected path. It refuses to overwrite a file left by
+   an interruption. Stop the service and inspect stale keys before recovery.
+
+`danube pulls self ACTIVATION --same-repository` is the registration-only
+step. It verifies the App installation, scopes and revokes a read token,
+then derives validators from the retained branch snapshot. No PR can change
+the validator, worker, grants, fixed recipes or GitHub account. It can change
+**executable inputs**, including build configuration and tests. The dependency
+lock is pinned in the image; a lock-only change is not tested as a new image.
+The first 100 open PRs fit the development listing; a larger or inconsistent
+listing fails closed. Forks, removed sources and other base branches are
+ignored. Moving `main` creates a new context, never a new definition. Pausing
+a child applies only to its current base. Old registrations and evidence are
+retained. Stop the service to stop future discovery and separately drain
+already admitted work. There is no automatic garbage collection.
+
+### Run continuously
+
+Use [the user services](../backend/README.md#optional-systemd-user-services).
+Point `~/.local/share/danube/github/self` at the private mirror. In the
+private `~/.config/danube/github-self.env` file set
+`DANUBE_GITHUB_ACTIVATION=ACTIVATION` and `DANUBE_PULL_MODE=--check` (or
+`--publish`). Link and start the bundled `danube-pulls@self.service` template.
+It runs one cycle at startup and again 60 seconds after each exit. Inspect
+failures with `journalctl --user -u danube-pulls@self.service`.
+
+For **merged revisions**, independently run `danube poll self --track ACTIVATION
+--interval 60` in the same mirror, or use `danube-track@self.service` with
+its `git/self` mirror link and `track-self.env` activation. Optionally start
+`danube-github-check@self.service` for authorized branch reporting. Never
+promote a PR check as evidence for `main`. These checks use per-activation
+names, not a stable protected-branch context.
+
+For optional Details links, put just the dedicated viewer origin, e.g.
+`https://ci.example.test`, in the controller's private
+`$DANUBE_STATE/github-details-origin` file. Enabling this discloses the
+origin, registration name, activation and commit to GitHub. A link suggests
+a selection; it contains no credential and changes no grant. A viewer still
+needs separately authorized access to that registration. The signed workspace
+will not silently substitute a newer head for the linked result.
+
+### Stage, but do not deploy, a main candidate
+
+From the registered mirror, run the **trusted** `danube/stage-main ACTIVATION
+/private/inbox` against an existing mode 0700 inbox. It reads the live branch,
+requires the original passing verdict and all nine reports, checks the fixed
+inputs, pipeline and dependency lock against the mirror, verifies identical
+package and verify artifacts and checks the live tip again before publishing
+an archive and receipt together. A changed recipe or lock needs a review and
+new pins. Staging does not unpack the archive, change a running installation,
+grant deployment authority or prove that a later deployment is still current.
+Keep the inbox private and outside Git. A deployment supervisor must separately
+check authorization, freshness, compatibility, backups and rollback readiness.
