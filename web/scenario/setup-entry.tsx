@@ -68,7 +68,7 @@ export function FirstSetup() {
   return (
     <Setup
       source={source}
-      tools={tools}
+      tools={"scenarioControls" in document.documentElement.dataset ? tools : null}
       events={() => {
         const items = source.options()
         return (

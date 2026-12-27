@@ -65,6 +65,9 @@ function watchProgress() {
   }, 500)
 }
 function Tools() {
+  if (!("scenarioControls" in document.documentElement.dataset)) {
+    return <Show when={mode() === "Signed out"}><Login /></Show>
+  }
   let dialog!: HTMLDialogElement
   const [reads, measure] = createSignal("")
   const navigate = useInRouter() ? useNavigate() : undefined

@@ -33,9 +33,7 @@
   --nav-accent: #dbb68a;
   --chosen: #3d4140;
   --chosen-ink: #ffe5c4;
-  --foot: #192125;
   --terminal: #171e22;
-  --live: #8edfc1;
 
   --running: #215fb4;
   --queued: #704eaa;
@@ -75,7 +73,6 @@
   --nav: #11171b;
   --nav-field: #283237;
   --nav-line: #39444a;
-  --foot: #111719;
   --green: #6bd5a0;
   --mint: #18392e;
   --red: #ff959c;
@@ -87,7 +84,6 @@
 }
 /* These surfaces stay dark even in light mode. */
 aside,
-footer,
 .terminal,
 .log {
   --running: #8ac2ff;
@@ -128,9 +124,7 @@ footer,
   --nav-accent: #d86d63;
   --chosen: #2b2323;
   --chosen-ink: #fff3ec;
-  --foot: #120e0f;
   --terminal: #0d090a;
-  --live: #dacec1;
   --running: #a5c9df;
   --queued: #bcb4b7;
   --green: #f4e3d3;
@@ -144,7 +138,7 @@ footer,
   --warn-dot: #ebc486;
   --fail-dot: #bf3124;
 }
-.blood :is(aside,footer,.terminal,.log) {
+.blood :is(aside,.terminal,.log) {
   --focus: #f39786;
   --running: #a5c9df;
   --queued: #bcb4b7;

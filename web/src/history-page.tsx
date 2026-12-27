@@ -210,6 +210,12 @@ function Runs(p: {
   columns: Column[]
 }) {
   const filters = () => p.search.filters
+  const [showFilters, setShowFilters] = createSignal(false)
+  const activeFilters = () => {
+    const { status, ref, actor, day } = filters()
+    return [status !== "all", ref, actor, day].filter(Boolean).length
+  }
+  let search!: HTMLInputElement
   const change = (patch: Partial<Filters>) => p.update({ filters: { ...filters(), ...patch } })
   const refresh = () => change({})
   const move = (after: string | null) => {
@@ -240,59 +246,81 @@ function Runs(p: {
             type="search"
             autocomplete="off"
             maxlength={160}
+            ref={(el) => {
+              search = el
+            }}
             aria-label="Search runs"
-            placeholder={expanded() ? "#run, commit, message or error" : "Run number"}
+            placeholder={expanded() ? "Search runs…" : "Run number"}
             value={filters().term}
             onInput={(e) => change({ term: e.currentTarget.value })}
           />
         </label>
-        <select
-          aria-label="Run state"
-          value={filters().status}
-          onChange={(e) => change({ status: e.currentTarget.value as Filters["status"] })}
+        <button
+          class="button filter-toggle"
+          aria-expanded={showFilters() ? "true" : "false"}
+          aria-controls="run-filters"
+          onClick={() => setShowFilters(!showFilters())}
         >
-          <option value="all">All states</option>
-          <option value="active">Active</option>
-          <Show when={expanded()}>
-            <option value="awaiting_retry">Awaiting retry</option>
-            <option value="stopping">Stopping</option>
-          </Show>
-          <option value="failed">Failed runs</option>
-          <option value="succeeded">Passed runs</option>
-          <option value="cancelled">Cancelled runs</option>
-        </select>
-        <Show when={p.pipeline?.branches?.length}>
-          <select
-            aria-label="Branch"
-            value={filters().ref}
-            onChange={(e) => change({ ref: e.currentTarget.value })}
-          >
-            <option value="">All branches</option>
-            <For each={p.pipeline?.branches?.map((b) => b.ref)}>
-              {(ref) => <option value={ref}>{ref}</option>}
-            </For>
-          </select>
-        </Show>
-        <Show when={expanded()}>
-          <input
-            aria-label="Actor"
-            placeholder="Actor"
-            autocomplete="off"
-            maxlength={100}
-            value={filters().actor}
-            onInput={(e) => change({ actor: e.currentTarget.value })}
-          />
-          <input
-            type="date"
-            aria-label="Started on (UTC)"
-            title="Started on (UTC)"
-            value={filters().day}
-            onChange={(e) => change({ day: e.currentTarget.value })}
-          />
-        </Show>
-        <button class="button" onClick={() => p.update({ filters: clearFilters })}>
-          Clear
+          <Icon name="settings" /> Filters
+          <Show when={activeFilters()}>{(n) => <span class="count">{n()}</span>}</Show>
         </button>
+        <Show when={filters().term || activeFilters()}>
+          <button
+            class="button"
+            onClick={() => {
+              p.update({ filters: clearFilters })
+              search.focus()
+            }}
+          >
+            Clear
+          </button>
+        </Show>
+        <div id="run-filters" hidden={!showFilters()}>
+          <select
+            aria-label="Run state"
+            value={filters().status}
+            onChange={(e) => change({ status: e.currentTarget.value as Filters["status"] })}
+          >
+            <option value="all">All states</option>
+            <option value="active">Active</option>
+            <Show when={expanded()}>
+              <option value="awaiting_retry">Awaiting retry</option>
+              <option value="stopping">Stopping</option>
+            </Show>
+            <option value="failed">Failed runs</option>
+            <option value="succeeded">Passed runs</option>
+            <option value="cancelled">Cancelled runs</option>
+          </select>
+          <Show when={p.pipeline?.branches?.length}>
+            <select
+              aria-label="Branch"
+              value={filters().ref}
+              onChange={(e) => change({ ref: e.currentTarget.value })}
+            >
+              <option value="">All branches</option>
+              <For each={p.pipeline?.branches?.map((b) => b.ref)}>
+                {(ref) => <option value={ref}>{ref}</option>}
+              </For>
+            </select>
+          </Show>
+          <Show when={expanded()}>
+            <input
+              aria-label="Actor"
+              placeholder="Actor"
+              autocomplete="off"
+              maxlength={100}
+              value={filters().actor}
+              onInput={(e) => change({ actor: e.currentTarget.value })}
+            />
+            <input
+              type="date"
+              aria-label="Started on (UTC)"
+              title="Started on (UTC)"
+              value={filters().day}
+              onChange={(e) => change({ day: e.currentTarget.value })}
+            />
+          </Show>
+        </div>
       </div>
       <Show when={p.error}>
         <div class="notice" role="status">

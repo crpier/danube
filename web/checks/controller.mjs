@@ -22,7 +22,7 @@ async function exercise(browser, slow, name) {
   const button = (name) => p.getByRole("button", { name, exact: true })
   const live = () =>
     p
-      .locator("footer")
+      .locator(".feed-status")
       .getByText(/Activity live · Run live/)
       .waitFor()
   const count = (path) => h.requests.filter((r) => r.path === path).length
@@ -123,24 +123,24 @@ async function exercise(browser, slow, name) {
       await see("Activity disconnected")
       await p.locator(".notice").filter({ hasText: "Activity stale" }).waitFor({ timeout: 16000 })
       await p
-        .locator("footer")
+        .locator(".feed-status")
         .getByText(/Run live/)
         .waitFor()
       assert.equal(count(run + "/events"), 2)
       await p
-        .locator("footer")
+        .locator(".feed-status")
         .getByText(/Polling/)
         .waitFor({ timeout: 16000 })
       h.state.buffer = false
       await p
-        .locator("footer")
+        .locator(".feed-status")
         .getByText(/Activity live · Run live/)
         .waitFor({ timeout: 15000 })
     } else {
       h.state.faults = 2
       for (const res of h.streams.get("/activity")) res.end()
       await p
-        .locator("footer")
+        .locator(".feed-status")
         .getByText(/Polling/)
         .waitFor()
       assert(h.requests.filter((r) => r.path === "/activity/events").every((r) => r.after === "w1"))

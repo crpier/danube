@@ -19,6 +19,10 @@
   color: var(--nav-ink);
   font-weight: 510;
 }
+/* Align leafless pipelines with expandable siblings without a dummy control. */
+.tree-line > a:first-child {
+  margin-left: 30px;
+}
 .tree-line button {
   justify-content: center;
   flex: none;
@@ -223,11 +227,25 @@
 .criteria {
   margin: 12px 0;
 }
-.criteria > input:not([type="date"]) {
-  width: 104px;
+.criteria .button {
+  min-height: 36px;
+}
+.filter-toggle[aria-expanded="true"] {
+  border-color: var(--focus);
+  color: var(--accent);
+}
+#run-filters:not([hidden]) {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#run-filters > * {
+  flex: 1 1 140px;
 }
 .query {
-  flex: 1 1 232px;
+  flex: 1 1 0;
+  min-width: 115px;
   color: var(--sub);
 }
 .browse .query input {
@@ -340,8 +358,7 @@
   }
 }
 @container (max-width:480px) {
-  .scope h1,
-  .query {
+  .scope h1 {
     flex-basis: 100%;
   }
   .scope select {
@@ -356,11 +373,8 @@
   .sections {
     gap: 14px;
   }
-  .criteria > * {
-    flex-grow: 1;
-  }
-  .criteria > input[type="date"] {
-    max-width: 100%;
+  .criteria:has(> button + button) .query {
+    flex-basis: 100%;
   }
   .outcomes a {
     width: 26px;

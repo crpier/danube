@@ -893,12 +893,6 @@
   .blood .line :is(time, span) {
     color: var(--sub);
   }
-  .blood footer .stale {
-    color: var(--amber);
-  }
-  .blood footer button:not(.stale) .icon {
-    color: var(--nav-accent);
-  }
   .blood .notice {
     background: var(--cream);
     border-radius: var(--control-radius);

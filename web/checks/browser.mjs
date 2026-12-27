@@ -21,6 +21,11 @@ async function open(width) {
   const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: "reduce" })
   page.setDefaultTimeout(4000)
   page.on("pageerror", (e) => errors.push(e.message))
+  await page.addInitScript(() => {
+    const url = new URL(location.href)
+    url.searchParams.set("controls", "1")
+    history.replaceState(history.state, "", url)
+  })
   await page.addInitScript(() =>
     document.addEventListener("securitypolicyviolation", (e) =>
       console.error(`CSP: ${e.effectiveDirective} ${e.blockedURI}`),
@@ -90,7 +95,6 @@ async function workflow(width) {
       [read(".graph .edges", "stroke"), token("pass-dot")],
       [read("aside .dot.active", "color"), token("running")],
       [read("aside .dot.clock", "color"), token("queued")],
-      [read("footer button", "color"), token("live")],
       [read(".graph .node", "backgroundImage"), "none"],
       [read("aside .tree-line a", "fontStyle"), "normal"],
       [read("aside .dot.active .icon", "filter"), "none"],
@@ -191,6 +195,9 @@ async function workflow(width) {
   const filter = p.getByLabel("Filter pipelines")
   await filter.fill("store")
   assert.equal(await p.locator(".leaf").count(), 2)
+  const idle = p.locator("aside .tree").filter({ hasText: "soak" })
+  assert.equal(await idle.locator("a").innerText(), "soak")
+  assert.equal(await idle.locator("button, b, .leaf").count(), 0)
   const sidebar = await p.locator("aside").elementHandle()
   await p.locator('a.leaf[href$="r190"]').click()
   await see("Run #190")
@@ -235,10 +242,10 @@ async function workflow(width) {
   await p.locator(".attention.retry").click()
   await see("Expected 200, got 503")
   await button("Replay").click()
-  await see("3/3 workers")
+  await p.locator("aside .server").filter({ hasText: "3 of 3 workers online" }).waitFor({ state: "attached" })
   assert.equal(await p.locator(".inspector").count(), 0)
   assert.equal(await p.locator(".leaf").count(), 2)
-  await p.locator("footer a").filter({ hasText: "2/3 workers" }).waitFor({ timeout: 7000 })
+  await p.locator("aside .server").filter({ hasText: "2 of 3 workers online" }).waitFor({ state: "attached", timeout: 7000 })
   await p.locator('a.leaf[href$="r190"]').waitFor({ state: "attached" })
   assert.equal(await p.locator(".inspector").count(), 0)
   assert.equal(await p.locator("main h1").innerText(), "Run #184")
@@ -279,7 +286,8 @@ async function workflow(width) {
   await p.locator(".directory .outcomes a").first().click()
   await see("Run #184")
   await see("Validation passed")
-  await p.locator("footer a").click()
+  if (width < 860) await button("Open navigation").click()
+  await p.locator("aside .server").click()
   await see("Workers online")
   await scan("server")
   await p.goBack()
@@ -305,7 +313,10 @@ async function workflow(width) {
     await project.selectOption("o2/docs")
     await only("o2/runs/r31")
     assert.equal(await p.locator(".attention").count(), 0)
-    assert.match(await p.locator("footer").textContent(), /3 active runs/)
+    assert.equal(await p.locator("footer").count(), 0)
+    await p.locator(".feed-status").click()
+    await p.getByRole("dialog", { name: "Live updates" }).getByText(/3 active runs/).waitFor()
+    await p.keyboard.press("Escape")
     await button("My work").click()
     await see("No assigned or initiated runs in this scope.")
     await project.selectOption("")
@@ -362,6 +373,10 @@ async function workflow(width) {
     assert.equal(await p.locator(".browse .sections > svg").count(), 0)
     assert.equal(await graph.locator(".settled-stream").count(), 2)
     const stateMenu = p.locator('select[aria-label="Run state"]')
+    assert.equal(await stateMenu.isVisible(), false)
+    assert.equal(await p.locator(".criteria button").count(), 1)
+    await button("Filters").click()
+    await stateMenu.waitFor()
     if (await p.evaluate(() => CSS.supports("appearance", "base-select"))) {
       await stateMenu.click()
       assert.equal(
@@ -426,11 +441,14 @@ async function workflow(width) {
     await p.getByLabel("Branch", { exact: true }).selectOption("main")
     await p.getByLabel("Run state").selectOption("awaiting_retry")
     await only("o1/runs/r184")
+    await button(/Filters.*2/).click()
+    assert.equal(await stateMenu.isVisible(), false)
     await p.locator(".result").click()
     await see("Expected 200, got 503")
     await p.goBack()
     await only("o1/runs/r184")
     assert.equal(await search.inputValue(), "91bd7f2")
+    await button(/Filters.*2/).click()
     assert.equal(await p.getByLabel("Branch", { exact: true }).inputValue(), "main")
     assert.equal(await p.getByLabel("Run state").inputValue(), "awaiting_retry")
     await button("Clear").click()
@@ -1415,7 +1433,7 @@ async function layouts() {
     if (dest === "/setup" || dest === "/recovery") await p.locator(".guide h2").first().waitFor()
     else
       await p
-        .locator("footer")
+        .locator(".feed-status")
         .getByText(/Activity live/)
         .waitFor()
     await p.evaluate(() => document.fonts.ready)
@@ -1426,7 +1444,7 @@ async function layouts() {
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
         return [
           ...document.querySelectorAll(
-            "body,main,aside,footer,header,nav,.node,.tree-line,.inspector,.result,.columns,.sections,.criteria,.compare,.attention,.scope,.member,.controls,.terminal,.line,.specs,.case,.versions,.milestones,.review-facts,.observations,.delivery-columns,.fields,.panel,.resource-grid,.artifact-grid,.receipt-list,.meters",
+            "body,main,aside,header,nav,.node,.tree-line,.inspector,.result,.columns,.sections,.criteria,.compare,.attention,.scope,.member,.controls,.terminal,.line,.specs,.case,.versions,.milestones,.review-facts,.observations,.delivery-columns,.fields,.panel,.resource-grid,.artifact-grid,.receipt-list,.meters",
           ),
         ]
           .filter((n) => n.scrollWidth > n.clientWidth + 1)

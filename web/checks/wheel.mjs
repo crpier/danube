@@ -45,6 +45,7 @@ export async function observeWheel(exercise) {
         await wheel.click()
         await row(run).locator('[data-job="suite"][data-state="awaiting_retry"]').waitFor()
         assert.equal(await page.locator(".trace-row").count(), 1)
+        await page.getByRole("button", { name: "Filters", exact: true }).click()
         await page.getByLabel("Run state").selectOption("awaiting_retry")
         await row(run).waitFor()
       },

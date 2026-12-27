@@ -229,7 +229,7 @@ test("graph, selection and primary action colors retain contrast in all themes",
       check("mint", "green")
       check("rose", "red")
       check("cream", "amber")
-      check("foot", "live")
+      check("nav", "nav-ink")
       check("chosen", "queued", 3)
       check("chosen", "running")
       assert.equal(new Set([blood.running, blood.amber, blood.red, blood.queued, blood.green]).size, 5)
@@ -237,7 +237,7 @@ test("graph, selection and primary action colors retain contrast in all themes",
         parseInt(blood.running.slice(-2), 16) > parseInt(blood.running.slice(0, 2), 16),
         "slate activity",
       )
-      for (const token of ["queued", "green", "mint", "pass-dot", "live", "warn-dot", "fail-dot"]) {
+      for (const token of ["queued", "green", "mint", "pass-dot", "nav-ink", "warn-dot", "fail-dot"]) {
         const [red, green, blue] = blood[token].match(/../g).map((pair) => parseInt(pair, 16))
         assert(red >= green && red >= blue, `Blood ${token} should stay in the warm palette`)
       }

@@ -280,28 +280,31 @@ function Sidebar(p: { close: () => void }) {
                   return (
                     <div class="tree">
                       <div class="tree-line">
-                        <button
-                          aria-expanded={expanded() ? "true" : "false"}
-                          aria-label={`Toggle ${row().name} runs`}
-                          onClick={() => toggle(!expanded())}
+                        <Show when={row().visibleRuns.length}>
+                          <button
+                            aria-expanded={expanded() ? "true" : "false"}
+                            aria-label={`Toggle ${row().name} runs`}
+                            onClick={() => toggle(!expanded())}
+                          >
+                            <Icon name="right" />
+                          </button>
+                        </Show>
+                        <a
+                          href={pipelineUrl(row().orgId, row().id)}
+                          title={!row().latest && !row().activeRuns ? "Never run" : undefined}
                         >
-                          <Icon name="right" />
-                        </button>
-                        <a href={pipelineUrl(row().orgId, row().id)}>{row().name}</a>
+                          {row().name}
+                        </a>
                         <Show when={w.activity().view?.window.pinned.includes(row().id)}>
                           <span title="Pinned">
                             <Icon name="pin" />
                             <span class="sr">Pinned</span>
                           </span>
                         </Show>
-                        <b>{row().activeRuns}</b>
+                        <Show when={row().activeRuns}>{(count) => <b>{count()}</b>}</Show>
                       </div>
                       <Show when={expanded()}>
-                        <For
-                          each={row().visibleRuns}
-                          keyed={(r) => r.id}
-                          fallback={<div class="idle">{row().latest ? "No active runs" : "Never run"}</div>}
-                        >
+                        <For each={row().visibleRuns} keyed={(r) => r.id}>
                           {(run) => (
                             <a class="leaf" href={runUrl(row(), run())}>
                               <Dot state={state(row(), run())} />#{run().number}
@@ -476,6 +479,20 @@ function Shell(p: { children: JSX.Element; tools: JSX.Element }) {
             </Show>
           </div>
           {p.tools}
+          <button
+            class={`plain feed-status${stale() || polling() ? " stale" : ""}`}
+            title="Live updates"
+            aria-haspopup="dialog"
+            onClick={() => dialog.showModal()}
+          >
+            <Icon name="pulse" />
+            <span class="sr">
+              <Show when={!polling()} fallback="Polling · Feed status">
+                Activity {w.activity().status.toLowerCase()}
+                <Show when={w.view()}> · Run {runStatus().toLowerCase()}</Show>
+              </Show>
+            </span>
+          </button>
           <Show when={w.viewer.resources?.includes("account")}>
             <a class="plain" href="/account/notifications" aria-label="Notifications" title="Notifications">
               <Icon name="bell" />
@@ -526,34 +543,6 @@ function Shell(p: { children: JSX.Element; tools: JSX.Element }) {
           {p.children}
         </main>
       </div>
-      <footer inert={drawer()}>
-        <button class={stale() ? "stale" : ""} onClick={() => dialog.showModal()}>
-          <Icon name="pulse" />
-          <Show when={!polling()} fallback="Polling · Feed status">
-            Activity {w.activity().status.toLowerCase()}
-            <Show when={w.view()}> · Run {runStatus().toLowerCase()}</Show>
-          </Show>
-        </button>
-        <Show when={w.totals()}>
-          {(t) => (
-            <>
-              <span class="desktop">{t().activeRuns} active runs</span>
-              <Show when={t().queuedJobs !== undefined}>
-                <span class="desktop">{t().queuedJobs} queued</span>
-              </Show>
-            </>
-          )}
-        </Show>
-        <Show when={w.server()}>
-          {(s) => (
-            <a href="/server/workers">
-              <Icon name="server" />
-              {s().workersOnline}/{s().workersEnrolled} workers
-            </a>
-          )}
-        </Show>
-        <time>{clock(w.time())} UTC</time>
-      </footer>
       <dialog
         ref={(n) => {
           dialog = n
@@ -567,6 +556,14 @@ function Shell(p: { children: JSX.Element; tools: JSX.Element }) {
           </button>
         </div>
         <p>Signed in as {w.viewer.actorId}</p>
+        <Show when={w.totals()}>
+          {(t) => (
+            <p class="feed-totals">
+              {t().activeRuns} active runs
+              <Show when={t().queuedJobs !== undefined}> · {t().queuedJobs} queued</Show>
+            </p>
+          )}
+        </Show>
         <p>
           Activity · {w.activity().status} {w.activity().transport}{" "}
           {w.activity().confirmed ? `· ${clock(w.activity().confirmed!)} UTC` : ""}

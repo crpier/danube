@@ -162,9 +162,7 @@
     background-color: var(--tint);
   }
   & .leaf span:last-child,
-  & .idle,
-  & .server small,
-  & footer time {
+  & .server small {
     font-size: 12px;
   }
   & .tree .leaf {

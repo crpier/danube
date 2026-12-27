@@ -46,7 +46,7 @@ function measure() {
   const row = document.querySelector('a[href="/orgs/o1/pipelines/extra0"]').parentElement
   const second = document.querySelector('a[href="/orgs/o1/pipelines/extra1"]').parentElement
   const group = document.querySelector(".graph .stage:last-child .node")
-  const footer = document.querySelector("footer")
+  const totals = document.querySelector(".feed-totals")
   let lastActivity = 1
   function record(key) {
     if (!data.decoded[key] || data.dom[key]) return
@@ -58,16 +58,16 @@ function measure() {
   const observer = new MutationObserver(() => {
     const revision = Number(run.textContent.match(/Revision (\d+)/)?.[1])
     if (group.textContent.includes(`${revision % 2 ? 2 : 1} running`)) record("r" + revision)
-    const active = Number(row.querySelector("b").textContent)
-    const other = Number(second.querySelector("b").textContent)
-    if (active && footer.textContent.includes(`${active + other + 3} active runs`)) {
+    const active = Number(row.querySelector("b")?.textContent ?? 0)
+    const other = Number(second.querySelector("b")?.textContent ?? 0)
+    if (active && totals.textContent.includes(`${active + other + 3} active runs`)) {
       while (data.decoded["a" + (lastActivity + 1)]) lastActivity++
       if (active === ((lastActivity - 1) % 10) + 1 && other === (lastActivity - 1) % 2)
         record("a" + lastActivity)
     }
     record(terminal.lastElementChild?.firstElementChild?.textContent)
   })
-  for (const node of [run, row, second, group, footer, terminal])
+  for (const node of [run, row, second, group, totals, terminal])
     observer.observe(node, { childList: true, subtree: true, characterData: true })
 }
 export async function pressure(browser, engine) {
@@ -81,12 +81,12 @@ export async function pressure(browser, engine) {
   try {
     await p.goto(h.url + detail + "/jobs/shard1/attempts/shardAttempt/logs")
     await p
-      .locator("footer")
+      .locator(".feed-status")
       .getByText(/Activity live · Run live/)
       .waitFor()
     await p.locator(".terminal").waitFor()
     await p.getByLabel("Filter loaded output").fill("progress")
-    await p.locator("aside [aria-label='Toggle check-0 runs']").focus()
+    await p.locator("aside [aria-label='Toggle validate-and-promote runs']").focus()
     assert.equal(await p.locator(".tree-line").count(), 50)
     assert.match(await p.locator(".filter h2").textContent(), /50 of 2000/)
     const session = engine === "chromium" ? await p.context().newCDPSession(p) : null
@@ -199,14 +199,14 @@ export async function pressure(browser, engine) {
     )
     assert(
       await p
-        .locator("aside [aria-label='Toggle check-0 runs']")
+        .locator("aside [aria-label='Toggle validate-and-promote runs']")
         .evaluate((el) => el === document.activeElement),
     )
     assert.equal(h.requests.filter((r) => r.isStream).length, 3)
     assert.deepEqual(errors, [])
     assert.deepEqual(missing, [])
     const feedback = await p.evaluate(async () => {
-      const el = document.querySelector("aside [aria-label='Toggle check-0 runs']")
+      const el = document.querySelector("aside [aria-label='Toggle validate-and-promote runs']")
       const values = []
       for (let i = 0; i < 30; i++) {
         await new Promise((resolve) => requestAnimationFrame(resolve))
@@ -229,7 +229,7 @@ export async function pressure(browser, engine) {
     for (let i = 0; i < 100; i++) h.change(detail, [h.views.get(detail).entities[0]])
     await p.getByText(`Revision ${samples + 106}`, { exact: true }).waitFor()
     await p
-      .locator("footer")
+      .locator(".feed-status")
       .getByText(/Activity live · Run live/)
       .waitFor()
     console.log("100-event resume to confirmed DOM, ms", Math.round(clock() - before))

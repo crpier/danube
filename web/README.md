@@ -47,7 +47,9 @@ npm ci
 npm run dev
 ```
 
-Open the address printed by Vite. Try `/`, `/orgs/o1/pipelines/p1`, `/orgs/o1/runs/r184` and
+Open the address printed by Vite. Add `?controls=1` when following the
+interactive walkthroughs below to show the Scenario and Replay controls for
+that page session. A reload returns to the uncluttered preview. Try `/`, `/orgs/o1/pipelines/p1`, `/orgs/o1/runs/r184` and
 `/server/workers`. Use `npm run build` followed by `npm run preview` for
 the static scenario bundle in `dist/scenario/`. Serve at the origin root
 with a history fallback. The preview server disallows outbound connections
@@ -234,13 +236,13 @@ placeholders with the actual installation ID, activation and Git commit:
    as #181. A later success does not resolve that incident.
 2. Select **My work** to narrow the page to runs you started or were
    assigned. Choose **Docs** to see an empty personal view. Sidebar and
-   footer totals still describe all accessible work.
+   live update totals still describe all accessible work.
 3. Return to **All projects**, turn off **My work**, and search Recent runs
    for `#31`. There are two results. Choose **Store** and open the one
    remaining result. Its address ends in `/runs/early`. Back restores the
    search and selection. Filters are held in memory for this viewer.
 4. Open **validate-and-promote** from the directory or sidebar. Search
-   for `503`, `checkout.spec.ts` or `91bd7f2`. **Awaiting retry** includes
+   for `503`, `checkout.spec.ts` or `91bd7f2`. Under **Filters**, **Awaiting retry** includes
    #184; **Failed runs** selects final failures. Compare **Branches** and
    **Configuration**. The **soak** registration explains its unmatched push.
 5. Clear the filters. Select **Next**, then **Scenario → Expire history
@@ -277,7 +279,7 @@ the next recorded event. Choose **Next event** to advance the retry.
 4. Choose **Scenario → Stall activity**. The activity feed expires
    independently of run detail. The driver advances across the 12-second
    deadline and delivers an old confirmation. Use **Restore activity**.
-   The footer opens the last verified times.
+   The pulse icon in the header opens the last verified times and run totals.
 5. **Next event** advances recorded external actions through reservation,
    assignment, validation, approval, dispatch and verification. Inspect
    the web node after the first two events to compare a reserved number

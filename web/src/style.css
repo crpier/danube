@@ -113,7 +113,7 @@ b {
   height: 100dvh;
   display: grid;
   grid-template-columns: 274px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) 35px;
+  grid-template-rows: minmax(0, 1fr);
 }
 .body {
   display: flex;
@@ -193,8 +193,7 @@ aside {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
-aside a,
-footer a {
+aside a {
   color: inherit;
 }
 .brand,
@@ -203,9 +202,6 @@ footer a {
 summary,
 .leaf,
 .filter label,
-footer,
-footer button,
-footer a,
 header,
 .crumb,
 .title,
@@ -358,8 +354,7 @@ details[open] > summary > .icon:first-child {
   background: var(--nav-field);
   font-size: 11px;
 }
-.leaf,
-.idle {
+.leaf {
   margin-left: 7px;
   border-left: 1px solid var(--nav-line);
   font-weight: 530;
@@ -369,7 +364,6 @@ details[open] > summary > .icon:first-child {
   border-radius: 0 6px 6px 0;
 }
 .leaf span:last-child,
-.idle,
 .server small {
   font-weight: 480;
   color: var(--nav-sub);
@@ -391,30 +385,8 @@ details[open] > summary > .icon:first-child {
   display: block;
   margin-top: 3px;
 }
-footer {
-  grid-column: 1/-1;
-  background: var(--foot);
-  border-top: 1px solid var(--nav-line);
-  color: var(--nav-ink);
-  font-size: 12px;
-  padding: 0 20px;
-  gap: 22px;
-  font-weight: 500;
-}
-footer button,
-footer a {
-  gap: 7px;
-  height: 100%;
-}
-footer button {
-  color: var(--live);
-}
-footer .stale {
-  color: #ffcb80;
-}
-footer time {
-  margin-left: auto;
-  font: 11px var(--mono);
+.feed-status.stale {
+  color: var(--amber);
 }
 header {
   padding: 10px var(--pad);
@@ -884,15 +856,6 @@ aside .dot {
   .error code {
     display: block;
     margin: 4px 0 0;
-  }
-  footer {
-    padding: 0 10px;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 11px;
-  }
-  footer time {
-    display: none;
   }
 }
 .signed-workspace {
