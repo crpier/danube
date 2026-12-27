@@ -9,6 +9,12 @@ const server = await preview({ preview: { host: "127.0.0.1", port: 0 } })
 const base = `http://127.0.0.1:${server.httpServer.address().port}`
 const url = `${base}/orgs/o1/runs/r184`
 const browser = await launchChromium(chromium)
+// The offline workspace explicitly requests the verified non-WebGL renderer.
+// A Playwright action includes driver scheduling, layout, and navigation.
+// Keep assertions and concurrency identical; don't treat guest scheduling
+// delays as a four-second UI performance test. Never retry a failed action.
+const actionTimeout = process.env.DANUBE_RENDERER === "fallback" ? 15_000 : 4_000
+console.log(`Browser action budget: ${actionTimeout} ms`)
 const axe = await readFile(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8")
 const errors = []
 const scans = []
@@ -19,7 +25,7 @@ const widths = [
 let sizes = 0
 async function open(width) {
   const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: "reduce" })
-  page.setDefaultTimeout(4000)
+  page.setDefaultTimeout(actionTimeout)
   page.on("pageerror", (e) => errors.push(e.message))
   await page.addInitScript(() => {
     const url = new URL(location.href)
