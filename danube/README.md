@@ -226,3 +226,10 @@ recipe must opt in: this does not retrofit older runs.
 3. Omit `--job` for a full rebuild. New commits and original branch or PR
    verdicts still require fresh checks. A linked result never replaces a
    GitHub check or grants deployment authority.
+
+For a successful selective run, inspect the split with
+`node backend/checks/self-workspace.mjs CHILD_ID PARENT_ID SELECTED_JOB`.
+The inspector checks borrowed products and test reports against the exact
+parent attempts, reads their original logs, and requires fresh measured
+execution for every invalidated job. Omit both extra arguments for the
+ordinary all-executed gate.
