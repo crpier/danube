@@ -120,3 +120,8 @@ Run time starts at admission. A stage spans its first assignment to the end of
 its last assigned or bound attempt, counting overlapping work once. Stages
 may overlap each other. Stages with no attempts have no duration. A regressed
 clock suppresses the timing projection.
+
+With `job_times: true` on the same duration request, each visible job that
+ran also gets its own worker-assigned time. This sums assigned and bound
+intervals across attempts, excluding queue time and retry waits. A job that
+was blocked or reused has no execution time on that run.

@@ -172,7 +172,7 @@ priv fn workspace_directory(reader:SignedCheck, roster:flow.Roster, org:flow.Org
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.CheckRead, overview:bool = false, before:i64 = 0, durations:str = "" }
+priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.CheckRead, overview:bool = false, before:i64 = 0, durations:str = "", job_times:bool = false }
 
 @derive(std.Json)
 priv struct LatestJob { status:flow.JobObservation, access:flow.DiagnosticAccess }
@@ -263,7 +263,7 @@ priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck,
             let history = page.history ?? return denied
             for row in history.items {
                 if row.tip.run == .Some(q.durations.clone()) {
-                    return duration_response(row,q.durations)?
+                    return duration_response(row,q.durations,q.job_times)?
                 }
             }
             return denied

@@ -460,6 +460,7 @@ export function DependencyGraph<T extends { id: string; label: string }>(p: {
   state: (node: T) => string
   running: (node: T) => boolean | undefined
   connection: (node: T) => string
+  jobDuration?: (id: string) => string | undefined
   stageDuration?: (first: string) => string | undefined
   nodeLabel: (node: T) => string | undefined
   needs: (entry: { needs: string[] }) => string[]
@@ -535,7 +536,20 @@ export function DependencyGraph<T extends { id: string; label: string }>(p: {
                     >
                       <Dot state={p.state(node())} />
                       <code>{node().label}</code>
-                      <span>{p.nodeLabel(node())}</span>
+                      <span>
+                        {p.nodeLabel(node())}
+                        <Show when={p.jobDuration?.(node().id)}>
+                          {(text) => (
+                            <span
+                              class="job-time"
+                              title="Time assigned to a worker, excluding queue and retry waits"
+                            >
+                              <Icon name="clock" />
+                              {text()}
+                            </span>
+                          )}
+                        </Show>
+                      </span>
                       <Show when={entry().needs.length}>
                         <span class="sr">Depends on {p.needs(entry()).join(", ")}</span>
                       </Show>

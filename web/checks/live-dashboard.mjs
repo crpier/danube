@@ -2,7 +2,7 @@ import { chromium } from "playwright-core"
 import { launchChromium } from "./chromium.mjs"
 import { resolve } from "node:path"
 import assert from "node:assert/strict"
-import { latestJobs } from "../src/validation-values.ts"
+import { latestJobs, runDurations } from "../src/validation-values.ts"
 
 const validator = { registration: "ci", activation: "a".repeat(64) }
 const subject = { ...validator, commit: "b".repeat(40) }
@@ -93,6 +93,11 @@ const session = {
   requirements: [],
   resources: [],
 }
+const interval = { job: "build", milliseconds: 48000, active: false }
+assert(
+  !runDurations.safeParse({ run, revision: 3, milliseconds: 984000, stages: [], jobs: [interval, interval] })
+    .success,
+)
 const browser = await launchChromium(chromium)
 try {
   await Promise.all(
@@ -142,11 +147,13 @@ try {
               json: {},
             })
           assert.deepEqual(body.subject, subject)
+          if (body.durations) assert.equal(body.job_times, true)
           if (body.durations)
             return respond({
               run: body.durations,
               revision: 3,
               milliseconds: 984000,
+              jobs: [interval, { job: "test", milliseconds: 873000, active: false }],
               stages: [
                 { first: "build", milliseconds: 63000, active: false },
                 { first: "test", milliseconds: 900000, active: false },
@@ -203,6 +210,12 @@ try {
         await page.locator(".run-head").getByText("Run #21").waitFor()
         await page.locator(".stage-time").first().waitFor()
         assert.deepEqual(await page.locator(".stage-time").allTextContents(), ["1m 3s", "15m 0s"])
+        assert.deepEqual(await page.locator(".node .job-time").allTextContents(), ["48s", "14m 33s"])
+        assert(
+          await page
+            .locator(".node")
+            .evaluateAll((nodes) => nodes.every((n) => n.scrollWidth <= n.clientWidth)),
+        )
         assert.match(await page.locator(".total-time").innerText(), /16m 24s/)
         if (process.env.DANUBE_PREVIEW_DIR)
           await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `durations-${width}.png`) })
@@ -214,6 +227,7 @@ try {
         await page.getByText("View run").click()
         await page.locator(".run-head").getByText("Run #20").waitFor()
         await page.locator(".stage-time").first().waitFor()
+        await page.locator(".node .job-time").first().waitFor()
         await page.locator(".graph .node").filter({ hasText: "test" }).click()
         await page.getByText("Test report").click()
         await page.getByText("expected case", { exact: false }).waitFor()

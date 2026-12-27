@@ -509,6 +509,7 @@ function LiveRun(
               overview: true,
               before: p.before,
               durations: tip.run,
+              job_times: true,
             },
             signal,
           ),
@@ -517,6 +518,10 @@ function LiveRun(
           signal.aborted ||
           result.run !== tip.run ||
           result.revision !== tip.revision ||
+          result.jobs?.some((span) => {
+            const job = jobs().get(span.job)
+            return !job || ["reused", "blocked", "waiting"].includes(job.state) || (span.active && !live())
+          }) ||
           result.stages.some(
             (s) => !page()?.graph?.stages.some((g) => g.nodes[0]?.id === s.first) || (s.active && !live()),
           )
@@ -534,8 +539,7 @@ function LiveRun(
       }
     },
   )
-  function stageDuration(first: string) {
-    const span = duration()?.stages.find((s) => s.first === first)
+  function spanText(span: { milliseconds: number; active: boolean } | undefined) {
     if (!span) return
     const ms = span.milliseconds + (span.active ? tick() : 0)
     return ms < 1000 ? `${Math.floor(ms)}ms` : elapsed(ms)
@@ -657,7 +661,8 @@ function LiveRun(
                     : ""
                   : edgeState(j.state === "running" ? "executing" : j.state)
               }
-              stageDuration={stageDuration}
+              stageDuration={(first) => spanText(duration()?.stages.find((s) => s.first === first))}
+              jobDuration={(id) => spanText(duration()?.jobs?.find((j) => j.job === id))}
               nodeLabel={(j) => label(j.state)}
               needs={(entry) => entry.needs}
               current={selected()}

@@ -5,7 +5,34 @@ namespace controller
 @derive(std.Json)
 priv struct StageSpan { first:str, milliseconds:i64, active:bool }
 @derive(std.Json)
-priv struct DashboardDurations { run:str, revision:i64, milliseconds:i64, stages:Vec<StageSpan> = [] }
+priv struct JobSpan { job:str, milliseconds:i64, active:bool }
+@derive(std.Json)
+priv struct DashboardDurations {
+    run:str, revision:i64, milliseconds:i64, stages:Vec<StageSpan> = [],
+    @std.Json(omit_empty) jobs:Option<Vec<JobSpan>> = .None,
+}
+
+/// The verified steps are disjoint for one job. Sum assignment and bound
+/// intervals across attempts without charging queue time or retry delays.
+priv fn job_span(job:flow.JobTiming, view:flow.RunTiming, now:i64) -> Option<JobSpan> {
+    if view.clock_regressed { return .None }
+    let total = 0i64
+    let seen = false
+    let active = false
+    for i in 0..job.steps.len() {
+        let step = job.steps[i]
+        if step.phase != .Assigned && step.phase != .Bound { continue }
+        let start = instant(view.recorded[step.from-1]) ?? return .None
+        active = i+1 == job.steps.len()
+        if active && view.terminal { return .None }
+        let end = if active { now } else { instant(view.recorded[job.steps[i+1].from-1]) ?? return .None }
+        if end < start { return .None }
+        total += end-start
+        seen = true
+    }
+    if !seen { return .None }
+    .Some(JobSpan {job:job.job.clone(),milliseconds:total/1000000,active})
+}
 
 /// Count concurrent work once. Include gaps between jobs in the same stage,
 /// but exclude initial queue time, blocked work and borrowed attempts.
@@ -35,7 +62,7 @@ priv fn stage_span(stage:DashboardStage, view:flow.RunTiming, now:i64) -> Option
     .Some(StageSpan { first:stage.nodes[0].id.clone(),milliseconds:(end-start)/1000000,active })
 }
 
-priv fn duration_response(row:PastRun, id:str) -> http.Response needs { sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
+priv fn duration_response(row:PastRun, id:str, job_times:bool) -> http.Response needs { sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
     let unavailable = http.Response.status(409)
     let .Timing(view) = run_timing(id)? else { return unavailable }
     if view.run != id || view.revision != row.tip.revision.to_u64() || view.clock_regressed || view.recorded[0] != row.started { return unavailable }
@@ -46,6 +73,15 @@ priv fn duration_response(row:PastRun, id:str) -> http.Response needs { sql.Db, 
     let result = DashboardDurations { run:id.clone(),revision:row.tip.revision,milliseconds:(end-instant(row.started)?)/1000000 }
     for stage in row.graph.stages {
         if stage_span(stage,view,now) is .Some(span) { result.stages.push(span.clone()) }
+    }
+    if job_times {
+        let spans:Vec<JobSpan> = []
+        for job in view.jobs {
+            let visible = for item in row.jobs { if item.status.job == job.job { break true } } else { false }
+            if !visible { return unavailable }
+            if job_span(job,view,now) is .Some(span) { spans.push(span.clone()) }
+        }
+        result.jobs = .Some(spans)
     }
     http.Response.json(200,result)
 }
@@ -66,4 +102,26 @@ test "stage time spans parallel attempts once, omits blocked stages and respects
     view.jobs[0].steps = [flow.TimingStep {phase:.Reused,from:1}]
     view.jobs[1].steps = [flow.TimingStep {phase:.Blocked,from:4}]
     assert stage_span(stage,view,0).is_none()
+}
+
+
+test "job duration adds active attempts but not initial queue, retry waits or reused work" {
+    let job = flow.JobTiming {job:"build",steps:[
+        flow.TimingStep {phase:.Queued,from:1},flow.TimingStep {phase:.Assigned,from:2,attempt:"one"},
+        flow.TimingStep {phase:.Bound,from:3,attempt:"one"},flow.TimingStep {phase:.AwaitingRetry,from:4,attempt:"one"},
+        flow.TimingStep {phase:.Assigned,from:5,attempt:"two"}]}
+    let view = flow.RunTiming { run:"run",revision:5,terminal:false,
+        recorded:[utc(1000000000),utc(3000000000),utc(4000000000),utc(7000000000),utc(12000000000)],jobs:[job.clone()] }
+    assert flow.measure_run(mut view)
+    let span = job_span(job,view,14000000000)
+    assert span.is_some()
+    if span is .Some(s) { assert s.active && s.milliseconds == 6000 }
+    job.steps[4] = flow.TimingStep {phase:.Finished,from:5}
+    let finished = job_span(job,view,14000000000)
+    assert finished.is_some()
+    if finished is .Some(s) { assert !s.active && s.milliseconds == 4000 }
+    job.steps = [flow.TimingStep {phase:.Reused,from:1}]
+    assert job_span(job,view,14000000000).is_none()
+    job.steps = [flow.TimingStep {phase:.Blocked,from:1}]
+    assert job_span(job,view,14000000000).is_none()
 }

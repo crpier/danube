@@ -250,12 +250,19 @@ export const runDurations = z
     run: token,
     revision: z.int().positive().max(64),
     milliseconds: z.int().nonnegative(),
+    jobs: z
+      .array(z.strictObject({ job: token, milliseconds: z.int().nonnegative(), active: z.boolean() }))
+      .max(16)
+      .optional(),
     stages: z
       .array(z.strictObject({ first: token, milliseconds: z.int().nonnegative(), active: z.boolean() }))
       .max(16),
   })
   .refine(
     (value) =>
+      (!value.jobs ||
+        (new Set(value.jobs.map((j) => j.job)).size === value.jobs.length &&
+          value.jobs.every((j) => j.milliseconds <= value.milliseconds))) &&
       new Set(value.stages.map((s) => s.first)).size === value.stages.length &&
       value.stages.every((s) => s.milliseconds <= value.milliseconds),
   )
