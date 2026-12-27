@@ -79,3 +79,30 @@ This archive includes the local, signed and inspection clients and service
 templates, not the scenario, worker image, external pipeline tools or state.
 It is not a deployment approval. GitHub PR admission, live upgrades, platform
 qualification and rollback remain separate exercises.
+
+## Rehearse GitHub PR intake offline
+
+From a trusted checkout, use the same developer toolchain and workspace image
+as above. Choose an absolute, **nonexistent** directory under a private parent
+and a reviewed 40-character commit from this repository. No GitHub token,
+network fetch, worker execution or public callback is involved.
+
+```bash
+./danube/test-pull /private/fresh-fixture BASE_SHA --plan
+# Inspect the proposed registration before using its after.activation digest.
+./danube/test-pull /private/fresh-fixture BASE_SHA --expect REVIEWED_ACTIVATION
+```
+
+The first command creates disposable controller state and an empty Git mirror.
+The preview binds synthetic PR 42 to `crpier/danube`, `main` and the selected
+base. Verify the nine jobs, evaluator and image pins, fixed Makefile and
+`backend/ci` files, and the remaining branch grants. The second command
+activates only that fixture. It generates an independent webhook key, checks
+opening, synchronization, redelivery, conflicting IDs, invalid signatures,
+forks, changed bases and closure, then verifies the queue after controller
+termination. Start with a new directory for each rehearsal.
+
+This tests intake, not permission to run incoming code. The PR can still
+change tests, application code and build configuration. The workspace profile
+is for trusted inputs only. Never expose the development API publicly, point
+this fixture at a real installation, or treat an intake receipt as a verdict.

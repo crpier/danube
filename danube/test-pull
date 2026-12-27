@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Offline rehearsal only. Never invoke this from a PR checkout.
+set -euo pipefail
+umask 077
+unset DANUBE_PORT
+: "${DANUBE_BACKEND:?Set DANUBE_BACKEND to the trusted installation}"
+definitions=$(cd "$(dirname "$0")/.." && pwd -P)
+source "$definitions/danube/inputs.sh"
+if [[ $# == 3 && $3 == --plan ]]; then set -- "$@" new; fi
+if [[ $# != 4 || $1 != /* || ! $2 =~ ^[0-9a-f]{40}$ ]]; then
+  echo 'Usage: danube/test-pull /fresh/path BASE_SHA --plan | --expect ACTIVATION' >&2
+  exit 2
+fi
+root=$1
+base=$2
+export DANUBE_STATE=$root/state
+case "$3:$4" in
+  --plan:new)
+    mkdir -m 700 -- "$root"
+    mkdir -m 700 -- "$DANUBE_STATE" "$root/mirror"
+    git init -q -b main "$root/mirror"
+    (cd "$DANUBE_STATE" && "$DANUBE_BACKEND/danube-controller" bootstrap >/dev/null)
+    printf '%s\n' "$base" > "$root/fixture-base"
+    options=(--plan) ;;
+  --expect:*)
+    [[ $4 =~ ^[0-9a-f]{64}$ ]] || exit 2
+    [[ $(<"$root/fixture-base") == "$base" ]] || exit 2
+    options=(--expect "$4") ;;
+  *) exit 2 ;;
+esac
+cd "$root/mirror"
+"$DANUBE_BACKEND/danube" activate pr42 "$base" main --definitions "$definitions" \
+  --github 1513179002 crpier/danube --pull-request 42 "$base" --pipeline danube \
+  --fixed backend/Makefile --fixed-tree backend/ci "${inputs[@]}" "${options[@]}"
+if [[ $3 == --expect ]]; then
+  node "$definitions/backend/checks/self-pull.mjs" "$root" "$4" "$base"
+fi

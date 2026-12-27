@@ -17,14 +17,6 @@ for input in package.json package-lock.json; do
     echo 'Review and rebuild the workspace image for the new dependency set.' >&2; exit 2;
   }
 done
+source danube/inputs.sh
 exec "$DANUBE_BACKEND/danube" check --pipeline danube \
-  --input backend/Makefile --input backend/checks/repository/danube/pipelines/check.blood \
-  --input backend/checks/repository/version --input backend/package.lock --input backend/workspace.blood \
-  --input examples/approvals.json --input web/index.html --input web/package.json \
-  --input web/tsconfig.json --input web/vite.config.mjs --binary-tree web/src \
-  --project-trees backend/checks/observer backend/checks/qaowner backend/checks/slow backend/ci \
-  backend/compiler backend/controller backend/evaluator backend/example/danube backend/fanout \
-  backend/flow backend/githubapp backend/gittransport backend/guest backend/guestdb backend/ingress \
-  backend/local backend/planning backend/report backend/sdk backend/signatures backend/snapshots \
-  backend/statefiles backend/units backend/vmprobe examples/clients spec/contracts web/checks \
-  web/public web/scenario "$@"
+  --input backend/Makefile --project-tree backend/ci "${inputs[@]}" "$@"
