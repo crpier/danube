@@ -65,7 +65,31 @@ priv fn renew(q: flow.Lease) -> flow.Reply
 
 /// The exact worker preparation is immutable across successors. Neither
 /// the controller's rotating grant nor current worker authority is cached.
-priv struct RenewalMemo { capture: LeaseCapture = LeaseCapture {}, verified: Vec<HostProof> = [] }
+priv struct RenewalMemo {
+    capture: LeaseCapture = LeaseCapture {}, verified: Vec<HostProof> = [], parent_signatures: Vec<HostProof> = [],
+}
+
+priv fn local_parent_index(prior: LeaseCapture, evidence: RenewalEvidence) -> Option<snapshots.MaterialIndex> {
+    if evidence.graph.checkout.is_some() || evidence.graph.trial.is_some() || evidence.graph.parent.is_empty() ||
+        !evidence.graph.imports.is_empty() || !evidence.graph.candidate.is_empty() || evidence.proof.sources.is_none() ||
+        !same_capture(prior,evidence.source,evidence.graph,evidence.proof.sources) { return .None }
+    prior.local_index.clone()
+}
+
+/// The child has just reopened and hashed its exact source and module.
+/// Replay still supplies every parent proof; check each workspace against
+/// this inventory and re-read every artifact, including on a signature hit.
+priv fn renewal_inputs(checked: CheckedImports, evidence: RenewalEvidence, mut memo: RenewalMemo) -> bool
+    needs { std.sys.Fs, AttemptVerifier } {
+    let .Some(reuse) = checked.reuse else { return check_origins(checked) }
+    let .Some(check) = evidence.proof.sources else { return check_origins(checked) }
+    let .Some(index) = local_parent_index(memo.capture,evidence) else { return check_origins(checked) }
+    if !checked.entries.is_empty() || !checked.origins.is_empty() || reuse.parent.source != evidence.source ||
+        reuse.parent.id != evidence.graph.parent { return false }
+    if !verify_capture_proofs(reuse.parent.proofs,check,index,mut memo.parent_signatures) { return false }
+    for item in reuse.artifacts { if !valid_product(item.file,item.members) { return false } }
+    true
+}
 
 priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo) -> flow.Reply
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier } fails { sql.Error } {
@@ -83,10 +107,10 @@ priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo) -> flow.Reply
     if memo.verified.len() > 1 { memo.verified = [proof.clone()] }
     // Collecting a result needs no new input grant. Extending an execution
     // does: verify every direct producer outside the SQL reader.
-    if evidence.imports is .Some(checked) && !check_origins(checked) { return .Conflict }
     // Use the same SQL snapshot for placement, retained inputs and binding.
     // confirm_renewal rereads it and checks the graph and source too.
     if retained_preparation(evidence.source,evidence.graph,preparation,mut memo.capture).is_some() { return .Conflict }
+    if evidence.imports is .Some(checked) && !renewal_inputs(checked,evidence,mut memo) { return .Conflict }
     let next = q.clone()
     next.step += 1
     next.signature = signatures.sign(".",.Renewal,flow.lease_packet(next,proof.packet)) ?? return .Conflict
