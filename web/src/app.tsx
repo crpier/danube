@@ -592,6 +592,7 @@ export function App(p: AppProps) {
       const raw = await p.source.session(signal)
       if (signal.aborted) return
       const error = problem.safeParse(raw)
+      if (!error.success && ["#github-return", "#github-denied"].includes(location.hash)) history.replaceState(null, "", "/")
       set(error.success && error.data.status === 401 ? "Sign in required" : session.parse(raw))
     } catch {
       if (!signal.aborted) set("Session unavailable")
@@ -614,15 +615,31 @@ export function App(p: AppProps) {
       keyed
       when={viewer()}
       fallback={
-        <main class="page">
+        <main class={access() === "Sign in required" && p.source.githubLogin?.() ? "page provider-page" : "page"}>
           <PageInk />
           <InkMotion />
           <ThemeButton />
           <strong class="wordmark">
             <DanubeMark width={28} /> Danube
           </strong>
-          <h1>{String(access())}</h1>
-          <Show when={!p.tools && access() !== "Loading"}>
+          <Show when={access() === "Sign in required" && p.source.githubLogin?.()} fallback={<h1>{String(access())}</h1>}>
+            <section class="github-login">
+              <DanubeMark width={60} />
+              <h1>Sign in to Danube</h1>
+              <Show when={location.hash === "#github-denied"}>
+                <p role="alert">GitHub sign-in didn’t finish. Try again with the GitHub account linked to this workspace.</p>
+              </Show>
+              <Show when={location.hash === "#github-return"}>
+                <p role="alert">Your workspace access couldn’t be confirmed. Ask your operator to check your membership.</p>
+              </Show>
+              <a class="button github-continue" href="/auth/github/start">Continue with GitHub</a>
+              <details>
+                <summary>Use a signing key instead</summary>
+                <SignedLogin source={p.source} signal={lifetime.signal} reset={reset} />
+              </details>
+            </section>
+          </Show>
+          <Show when={!p.tools && access() !== "Loading" && !(access() === "Sign in required" && p.source.githubLogin?.())}>
             <Show
               when={access() === "Sign in required" && p.source.signedLogin}
               fallback={<p>Verify your session with the installation, then retry.</p>}

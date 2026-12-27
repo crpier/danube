@@ -947,3 +947,21 @@ aside .dot {
 .context-details[open] > summary::before {
   transform: rotate(45deg);
 }
+
+.provider-page > .wordmark { visibility: hidden; }
+.github-login {
+  width: min(100%, 340px);
+  margin: clamp(32px, 18vh, 220px) auto 48px;
+  text-align: center;
+}
+.github-login h1 { margin: 18px 0 28px; font-size: 26px; letter-spacing: -.04em; }
+.github-login .github-continue {
+  width: 100%; min-height: 46px; border-radius: 9px;
+  background: var(--ink); color: var(--bg); border-color: var(--ink);
+  font-weight: 600; text-decoration: none;
+}
+.github-login .github-continue:hover { opacity: .9; }
+.github-login > details, .github-account { margin: 20px 0; }
+.github-login > details > summary, .github-account summary { cursor: pointer; color: var(--sub); font-size: 13px; }
+.github-login:has(> details[open]) { width: min(100%, 720px); margin-top: 20px; }
+.github-login .signed-login { text-align: left; }

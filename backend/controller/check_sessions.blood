@@ -12,6 +12,7 @@ priv struct SignedCheck {
     last_read: str = "", issued: bool = false,
 }
 priv struct CheckSessions {
+    github: Vec<GithubReader> = [],
     preview_root: str = "",
     parsed: Option<ParsedRoster> = .None,
     output: OutputCounts = OutputCounts {},
@@ -50,6 +51,7 @@ priv fn check_secret(secret: str) -> str { sha(std.bytes.of_str("danube-check-se
 priv fn forget_check(state: std.sync.Mutex<CheckSessions>, bearer: str) {
     std.sync.Mutex.with<CheckSessions,()>(state,|mut store: CheckSessions| -> () {
         if bearer.is_empty() {
+            store.github = []
             store.pending = []
             store.active = []
         } else {
@@ -341,6 +343,10 @@ priv fn check_request(state: std.sync.Mutex<CheckSessions>, route: u32, req: htt
     } else { browser.session.clone() }
     if !flow.digest(token) { return http.Response.status(401) }
     let bearer = check_secret(token)
+    if browser.workspace != 0 {
+        if github_workspace(state,req,browser,bearer,roster,revision,deadline) is .Some(response) { return response }
+        if browser.workspace == WEB_SIGN_OUT && req.body_bytes() != std.bytes.of_str("{}") { return http.Response.status(403) }
+    }
     let scope = req.header("danube-scope") ?? ""
     let tick = std.sys.Clock.now()
     let wall = std.sys.Clock.wall().ns
@@ -499,6 +505,12 @@ priv fn record_check_read(state: std.sync.Mutex<CheckSessions>, scope: str, at: 
             store.output.omitted += output.omitted
             store.output.pages += output.pages
             return true
+        }
+        for i in 0..store.github.len() {
+            if store.github[i].reader.scope == scope && store.github[i].reader.window.until > at {
+                store.github[i].reader.last_read = utc(at)
+                return true
+            }
         }
         false
     })

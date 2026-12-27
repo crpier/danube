@@ -1,0 +1,118 @@
+namespace controller
+
+/// Authlib runs at the trusted ingress, outside the single-writer reactor.
+/// It can attest a numeric GitHub ID, never select a Danube login or grant.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GithubBinding { user:i64, roster:str, login:flow.CheckLogin }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GithubGrant { user:i64, issued:i64, origin:str }
+priv struct GithubReader { binding:str, reader:SignedCheck }
+priv const GITHUB_WINDOW:i64 = 43_200_000_000_000
+
+priv fn github_binding(origin:str) -> Option<GithubBinding> needs { std.sys.Fs } {
+    let raw = statefiles.private_text("github-login.json",4096) ?? return .None
+    let b = std.json.decode<GithubBinding>(raw) ?? return .None
+    let q = b.login
+    if b.user <= 0 || !flow.digest(b.roster) || origin.is_empty() || q.browser != origin ||
+        !flow.valid_check_login(q) || q.inspect_latest != .Some(true) || q.check.is_some() || q.diagnostic.is_some() ||
+        q.invited_retry.is_some() || q.directory != .Some(.Registrations) { return .None }
+    .Some(b)
+}
+
+priv fn github_fresh(g:GithubGrant, b:GithubBinding, revision:str, now:i64) -> bool {
+    g.user == b.user && b.roster == revision && g.origin == b.login.browser &&
+        g.issued > 0 && now >= g.issued && now-g.issued < 60_000_000_000
+}
+
+priv fn github_claim(state:std.sync.Mutex<CheckSessions>, bearer:str, b:GithubBinding, binding:str,
+    roster:flow.Roster, revision:str, deadline:i64) -> Option<SignedCheck>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, sql.Db, AttemptVerifier } {
+    if !flow.digest(bearer) { return .None }
+    let path = "github-grants/$bearer"
+    let raw = statefiles.private_text(path,512) ?? return .None
+    std.sys.Fs.remove(path) ?? return .None
+    let grant = std.json.decode<GithubGrant>(raw) ?? return .None
+    let login = b.login
+    if !github_fresh(grant,b,revision,std.sys.Clock.wall().ns) { return .None }
+    let identity = flow.check_account(roster,login) ?? return .None
+    if !verified_login_key(revision,identity,login) { return .None }
+    for v in login.follow { if !active_branch(v) { return .None } }
+    let periods = reader_periods(roster)
+    let tick = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    if !github_fresh(grant,b,revision,wall) || wall >= deadline { return .None }
+    let until = if deadline-wall < GITHUB_WINDOW { deadline } else { wall+GITHUB_WINDOW }
+    let window = CheckWindow { roster:revision.clone(),tick,wall,until,watched:watch_periods(periods,login) }
+    if !matching_periods(periods,login,window) { return .None }
+    let scope = credential() ?? return .None
+    // Reuse only the read projection. Never issue an SSH signature record,
+    // stream, invitation, retry or decision credential for a provider login.
+    let view = SignedCheck { window,login:login.clone(),identity,bearer:bearer.clone(),scope }
+    let ok = std.sync.Mutex.with<CheckSessions,bool>(state,|mut store: CheckSessions| -> bool {
+        let kept:Vec<GithubReader> = []
+        for item in store.github {
+            if item.binding != binding || !within_check(item.reader.window,revision,tick,wall) { continue }
+            if item.reader.bearer == bearer { return false }
+            kept.push(item.clone())
+        }
+        if kept.len() >= 16 { return false }
+        kept.push(GithubReader { binding:binding.clone(),reader:view.clone() })
+        store.github = kept
+        true
+    })
+    if !ok { return .None }
+    .Some(view)
+}
+
+priv fn github_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Request, browser:BrowserCheck,
+    bearer:str, roster:flow.Roster, revision:str, deadline:i64) -> Option<http.Response>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
+    let b = github_binding(browser.origin) ?? return .None
+    if b.roster != revision { return .None }
+    let binding = sha(std.bytes.of_str(std.json.encode(b)))
+    let found = std.sync.Mutex.with<CheckSessions,Option<SignedCheck>>(state,|mut store:CheckSessions| -> Option<SignedCheck> {
+        for item in store.github {
+            if item.binding == binding && std.crypto.ct_eq(item.reader.bearer,bearer) { return .Some(item.reader.clone()) }
+        }
+        .None
+    })
+    if found.is_none() && browser.workspace == WEB_SESSION {
+        found = github_claim(state,bearer,b,binding,roster,revision,deadline)
+    }
+    let reader = found ?? return .None
+    if !within_check(reader.window,revision,std.sys.Clock.now(),std.sys.Clock.wall().ns) ||
+        flow.check_account(roster,reader.login) != .Some(reader.identity.clone()) || !current_watch(reader) {
+        return .Some(http.Response.status(401))
+    }
+    if browser.workspace != WEB_SESSION && req.header("danube-scope") != .Some(reader.scope.clone()) {
+        return .Some(http.Response.status(412))
+    }
+    if browser.workspace == WEB_SIGN_OUT {
+        let all = req.body_bytes() == std.bytes.of_str("{\"all\":true}")
+        std.sync.Mutex.with<CheckSessions,()>(state,|mut store:CheckSessions| {
+            for i in 0..store.github.len() {
+                let other = store.github[i]
+                if other.binding == binding && (all || other.reader.scope == reader.scope) { store.github[i].reader.window.until = 0 }
+            }
+        })
+        return .Some(http.Response.status(204).with_header("Danube-Scope",reader.scope).with_header("Set-Cookie",host_cookie(CHECK_COOKIE,"",0)))
+    }
+    let response = workspace_read(state,reader,roster,revision,req,browser.workspace)
+    .Some(response.with_header("Danube-Login","github"))
+}
+
+test "GitHub identity requires a live assertion for the pinned account, roster and exact browser" {
+    let origin = "https://ci.example.org"
+    let b = GithubBinding { user:12,roster:"head",login:flow.CheckLogin {person:"reader",browser:origin.clone()} }
+    let g = GithubGrant {user:12,issued:1,origin:origin.clone()}
+    assert github_fresh(g,b,"head",1) && github_fresh(g,b,"head",60_000_000_000)
+    assert !github_fresh(g,b,"head",0) && !github_fresh(g,b,"head",60_000_000_001)
+    assert !github_fresh(g,b,"replaced",1)
+    g.user = 13
+    assert !github_fresh(g,b,"head",1)
+    g.user = 12
+    g.origin = "https://other.example.org"
+    assert !github_fresh(g,b,"head",1)
+}

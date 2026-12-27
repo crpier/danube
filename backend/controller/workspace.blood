@@ -45,15 +45,18 @@ priv fn workspace_request(state: std.sync.Mutex<CheckSessions>, route:u32, req:h
     if !workspace_headers(route,req,host,origin) { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(res) { return res }
     if route != WEB_SESSION {
-        if (route == WEB_SIGN_OUT || route == WEB_CHECK) && req.body_bytes() != std.bytes.of_str("{}") { return http.Response.status(400) }
+        if (route == WEB_SIGN_OUT || route == WEB_CHECK) && req.body_bytes() != std.bytes.of_str("{}") &&
+            !(route == WEB_SIGN_OUT && req.body_bytes() == std.bytes.of_str("{\"all\":true}")) { return http.Response.status(400) }
     }
     let browser = browser_cookies(origin,req.header("cookie") ?? "") ?? return http.Response.status(400)
     browser.workspace = route
     let action:u32 = if route == WEB_SIGN_OUT { 49 } else if route == WEB_CHALLENGE { 46 } else if route == WEB_SIGN_IN { 47 } else { 73 }
     let res = check_request(state,action,req,port,browser)
     if res.status == 401 {
-        return http.Response.json(401,WebProblem {status:401,code:"sign_in_required",title:"Sign in required",
+        let denied = http.Response.json(401,WebProblem {status:401,code:"sign_in_required",title:"Sign in required",
             category:"about:blank",request_id:std.text.show(std.sys.Clock.now())})
+        if route == WEB_SESSION && github_binding(origin).is_some() { return denied.with_header("Danube-Login","github") }
+        return denied
     }
     res.with_header("Danube-Web","web-1")
 }

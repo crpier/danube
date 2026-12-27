@@ -1,0 +1,29 @@
+[Unit]
+Description=Danube GitHub user login
+After=network.target
+
+[Service]
+User=danube
+Group=http
+EnvironmentFile=/etc/danube/github-login.env
+LoadCredential=github-client:/etc/danube/github-client
+WorkingDirectory=/usr/local/lib/danube
+RuntimeDirectory=danube-grants danube-login
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/usr/bin/gunicorn --workers 1 --threads 4 --umask 007 --bind unix:/run/danube-login/login.sock --limit-request-line 2048 github_login:create()
+ExecStartPost=/usr/bin/bash -ec 'chmod 700 /run/danube-grants; for i in {1..50}; do if test -S /run/danube-login/login.sock; then chmod 660 /run/danube-login/login.sock; exit; fi; sleep .1; done; exit 1'
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LimitCORE=0
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

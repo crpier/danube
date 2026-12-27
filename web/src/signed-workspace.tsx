@@ -97,6 +97,16 @@ export function SignedWorkspace(p: {
       <button class="button" onClick={() => void p.source.signOut(p.signal).catch(() => setFailed(true))}>
         Sign out
       </button>
+      <Show when={p.source.githubLogin?.() && p.source.revokeGithubSessions}>
+        <details class="github-account">
+          <summary>Account &amp; sessions</summary>
+          <p>Signed in with GitHub as {p.viewer.actorId}. Signing out here doesn’t sign you out of GitHub.</p>
+          <button class="button" onClick={() => {
+            if (confirm("Sign out of all Danube sessions started with GitHub, including this one?"))
+              void p.source.revokeGithubSessions?.(p.signal).catch(() => setFailed(true))
+          }}>Sign out on all devices</button>
+        </details>
+      </Show>
       <Show when={failed()}>
         <p role="alert">Sign-out failed. Try again.</p>
       </Show>
