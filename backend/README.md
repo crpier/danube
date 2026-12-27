@@ -2085,6 +2085,7 @@ installing into a **new** directory:
 | `python` | `--runtime python` | Python 3.13 and uv, 91,699,200 bytes |
 | `blood-locked` | `--runtime blood-locked` | Blood 0.0.23, standard store and ten locked packages, 286,115,840 bytes |
 | `blood-static` | `--runtime blood-static` | Native Blood toolchain with static glibc and GCC support, 628,224,000 bytes |
+| `workspace` | `--runtime workspace` | Trusted Blood, Node and Chromium workspace, 1,214,545,920 bytes; requires bubblewrap and nested user namespaces, no KVM |
 
 The packaging host must already have the reviewed runtime in
 `DANUBE_NATIVE_DIR`: build with `PYTHON_UV=1` for Python, or follow

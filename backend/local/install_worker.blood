@@ -6,8 +6,9 @@ priv fn install_profile(args: [str]) -> str fails { Problem } {
         if args[3] == "python" { return PYTHON }
         if args[3] == "blood-locked" { return snapshots.BLOOD_LOCKED }
         if args[3] == "blood-static" { return snapshots.BLOOD_STATIC }
+        if args[3] == "workspace" { return snapshots.WORKSPACE }
     }
-    fail problem("Usage: danube worker-install /absolute/new-directory [--runtime python|blood-locked|blood-static]")
+    fail problem("Usage: danube worker-install /absolute/new-directory [--runtime python|blood-locked|blood-static|workspace]")
 }
 
 /// This installs one reviewed offline build. Never adopt a bundled worker
@@ -24,7 +25,8 @@ priv fn kit_file(source: str, name: str, digest: str, limit: u64) -> std.bytes.B
 priv fn install_tree(source: str, dir: str, image: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     let limit = if image == IMAGE { 8570880u64 } else if image == PYTHON { 91699200u64 }
         else if image == snapshots.BLOOD_LOCKED { 286115840u64 }
-        else if image == snapshots.BLOOD_STATIC { 628224000u64 } else { fail problem("Unsupported installation profile") }
+        else if image == snapshots.BLOOD_STATIC { 628224000u64 }
+        else if image == snapshots.WORKSPACE { 1214545920u64 } else { fail problem("Unsupported installation profile") }
     let name = tools(image)?
     let archive = kit_file(source,"$name.tar",runtime_tree_pin(image)?,limit)?
     std.sys.Fs.create_dir_mode("$dir/$name",0o700) ?? fail problem("Cannot stage $name directory")
@@ -116,6 +118,8 @@ test "offline worker installation only unpacks explicitly selected pinned runtim
     assert install_profile(["worker-install","/new","--runtime","python"])? == PYTHON
     assert install_profile(["worker-install","/new","--runtime","blood-locked"])? == snapshots.BLOOD_LOCKED
     assert install_profile(["worker-install","/new","--runtime","blood-static"])? == snapshots.BLOOD_STATIC
+    assert install_profile(["worker-install","/new","--runtime","workspace"])? == snapshots.WORKSPACE
+    assert runtime_tree_pin(snapshots.WORKSPACE)? == snapshots.WORKSPACE
     assert runtime_tree_pin(snapshots.BLOOD_STATIC)? == snapshots.BLOOD_STATIC
     assert runtime_tree_pin(PYTHON)? != PYTHON && runtime_tree_pin(IMAGE)? != IMAGE
     assert runtime_tree_pin(snapshots.BLOOD_LOCKED)? == snapshots.BLOOD_LOCKED

@@ -55,7 +55,12 @@ const systemd = process.env.DANUBE_SYSTEMD === "1"
 const tools = process.env.WITH_TOOLS === "1"
 const profile = process.env.WITH_WORKER ?? "0"
 const kit = profile !== "0"
-const extra = { python: "python", "blood-locked": "blood-0.0.23", "blood-static": "blood-static-0.0.23" }[profile]
+const extra = {
+  python: "python",
+  "blood-locked": "blood-0.0.23",
+  "blood-static": "blood-static-0.0.23",
+  workspace: "workspace-0.0.23",
+}[profile]
 const unit = `danube-check-${process.pid}`
 const options = [
   "--user",

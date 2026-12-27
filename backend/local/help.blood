@@ -51,7 +51,7 @@ private directory on a compatible Linux host with a systemd user manager.
   danube doctor --worker
 
 Expect 1.2.3 followed by Building 1.2.3. With an expanded worker kit,
-append --runtime python, blood-locked or blood-static to worker-install to
+append --runtime python, blood-locked, blood-static or workspace to worker-install to
 include that runtime. Select its DANUBE_IMAGE separately for jobs.
 Keep the worker private and use it only for trusted jobs.
 "#

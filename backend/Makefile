@@ -21,7 +21,7 @@ bundle snapshot-bundle:
 	@test -n "$$OUT" && test "$${OUT#/}" != "$$OUT" || { echo 'Set OUT to a new absolute directory' >&2; exit 2; }
 	@case "$${WITH_TOOLS:-0}" in 0|1) ;; *) echo 'Expected WITH_TOOLS=0 or 1' >&2; exit 2 ;; esac
 	@case "$${WITH_INSPECTION:-0}" in 0|1|activity) ;; *) echo 'Expected WITH_INSPECTION=0, 1 or activity' >&2; exit 2 ;; esac
-	@case "$${WITH_WORKER:-0}" in 0|1|python|blood-locked|blood-static) ;; *) echo 'Expected WITH_WORKER=0, 1, python, blood-locked or blood-static' >&2; exit 2 ;; esac
+	@case "$${WITH_WORKER:-0}" in 0|1|python|blood-locked|blood-static|workspace) ;; *) echo 'Expected WITH_WORKER=0, 1, python, blood-locked, blood-static or workspace' >&2; exit 2 ;; esac
 	@case "$${WITH_GUEST:-0}" in \
 		0) ;; \
 		1) test -x danube-vm-probe && test -f danube-vm-probe && test ! -L danube-vm-probe || \
