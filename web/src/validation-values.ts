@@ -152,12 +152,44 @@ export function validateActivity(
   }
 }
 
+const dashboardGraph = z.strictObject({
+  branch: z.string().min(1).max(1024),
+  stages: z
+    .array(
+      z.strictObject({
+        label: z.string().min(1).max(512),
+        nodes: z
+          .array(z.strictObject({ id: token, needs: z.array(token).max(16) }))
+          .min(1)
+          .max(16),
+      }),
+    )
+    .min(1)
+    .max(16),
+})
+
 export const latestJobs = z
   .strictObject({
     run: token,
+    graph: dashboardGraph.optional(),
     jobs: z.array(z.strictObject({ status, access: z.enum(["status", "inspection"]) })).max(16),
   })
   .refine(({ run, jobs }) =>
     jobs.every(({ status: s }, i) => s.run === run && (!i || jobs[i - 1]!.status.job < s.job)),
   )
+  .refine(({ graph, jobs }) => {
+    if (!graph) return true
+    const visible = new Set(jobs.map((j) => j.status.job))
+    const seen = new Set<string>()
+    for (const stage of graph.stages) {
+      for (const { needs } of stage.nodes) {
+        if (new Set(needs).size !== needs.length || needs.some((id) => !seen.has(id))) return false
+      }
+      for (const { id } of stage.nodes) {
+        if (!visible.has(id) || seen.has(id)) return false
+        seen.add(id)
+      }
+    }
+    return seen.size === visible.size
+  })
 export type LatestJobs = z.output<typeof latestJobs>

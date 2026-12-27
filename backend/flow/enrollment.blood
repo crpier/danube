@@ -21,17 +21,21 @@ pub fn worker_pin(worker: str, daemon: str, key: str) -> str {
 /// A larger runtime is a different route, even with the same keys.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all:"snake_case")
-pub enum EnrollmentBudget { Build, BuildArtifacts, LargeBuild, BulkBuild }
+pub enum EnrollmentBudget { Build, BuildArtifacts, LargeBuild, BulkBuild, LongBuild }
+
+pub fn bulk_transfer(budget: Option<EnrollmentBudget>) -> bool {
+    budget == .Some(.BulkBuild) || budget == .Some(.LongBuild)
+}
 
 pub fn block_transfer(budget: Option<EnrollmentBudget>) -> bool {
-    budget == .Some(.LargeBuild) || budget == .Some(.BulkBuild)
+    budget == .Some(.LargeBuild) || bulk_transfer(budget)
 }
 
 /// Pre-signing route pins are valid only when reconstructing history.
 pub fn linked_pin(prior: str, launch_key: str, budget: Option<EnrollmentBudget>) -> str {
     if budget is .Some(profile) {
         let name = match profile { .Build => "build", .BuildArtifacts => "build_artifacts",
-            .LargeBuild => "large_build", .BulkBuild => "bulk_build" }
+            .LargeBuild => "large_build", .BulkBuild => "bulk_build", .LongBuild => "long_build" }
         let data = "danube-worker-link-v3:$prior:$launch_key:$name"
         return std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
     }

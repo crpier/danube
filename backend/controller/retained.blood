@@ -18,22 +18,74 @@ priv fn keeps_admission(first: flow.Graph, graph: flow.Graph) -> bool {
 /// graph. Reruns may change execution mode and reuse prior results.
 priv fn retained_issue(source: str, graph: flow.Graph) -> Option<flow.SourceIssue>
     needs { std.sys.Fs, AttemptVerifier } {
-    if !flow.needs_snapshot(graph) || graph.guest.is_some() { return .None }
+    let unused = LeaseCapture {}
+    retained_preparation(source,graph,.None,mut unused)
+}
+
+/// One exact immutable comparison only. Never retain object bytes, a permit,
+/// signatures or authorization. Reopen every object and recheck activation.
+priv struct LeaseCapture {
+    graph: str = "", source: str = "", preparation: Option<SourceCheck> = .None,
+    module: str = "", template: str = "", local_index: Option<snapshots.MaterialIndex> = .None,
+}
+
+priv fn same_capture(prior: LeaseCapture, source: str, graph: flow.Graph, preparation: Option<SourceCheck>) -> bool {
+    !prior.module.is_empty() && prior.source == source && prior.preparation == preparation &&
+        prior.graph == sha(std.json.encode(graph))
+}
+
+/// A signed preparation can only share the checks for its own exact capture.
+priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option<SourceCheck>, mut prior: LeaseCapture) -> Option<flow.SourceIssue>
+    needs { std.sys.Fs, AttemptVerifier } {
+    if !flow.needs_snapshot(graph) || graph.guest.is_some() {
+        if preparation.is_some() { return .Some(.Snapshot) }
+        return .None
+    }
     if (try folder("objects")).is_err() { return .Some(.Snapshot) }
+    if same_capture(prior,source,graph,preparation) {
+        let _ = object(source,snapshots.SNAPSHOT_BYTES) ?? return .Some(.Snapshot)
+        let _ = object(prior.module) ?? return .Some(.Module)
+        if graph.checkout.is_none() && prior.local_index.is_some() { return .None }
+        let .Some(c) = graph.checkout else { return .Some(.Activation) }
+        let raw = object(c.activation) ?? return .Some(.Activation)
+        let text = raw.into_str() ?? return .Some(.Activation)
+        let reg = activation_record(c.registration,text) ?? return .Some(.Activation)
+        if reg.snapshot != prior.template { return .Some(.Activation) }
+        let _ = object(reg.snapshot,snapshots.SNAPSHOT_BYTES) ?? return .Some(.Activation)
+        return .None
+    }
     let snap = captured_inputs(source) ?? return .Some(.Snapshot)
     if (try object(snap.module)).is_err() { return .Some(.Module) }
     if !library_signatures(snap.libraries) { return .Some(.Library) }
     if !graph.candidate.is_empty() && (try object(graph.candidate)).is_err() { return .Some(.Candidate) }
-    if snapshots.denied_pass(snap.plan,snap).is_some() || !snapshots.matches_inventory(snap,flow.Workspace {}) {
+    let check = SourceCheck { source:source.clone(),checkout:graph.checkout.clone(),worker:graph.worker.clone(),
+        image:graph.image.clone(),observed:flow.Workspace {},trial:graph.trial.clone() }
+    if preparation is .Some(p) {
+        check.observed = p.observed.clone()
+        if check != p { return .Some(.Snapshot) }
+    }
+    if snapshots.denied_pass(snap.plan,snap).is_some() || !matches_materials(check,snap) {
         return .Some(.Plan)
     }
     let mode: snapshots.Execution = if graph.supervised || !graph.parent.is_empty() { .Supervised } else { .Retained }
     let .Some(first) = snapshots.submission(snap,mode) else { return .Some(.Plan) }
     if !keeps_admission(first,graph) { return .Some(.Plan) }
     if graph.checkout.is_some() || graph.trial.is_some() {
-        let check = SourceCheck { source:source.clone(),checkout:graph.checkout.clone(),worker:graph.worker.clone(),
-            image:graph.image.clone(),observed:flow.Workspace {},admission:flow.validator_digest(first),trial:graph.trial.clone() }
-        if !matches_bindings(check,snap) { return .Some(.Activation) }
+        check.admission = flow.validator_digest(first)
+        if graph.checkout is .Some(c) && graph.trial.is_none() && graph.candidate.is_empty() &&
+            graph.imports.is_empty() && snap.libraries.is_empty() && preparation.is_some() {
+            let raw = object(c.activation) ?? return .Some(.Activation)
+            let text = raw.into_str() ?? return .Some(.Activation)
+            let reg = activation_record(c.registration,text) ?? return .Some(.Activation)
+            if !matches_capture(reg,c,snap,check.admission) { return .Some(.Activation) }
+            prior = LeaseCapture { graph:sha(std.json.encode(graph)),source:source.clone(),
+                preparation:preparation.clone(),module:snap.module.clone(),template:reg.snapshot.clone() }
+        } else if !capture_binding(check,snap) { return .Some(.Activation) }
+    } else if graph.candidate.is_empty() && graph.imports.is_empty() && snap.libraries.is_empty() && preparation.is_some() {
+        // Local captures have no registration or trial to refresh. Keep only
+        // marks for checking the direct parent's individual grants.
+        prior = LeaseCapture { graph:sha(std.json.encode(graph)),source:source.clone(),
+            preparation:preparation.clone(),module:snap.module.clone(),local_index:snapshots.material_index(snap,false) }
     }
     .None
 }

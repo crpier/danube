@@ -33,7 +33,7 @@ pub fn rerun(parent: str, old: Graph, selected: str, supervised: bool) -> Option
             let .Some(phase) = readiness(graph, s, earlier.dependencies) else { return .None }
             let job = Job {
                 id: earlier.id.clone(), label: earlier.label.clone(), dependencies: earlier.dependencies.clone(),
-                recipe: earlier.recipe.clone(), artifact: earlier.artifact.clone(), retry: earlier.retry, scratch: earlier.scratch.clone(),
+                recipe: earlier.recipe.clone(), stdout: earlier.stdout, artifact: earlier.artifact.clone(), retry: earlier.retry, scratch: earlier.scratch.clone(),
                 artifact_files: earlier.artifact_files.clone(),
                 reuse: earlier.reuse, testing: earlier.testing.clone(), imports: earlier.imports.clone(), service: earlier.service.clone(), phase,
             }

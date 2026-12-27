@@ -67,7 +67,7 @@ priv fn destination() -> Target needs { std.sys.Env, std.sys.Fs, Channel } fails
             fail problem("Choose only DANUBE_LINK_DIR for a worker-initiated connection")
         }
         let route = link_route(dir)?
-        if snapshots.bulk_image(image) && route.budget != .Some(.BulkBuild) {
+        if snapshots.bulk_image(image) && !flow.bulk_transfer(route.budget) {
             fail problem("Selected runtime requires a bulk-build worker link")
         }
         if worker_policy(.Show)?.generation.is_empty() { fail problem("Run danube workers restrict before using worker links") }

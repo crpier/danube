@@ -262,16 +262,61 @@ priv fn runtime_tree_pin(image: str) -> str fails { Problem } {
 
 /// Hash every granted toolchain entry (including symlink targets, modes
 /// and membership) independently of extraction time, UID and GID.
-priv fn verify_tree(root: str, image: str) needs { std.sys.Process } fails { Problem } {
+priv fn tree_command(root: str, image: str) -> std.sys.Command fails { Problem } {
     let dir = tools(image)?
-    let expected = runtime_tree_pin(image)?
     let cmd = std.sys.command("/usr/bin/tar")
     cmd.cwd = "$root/$dir"
     cmd.env = .Some(["PATH=/usr/bin","LC_ALL=C"])
     cmd.args = ["--format=gnu","--sort=name","--mtime=@0","--owner=0","--group=0","--numeric-owner",
         "--use-compress-program=/usr/bin/sha256sum","-cf","-"]
     for subdir in runtime_roots(image) { cmd.args.push(subdir.clone()) }
-    cmd.timeout_ns = 8_000_000_000
+    cmd.timeout_ns = if image == snapshots.WORKSPACE { 18_000_000_000u64 } else { 8_000_000_000u64 }
+    cmd
+}
+
+/// The final workspace scan can take longer than the initial lease. Run it
+/// under the same watchdog as the payload, with the link free to renew.
+/// No worker toolchain code runs until the exact complete tree is verified.
+priv fn leased_tree(root: str, dir: str, mut timer: Option<Watchdog>) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if timer.is_none() || !check_deadline(dir,mut timer) { return false }
+    let cmd = tree_command(root,snapshots.WORKSPACE) ?? return false
+    let deadline = std.sys.Clock.now()+cmd.timeout_ns
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? return false
+    child.close_stdin()
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    loop {
+        let waited = try poll_output(mut child,mut stdout,mut stderr)
+        if waited.is_err() || stdout.len() > 68 || stderr.len() != 0 || std.sys.Clock.now() >= deadline ||
+            !check_deadline(dir,mut timer) || (std.sys.Fs.exists("$dir/stop") ?? true) {
+            child.abort()
+            return false
+        }
+        if waited is .Ok(.Some(_)) { break }
+    }
+    let out = child.close() ?? return false
+    let digest = stdout.into_str() ?? return false
+    !out.timed_out && out.status is .Code { code:0 } && out.stdout.is_empty() && out.stderr.is_empty() &&
+        workspace_digest(digest)
+}
+
+priv fn workspace_digest(line: str) -> bool { line == "${snapshots.WORKSPACE}  -\n" }
+
+test "leased workspace checks the canonical entire tree and one exact hash line" {
+    let cmd = tree_command("/worker",snapshots.WORKSPACE)?
+    assert cmd.cwd == "/worker/workspace-0.0.23" && cmd.program == "/usr/bin/tar"
+    assert cmd.args == ["--format=gnu","--sort=name","--mtime=@0","--owner=0","--group=0","--numeric-owner",
+        "--use-compress-program=/usr/bin/sha256sum","-cf","-","bin","etc","lib","sbin","usr","lib64"]
+    let line = "${snapshots.WORKSPACE}  -\n"
+    assert workspace_digest(line) && !workspace_digest("$line$line")
+    assert !workspace_digest("${snapshots.BLOOD_KVM}  -\n") && !workspace_digest("${snapshots.WORKSPACE}  -")
+}
+
+priv fn verify_tree(root: str, image: str) needs { std.sys.Process } fails { Problem } {
+    let dir = tools(image)?
+    let expected = runtime_tree_pin(image)?
+    let cmd = tree_command(root,image)?
     let out = std.sys.Process.run_status(cmd) ?? fail problem("Cannot verify native runtime")
     if out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout != "$expected  -\n" || !out.stderr.is_empty() {
         fail problem("Unexpected $dir runtime contents")
@@ -357,7 +402,7 @@ priv fn native_peak(path: str) -> Option<u64> needs { std.sys.Fs } {
 
 /// Older kernels may lack peak counters. These measurements never grant
 /// placement or replace mandatory isolation, OOM or lease evidence.
-priv fn native_usage(group: str, entered: u64, started: u64, ended: u64, image: str) -> Option<flow.NativeUsage>
+priv fn native_usage(group: str, entered: u64, started: u64, ended: u64, image: str, long_build: bool) -> Option<flow.NativeUsage>
     needs { std.sys.Fs } {
     if entered > started || started >= ended { return .None }
     let cpu = flow.cgroup_counter(kernel_text("$group/cpu.stat") ?? "","usage_usec")
@@ -374,7 +419,7 @@ priv fn native_usage(group: str, entered: u64, started: u64, ended: u64, image: 
         usage.qemu_us = .Some(usage.casket_us)
         usage.casket_us = 0
     }
-    if flow.valid_native_usage(usage) { .Some(usage) } else { .None }
+    if flow.valid_native_usage(usage,long_build) { .Some(usage) } else { .None }
 }
 
 /// The service owns the attempt after the driver disconnects. The launch
@@ -426,17 +471,24 @@ priv fn native_execute(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys
             .Some(.EnrolledArtifacts) => .Some(.BuildArtifacts),
             .Some(.LinkedLargeBuild) => .Some(.LargeBuild),
             .Some(.LinkedBulkBuild) => .Some(.BulkBuild),
+            .Some(.LinkedLongBuild) => .Some(.LongBuild),
             .None => .None,
             .Some(.Build) | .Some(.LiveBuild) | .Some(.LargeBuild) | .Some(.BulkBuild) => fail problem("Direct builds cannot use a worker lease"),
         }
         timer = .Some(Watchdog { grant, start, last: start, budget })
     }
     let authorized = check_deadline(dir,mut timer)
+    if authorized && s.leased == .Some(true) && s.image == snapshots.WORKSPACE {
+        if !leased_tree(root,dir,mut timer) {
+            authorized = false
+            record.stderr = "Workspace runtime verification failed or interrupted"
+        } else { authorized = check_deadline(dir,mut timer) }
+    }
     let capture = capture_config(s,"$root/scratch")
     let started = 0u64
     let ended = 0u64
     if authorized && !present("$dir/stop")? {
-        require_launch(lease,bound,launch_clock())?
+        require_launch(lease,bound,start)?
         let preview = if live_command(s) { launch.clone() } else { "" }
         started = std.sys.Clock.now()
         supervise_native(cmd,dir,profile,preview,disk,mut record,mut timer,mut capture)?
@@ -454,7 +506,7 @@ priv fn native_execute(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys
             finished: std.time.format_rfc3339(std.time.Timestamp { ns: end.wall }), expired })
     }
     record.memory = memory_state(kernel_text("$group/memory.events")?)?
-    record.native = native_usage(group,entered,started,ended,s.image)
+    record.native = native_usage(group,entered,started,ended,s.image,s.budget == .Some(.LinkedLongBuild))
     if !capture.sizes.is_empty() && record.code == 0 && record.memory == .NoKill {
         record.product = .Some(persist_capture(dir,capture)?)
     }

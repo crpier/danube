@@ -9,13 +9,26 @@ priv fn queue_limit(run: Run) -> str fails { sql.Error } {
     flow.queue_deadline(run.started,seconds) ?? fail sql.Error.Decode
 }
 
+/// A concurrent renewal can briefly hold the SQLite pool writer used by
+/// read_run. Only repeat a read, never a decision or a partially applied sweep.
+priv fn deadline_run(id: str) -> Option<Run> needs { sql.Db } fails { sql.Error } {
+    for _ in 0..2 {
+        match (try read_run(id)) {
+            .Ok(run) => return run.clone(),
+            .Err(.Busy) => continue,
+            .Err(e) => fail e,
+        }
+    }
+    read_run(id)?
+}
+
 /// One writer. A sleeping CLI needs no timer process: the next controller
 /// invocation catches up before serving a read or accepting a decision.
 pub fn expire(now: str) -> Vec<Notice> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let notices: Vec<Notice> = []
     let keys = sql.query_as<RunKey>("SELECT id FROM runs WHERE active = 1 AND (graph LIKE '%\"failure\":%' OR (revision=1 AND graph LIKE '%\"queue_seconds\":%')) ORDER BY number", [])?
     for key in keys {
-        let .Some(run) = read_run(key.id)? else { fail sql.Error.Decode }
+        let .Some(run) = deadline_run(key.id)? else { fail sql.Error.Decode }
         if run.graph.queue_seconds.is_some() && run.revision == 1 {
             if instant(now)? < instant(queue_limit(run)?)? { continue }
             let uuid = std.Uuid.v4() ?? fail sql.Error.Internal
@@ -67,7 +80,7 @@ priv fn retry_due(graph: flow.Graph, now: str) -> bool {
     false
 }
 
-pub layer Deadlines(move database: std.sys.FileId): http.Ticker needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Clock, http.SseHub, std.sys.Stdio, CheckReaders, InboxFeed } {
+pub layer Deadlines(move database: std.sys.FileId, failed: std.sync.Mutex<bool>): http.Ticker needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Clock, http.SseHub, std.sys.Stdio, CheckReaders, InboxFeed } {
     let last: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn on_tick(now_ms: u64) -> http.TickAction {
         // A preview-enabled listener samples live output more frequently
@@ -78,8 +91,10 @@ pub layer Deadlines(move database: std.sys.FileId): http.Ticker needs { sql.Db, 
             true
         })
         if !sweep_due { CheckReaders.refresh(.Preview); return .Continue }
-        if (try sweep(std.time.format_rfc3339(std.sys.Clock.wall()))).is_err() {
-            std.sys.Stdio.eprintln("Controller deadline processing failed")
+        if (try sweep(std.time.format_rfc3339(std.sys.Clock.wall()))) is .Err(e) {
+            std.sync.Mutex.with<bool,()>(failed,|mut flag: bool| { flag = true })
+            if e is .Busy { std.sys.Stdio.eprintln("Controller deadline processing failed: database busy") }
+            else { std.sys.Stdio.eprintln("Controller deadline processing failed") }
             return .Stop
         }
         CheckReaders.refresh(.Periodic)

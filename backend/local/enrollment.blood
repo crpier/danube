@@ -100,7 +100,7 @@ priv fn enrollment(dir: str) -> Enrollment needs { std.sys.Fs } fails { Problem 
         record.slots < 1 || record.slots > 2 || record.held.len() > record.slots ||
         (!record.launch_key.is_empty() && (record.slots != 1 || !flow.reviewer_key(record.launch_key))) ||
         (flow.block_transfer(record.budget) && record.launch_key.is_empty()) ||
-        (snapshots.bulk_image(record.image) && record.budget != .Some(.BulkBuild)) ||
+        (snapshots.bulk_image(record.image) && !flow.bulk_transfer(record.budget)) ||
         (!record.daemon.is_empty() && !flow.digest(record.daemon)) {
         fail problem("Invalid worker identity")
     }
@@ -132,7 +132,7 @@ priv fn authorize_worker(dir: str, root: str, request: Request) -> (Enrollment,s
 
 priv fn worker_admin(args: [str]) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Env } fails { Problem } {
-    let usage = "Usage: danube worker-admin DIR init NATIVE_DIR [--slots 1|2 | --controller-key FILE] [--budget build|build-artifacts|large-build|bulk-build] | status | attempt ATTEMPT | drain|enable|revoke ID REVISION | confirm-reboot ID REVISION ATTEMPT CONTAINER LAUNCH_BOOT NATIVE_DIR"
+    let usage = "Usage: danube worker-admin DIR init NATIVE_DIR [--slots 1|2 | --controller-key FILE] [--budget build|build-artifacts|large-build|bulk-build|long-build] | status | attempt ATTEMPT | drain|enable|revoke ID REVISION | confirm-reboot ID REVISION ATTEMPT CONTAINER LAUNCH_BOOT NATIVE_DIR"
     if args.len() < 3 { fail problem(usage) }
     let dir = args[1]
     let lock = worker_lock(dir)?
@@ -146,7 +146,8 @@ priv fn worker_admin(args: [str]) -> u8
         let budget: Option<flow.EnrollmentBudget> = if args.len() == next+2 && args[next] == "--budget" {
             match args[next+1] {
                 "build" => .Some(.Build), "build-artifacts" => .Some(.BuildArtifacts),
-                "large-build" => .Some(.LargeBuild), "bulk-build" => .Some(.BulkBuild), _ => .None,
+                "large-build" => .Some(.LargeBuild), "bulk-build" => .Some(.BulkBuild),
+                "long-build" => .Some(.LongBuild), _ => .None,
             }
         } else { .None }
         if (args.len() != next && budget.is_none()) || (specified && args[5] != "1" && args[5] != "2") {
@@ -157,7 +158,7 @@ priv fn worker_admin(args: [str]) -> u8
         let slots = if linked || (specified && args[5] == "1") { 1u64 } else { 2u64 }
         if std.sys.Fs.exists(path) ?? fail problem("Cannot inspect enrollment") { fail problem("Worker already enrolled") }
         let image = configured_image()?
-        if snapshots.bulk_image(image) && budget != .Some(.BulkBuild) {
+        if snapshots.bulk_image(image) && !flow.bulk_transfer(budget) {
             fail problem("Selected runtime requires a linked bulk-build enrollment")
         }
         preflight(args[3], image)?

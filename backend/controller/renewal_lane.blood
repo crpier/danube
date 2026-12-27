@@ -1,0 +1,68 @@
+namespace controller
+
+/// This reactor serves one bounded request type. It shares the controller's
+/// SQL pool, signing authority and metrics, never the main HTTP request queue.
+priv layer RenewalLane(move host: str, move secret: str, database: std.sys.FileId): http.App
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier, ControllerTimings } {
+    let captures: std.sync.Mutex<RenewalMemo> = std.sync.Mutex.new(RenewalMemo {})
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_endpoint(http.post_route("/dev/workers/renew"),35)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        if req.route_id != 35 || req.header("host") != .Some(host.clone()) || req.header("origin").is_some() ||
+            req.header("sec-fetch-site").is_some() || !unique_headers(req,["authorization","host","content-type"]) {
+            return http.Response.status(403)
+        }
+        let token = bearer_token(req.header("authorization") ?? "") ?? return http.Response.status(401)
+        if !std.crypto.ct_eq(token,secret) { return http.Response.status(401) }
+        let start = std.sys.Clock.now()
+        let result = if checkpoint_file(database) { renewal_reply(req,captures,true) ?? http.Response.status(503) }
+            else { http.Response.status(503) }
+        ControllerTimings.elapsed(if result.status == 200 { "lease_renew" } else { "lease_refused" },start)
+        result.with_header("Cache-Control","no-store")
+    }
+}
+
+priv fn serve_renewals(access: flow.Connection, database: std.sys.FileId, requests: std.sync.Channel<PollJob>, ready: std.sync.Channel<bool>)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, AttemptVerifier, ControllerTimings } {
+    defer ready.close()
+    let listener = http.listen_on(http.LOOPBACK,0) ?? return
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener) ?? return
+    let host = "127.0.0.1:$port"
+    let secret = flow.renewal_token(access,port.to_i64())
+    let file = flow.renewal_file(access)
+    let staging = "$file.tmp"
+    let fd = std.sys.Fs.open(staging,.CreateNew) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    defer { std.sys.Fs.remove(staging) ?? () }
+    std.sys.set_file_mode(fd,0o600) ?? return
+    std.sys.Fs.write_all(fd,"$port") ?? return
+    std.sys.Fs.rename(staging,file) ?? return
+    defer { std.sys.Fs.remove(file) ?? () }
+    let _ = ready.try_send(true)
+    provide { RenewalLane(move host,move secret,database) } {
+        let served: Option<()> = try http.serve_on(listener,http.ServeOptions {
+            max_conns:8,tick_ms:.Some(250),config:http.Config { max_body:4096,idle_ms:2000 },
+        },|_tick: u64| { if requests.is_closed() { http.TickAction.Stop } else { http.TickAction.Continue } })
+        if served.is_none() { std.sys.Stdio.eprintln("Lease listener stopped") }
+    }
+}
+
+priv fn renewal_reply(req: http.Request, captures: std.sync.Mutex<RenewalMemo>, preflight: bool = false) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier } fails { sql.Error } {
+    if req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
+    let q = req.json<flow.Lease>() ?? return http.Response.status(400)
+    if !flow.valid_lease(q) { return http.Response.status(400) }
+    let prior = std.sync.Mutex.with<RenewalMemo,RenewalMemo>(captures,|mut last: RenewalMemo| { last.clone() })
+    let result = renew_capture(q,mut prior,preflight)?
+    if result is .Renewed(_) {
+        std.sync.Mutex.with<RenewalMemo,()>(captures,|mut last: RenewalMemo| { last = prior.clone() })
+    }
+    match result {
+        .Renewed(grant) => http.Response.json(200,grant).with_header("Cache-Control", "no-store"),
+        .Conflict => http.Response.status(409),
+        _ => http.Response.status(503),
+    }
+}

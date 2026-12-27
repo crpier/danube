@@ -23,6 +23,12 @@ priv fn ends_session(target: SessionTarget, login: flow.CheckLogin) -> bool {
 priv fn end_sessions(state: std.sync.Mutex<CheckSessions>, target: SessionTarget, revision: str, tick: u64, wall: i64) -> Vec<str> {
     std.sync.Mutex.with<CheckSessions,Vec<str>>(state,|mut store: CheckSessions| -> Vec<str> {
         let ids: Vec<str> = []
+        for i in 0..store.github.len() {
+            let item = store.github[i].reader
+            if ends_session(target,item.login) || (target is .Handle(handle) && session_id(item.scope) == handle) {
+                store.github[i].reader.window.until = 0
+            }
+        }
         for i in 0..store.pending.len() {
             if ends_session(target,store.pending[i].packet.login) { store.pending[i].window.until = 0 }
         }

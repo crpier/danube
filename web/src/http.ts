@@ -65,6 +65,7 @@ type RequestOptions = { body?: unknown; commandKey?: string; accept?: string }
 export function httpSource(send: typeof fetch = fetch): Source {
   const resets = new Set<() => void>(),
     revocations = new Set<() => void>()
+  let github = false
   let scope: string | undefined
   const reset = () => {
     scope = undefined
@@ -280,11 +281,21 @@ export function httpSource(send: typeof fetch = fetch): Source {
     onCommandReset() {
       /* Live commands end with the workspace lifetime. */
     },
+    githubLogin: () => github,
+    async revokeGithubSessions(s) {
+      if (!github) return invalid()
+      const r = await request("/session/sign-out", s, { body: { all: true } })
+      discard(r)
+      if (r.status !== 204) return invalid()
+      if (!s.aborted) reset()
+    },
     async session(s) {
+      github = false
       scope = undefined
       const r = await request("/session", s)
       const value = await payload(r)
       s.throwIfAborted()
+      github = r.headers.get("Danube-Login") === "github"
       if (r.status === 200) {
         if (r.headers.get("Danube-Web") !== "web-1") return invalid()
         session.parse(value)

@@ -1737,7 +1737,8 @@ transport, review and provenance keys. Backups exclude both key files.
    For larger builds append `--budget build` at initialization. Use
    `--budget build-artifacts` for the same compute limits plus
    [1 MiB transfers](#artifact-limits-and-transfer), `--budget large-build`
-   for up to 8 MiB or `--budget bulk-build` for up to 32 MiB. Every link has one
+   for up to 8 MiB or `--budget bulk-build` for up to 32 MiB. For slower hosts,
+   `--budget long-build` retains the 32 MiB limits and allows 600 seconds. Every link has one
    slot. Enrollment pins the controller key and
    disables the other transports for the enrollment. In a separate
    private `CONTROLLER_DIR`, provision a dedicated noninteractive Ed25519
@@ -1752,7 +1753,8 @@ transport, review and provenance keys. Backups exclude both key files.
    Use `id`, `daemon` and `launch_key` from initialization and the base64 field of
    `identity.pub`, confirmed independently. Copy the exact `budget` field
    from enrollment into `route.json`: `"budget":"build"`,
-   `"budget":"build_artifacts"`, `"budget":"large_build"` or `"budget":"bulk_build"`.
+   `"budget":"build_artifacts"`, `"budget":"large_build"`, `"budget":"bulk_build"`
+   or `"budget":"long_build"`.
    Each profile changes the pin and
    adds `link_budget` to the signed placement. A mismatch prevents the
    connection. Omit the field for the original profile. `danube link-pin LINK_DIR`
@@ -1860,11 +1862,67 @@ renewals. A draining worker can finish its
 current job. A retry during the overlap returns the same deadline. The
 default six-renewal limit caps the lease at 32 seconds from binding.
 The signed build profile allows 34 renewals (144 seconds from binding)
-for a 120-second command with startup and shutdown time. The initial
+for a 120-second command with startup and shutdown time. Only `long-build`
+allows 154 renewals (624 seconds from binding) for a 600-second command.
+Upgrade controller, driver, relay and worker together before opting in.
+Drain active work, create a fresh enrollment and route, and approve the new
+pin independently. Changing a recipe cannot extend an existing lease. The initial
 lease and renewal interval stay the same. The controller checks the
 original placement at renewal and again when verifying the final report.
 The worker and its native supervisor enforce the same ceiling.
 
+For a linked workspace, the worker verifies the full installed runtime
+before signing preparation. The transient supervisor verifies it again
+before spawning the job. The second scan runs under the execution lease,
+so the link can service renewals even while hashing a large toolchain.
+The scan has an 18-second limit, not extra lease or job time. A mismatch,
+interruption, stop or expired lease prevents the job from starting.
+The controller records `lease_renew` and `lease_refused` request timings;
+the driver logs refusals, controller round trips at least one second beyond any planned wait
+and worker polls or confirmations taking at least half a second.
+
+On a busy controller, set `DANUBE_RENEWALS=dedicated` on both the
+controller and its **local supervisor** (not the SSH worker). Restart them
+while idle. The supervisor sends only renewal requests to a second
+loopback listener in the same controller process. Its separate HTTP loop
+has eight connection slots and a 4 KiB body limit. It shares the existing
+SQL pool and verification path, not the dashboard or polling request queue.
+It cannot eliminate contention on the database, CPU or worker. Lease times,
+signatures, final reservation checks and denial on timeout are unchanged.
+The live supervisor forwards each signed extension directly over a fresh
+private relay socket, without starting a CLI subprocess. The relay and
+worker still validate the route and request. Transient database contention
+during a deadline run read allows two more reads, never a repeated write.
+A fatal deadline sweep now exits nonzero for `Restart=on-failure`.
+
+Dedicated mode gives ordinary SELECTs two WAL readers in the same pool;
+transactions still use the one writer. The supervisor can send the previous
+permit 1.8 seconds ahead of the boundary. The listener accepts at most two
+seconds of lead for signature preflight and waits without holding a SQL
+transaction. It checks the signed boundary and current reservation again
+before checking live inputs and signing. The worker never receives a grant
+early. The ordinary endpoint still rejects early requests. Upgrade the
+controller before enabling preflight on the supervisor.
+
+Keep the announcement private in controller state. Never proxy the listener
+or send its credential to the worker. The port is scoped to the current
+controller lifetime, and the renewal bearer cannot access the regular API.
+An opted-in supervisor fails closed if discovery or the listener fails. The
+ordinary endpoint remains available for older clients. To revert, remove
+both settings while idle and restart. Exercise the dedicated path with
+`node checks/linked.mjs --renewal-lane` using the linked fixture setup below.
+
+For an unchanged linked workspace, the controller can reuse one comparison
+of the exact graph and preparation. It rereads and hashes the snapshot,
+module, activation and template on every renewal. The worker similarly
+rehashes the entire prepared request on each lease exchange. Neither side
+caches live authorization, lifecycle state, the reservation or a lease.
+
+The driver reads the worker's grant on entry and recovery, then schedules
+renewals from the binding timestamp and last acknowledged step. Each
+extension checks the worker's live state and can report an exit directly.
+This avoids waiting on another SSH poll inside the four-second overlap.
+A completed job can wait until the next boundary for collection.
 The worker checks the signature and sequence before persisting a renewal.
 The [native supervisor](local/leases.blood) checks UTC and elapsed time
 independently of either SSH process and starts stopping Casket 250 ms before

@@ -105,11 +105,13 @@ priv fn serve_listener(listener: std.os.Fd, host: str, web: str, access: flow.Co
     defer release_polls(move queue)
     let requests = std.sync.Channel.new<PollJob>(POLL_LIMIT)
     defer std.sync.Channel.close_drain<PollJob>(move requests,|move item: PollJob| { cancel_poll(move item) })
-    listen_with_polls(listener,host,web,access,browser,queue,requests)?
+    let failed = std.sync.Mutex.new(false)
+    defer { let _ = std.sync.Mutex.into_inner<bool>(move failed) }
+    listen_with_polls(listener,host,web,access,browser,queue,requests,failed)?
 }
 
 priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow.Connection, browser: ListenerConfig,
-    queue: std.sync.Mutex<PollQueue>, requests: std.sync.Channel<PollJob>) -> u8
+    queue: std.sync.Mutex<PollQueue>, requests: std.sync.Channel<PollJob>, failed: std.sync.Mutex<bool>) -> u8
     needs { sql.Db, sql.sqlite.Sqlite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, PassVerifier, AttemptVerifier, GitReader, ControllerTimings }
     fails { std.sys.IoError } {
     let paths = std.sys.EnvMap.from([
@@ -121,21 +123,38 @@ priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow
     // Leave CPU and temporary storage for live reads and inline admissions.
     let workers = std.num.min(2u64,std.num.min(std.tasks.Tasks.width(),http.WorkerPool.max_workers()))
     if std.tasks.Tasks.carrier_limit() < 2 { std.sys.Stdio.eprintln("No thread available for Git verification"); return 1 }
-    std.sys.Stdio.write_out("http://$host/dev\n")?
+    let dedicated = std.sys.Env.var("DANUBE_RENEWALS") == .Some("dedicated")
+    let ready = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.close_drain<bool>(move ready,|move _item: bool| { () })
+    if dedicated && std.tasks.Tasks.carrier_limit() < 3 {
+        std.sys.Stdio.eprintln("No thread available for dedicated renewals")
+        return 1
+    }
     provide {
         std.sys.Env.Fixed(move paths),
         http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }),
-        http.PipeLane.None, LiveReaders(browser.previews.clone()), LiveInbox, Deadlines(browser.database),
+        http.PipeLane.None, LiveReaders(browser.previews.clone()), LiveInbox, Deadlines(browser.database,failed),
         PollLane(queue,requests,host,access.worker),
         Development(host.clone(), web.clone(), access.clone(),browser.origin.clone(),browser.metrics.clone()),
     } {
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+            if dedicated {
+                let lane = fork { serve_renewals(access,browser.database,requests,ready) }
+                if !(ready.recv() ?? false) {
+                    lane.join_ok()
+                    for task in move tasks { task.join_ok() }
+                    std.sys.Stdio.eprintln("Cannot start dedicated lease listener")
+                    return 1
+                }
+                tasks.push_linear(move lane)
+            }
             for _ in 0..workers {
                 let task = fork { poll_worker(requests) }
                 tasks.push_linear(move task)
             }
             let result = try {
+                std.sys.Stdio.write_out("http://$host/dev\n")?
                 http.serve_exchange_on(listener, http.ServeOptions {
                     max_conns: HTTP_CONNECTIONS, tick_ms: .Some(if browser.previews.is_empty() { 500 } else { 100 }),
                     config: http.Config { max_body: GITHUB_BODY_LIMIT, idle_ms: 10000 },
@@ -153,7 +172,8 @@ priv fn listen_with_polls(listener: std.os.Fd, host: str, web: str, access: flow
             }
             requests.close()
             for task in move tasks { task.join_ok() }
-            result
+            // Ticker Stop is a normal HTTP shutdown, not a successful controller exit.
+            if std.sync.Mutex.with<bool,bool>(failed,|mut flag: bool| { flag }) { 1u8 } else { result }
         }
     }
 }
@@ -314,7 +334,11 @@ pub fn main() -> u8 {
             }
             let wrapping = std.sys.Env.var("DANUBE_GIT_WRAP_KEY") ?? ""
             let git_history = std.sys.Env.var("DANUBE_GIT_HISTORY") ?? ""
-            let code = provide { sql.sqlite.Open(DATABASE, busy_ms: 250), ProcessTimings, HostVerifier, gittransport.Sodium,
+            // The deadline scan is a standalone SELECT. Give it a WAL reader
+            // instead of queuing it behind the dedicated reactor's SQL fences.
+            let concurrent = args[0] == "serve" && std.sys.Env.var("DANUBE_RENEWALS") == .Some("dedicated")
+            let readers = if concurrent { 2u64 } else { 0u64 }
+            let code = provide { sql.sqlite.Open(DATABASE, busy_ms: 250, readers: readers), ProcessTimings, HostVerifier, gittransport.Sodium,
                 LocalGit(move wrapping,move git_history), RetainedPass } {
                 require_database_settings()?
                 if create { bootstrap()? }

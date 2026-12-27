@@ -93,7 +93,27 @@ priv fn verify_controller(dir: str, key: str, grant: flow.Lease, prepared: str)
     }
 }
 
-priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<flow.Lease>) -> Answer
+/// Cache only a validated request identity on this one-slot connection.
+/// The file, host identity and live lifecycle are still read on every poll.
+priv struct SeenSandbox { binding: str = "", host: str = "", worker: str = "", image: str = "" }
+
+priv fn watch_state(root: str, b: Binding, worker: str, image: str, mut seen: SeenSandbox) -> str
+    needs { std.sys.Fs } fails { Problem } {
+    if !valid_binding(b) { fail problem("Invalid worker binding") }
+    let binding = std.json.encode(b)
+    let host = native_identity(root)?
+    if seen.binding == binding && seen.host == host && seen.worker == worker && seen.image == image {
+        let raw = read_file("$root/attempts/${b.container}/request",snapshots.SNAPSHOT_BYTES)?
+        if hash(raw) != b.container { fail problem("Native preparation changed") }
+        return native_state(root,b.container)?
+    }
+    let state = inspect_container(root,b,worker,image)?
+    if native_identity(root)? != host { fail problem("Worker identity changed") }
+    seen = SeenSandbox { binding,host,worker:worker.clone(),image:image.clone() }
+    state
+}
+
+priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<flow.Lease>, mut seen: SeenSandbox) -> Answer
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
     let lock = worker_lock(host.dir)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -104,7 +124,7 @@ priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<
         current.budget != host.route.budget ||
         req.version != WORKER_VERSION { fail problem("Inactive linked launch") }
     let dir = "${host.root}/attempts/${bound.container}"
-    let state = inspect_container(host.root,bound,current.id,current.image)?
+    let state = watch_state(host.root,bound,current.id,current.image,mut seen)?
     if state == "exited" { return .Exited }
     if state != "running" { fail problem("Expected running sandbox") }
     let prior = read_lease(dir,launch)?
@@ -149,34 +169,78 @@ priv fn lease_pause(maintenance: std.os.Fd, bound: Binding, grant: flow.Lease, s
     true
 }
 
+/// Wait for the fixed issue-relative boundary, not a duration since the last
+/// reply. A slow confirmation spends overlap, never shifts the next window.
+priv fn renewal_delay_ms(grant: flow.Lease, now: i64) -> i64 {
+    if !flow.lease_live(grant,now) { return 0 }
+    let issued = std.time.parse_rfc3339(grant.launch.issued) ?? return 0
+    let remaining = (grant.step.to_i64()+1)*flow.LEASE_STEP_NS-(now-issued.ns)
+    if remaining <= 0 { return 0 }
+    (remaining+999999)/1000000
+}
+
 /// One linked slot, so the driver can service its renewals before sending
 /// the blocking witness request. A lost reply is recovered from the host.
 /// Only an observed exit permits yielding during result transfer.
 priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, inventory: bool) -> bool
-    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, Channel } fails { Problem } {
-    let .Linked { budget, .. } = target else { fail problem("Expected signed worker link") }
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, Channel } fails { Problem } {
+    let .Linked { budget, dir, pin, .. } = target else { fail problem("Expected signed worker link") }
     let limit = flow.lease_limit(budget)
+    // Only this driver can forward grants. Observe the worker on entry or
+    // recovery; thereafter Extend itself checks for exit and confirms the
+    // durable successor. Never spend the renewal overlap on a redundant poll.
+    let confirmed: Option<flow.Lease> = .None
     let started = std.sys.Clock.now()
     while std.sys.Clock.now()-started < (limit+2)*flow.LEASE_STEP_NS.to_u64()+3_000_000_000 {
-        let reply = exchange(target,.Watch(bound.clone()))?
-        if reply is .Exited { return true }
-        let .Lease(prior) = reply else { fail problem("Missing linked lease") }
+        let prior = if confirmed is .Some(previous) {
+            previous.clone()
+        } else {
+            let poll = std.sys.Clock.now()
+            let reply = exchange(target,.Watch(bound.clone()))?
+            let poll_ms = (std.sys.Clock.now()-poll)/1000000
+            if poll_ms >= 500 { std.sys.Stdio.eprintln("Slow worker lease poll: $poll_ms ms") }
+            if reply is .Exited { return true }
+            let .Lease(observed) = reply else { fail problem("Missing linked lease") }
+            observed.clone()
+        }
         let l = prior.launch
         if l.run != bound.run || l.attempt != bound.attempt || l.container != bound.container ||
             prior.step > limit || !flow.valid_lease(prior) { fail problem("Unexpected execution lease") }
         let now = std.sys.Clock.wall().ns
-        if !flow.lease_live(prior,now) { return false }
-        if prior.step < limit && flow.renewable(prior,now) {
+        if !flow.lease_live(prior,now) {
+            std.sys.Stdio.eprintln("Lease no longer live before renewal: step ${prior.step}")
+            return false
+        }
+        if prior.step < limit {
+            let lead = Channel.preflight_ms()
+            let delay = renewal_delay_ms(prior,now)-lead
+            if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay)) }
+            let sent_at = std.sys.Clock.wall().ns
+            let wait = renewal_delay_ms(prior,sent_at)
+            if !flow.lease_live(prior,sent_at) || wait > lead { return false }
+            let start = std.sys.Clock.now()
             let response = Channel.call(.Renew(prior.clone()))?
-            if response is .Conflict { return false }
+            let ms = (std.sys.Clock.now()-start)/1000000
+            if response is .Conflict {
+                std.sys.Stdio.eprintln("Lease renewal refused: step ${prior.step}, controller round trip $ms ms")
+                return false
+            }
+            if ms >= 1000+wait.to_u64() { std.sys.Stdio.eprintln("Slow lease renewal: step ${prior.step}, controller round trip $ms ms including $wait ms preflight window") }
             let .Renewed(grant) = response else { fail problem("Missing lease renewal") }
             let sent = launch_clock()
             if !flow.successor(prior,grant,sent.wall) { fail problem("Unexpected renewal") }
-            let applied = exchange(target,.Extend { bound: bound.clone(), grant: grant.clone() })?
+            let request = std.json.encode(Request { version: WORKER_VERSION, image: target_image(target),
+                worker: enrollment_id(target), op: .Extend { bound: bound.clone(), grant: grant.clone() } })
+            let applied = link_answer(request,Channel.extension(dir,pin,request)?)?
+            let ack_ms = (std.sys.Clock.now()-sent.tick)/1000000
+            if ack_ms >= 500 { std.sys.Stdio.eprintln("Slow worker lease confirmation: step ${prior.step}, $ack_ms ms") }
             if applied is .Exited { return true }
             if !(applied is .Ok) { fail problem("Worker did not confirm renewal") }
-            if inventory && lease_pause(maintenance,bound,grant,sent)? { continue }
+            confirmed = .Some(grant.clone())
+            if inventory { let _ = lease_pause(maintenance,bound,grant,sent)? }
+            continue
         }
+        confirmed = .None
         std.sys.Clock.sleep(std.time.millis(250))
     }
     fail problem("Linked lease wait exceeded worker deadline")
@@ -198,4 +262,17 @@ test "inventory after renewal requires an early successor on both clocks" {
     assert !early_extension(grant,sent,LaunchClock { wall:sent.wall,tick:99 })
     sent.wall = start+7_000_000_000
     assert !early_extension(grant,sent,sent)
+}
+
+
+test "slow acknowledgements do not drift the next renewal or consume its overlap polling" {
+    let launch = flow.Launch { run:"r",attempt:"a",revision:3,container:std.text.repeat("c",64),issued:"2026-12-01T00:00:00Z" }
+    let start = std.time.parse_rfc3339(launch.issued)?.ns
+    let prior = flow.Lease { launch,step:52,signature:"-----BEGIN SSH SIGNATURE-----\nsig\n-----END SSH SIGNATURE-----\n" }
+    let boundary = start+53*flow.LEASE_STEP_NS
+    assert renewal_delay_ms(prior,boundary-flow.LEASE_STEP_NS) == 4000
+    assert renewal_delay_ms(prior,boundary-123456789) == 124
+    assert renewal_delay_ms(prior,boundary-1) == 1
+    assert renewal_delay_ms(prior,boundary) == 0 && flow.renewable(prior,boundary)
+    assert renewal_delay_ms(prior,boundary+flow.LEASE_STEP_NS) == 0 && !flow.renewable(prior,boundary+flow.LEASE_STEP_NS)
 }

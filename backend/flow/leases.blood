@@ -4,16 +4,18 @@ namespace flow
 /// four seconds, with a four-second overlap for delivery and recovery.
 /// All deadlines stay relative to the original binding, including retries.
 pub const LEASE_STEP_NS: i64 = 4_000_000_000
-pub const MAX_LEASE_STEP: u64 = 34
+pub const LONG_COMMAND_SECONDS: u64 = 600
+/// Reserve 24 seconds for setup and finalization, as for the 120s build.
+pub const MAX_LEASE_STEP: u64 = 154
 
-/// Absolute limits from binding: 32 seconds normally, 144 for a build.
+/// Absolute limits from binding: 32 seconds normally, 144 for a build, 624 for a long build.
 pub fn lease_limit(budget: Option<EnrollmentBudget>) -> u64 {
-    match budget { .None => 6, .Some(_) => MAX_LEASE_STEP }
+    match budget { .None => 6, .Some(.LongBuild) => MAX_LEASE_STEP, .Some(_) => 34 }
 }
 
 pub fn linked_artifact_limit(budget: Option<EnrollmentBudget>) -> u64 {
     match budget {
-        .Some(.BulkBuild) => ARTIFACT_LIMIT,
+        .Some(.BulkBuild) | .Some(.LongBuild) => ARTIFACT_LIMIT,
         .Some(.LargeBuild) => LARGE_ARTIFACT_LIMIT,
         .Some(.BuildArtifacts) => BUILD_ARTIFACT_LIMIT,
         .None | .Some(.Build) => 32768,
@@ -22,7 +24,7 @@ pub fn linked_artifact_limit(budget: Option<EnrollmentBudget>) -> u64 {
 
 pub fn linked_output(budget: Option<EnrollmentBudget>, report: Report) -> bool {
     let .Some(e) = report.execution else { return false }
-    if report.bulk_logs.is_some() && budget != .Some(.BulkBuild) { return false }
+    if report.bulk_logs.is_some() && !bulk_transfer(budget) { return false }
     if report.artifact is .Some(a) && (e.expired || a.bytes > linked_artifact_limit(budget)) { return false }
     e.step <= lease_limit(budget) && (!sealed_logs(report) || (budget.is_some() && !e.expired))
 }
@@ -90,7 +92,10 @@ test "renewals overlap but cannot skip, revive, or slide after a delayed replay"
         assert !successor(grant,next,due)
         grant.step += 1
     }
-    assert lease_live(grant,t+143_999_999_999) && !renewable(grant,t+143_999_999_999)
+    assert lease_live(grant,t+623_999_999_999) && !renewable(grant,t+623_999_999_999)
+    assert !lease_live(grant,t+624_000_000_000)
+    grant.step = lease_limit(.Some(.BulkBuild))
+    assert lease_live(grant,t+143_999_999_999)
     assert !lease_live(grant,t+144_000_000_000)
     grant.step = lease_limit(.None)
     assert lease_live(grant,t+31_999_999_999) && !lease_live(grant,t+32_000_000_000)
@@ -139,4 +144,24 @@ test "expiry can only report a stop, never task output or a service log" {
     r.stdout = ""
     r.service = .Some(ServiceResult { name: "db", state: .Interrupted, command_exit: .None, log: "partial" })
     assert !valid_report(r)
+}
+
+test "long builds need a distinct signed route and cannot extend prior profiles" {
+    let id = std.text.repeat("c",64)
+    let long = Option.Some(EnrollmentBudget.LongBuild)
+    assert linked_pin(id,id,long) != linked_pin(id,id,.Some(.BulkBuild))
+    assert block_transfer(long) && linked_artifact_limit(long) == ARTIFACT_LIMIT
+    assert (lease_limit(long)+2)*4 == LONG_COMMAND_SECONDS+24
+    let e = Execution { step:35,signature:"sig",finished:"2026-12-01T00:00:00Z",expired:false }
+    let r = Report { code:0,image:id,stdout:"",stderr:"",execution:.Some(e.clone()),memory:.Some(.NoKill) }
+    for p in [EnrollmentBudget.Build,EnrollmentBudget.BuildArtifacts,EnrollmentBudget.LargeBuild,EnrollmentBudget.BulkBuild] {
+        assert lease_limit(.Some(p)) == 34 && !linked_output(.Some(p),r)
+    }
+    assert linked_output(long,r)
+    e.step = MAX_LEASE_STEP
+    r.execution = .Some(e.clone())
+    assert linked_output(long,r)
+    e.step += 1
+    r.execution = .Some(e)
+    assert !linked_output(long,r)
 }

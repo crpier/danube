@@ -288,3 +288,82 @@ test "a structurally valid but different materialized graph cannot survive recov
         assert (try audit_history(run)) is .Err(sql.Error.Decode)
     }
 }
+
+test "warm branch evidence binds the full signature tuple and still checks each workspace" {
+    let snap = snapshots.Snapshot { scope:.Commit, plan:ci.Plan { stages:[] },files:[snapshots.Input { name:"x",text:"ok" }],
+        worker:"host",image:"image",module:"module",base:"head" }
+    let .Some(index) = snapshots.material_index(snap,false) else { assert false; return }
+    let check = SourceCheck { source:"src",checkout:.None,worker:"host",image:"image",observed:flow.Workspace {},admission:"validator" }
+    let proof = HostProof { purpose:.Preparation,key:"key",packet:"packet",signature:"signature" }
+    let verified: Vec<HostProof> = [proof.clone()]
+    let source = check.clone()
+    source.admission = ""
+    source.observed.files = [flow.source_mark("x","ok")]
+    proof.sources = .Some(source.clone())
+    provide { UnsignedFixtures } {
+        assert verify_capture_proofs([proof.clone()],check,index,mut verified)
+        source.observed.files = [flow.source_mark("x","changed")]
+        proof.sources = .Some(source.clone())
+        assert !verify_capture_proofs([proof.clone()],check,index,mut verified)
+        source.observed.files = [flow.source_mark("x","ok")]
+        source.source = "another"
+        proof.sources = .Some(source.clone())
+        assert !verify_capture_proofs([proof.clone()],check,index,mut verified)
+        proof.sources = .None
+        proof.key = "rotated"
+        assert !historical_signature(proof,mut verified)
+        proof.key = "key"
+        proof.execution = .Some(ExecutionProof { purpose:.Launch,packet:"p",signature:"s" })
+        assert !historical_signature(proof,mut verified)
+        proof.execution = .None
+        proof.packet = "different"
+        assert !historical_signature(proof,mut verified)
+        proof.packet = "packet"
+        proof.signature = "different"
+        assert !historical_signature(proof,mut verified)
+        proof.signature = "signature"
+        proof.purpose = .BrowserLogin
+        verified.push(proof.clone())
+        assert !historical_signature(proof,mut verified)
+    }
+}
+
+test "renewal comparisons bind the selected graph, attempt, source and observed materials" {
+    let graph = flow.example()
+    let check = SourceCheck { source:"src",checkout:.None,worker:"host",image:"image",observed:flow.Workspace {} }
+    check.observed.files = [flow.source_mark("x","ok")]
+    let memo = LeaseCapture { graph:sha(std.json.encode(graph)),source:"src",module:"module",preparation:.Some(check.clone()) }
+    assert same_capture(memo,"src",graph,.Some(check.clone()))
+    assert !same_capture(memo,"another",graph,.Some(check.clone()))
+    assert !same_capture(memo,"src",graph,.None)
+    let changed = graph.clone()
+    changed.stages[0].jobs[0].phase = .Running { attempt:"next" }
+    assert !same_capture(memo,"src",changed,.Some(check.clone()))
+    changed = graph.clone()
+    changed.cancelled = true
+    assert !same_capture(memo,"src",changed,.Some(check.clone()))
+    check.observed.files = [flow.source_mark("x","different")]
+    assert !same_capture(memo,"src",graph,.Some(check.clone()))
+}
+
+test "a local rerun can share only its own validated capture index" {
+    let snap = snapshots.Snapshot { scope:.Commit, plan:ci.Plan { stages:[] },files:[snapshots.Input { name:"x",text:"ok" }],
+        worker:"host",image:"image",module:"module",base:"head" }
+    let check = SourceCheck { source:"src",checkout:.None,worker:"host",image:"image",observed:flow.Workspace {} }
+    let proof = HostProof { purpose:.Preparation,key:"key",packet:"packet",signature:"signature",sources:.Some(check.clone()) }
+    let graph = flow.example()
+    graph.parent = "original"
+    let evidence = RenewalEvidence { source:"src",graph:graph.clone(),revision:3,proof,imports:.None }
+    let prior = LeaseCapture { graph:sha(std.json.encode(graph)),source:"src",module:"module",preparation:.Some(check.clone()),
+        local_index:snapshots.material_index(snap,false) }
+    assert local_parent_index(prior,evidence).is_some()
+    evidence.graph.parent = "other"
+    assert local_parent_index(prior,evidence).is_none()
+    evidence.graph = graph.clone()
+    evidence.proof.sources = .None
+    assert local_parent_index(prior,evidence).is_none()
+    evidence.proof.sources = .Some(check.clone())
+    evidence.graph.candidate = "candidate"
+    prior.graph = sha(std.json.encode(evidence.graph))
+    assert local_parent_index(prior,evidence).is_none()
+}

@@ -37,14 +37,16 @@ pub struct NativeUsage {
 
 /// Sanity bounds for recorded observations. Resource enforcement stays
 /// with the worker's cgroup and watchdog. Peaks can exceed a soft limit.
-pub fn valid_native_usage(value: NativeUsage) -> bool {
+pub fn valid_native_usage(value: NativeUsage, long_build: bool = false) -> bool {
+    // Keep the original minute of accounting headroom, not extra execution time.
+    let bound = if long_build { (LONG_COMMAND_SECONDS+60)*1000000 } else { 180000000u64 }
     if value.qemu_us.is_some() && value.casket_us != 0 { return false }
     if value.restricted_us.is_some() && (value.qemu_us.is_some() || value.casket_us != 0) { return false }
     let runtime = value.restricted_us ?? (value.qemu_us ?? value.casket_us)
-    if value.setup_us > 180000000 || runtime == 0 || runtime > 180000000 ||
-        value.setup_us + runtime > 180000000 { return false }
+    if value.setup_us > 180000000 || runtime == 0 || runtime > bound ||
+        value.setup_us + runtime > bound { return false }
     // Include four CPU equivalents and the 6 GiB compiler profile.
-    if value.cpu_us is .Some(cpu) && (cpu == 0 || cpu > 720000000) { return false }
+    if value.cpu_us is .Some(cpu) && (cpu == 0 || cpu > 4*bound) { return false }
     if value.peak_bytes is .Some(bytes) && (bytes == 0 || bytes > 8589934592) { return false }
     if value.peak_tasks is .Some(tasks) && (tasks == 0 || tasks > 1024) { return false }
     true
@@ -87,4 +89,25 @@ test "native usage is optional, bounded and included in a worker signature" {
     assert valid_native_usage(value)
     value.casket_us = 1
     assert !valid_native_usage(value)
+}
+
+test "long native usage survives signed reporting without widening ordinary reports" {
+    let usage = NativeUsage { setup_us:1000000,casket_us:0,restricted_us:.Some(270000000),cpu_us:.Some(850000000) }
+    assert !valid_native_usage(usage) && valid_native_usage(usage,true)
+    let report = Report { image:std.text.repeat("c",64),code:0,stdout:"",stderr:"",memory:.Some(.NoKill),native:.Some(usage.clone()) }
+    assert !valid_report(report)
+    let e = Execution { step:34,signature:"sig",finished:"2026-12-01T00:00:00Z",expired:false }
+    report.execution = .Some(e.clone())
+    assert !valid_report(report)
+    e.step = 67
+    report.execution = .Some(e)
+    assert valid_report(report) && linked_output(.Some(.LongBuild),report) && !linked_output(.Some(.BulkBuild),report)
+    usage.restricted_us = .Some(659000000)
+    usage.cpu_us = .Some(2640000000)
+    assert valid_native_usage(usage,true)
+    usage.cpu_us = .Some(2640000001)
+    assert !valid_native_usage(usage,true)
+    usage.cpu_us = .None
+    usage.restricted_us = .Some(659000001)
+    assert !valid_native_usage(usage,true)
 }

@@ -74,7 +74,7 @@ priv fn native_exit(root: str, id: str) -> NativeExit needs { std.sys.Fs } fails
     let limit = match prepared.budget {
         .None => 131072u64,
         .Some(.LargeBuild) | .Some(.LinkedLargeBuild) => LARGE_COLLECT_LIMIT,
-        .Some(.BulkBuild) | .Some(.LinkedBulkBuild) => BULK_COLLECT_LIMIT,
+        .Some(.BulkBuild) | .Some(.LinkedBulkBuild) | .Some(.LinkedLongBuild) => BULK_COLLECT_LIMIT,
         .Some(_) => COLLECT_LIMIT,
     }
     let raw = read_file("$path/result",limit)?
@@ -88,7 +88,7 @@ priv fn native_exit(root: str, id: str) -> NativeExit needs { std.sys.Fs } fails
     if file.record.product is .Some(product) {
         let authorized = match prepared.budget {
             .Some(.LargeBuild) | .Some(.BulkBuild) => file.record.execution.is_none(),
-            .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) => file.record.execution is .Some(flow.Execution { expired:false, .. }),
+            .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) | .Some(.LinkedLongBuild) => file.record.execution is .Some(flow.Execution { expired:false, .. }),
             _ => false,
         }
         if !capture_enabled(prepared) || file.record.code != 0 || file.record.memory != .NoKill ||
@@ -254,7 +254,7 @@ priv fn stage_products(staging: str, source: ProductSource, a: Assignment, budge
                 std.sys.Fs.write_all(fd,products[index]) ?? fail problem("Cannot stage build input")
             },
             .Checkpoints { dir,transfer,layout } => {
-                if (budget != .Some(.LinkedLargeBuild) && budget != .Some(.LinkedBulkBuild)) || index >= layout.files.len() ||
+                if (budget != .Some(.LinkedLargeBuild) && budget != .Some(.LinkedBulkBuild) && budget != .Some(.LinkedLongBuild)) || index >= layout.files.len() ||
                     layout.files[index].digest != id || layout.total > native_limits(budget).artifact_bytes {
                     fail problem("Invalid staged product")
                 }

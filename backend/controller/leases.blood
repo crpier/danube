@@ -15,7 +15,9 @@ priv fn execution_proof(e: flow.Execution, launch: flow.Launch, prepared: str) -
 }
 
 @derive(Eq)
-priv struct RenewalEvidence { proof: HostProof, imports: Option<CheckedImports> }
+priv struct RenewalEvidence {
+    proof: HostProof, imports: Option<CheckedImports>, source: str, graph: flow.Graph, revision: i64,
+}
 
 /// A renewal can extend one running sandbox. Reconstruct the authorization
 /// from the original Bind and current reservation, never from a driver key.
@@ -49,7 +51,7 @@ priv fn renewal_proof(tx: sql.Tx, q: flow.Lease) -> Option<RenewalEvidence> need
         imports = dispatch_inputs(tx,run.graph)?
         if imports.is_none() { return .None }
     }
-    .Some(RenewalEvidence { proof:proof.clone(),imports })
+    .Some(RenewalEvidence { proof:proof.clone(),imports,source:run.source.clone(),graph:run.graph.clone(),revision:run.revision })
 }
 
 /// A step has a fixed time interval relative to the committed binding.
@@ -57,44 +59,99 @@ priv fn renewal_proof(tx: sql.Tx, q: flow.Lease) -> Option<RenewalEvidence> need
 /// valid permit for the preceding interval can request its successor.
 priv fn renew(q: flow.Lease) -> flow.Reply
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier } fails { sql.Error } {
-    if !flow.renewable(q,std.sys.Clock.wall().ns) { return .Conflict }
+    let capture = RenewalMemo {}
+    renew_capture(q,mut capture)?
+}
+
+/// The exact worker preparation is immutable across successors. Neither
+/// the controller's rotating grant nor current worker authority is cached.
+priv struct RenewalMemo {
+    capture: LeaseCapture = LeaseCapture {}, verified: Vec<HostProof> = [], parent_signatures: Vec<HostProof> = [],
+}
+
+priv fn local_parent_index(prior: LeaseCapture, evidence: RenewalEvidence) -> Option<snapshots.MaterialIndex> {
+    if evidence.graph.checkout.is_some() || evidence.graph.trial.is_some() || evidence.graph.parent.is_empty() ||
+        !evidence.graph.imports.is_empty() || !evidence.graph.candidate.is_empty() || evidence.proof.sources.is_none() ||
+        !same_capture(prior,evidence.source,evidence.graph,evidence.proof.sources) { return .None }
+    prior.local_index.clone()
+}
+
+/// The child has just reopened and hashed its exact source and module.
+/// Replay still supplies every parent proof; check each workspace against
+/// this inventory and re-read every artifact, including on a signature hit.
+priv fn renewal_inputs(checked: CheckedImports, evidence: RenewalEvidence, mut memo: RenewalMemo) -> bool
+    needs { std.sys.Fs, AttemptVerifier } {
+    let .Some(reuse) = checked.reuse else { return check_origins(checked) }
+    let .Some(check) = evidence.proof.sources else { return check_origins(checked) }
+    let .Some(index) = local_parent_index(memo.capture,evidence) else { return check_origins(checked) }
+    if !checked.entries.is_empty() || !checked.origins.is_empty() || reuse.parent.source != evidence.source ||
+        reuse.parent.id != evidence.graph.parent { return false }
+    if !verify_capture_proofs(reuse.parent.proofs,check,index,mut memo.parent_signatures) { return false }
+    for item in reuse.artifacts { if !valid_product(item.file,item.members) { return false } }
+    true
+}
+
+priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo, preflight: bool = false) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier } fails { sql.Error } {
+    let entered = std.sys.Clock.wall().ns
+    let early = !flow.renewable(q,entered)
+    if early && (!preflight || !flow.lease_live(q,entered) || !flow.renewable(q,entered+2_000_000_000)) { return .Conflict }
     let prior = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
     let .Some(evidence) = prior else { return .Conflict }
-    let proof = evidence.proof
+    // Check the signature now and validate its inputs together with the
+    // retained plan below. Preserve the unmodified proof for the final SQL fence.
+    let proof = evidence.proof.clone()
+    if proof.purpose != .Preparation || proof.retry.is_some() || proof.stop.is_some() { return .Conflict }
+    let preparation = std.mem.replace(mut proof.sources,.None)
     let purpose: signatures.Purpose = if q.step == 0 { .Launch } else { .Renewal }
     if !verify_host(purpose,proof.launch_key,flow.lease_packet(q,proof.packet),q.signature) ||
-        !AttemptVerifier.accepts(proof) || !signatures.launch_ready(proof.launch_key) { return .Conflict }
+        !historical_signature(proof,mut memo.verified) { return .Conflict }
+    // Only immutable signature work crosses the boundary. Never hold a
+    // transaction while waiting, sign early, or reuse preflight authority.
+    if early {
+        let issued = std.time.parse_rfc3339(q.launch.issued) ?? return .Conflict
+        let due = issued.ns+(q.step.to_i64()+1)*flow.LEASE_STEP_NS
+        let now = std.sys.Clock.wall().ns
+        if now < entered { return .Conflict }
+        if now < due { std.sys.Clock.sleep(std.time.millis((due-now+999999)/1000000)) }
+        if !flow.renewable(q,std.sys.Clock.wall().ns) { return .Conflict }
+        let current = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
+        if current != prior { return .Conflict }
+    }
+    if !signatures.launch_ready(proof.launch_key) { return .Conflict }
+    if memo.verified.len() > 1 { memo.verified = [proof.clone()] }
     // Collecting a result needs no new input grant. Extending an execution
     // does: verify every direct producer outside the SQL reader.
-    if evidence.imports is .Some(checked) && !check_origins(checked) { return .Conflict }
-    let .Some(run) = read_run(q.launch.run)? else { return .Conflict }
-    if retained_issue(run.source,run.graph).is_some() { return .Conflict }
+    // Use the same SQL snapshot for placement, retained inputs and binding.
+    // confirm_renewal rereads it and checks the graph and source too.
+    if retained_preparation(evidence.source,evidence.graph,preparation,mut memo.capture).is_some() { return .Conflict }
+    if evidence.imports is .Some(checked) && !renewal_inputs(checked,evidence,mut memo) { return .Conflict }
     let next = q.clone()
     next.step += 1
     next.signature = signatures.sign(".",.Renewal,flow.lease_packet(next,proof.packet)) ?? return .Conflict
-    if flow.branch_validator(run.graph) is .Some(v) {
+    if flow.branch_validator(evidence.graph) is .Some(v) {
         let reader = registration_reader(v.registration) ?? return .Conflict
         defer std.sys.Fs.close_quiet(move reader)
         let (head,reg) = current_registration(v.registration,v.activation) ?? return .Conflict
         if head.paused { return .Conflict }
         let admission: Option<flow.Command> = sql.tx { mut tx: sql.Tx =>
-            let .Some(snapshot) = load(tx,run.id)? else { return .None }
-            if snapshot.revision != run.revision { return .None }
+            let .Some(snapshot) = load(tx,q.launch.run)? else { return .None }
+            if snapshot.revision != evidence.revision || snapshot.graph != evidence.graph || snapshot.source != evidence.source { return .None }
             .Some(reconstruct(tx,snapshot)?)
         }?
         let .Some(.Submit { graph, .. }) = admission else { return .Conflict }
         if !matches_validator(reg,graph) { return .Conflict }
-        if !run.graph.imports.is_empty() {
+        if !evidence.graph.imports.is_empty() {
             let guard = source_reader("source-policy") ?? return .Conflict
             defer std.sys.Fs.close_quiet(move guard)
             let roster = source_reader("roster") ?? return .Conflict
             defer std.sys.Fs.close_quiet(move roster)
-            let .Some(permit) = upstreams_current(run.graph)? else { return .Conflict }
-            return confirm_renewal(q,next,prior,run.graph,.Some(permit.clone()))?
+            let .Some(permit) = upstreams_current(evidence.graph)? else { return .Conflict }
+            return confirm_renewal(q,next,prior,evidence.graph,.Some(permit.clone()))?
         }
-        return confirm_renewal(q,next,prior,run.graph,.None)?
+        return confirm_renewal(q,next,prior,evidence.graph,.None)?
     }
-    confirm_renewal(q,next,prior,run.graph,.None)?
+    confirm_renewal(q,next,prior,evidence.graph,.None)?
 }
 
 priv fn confirm_renewal(q: flow.Lease, next: flow.Lease, prior: Option<RenewalEvidence>,

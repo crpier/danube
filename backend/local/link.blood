@@ -17,7 +17,7 @@ priv struct LinkRoute {
 priv fn preparation_limit(budget: Option<flow.EnrollmentBudget>) -> u64 {
     match budget {
         .Some(.LargeBuild) => LARGE_PREPARE_LIMIT,
-        .Some(.BuildArtifacts) | .Some(.BulkBuild) => PREPARE_LIMIT,
+        .Some(.BuildArtifacts) | .Some(.BulkBuild) | .Some(.LongBuild) => PREPARE_LIMIT,
         .None | .Some(.Build) => 1048576,
     }
 }
@@ -33,7 +33,7 @@ priv fn link_request(route: LinkRoute, text: str) -> Request fails { Problem } {
     if (req.op is .WitnessParts(_) || req.op is .ResultBlock { .. } || input_operation(req.op)) && !flow.block_transfer(route.budget) {
         fail problem("Worker blocks require a large build link")
     }
-    if route.budget == .Some(.BulkBuild) && req.op is .Witness(Collection { exporting:true, .. }) {
+    if flow.bulk_transfer(route.budget) && req.op is .Witness(Collection { exporting:true, .. }) {
         fail problem("Bulk build products require block collection")
     }
     if req.worker != route.worker || req.version != WORKER_VERSION || !supported_image(req.image) ||
@@ -45,7 +45,7 @@ priv fn link_request(route: LinkRoute, text: str) -> Request fails { Problem } {
 
 /// Only a signed collection carries escaped stderr, binary output and tests.
 priv fn link_reply_limit(route: LinkRoute, op: Operation) -> u64 {
-    if route.budget == .Some(.BulkBuild) && (op is .WitnessParts(_) || op is .Witness(_)) {
+    if flow.bulk_transfer(route.budget) && (op is .WitnessParts(_) || op is .Witness(_)) {
         return BULK_COLLECT_LIMIT
     }
     if flow.block_transfer(route.budget) {
@@ -55,7 +55,7 @@ priv fn link_reply_limit(route: LinkRoute, op: Operation) -> u64 {
     if !(op is .Witness(_)) { return 131072 }
     match route.budget {
         .None => 131072, .Some(.Build) => 1048576, .Some(.BuildArtifacts) => COLLECT_LIMIT,
-        .Some(.LargeBuild) => LARGE_COLLECT_LIMIT, .Some(.BulkBuild) => COLLECT_LIMIT,
+        .Some(.LargeBuild) => LARGE_COLLECT_LIMIT, .Some(.BulkBuild) | .Some(.LongBuild) => COLLECT_LIMIT,
     }
 }
 
@@ -134,6 +134,10 @@ priv fn link_call(dir: str, pin: str, request: str, limit: u64) -> str needs { s
 /// Keep the OS socket capability at the entry point. Jobs, the evaluator
 /// and the controller database process never inherit the connection.
 priv fn link_exchange(dir: str, pin: str, request: str) -> Answer needs { std.sys.Process } fails { Problem } {
+    link_answer(request,link_process(dir,pin,request)?)?
+}
+
+priv fn link_process(dir: str, pin: str, request: str) -> str needs { std.sys.Process } fails { Problem } {
     let cmd = std.sys.command("/proc/self/exe")
     cmd.args = ["link-call",dir.clone(),pin.clone()]
     cmd.env = .Some([])
@@ -146,7 +150,10 @@ priv fn link_exchange(dir: str, pin: str, request: str) -> Answer needs { std.sy
     }
     let out = child.close() ?? fail problem("Worker link unavailable")
     if out.timed_out || !(out.status is .Code { code: 0 }) { fail problem("Worker not connected or link interrupted") }
-    let raw = out.stdout
+    out.stdout
+}
+
+priv fn link_answer(request: str, raw: str) -> Answer fails { Problem } {
     if raw == "refused" { fail problem("Linked worker refused operation") }
     let response = std.json.decode<Response>(raw) ?? fail problem("Invalid linked worker response")
     if response.request != hash(request) { fail problem("Linked worker response mismatch") }
@@ -263,7 +270,7 @@ priv fn ssh_frame(mut child: std.sys.IoChild, limit: u64, message: str) -> str n
 /// placement challenge after checking the actual idle Casket inventory.
 priv struct LinkHost { root: str, dir: str, client: str, route: LinkRoute, backend: str }
 
-priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockSource>, mut inputs: Option<InputTransfer>) -> Answer
+priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockSource>, mut inputs: Option<InputTransfer>, mut seen: SeenSandbox) -> Answer
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
     if input_operation(req.op) {
         source = .None
@@ -281,8 +288,8 @@ priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockS
     }
     if req.op is .Remove { .. } || req.op is .Prepare { .. } { source = .None }
     if req.op is .Certify(record) { return certify_retirement(host,req,record)? }
-    if req.op is .Watch(bound) { return worker_lease(host,req,bound,.None)? }
-    if req.op is .Extend { bound,grant } { return worker_lease(host,req,bound,.Some(grant.clone()))? }
+    if req.op is .Watch(bound) { return worker_lease(host,req,bound,.None,mut seen)? }
+    if req.op is .Extend { bound,grant } { return worker_lease(host,req,bound,.Some(grant.clone()),mut seen)? }
     if req.op is .Prepare { assignment, .. } && assignment.task.is_none() { fail problem("Missing worker recipe") }
     if req.op is .Prove(bound) { return prove_preparation(host,req,bound)? }
     if req.op is .Witness(q) { source = .None; return witness_result(host,req,q,mut source)? }
@@ -319,6 +326,7 @@ priv fn linked_session(mut child: std.sys.IoChild, host: LinkHost)
     std.sys.Stdio.eprintln("Connected: $pin")
     let source: Option<BlockSource> = .None
     let inputs: Option<InputTransfer> = .None
+    let seen = SeenSandbox {}
     loop {
         let line = ssh_frame(mut child,link_frame_limit(route)+37,"Worker link interrupted")?
         let current = enrollment(host.dir)?
@@ -333,7 +341,7 @@ priv fn linked_session(mut child: std.sys.IoChild, host: LinkHost)
             fail problem("Invalid linked request")
         }
         let req = link_request(route,pair.after)?
-        let reply = match (try linked_operation(host,req,mut source,mut inputs)) {
+        let reply = match (try linked_operation(host,req,mut source,mut inputs,mut seen)) {
             .Ok(answer) => std.json.encode(Response { request: hash(pair.after), answer }),
             .Err(_) => "refused",
         }

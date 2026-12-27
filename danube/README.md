@@ -30,6 +30,12 @@ has private scratch and loopback, a 6 GiB memory ceiling, four CPU equivalents,
 768 tasks and a 120-second command timeout. No external imports or services.
 The 32 MiB artifact and aggregate mount limits still apply.
 
+For slower hosts use a [worker-initiated SSH link](../backend/README.md#worker-initiated-ssh)
+with `--budget long-build` and `"budget":"long_build"` on the signed route.
+This increases the command timeout to 600 seconds without changing compute,
+transfer or sandbox limits. It requires a newly approved pin; it is not a
+`DANUBE_LOCAL_BUDGET` option. Submit a new check, not a retry on a different worker.
+
 ## Direct execution
 
 From the repository root, configure the [usual driver toolchain](../backend/README.md),
@@ -202,3 +208,28 @@ new pins. Staging does not unpack the archive, change a running installation,
 grant deployment authority or prove that a later deployment is still current.
 Keep the inbox private and outside Git. A deployment supervisor must separately
 check authorization, freshness, compatibility, backups and rollback readiness.
+
+## Repeat only affected jobs on an identical snapshot
+
+Use `danube rerun RUN_ID --job browser --plan` to inspect the split before
+`danube rerun RUN_ID --job browser --enqueue`. This requires a controller
+and driver that preserve log-only stdout on linked reruns. The original
+recipe must opt in: this does not retrofit older runs.
+
+1. A successful direct parent supplies the six build and test products;
+   `browser`, `package` and `verify` run again. A frontend selection also
+   rebuilds the frontend. Selecting `verify` alone repeats installation and
+   recovery on the exact candidate, not on rebuilt bytes.
+2. Failed, blocked or previously reused jobs are not cache hits. Consumers
+   rebuild when any prerequisite rebuilds. Missing evidence or changed
+   artifact bytes must stop reuse; do not substitute a workspace cache.
+3. Omit `--job` for a full rebuild. New commits and original branch or PR
+   verdicts still require fresh checks. A linked result never replaces a
+   GitHub check or grants deployment authority.
+
+For a successful selective run, inspect the split with
+`node backend/checks/self-workspace.mjs CHILD_ID PARENT_ID SELECTED_JOB`.
+The inspector checks borrowed products and test reports against the exact
+parent attempts, reads their original logs, and requires fresh measured
+execution for every invalidated job. Omit both extra arguments for the
+ordinary all-executed gate.

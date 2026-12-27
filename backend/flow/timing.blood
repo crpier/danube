@@ -152,7 +152,7 @@ pub fn measure_run(mut view: RunTiming) -> bool {
             if step.from == 0 || step.from > view.revision { return false }
             let last = k+1 == job.steps.len()
             if step.native is .Some(usage) {
-                if view.guest.is_some() || step.phase != .Bound || last || !valid_native_usage(usage) { return false }
+                if view.guest.is_some() || step.phase != .Bound || last || !valid_native_usage(usage,true) { return false }
                 let next = job.steps[k+1]
                 if next.phase != .Finished && next.phase != .Cancelled &&
                     !(next.phase == .AwaitingRetry && next.attempt == step.attempt) { return false }

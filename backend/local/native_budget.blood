@@ -4,7 +4,7 @@ namespace local
 /// The driver cannot request a larger budget in an assignment.
 @derive(Copy, Eq, std.Json)
 @std.Json(rename_all:"snake_case")
-priv enum NativeBudget { Build, LiveBuild, LargeBuild, EnrolledBuild, EnrolledArtifacts, LinkedLargeBuild, BulkBuild, LinkedBulkBuild }
+priv enum NativeBudget { Build, LiveBuild, LargeBuild, EnrolledBuild, EnrolledArtifacts, LinkedLargeBuild, BulkBuild, LinkedBulkBuild, LinkedLongBuild }
 
 priv fn enrolled_budget(budget: Option<flow.EnrollmentBudget>) -> Option<NativeBudget> {
     match budget {
@@ -12,6 +12,7 @@ priv fn enrolled_budget(budget: Option<flow.EnrollmentBudget>) -> Option<NativeB
         .Some(.BuildArtifacts) => .Some(.EnrolledArtifacts),
         .Some(.LargeBuild) => .Some(.LinkedLargeBuild),
         .Some(.BulkBuild) => .Some(.LinkedBulkBuild),
+        .Some(.LongBuild) => .Some(.LinkedLongBuild),
     }
 }
 
@@ -20,7 +21,7 @@ priv fn valid_budget(budget: Option<NativeBudget>, worker: str, leased: bool) ->
         .None => true,
         .Some(.Build) | .Some(.LiveBuild) | .Some(.LargeBuild) | .Some(.BulkBuild) => worker.is_empty() && !leased,
         .Some(.EnrolledBuild) | .Some(.EnrolledArtifacts) => flow.digest(worker),
-        .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) => leased && flow.digest(worker),
+        .Some(.LinkedLargeBuild) | .Some(.LinkedBulkBuild) | .Some(.LinkedLongBuild) => leased && flow.digest(worker),
     }
 }
 
@@ -35,13 +36,14 @@ priv fn native_limits(budget: Option<NativeBudget>) -> NativeLimits {
     match budget {
         .None => NativeLimits { memory_mib:64,scratch_mib:2,cpu_percent:50,tasks:32,command_seconds:15 },
         .Some(profile) => NativeLimits { memory_mib:512,
-            scratch_mib:if profile == .BulkBuild || profile == .LinkedBulkBuild { 128 } else { 64 },
-            cpu_percent:100,tasks:64,command_seconds:120,
+            scratch_mib:if bulk_budget(budget) { 128 } else { 64 },
+            cpu_percent:100,tasks:64,
+            command_seconds:if profile == .LinkedLongBuild { flow.LONG_COMMAND_SECONDS } else { 120 },
             stderr_bytes:if bulk_budget(budget) { flow.BULK_LOG_LIMIT } else { flow.LOG_LIMIT },
             artifact_bytes:match profile {
                 .EnrolledBuild => 32768u64,
                 .LargeBuild | .LinkedLargeBuild => flow.LARGE_ARTIFACT_LIMIT,
-                .BulkBuild | .LinkedBulkBuild => flow.ARTIFACT_LIMIT,
+                .BulkBuild | .LinkedBulkBuild | .LinkedLongBuild => flow.ARTIFACT_LIMIT,
                 .Build | .LiveBuild | .EnrolledArtifacts => flow.BUILD_ARTIFACT_LIMIT,
             } },
     }
@@ -71,7 +73,7 @@ priv fn worker_limits(budget: Option<NativeBudget>, image: str) -> NativeLimits 
 }
 
 priv fn bulk_budget(budget: Option<NativeBudget>) -> bool {
-    budget == .Some(.BulkBuild) || budget == .Some(.LinkedBulkBuild)
+    budget == .Some(.BulkBuild) || budget == .Some(.LinkedBulkBuild) || budget == .Some(.LinkedLongBuild)
 }
 
 test "native compilation needs the pinned image and an independently selected bulk budget" {
@@ -154,4 +156,16 @@ test "enrolled and linked builds opt into larger artifact transfers separately" 
     assert valid_budget(bulk,worker,true) && !valid_budget(bulk,worker,false) && !valid_budget(bulk,"",true)
     assert native_limits(bulk).artifact_bytes == flow.ARTIFACT_LIMIT
     assert casket_timeout(limits) == 135_000_000_000
+}
+
+test "long build changes only the watchdog and requires a leased worker" {
+    let budget = enrolled_budget(.Some(.LongBuild))
+    let worker = std.text.repeat("a",64)
+    assert valid_budget(budget,worker,true) && !valid_budget(budget,worker,false) && !valid_budget(budget,"",false)
+    let before = worker_limits(.Some(.LinkedBulkBuild),snapshots.WORKSPACE)
+    let after = worker_limits(budget,snapshots.WORKSPACE)
+    assert before.command_seconds == 120 && after.command_seconds == 600
+    assert casket_timeout(after) == 615_000_000_000
+    after.command_seconds = before.command_seconds
+    assert std.json.encode(after) == std.json.encode(before)
 }

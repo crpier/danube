@@ -94,7 +94,7 @@ priv fn worker_prepare(dir: str, root: str, current: Enrollment, run: str, a: As
     needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     let budget = enrolled_budget(current.budget)
     if !valid_workspace(run,a,budget) || !valid_test_runtime(current.image,a,budget) { fail problem("Invalid worker assignment") }
-    let limit = if current.budget == .Some(.BulkBuild) { TRANSFER_BLOCK } else { flow.linked_artifact_limit(current.budget) }
+    let limit = if flow.bulk_transfer(current.budget) { TRANSFER_BLOCK } else { flow.linked_artifact_limit(current.budget) }
     let delivered = transferred_products(a,products,limit) ?? fail problem("Missing or invalid build products")
     let measured: Vec<VerifiedMount> = if a.task is .Some(task) { buffered_mounts(a,task,delivered)? } else { [] }
     prepare_delivered(dir,root,current,run,a,.Delivered(delivered),measured)?

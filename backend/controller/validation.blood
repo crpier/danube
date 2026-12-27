@@ -320,8 +320,7 @@ priv fn read_original(q: flow.ValidationSubject, mut memo: BranchReplay, mut loa
     let ValidationEvidence { run,proofs,timing } = move checked
     // Keep the registration stable, but release the SQL reader before
     // checking retained bytes and invoking the external signature verifier.
-    if !verdict_source(run,q.activation,reg,mut loaded) { return .Conflict }
-    if (try verify_attempts(proofs)).is_err() { return .Conflict }
+    if !verdict_source(run,q.activation,reg,mut loaded,proofs) { return .Conflict }
     result.run = .Some(run.id.clone())
     result.revision = run.revision
     result.source = run.source.clone()

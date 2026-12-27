@@ -374,3 +374,20 @@ test("manifest allows only declared assets and UI navigations; validate replacem
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test("GitHub sessions can revoke all devices only through the scoped sign-out request", async () => {
+  const h = httpSource(async (url, options) => {
+    if (url === "/api/v1/session") return reply(viewer, 200, { "Danube-Login": "github" })
+    assert.equal(url, "/api/v1/session/sign-out")
+    assert.equal(options.method, "POST")
+    assert.equal(options.headers["Danube-Scope"], sample.scope)
+    assert.equal(options.body, '{"all":true}')
+    return new Response(null, { status: 204, headers })
+  })
+  assert.equal(h.githubLogin(), false)
+  await assert.rejects(h.revokeGithubSessions(signal()))
+  await h.session(signal())
+  assert.equal(h.githubLogin(), true)
+  await h.revokeGithubSessions(signal())
+  await assert.rejects(h.revokeGithubSessions(signal()))
+})

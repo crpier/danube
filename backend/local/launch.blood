@@ -62,7 +62,11 @@ priv fn enrolled_start(root: str, dir: str, req: Request, linked: Option<LinkRou
     } else if !current.launch_key.is_empty() || !req.launch_signature.is_empty() {
         fail problem("Controller launch requires the pinned worker link")
     }
-    require_isolation(root,bound.container)?
+    if linked.is_some() && current.image == snapshots.WORKSPACE {
+        // Preparation already hashed the tree. Before running the job the
+        // transient unit must hash it again, while the link can serve Watch.
+        preflight(root,current.image)?
+    } else { require_isolation(root,bound.container)? }
     require_launch(lease,bound,start)?
     if linked.is_some() {
         let grant = flow.Lease { launch: lease.clone(), step: 0, signature: r.launch_signature.clone() }

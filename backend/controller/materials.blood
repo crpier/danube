@@ -53,6 +53,11 @@ priv fn matches_capture(reg: snapshots.Registration, c: flow.Checkout, snap: sna
 /// hash snap.module, either for evaluation or for retained evidence.
 priv fn matches_bindings(check: SourceCheck, snap: snapshots.Snapshot) -> bool needs { std.sys.Fs } {
     if !matches_materials(check,snap) { return false }
+    capture_binding(check,snap)
+}
+
+/// The caller has already checked the complete inventory and source identity.
+priv fn capture_binding(check: SourceCheck, snap: snapshots.Snapshot) -> bool needs { std.sys.Fs } {
     if check.trial is .Some(t) {
         let c = repository_connection(t.project) ?? return false
         return snapshots.trial_matches(c,snap)
@@ -70,35 +75,79 @@ priv fn matches_bindings(check: SourceCheck, snap: snapshots.Snapshot) -> bool n
 /// contents, permissions or verdict. The checkout includes the hash of
 /// the full registration; current_registration reopens it on every read.
 @derive(Eq)
-priv struct BranchMaterials { check: SourceCheck, template: str, module: str }
+priv struct BranchMaterials {
+    check: SourceCheck, template: str, module: str,
+    inventory: Option<snapshots.MaterialIndex> = .None, verified: Vec<HostProof> = [],
+}
+
+/// A hit saves only the external SSH signature subprocess. Compare the
+/// complete immutable tuple including execution, both keys and purposes.
+/// Never memoize policy lookups, retry/stop evidence or source checks.
+priv fn historical_signature(proof: HostProof, mut verified: Vec<HostProof>) -> bool needs { AttemptVerifier } {
+    if proof.sources.is_some() || proof.retry.is_some() || proof.stop.is_some() ||
+        (proof.purpose != .Preparation && proof.purpose != .WorkerResult &&
+        proof.purpose != .Worker && proof.purpose != .Retirement) { return AttemptVerifier.accepts(proof) }
+    if verified.contains(proof) { return true }
+    if !AttemptVerifier.accepts(proof) { return false }
+    if verified.len() < 32 { verified.push(proof.clone()) }
+    true
+}
+
+/// The activation and module are verified once per read, and the workspace
+/// of each preparation must match the inventory of this exact capture.
+priv fn verify_capture_proofs(proofs: [HostProof], check: SourceCheck, index: snapshots.MaterialIndex,
+    mut verified: Vec<HostProof>) -> bool needs { AttemptVerifier } {
+    for proof in proofs {
+        if proof.sources is .Some(source) && proof.purpose == .Preparation &&
+            proof.retry.is_none() && proof.stop.is_none() {
+            let expected = check.clone()
+            expected.observed = source.observed.clone()
+            expected.admission = ""
+            if expected != source || !snapshots.contains_workspace(index,source.observed) { return false }
+            let signed = proof.clone()
+            signed.sources = .None
+            if !historical_signature(signed,mut verified) { return false }
+        } else if !historical_signature(proof,mut verified) { return false }
+    }
+    true
+}
 
 /// Reuse decoding and structural checks only after hashing both complete
 /// files again. Module verification is shared only within one locked read.
-priv fn verdict_source(run: Run, activation: str, reg: snapshots.Registration, mut loaded: ValidationRead)
-    -> bool needs { std.sys.Fs } {
+priv fn verdict_source(run: Run, activation: str, reg: snapshots.Registration, mut loaded: ValidationRead, proofs: [HostProof])
+    -> bool needs { std.sys.Fs, AttemptVerifier } {
     let .Some(c) = run.graph.checkout else { return false }
     if c.activation != activation || c.registration != reg.name { return false }
     let check = SourceCheck { source:run.source.clone(),checkout:run.graph.checkout.clone(),
         worker:run.graph.worker.clone(),image:run.graph.image.clone(),observed:flow.Workspace {},admission:reg.validator.clone() }
     let module = ""
+    let verified: Vec<HostProof> = []
+    let inventory: Option<snapshots.MaterialIndex> = .None
     if loaded.branch_only && loaded.materials is .Some(prior) {
         if prior.check == check && prior.template == reg.snapshot {
             let _ = object(run.source,snapshots.SNAPSHOT_BYTES) ?? return false
             let _ = object(reg.snapshot,snapshots.SNAPSHOT_BYTES) ?? return false
             module = prior.module.clone()
+            inventory = prior.inventory.clone()
+            verified = prior.verified.clone()
         }
     }
-    if module.is_empty() {
+    if module.is_empty() || inventory.is_none() {
         let snap = captured_inputs(run.source) ?? return false
-        if !matches_materials(check,snap) || !matches_capture(reg,c,snap,reg.validator) { return false }
+        if snap.checkout != check.checkout || snap.trial != check.trial || snap.worker != check.worker ||
+            snap.image != check.image || !matches_capture(reg,c,snap,reg.validator) { return false }
+        inventory = snapshots.material_index(snap,false)
+        if inventory.is_none() { return false }
         module = snap.module.clone()
-        if loaded.branch_only {
-            loaded.materials = .Some(BranchMaterials { check,template:reg.snapshot.clone(),module:module.clone() })
-        }
     }
     if !loaded.modules.contains(module) {
         let _ = object(module) ?? return false
-        loaded.modules.push(module)
+        loaded.modules.push(module.clone())
+    }
+    let index = inventory ?? return false
+    if !verify_capture_proofs(proofs,check,index,mut verified) { return false }
+    if loaded.branch_only {
+        loaded.materials = .Some(BranchMaterials { check,template:reg.snapshot.clone(),module,inventory:.Some(index),verified })
     }
     true
 }
