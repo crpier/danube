@@ -263,7 +263,7 @@ priv fn ssh_frame(mut child: std.sys.IoChild, limit: u64, message: str) -> str n
 /// placement challenge after checking the actual idle Casket inventory.
 priv struct LinkHost { root: str, dir: str, client: str, route: LinkRoute, backend: str }
 
-priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockSource>, mut inputs: Option<InputTransfer>) -> Answer
+priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockSource>, mut inputs: Option<InputTransfer>, mut seen: SeenSandbox) -> Answer
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
     if input_operation(req.op) {
         source = .None
@@ -281,8 +281,8 @@ priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockS
     }
     if req.op is .Remove { .. } || req.op is .Prepare { .. } { source = .None }
     if req.op is .Certify(record) { return certify_retirement(host,req,record)? }
-    if req.op is .Watch(bound) { return worker_lease(host,req,bound,.None)? }
-    if req.op is .Extend { bound,grant } { return worker_lease(host,req,bound,.Some(grant.clone()))? }
+    if req.op is .Watch(bound) { return worker_lease(host,req,bound,.None,mut seen)? }
+    if req.op is .Extend { bound,grant } { return worker_lease(host,req,bound,.Some(grant.clone()),mut seen)? }
     if req.op is .Prepare { assignment, .. } && assignment.task.is_none() { fail problem("Missing worker recipe") }
     if req.op is .Prove(bound) { return prove_preparation(host,req,bound)? }
     if req.op is .Witness(q) { source = .None; return witness_result(host,req,q,mut source)? }
@@ -319,6 +319,7 @@ priv fn linked_session(mut child: std.sys.IoChild, host: LinkHost)
     std.sys.Stdio.eprintln("Connected: $pin")
     let source: Option<BlockSource> = .None
     let inputs: Option<InputTransfer> = .None
+    let seen = SeenSandbox {}
     loop {
         let line = ssh_frame(mut child,link_frame_limit(route)+37,"Worker link interrupted")?
         let current = enrollment(host.dir)?
@@ -333,7 +334,7 @@ priv fn linked_session(mut child: std.sys.IoChild, host: LinkHost)
             fail problem("Invalid linked request")
         }
         let req = link_request(route,pair.after)?
-        let reply = match (try linked_operation(host,req,mut source,mut inputs)) {
+        let reply = match (try linked_operation(host,req,mut source,mut inputs,mut seen)) {
             .Ok(answer) => std.json.encode(Response { request: hash(pair.after), answer }),
             .Err(_) => "refused",
         }

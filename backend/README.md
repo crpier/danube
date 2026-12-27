@@ -1878,7 +1878,14 @@ so the link can service renewals even while hashing a large toolchain.
 The scan has an 18-second limit, not extra lease or job time. A mismatch,
 interruption, stop or expired lease prevents the job from starting.
 The controller records `lease_renew` and `lease_refused` request timings;
-the driver logs refused renewals and round trips of at least one second.
+the driver logs refusals, controller round trips of at least one second
+and worker polls or confirmations taking at least half a second.
+
+For an unchanged linked workspace, the controller can reuse one comparison
+of the exact graph and preparation. It rereads and hashes the snapshot,
+module, activation and template on every renewal. The worker similarly
+rehashes the entire prepared request on each lease exchange. Neither side
+caches live authorization, lifecycle state, the reservation or a lease.
 
 The worker checks the signature and sequence before persisting a renewal.
 The [native supervisor](local/leases.blood) checks UTC and elapsed time

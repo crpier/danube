@@ -93,7 +93,27 @@ priv fn verify_controller(dir: str, key: str, grant: flow.Lease, prepared: str)
     }
 }
 
-priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<flow.Lease>) -> Answer
+/// Cache only a validated request identity on this one-slot connection.
+/// The file, host identity and live lifecycle are still read on every poll.
+priv struct SeenSandbox { binding: str = "", host: str = "", worker: str = "", image: str = "" }
+
+priv fn watch_state(root: str, b: Binding, worker: str, image: str, mut seen: SeenSandbox) -> str
+    needs { std.sys.Fs } fails { Problem } {
+    if !valid_binding(b) { fail problem("Invalid worker binding") }
+    let binding = std.json.encode(b)
+    let host = native_identity(root)?
+    if seen.binding == binding && seen.host == host && seen.worker == worker && seen.image == image {
+        let raw = read_file("$root/attempts/${b.container}/request",snapshots.SNAPSHOT_BYTES)?
+        if hash(raw) != b.container { fail problem("Native preparation changed") }
+        return native_state(root,b.container)?
+    }
+    let state = inspect_container(root,b,worker,image)?
+    if native_identity(root)? != host { fail problem("Worker identity changed") }
+    seen = SeenSandbox { binding,host,worker:worker.clone(),image:image.clone() }
+    state
+}
+
+priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<flow.Lease>, mut seen: SeenSandbox) -> Answer
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
     let lock = worker_lock(host.dir)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -104,7 +124,7 @@ priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<
         current.budget != host.route.budget ||
         req.version != WORKER_VERSION { fail problem("Inactive linked launch") }
     let dir = "${host.root}/attempts/${bound.container}"
-    let state = inspect_container(host.root,bound,current.id,current.image)?
+    let state = watch_state(host.root,bound,current.id,current.image,mut seen)?
     if state == "exited" { return .Exited }
     if state != "running" { fail problem("Expected running sandbox") }
     let prior = read_lease(dir,launch)?
@@ -158,7 +178,10 @@ priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, i
     let limit = flow.lease_limit(budget)
     let started = std.sys.Clock.now()
     while std.sys.Clock.now()-started < (limit+2)*flow.LEASE_STEP_NS.to_u64()+3_000_000_000 {
+        let poll = std.sys.Clock.now()
         let reply = exchange(target,.Watch(bound.clone()))?
+        let poll_ms = (std.sys.Clock.now()-poll)/1000000
+        if poll_ms >= 500 { std.sys.Stdio.eprintln("Slow worker lease poll: $poll_ms ms") }
         if reply is .Exited { return true }
         let .Lease(prior) = reply else { fail problem("Missing linked lease") }
         let l = prior.launch
@@ -182,6 +205,8 @@ priv fn maintain_lease(target: Target, bound: Binding, maintenance: std.os.Fd, i
             let sent = launch_clock()
             if !flow.successor(prior,grant,sent.wall) { fail problem("Unexpected renewal") }
             let applied = exchange(target,.Extend { bound: bound.clone(), grant: grant.clone() })?
+            let ack_ms = (std.sys.Clock.now()-sent.tick)/1000000
+            if ack_ms >= 500 { std.sys.Stdio.eprintln("Slow worker lease confirmation: step ${prior.step}, $ack_ms ms") }
             if applied is .Exited { return true }
             if !(applied is .Ok) { fail problem("Worker did not confirm renewal") }
             if inventory && lease_pause(maintenance,bound,grant,sent)? { continue }

@@ -327,3 +327,21 @@ test "warm branch evidence binds the full signature tuple and still checks each 
         assert !historical_signature(proof,mut verified)
     }
 }
+
+test "renewal comparisons bind the selected graph, attempt, source and observed materials" {
+    let graph = flow.example()
+    let check = SourceCheck { source:"src",checkout:.None,worker:"host",image:"image",observed:flow.Workspace {} }
+    check.observed.files = [flow.source_mark("x","ok")]
+    let memo = LeaseCapture { graph:sha(std.json.encode(graph)),source:"src",module:"module",preparation:.Some(check.clone()) }
+    assert same_capture(memo,"src",graph,.Some(check.clone()))
+    assert !same_capture(memo,"another",graph,.Some(check.clone()))
+    assert !same_capture(memo,"src",graph,.None)
+    let changed = graph.clone()
+    changed.stages[0].jobs[0].phase = .Running { attempt:"next" }
+    assert !same_capture(memo,"src",changed,.Some(check.clone()))
+    changed = graph.clone()
+    changed.cancelled = true
+    assert !same_capture(memo,"src",changed,.Some(check.clone()))
+    check.observed.files = [flow.source_mark("x","different")]
+    assert !same_capture(memo,"src",graph,.Some(check.clone()))
+}
