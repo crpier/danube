@@ -460,6 +460,7 @@ export function DependencyGraph<T extends { id: string; label: string }>(p: {
   state: (node: T) => string
   running: (node: T) => boolean | undefined
   connection: (node: T) => string
+  stageDuration?: (first: string) => string | undefined
   nodeLabel: (node: T) => string | undefined
   needs: (entry: { needs: string[] }) => string[]
   current: string | undefined
@@ -505,7 +506,20 @@ export function DependencyGraph<T extends { id: string; label: string }>(p: {
       <For each={p.graph.columns} keyed={false}>
         {(column) => (
           <div class="stage">
-            <h2>{column().label}</h2>
+            <h2>
+              {column().label}
+              <Show when={p.stageDuration?.(column().nodes[0]!.id)}>
+                {(text) => (
+                  <span
+                    class="stage-time"
+                    title="Elapsed from first assignment to last completion; overlapping jobs count once"
+                  >
+                    <Icon name="clock" />
+                    {text()}
+                  </span>
+                )}
+              </Show>
+            </h2>
             <div class="nodes">
               <For each={column().nodes} keyed={(n) => n.id}>
                 {(entry) => {

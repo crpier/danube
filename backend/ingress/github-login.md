@@ -111,3 +111,12 @@ additional PR registrations individually. Remove the file to stop new reads.
 `before` pages backward by admission number. These are stored run projections,
 not reissued verdicts. The original followed check remains the only source of
 latest-job reports and logs. No new mutation rights or public endpoint.
+
+With `"durations":true` in that same owner history grant, a run detail page
+may request elapsed times for one run on the authorized history page. The
+controller replays its timing journal and verifies attempt proofs. It returns
+only run and stage elapsed milliseconds, not attempt records or native metrics.
+Run time starts at admission. A stage spans its first assignment to the end of
+its last assigned or bound attempt, counting overlapping work once. Stages
+may overlap each other. Stages with no attempts have no duration. A regressed
+clock suppresses the timing projection.

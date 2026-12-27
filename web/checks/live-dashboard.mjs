@@ -142,6 +142,16 @@ try {
               json: {},
             })
           assert.deepEqual(body.subject, subject)
+          if (body.durations)
+            return respond({
+              run: body.durations,
+              revision: 3,
+              milliseconds: 984000,
+              stages: [
+                { first: "build", milliseconds: 63000, active: false },
+                { first: "test", milliseconds: 900000, active: false },
+              ],
+            })
           if (body.read.kind === "jobs")
             return respond({
               run,
@@ -189,12 +199,21 @@ try {
         )
         if (process.env.DANUBE_PREVIEW_DIR)
           await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `overview-${width}.png`) })
+        await page.locator(".retry-link").click()
+        await page.locator(".run-head").getByText("Run #21").waitFor()
+        await page.locator(".stage-time").first().waitFor()
+        assert.deepEqual(await page.locator(".stage-time").allTextContents(), ["1m 3s", "15m 0s"])
+        assert.match(await page.locator(".total-time").innerText(), /16m 24s/)
+        if (process.env.DANUBE_PREVIEW_DIR)
+          await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `durations-${width}.png`) })
+        await page.goBack()
         await page.locator(".job-links a[data-result=failed]").click()
         await page.locator(".inspector").waitFor()
         assert(page.url().endsWith("/job/test"))
         await page.goBack()
         await page.getByText("View run").click()
         await page.locator(".run-head").getByText("Run #20").waitFor()
+        await page.locator(".stage-time").first().waitFor()
         await page.locator(".graph .node").filter({ hasText: "test" }).click()
         await page.getByText("Test report").click()
         await page.getByText("expected case", { exact: false }).waitFor()

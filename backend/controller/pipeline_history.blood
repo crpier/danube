@@ -5,7 +5,7 @@ namespace controller
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct HistoryGrant {
-    user:i64, installation:str, roster:str, pipeline:str, validators:Vec<flow.BranchValidator>,
+    durations:bool = false, user:i64, installation:str, roster:str, pipeline:str, validators:Vec<flow.BranchValidator>,
 }
 @derive(std.Json)
 priv struct PastRun {
@@ -67,10 +67,11 @@ priv fn past_page(v:flow.BranchValidator, reg:snapshots.Registration, before:i64
     }?
 }
 
-priv fn pipeline_history(user:i64, reader:SignedCheck, roster:flow.Roster, anchor:flow.BranchValidator, context:DashboardContext, before:i64)
+priv fn pipeline_history(user:i64, reader:SignedCheck, roster:flow.Roster, anchor:flow.BranchValidator, context:DashboardContext, before:i64, durations:bool)
     -> Option<PipelineHistory> needs { std.sys.Fs, sql.Db, AttemptVerifier } {
     let raw = statefiles.private_text("dashboard-history.json",4096) ?? return .None
     let g = std.json.decode<HistoryGrant>(raw) ?? return .None
+    if durations && !g.durations { return .None }
     let installation = reader.login.installation ?? return .None
     if !history_bound(g,user,installation.id,reader.window.roster,context.pipeline,anchor) { return .None }
     let pin = std.json.decode<PublishedRepository>(statefiles.private_text("dashboard-public.json",512) ?? return .None) ?? return .None

@@ -5,10 +5,11 @@ import { ThemeButton, theme } from "./theme"
 import { Badge, DanubeMark, Dot, Icon, label } from "./ui"
 import { DependencyGraph, layout } from "./run"
 import { edgeState } from "./edge-state"
-import { linkedCheck, matchesLink, type Activity, type LatestJobs } from "./validation-values"
+import { runDurations, linkedCheck, matchesLink, type Activity, type LatestJobs } from "./validation-values"
 import type { Session } from "./contracts"
 import type { Source } from "./feed"
 import {
+  elapsed,
   fetchJobs,
   OverviewCard,
   pipelineTitle,
@@ -261,7 +262,9 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
                   <a href={pageFor(tip())?.history ? runsHref(tip()) : href(tip())}>{title(tip())}</a>
                   <Show when={current()}>
                     <Icon name="right" />
-                    <a href={selection()}>Run {selectedNumber() ? `#${selectedNumber()}` : current()!.run.slice(0, 8)}</a>
+                    <a href={selection()}>
+                      Run {selectedNumber() ? `#${selectedNumber()}` : current()!.run.slice(0, 8)}
+                    </a>
                   </Show>
                 </>
               )}
@@ -378,6 +381,9 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
                       title={title(selectedPipeline()!)}
                       base={selection()}
                       number={selectedNumber()}
+                      anchor={selectedPipeline()!}
+                      before={before()}
+                      timing={past() ?? pageFor(t())?.graph?.context}
                       pull={past()?.pull}
                       retry={past()?.retry}
                       runs={
@@ -455,6 +461,9 @@ function LiveRun(
     base: string
     runs?: string
     number?: number
+    anchor: Tip
+    before: number
+    timing?: { started: string; finished?: string }
     pull?: number
     retry?: boolean
     job?: string
@@ -469,6 +478,68 @@ function LiveRun(
       : p.data === null
         ? "Jobs unavailable. Reload to check the latest result."
         : "Loading jobs…"
+  const [duration, setDuration] = createSignal<ReturnType<typeof runDurations.parse>>()
+  const [tick, setTick] = createSignal(0)
+  const live = () => p.tip.state === "pending"
+  const total = () => {
+    const source = p.timing
+    if (duration()) return duration()!.milliseconds + tick()
+    if (!source?.finished) return
+    const ms = Date.parse(source.finished) - Date.parse(source.started)
+    if (ms >= 0) return ms
+  }
+  createEffect(
+    () => p.number,
+    (number) => {
+      setDuration(undefined)
+      setTick(0)
+      if (!number) return
+      const request = new AbortController()
+      const signal = AbortSignal.any([p.signal, request.signal])
+      const { subject, run } = p.anchor
+      const tip = p.tip
+      let timer: ReturnType<typeof setInterval>
+      void (async () => {
+        const result = runDurations.parse(
+          await p.source.signedEvidence?.(
+            {
+              subject,
+              job: "",
+              read: { kind: "jobs", run },
+              overview: true,
+              before: p.before,
+              durations: tip.run,
+            },
+            signal,
+          ),
+        )
+        if (
+          signal.aborted ||
+          result.run !== tip.run ||
+          result.revision !== tip.revision ||
+          result.stages.some(
+            (s) => !page()?.graph?.stages.some((g) => g.nodes[0]?.id === s.first) || (s.active && !live()),
+          )
+        )
+          return
+        setDuration(result)
+        const start = performance.now()
+        if (live()) timer = setInterval(() => setTick(performance.now() - start), 1000)
+      })().catch(() => {
+        /* Keep the run usable without optional timing access. */
+      })
+      return () => {
+        request.abort()
+        clearInterval(timer)
+      }
+    },
+  )
+  function stageDuration(first: string) {
+    const span = duration()?.stages.find((s) => s.first === first)
+    if (!span) return
+    const ms = span.milliseconds + (span.active ? tick() : 0)
+    return ms < 1000 ? `${Math.floor(ms)}ms` : elapsed(ms)
+  }
   const selected = () => p.job
   const buttons = new Map<string, HTMLButtonElement>()
   const jobs = createMemo(
@@ -526,6 +597,12 @@ function LiveRun(
           </Show>
         </div>
         <div class="meta">
+          <Show when={total() !== undefined}>
+            <span class="total-time">
+              <Icon name="clock" />
+              {live() ? "Elapsed" : "Duration"} <strong>{elapsed(total()!)}</strong>
+            </span>
+          </Show>
           <Show when={p.retry}>
             <span>Rerun</span>
           </Show>
@@ -580,6 +657,7 @@ function LiveRun(
                     : ""
                   : edgeState(j.state === "running" ? "executing" : j.state)
               }
+              stageDuration={stageDuration}
               nodeLabel={(j) => label(j.state)}
               needs={(entry) => entry.needs}
               current={selected()}

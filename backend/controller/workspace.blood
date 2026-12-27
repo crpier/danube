@@ -172,7 +172,7 @@ priv fn workspace_directory(reader:SignedCheck, roster:flow.Roster, org:flow.Org
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.CheckRead, overview:bool = false, before:i64 = 0 }
+priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.CheckRead, overview:bool = false, before:i64 = 0, durations:str = "" }
 
 @derive(std.Json)
 priv struct LatestJob { status:flow.JobObservation, access:flow.DiagnosticAccess }
@@ -254,10 +254,19 @@ priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck,
                 let graph = visible.clone()
                 graph.context = dashboard_context(run,roster,reader.login)
                 if owner > 0 && q.before >= 0 && graph.context is .Some(c) {
-                    page.history = pipeline_history(owner,reader,roster,validator,c,q.before)
+                    page.history = pipeline_history(owner,reader,roster,validator,c,q.before,!q.durations.is_empty())
                 }
                 page.graph = .Some(graph)
             }
+        }
+        if !q.durations.is_empty() {
+            let history = page.history ?? return denied
+            for row in history.items {
+                if row.tip.run == .Some(q.durations.clone()) {
+                    return duration_response(row,q.durations)?
+                }
+            }
+            return denied
         }
         page.jobs.sort_by(|a:LatestJob,b:LatestJob| -> std.Ordering { a.status.job.cmp(b.status.job) })
         return http.Response.json(200,page)

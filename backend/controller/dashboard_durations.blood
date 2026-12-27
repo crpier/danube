@@ -1,0 +1,69 @@
+namespace controller
+
+/// Reduce a verified replay to elapsed intervals. No attempt identifiers,
+/// worker telemetry, revision timestamps or estimates cross this boundary.
+@derive(std.Json)
+priv struct StageSpan { first:str, milliseconds:i64, active:bool }
+@derive(std.Json)
+priv struct DashboardDurations { run:str, revision:i64, milliseconds:i64, stages:Vec<StageSpan> = [] }
+
+/// Count concurrent work once. Include gaps between jobs in the same stage,
+/// but exclude initial queue time, blocked work and borrowed attempts.
+priv fn stage_span(stage:DashboardStage, view:flow.RunTiming, now:i64) -> Option<StageSpan> {
+    if view.clock_regressed || stage.nodes.is_empty() { return .None }
+    let start = std.i64.MAX
+    let end = 0i64
+    let active = false
+    for node in stage.nodes {
+        let job = for item in view.jobs { if item.job == node.id { break item.clone() } } else { return .None }
+        for i in 0..job.steps.len() {
+            let step = job.steps[i]
+            if step.phase != .Assigned && step.phase != .Bound { continue }
+            let at = instant(view.recorded[step.from-1]) ?? return .None
+            if at < start { start = at }
+            if i+1 == job.steps.len() {
+                if view.terminal || now < at { return .None }
+                active = true
+                end = now
+            } else {
+                let until = instant(view.recorded[job.steps[i+1].from-1]) ?? return .None
+                if until > end { end = until }
+            }
+        }
+    }
+    if end < start { return .None }
+    .Some(StageSpan { first:stage.nodes[0].id.clone(),milliseconds:(end-start)/1000000,active })
+}
+
+priv fn duration_response(row:PastRun, id:str) -> http.Response needs { sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
+    let unavailable = http.Response.status(409)
+    let .Timing(view) = run_timing(id)? else { return unavailable }
+    if view.run != id || view.revision != row.tip.revision.to_u64() || view.clock_regressed || view.recorded[0] != row.started { return unavailable }
+    let now = std.sys.Clock.wall().ns
+    let last = instant(view.recorded[view.revision-1])?
+    if !view.terminal && now < last { return unavailable }
+    let end = if view.terminal { last } else { now }
+    let result = DashboardDurations { run:id.clone(),revision:row.tip.revision,milliseconds:(end-instant(row.started)?)/1000000 }
+    for stage in row.graph.stages {
+        if stage_span(stage,view,now) is .Some(span) { result.stages.push(span.clone()) }
+    }
+    http.Response.json(200,result)
+}
+
+test "stage time spans parallel attempts once, omits blocked stages and respects clock regression" {
+    let stage = DashboardStage { label:"Build",nodes:[DashboardNode {id:"a",needs:[]},DashboardNode {id:"b",needs:[]}] }
+    let view = flow.RunTiming { run:"run",revision:4,terminal:true,
+        recorded:[utc(1000000000),utc(3000000000),utc(4000000000),utc(7000000000)],
+        jobs:[flow.JobTiming {job:"a",steps:[flow.TimingStep {phase:.Assigned,from:1,attempt:"one"},flow.TimingStep {phase:.Finished,from:3}]},
+              flow.JobTiming {job:"b",steps:[flow.TimingStep {phase:.Bound,from:2,attempt:"two"},flow.TimingStep {phase:.Finished,from:4}]}] }
+    assert flow.measure_run(mut view)
+    let result = stage_span(stage,view,0)
+    assert result.is_some()
+    if result is .Some(s) { assert s.milliseconds == 6000 && !s.active }
+    view.clock_regressed = true
+    assert stage_span(stage,view,0).is_none()
+    view.clock_regressed = false
+    view.jobs[0].steps = [flow.TimingStep {phase:.Reused,from:1}]
+    view.jobs[1].steps = [flow.TimingStep {phase:.Blocked,from:4}]
+    assert stage_span(stage,view,0).is_none()
+}

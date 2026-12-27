@@ -244,3 +244,18 @@ const historyPage = z
 export const latestJobs = runJobs.safeExtend({ history: historyPage.optional() })
 export type PastRun = z.output<typeof pastRun>
 export type LatestJobs = z.output<typeof latestJobs>
+
+export const runDurations = z
+  .strictObject({
+    run: token,
+    revision: z.int().positive().max(64),
+    milliseconds: z.int().nonnegative(),
+    stages: z
+      .array(z.strictObject({ first: token, milliseconds: z.int().nonnegative(), active: z.boolean() }))
+      .max(16),
+  })
+  .refine(
+    (value) =>
+      new Set(value.stages.map((s) => s.first)).size === value.stages.length &&
+      value.stages.every((s) => s.milliseconds <= value.milliseconds),
+  )
