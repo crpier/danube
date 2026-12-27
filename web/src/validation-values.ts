@@ -153,7 +153,7 @@ export function validateActivity(
 }
 
 const timestamp = z.iso.datetime().refine((value) => Number.isFinite(Date.parse(value)))
-const publicRepo = z
+export const publicRepo = z
   .string()
   .regex(/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/)
   .refine((name) => ![".", ".."].includes(name.split("/")[1]!))

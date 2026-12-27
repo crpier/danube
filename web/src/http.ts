@@ -65,6 +65,7 @@ type RequestOptions = { body?: unknown; commandKey?: string; accept?: string }
 export function httpSource(send: typeof fetch = fetch): Source {
   const resets = new Set<() => void>(),
     revocations = new Set<() => void>()
+  let published = false
   let github = false
   let scope: string | undefined
   const reset = () => {
@@ -281,6 +282,23 @@ export function httpSource(send: typeof fetch = fetch): Source {
     onCommandReset() {
       /* Live commands end with the workspace lifetime. */
     },
+    publicEnabled: () => published,
+    async publicStatus(s) {
+      const r = await send("/api/v1/public/status", {
+        credentials: "omit",
+        mode: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+        headers: { Accept: json, "Danube-Web": "web-1" },
+        signal: AbortSignal.any([s, AbortSignal.timeout(10000)]),
+      })
+      if (r.status !== 200 || r.headers.get("Danube-Web") !== "web-1" || r.headers.has("Danube-Scope")) {
+        discard(r)
+        return invalid()
+      }
+      return payload(r)
+    },
     githubLogin: () => github,
     async revokeGithubSessions(s) {
       if (!github) return invalid()
@@ -290,11 +308,13 @@ export function httpSource(send: typeof fetch = fetch): Source {
       if (!s.aborted) reset()
     },
     async session(s) {
+      published = false
       github = false
       scope = undefined
       const r = await request("/session", s)
       const value = await payload(r)
       s.throwIfAborted()
+      published = r.headers.get("Danube-Public") === "status"
       github = r.headers.get("Danube-Login") === "github"
       if (r.status === 200) {
         if (r.headers.get("Danube-Web") !== "web-1") return invalid()

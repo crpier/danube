@@ -1,0 +1,222 @@
+.app.public-board {
+  grid-template-columns: minmax(0, 1fr);
+}
+.public-board main {
+  position: relative;
+  isolation: isolate;
+}
+.public-wrap {
+  position: relative;
+  margin: auto;
+  max-width: 1180px;
+  padding: 24px var(--pad) 50px;
+}
+.public-top,
+.public-title,
+.public-tools,
+.public-tools nav,
+.public-board footer,
+.public-ref,
+.public-duration {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.public-top .wordmark {
+  margin-right: auto;
+  font-size: 23px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.public-top .button {
+  min-height: 36px;
+}
+.public-title {
+  margin: 54px 0 36px;
+  gap: 18px;
+  align-items: end;
+}
+.public-title span {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--sub);
+}
+.public-title h1.pipeline-name {
+  font:
+    660 34px/1.2 "Inter Variable",
+    sans-serif;
+  letter-spacing: -0.03em;
+  margin-top: 6px;
+}
+.public-title a {
+  padding-bottom: 4px;
+  font-weight: 550;
+}
+.public-title a:hover,
+.public-return:hover {
+  text-decoration: underline;
+}
+.public-tools,
+.public-board footer {
+  justify-content: space-between;
+  margin: 16px 0;
+}
+.public-tools nav {
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: 9px;
+}
+.public-tools button {
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--sub);
+  padding: 7px 12px;
+}
+.public-tools button:is([aria-pressed="true"], :hover) {
+  background: var(--tint);
+  color: var(--accent);
+}
+.public-results {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: 12px;
+}
+.public-results p,
+.public-board p {
+  padding: 24px;
+  color: var(--sub);
+}
+.public-results article {
+  display: grid;
+  position: relative;
+  align-items: center;
+  grid-template-columns: 104px minmax(96px, 1fr) 90px minmax(150px, 2fr) 100px 148px 22px;
+  gap: 12px;
+  padding: 20px;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+.public-results article + article {
+  border-top: 1px solid var(--border);
+}
+.public-results article:is(:hover, :focus-within) {
+  background: var(--faint);
+}
+.public-results article a::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.public-results article a:focus-visible::after {
+  outline: 2px solid var(--focus);
+  border-radius: 8px;
+}
+.public-results article:hover code {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.public-results code {
+  color: var(--link);
+}
+.public-results .badge {
+  justify-self: start;
+}
+.public-ref,
+.public-duration {
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.public-ref strong {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.public-results :is(time, .public-counts, .public-duration),
+.public-board footer {
+  color: var(--sub);
+}
+.public-board footer {
+  font-size: 12px;
+  gap: 6px;
+}
+.public-return {
+  display: block;
+  text-align: center;
+}
+.blood .public-results,
+.blood .public-tools nav {
+  background: var(--faint);
+}
+.blood .public-results article:is(:hover, :focus-within) {
+  background: var(--nav-field);
+}
+@media (max-width: 980px) {
+  .public-results article {
+    grid-template-columns: 110px 1fr 1fr 24px;
+    gap: 10px;
+  }
+  .public-results article a {
+    grid-column: 4;
+    grid-row: 1;
+  }
+  .public-results .public-counts {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .public-results .public-duration {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .public-results time {
+    grid-column: 3/5;
+    grid-row: 2;
+  }
+}
+@media (max-width: 620px) {
+  .public-wrap {
+    padding: 16px;
+  }
+  .public-title {
+    margin: 36px 0 26px;
+    gap: 12px;
+  }
+  .public-top {
+    gap: 4px;
+  }
+  .public-top .wordmark {
+    font-size: 18px;
+  }
+  .public-tools button {
+    padding: 8px;
+  }
+  .public-results article {
+    grid-template-columns: 1fr 1fr 20px;
+    gap: 10px 6px;
+    padding: 16px 12px;
+  }
+  .public-results article a {
+    grid-column: 3;
+  }
+  .public-results code {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .public-results .public-duration {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .public-results .public-counts {
+    grid-column: 2/4;
+    grid-row: 2;
+  }
+  .public-results time {
+    grid-column: 2/4;
+    grid-row: 3;
+  }
+}

@@ -19,7 +19,7 @@ try {
       return route.fulfill({ path: resolve("dist/controller", path === "/" ? "index.html" : path.slice(1)) })
     })
   }
-  await page.goto("https://danube.crispier.me/")
+  await page.goto("https://danube.crispier.me/#signin")
   const link = page.getByRole("link", { name: "Continue with GitHub" })
   await link.waitFor({ timeout: 5000 })
   for (const theme of ["night", "light", "blood"]) {

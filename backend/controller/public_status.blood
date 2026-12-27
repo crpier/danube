@@ -1,0 +1,115 @@
+namespace controller
+
+/// Explicit publication, independent of all reader, history and login grants.
+/// The anonymous endpoint has no client selector and never creates a session.
+priv const WEB_PUBLIC_STATUS:u32 = 121
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StatusGrant { origin:str, repository:PublishedRepository, pipeline:str, validators:Vec<flow.BranchValidator> }
+@derive(std.Json)
+priv struct PublishedCheck {
+    commit:str, branch:str, pull:i64, check:i64, state:flow.ValidationState,
+    started:str, milliseconds:i64, passed:i64 = 0, failed:i64 = 0, blocked:i64 = 0, cancelled:i64 = 0,
+}
+@derive(std.Json)
+priv struct PublicStatus { repository:str, pipeline:str, checks:Vec<PublishedCheck> = [] }
+
+priv fn status_grant(origin:str) -> Option<StatusGrant> needs { std.sys.Fs } {
+    let raw = statefiles.private_text("public-status.json",4096) ?? return .None
+    let g = std.json.decode<StatusGrant>(raw) ?? return .None
+    if origin.is_empty() || g.origin != origin || !flow.token(g.pipeline) || g.validators.is_empty() || g.validators.len() > 8 { return .None }
+    let seen:Vec<flow.BranchValidator> = []
+    for v in g.validators {
+        if !flow.token(v.registration) || !flow.digest(v.activation) || seen.contains(v) { return .None }
+        seen.push(v.clone())
+    }
+    .Some(g)
+}
+
+priv fn status_activation(g:StatusGrant, reg:snapshots.Registration) -> bool {
+    let repo = reg.github ?? return false
+    reg.pipeline == g.pipeline && published_repository(g.repository,repo) && repo.connection.is_some() &&
+        repo.queue_base.is_empty() && reg.tag.is_none() && reg.cron.is_empty()
+}
+
+/// The public surface is a journal of confirmed GitHub results, not a
+/// window into the fleet. Only select the small record of the last 32 sends.
+priv fn published_checks(g:StatusGrant, entries:[snapshots.Registration]) -> PublicStatus needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx:sql.Tx =>
+        let result = PublicStatus {repository:g.repository.name.clone(),pipeline:g.pipeline.clone()}
+        let restored = read_recovery(tx)?
+        let generation = match restored { .None => "", .Some(r) => r.generation.clone() }
+        let floor = recovery_floor(restored)?
+        let rows = tx.query_as<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks ORDER BY rowid DESC LIMIT 32")?
+        for row in rows {
+            let receipt = checked_report(row)?
+            if receipt.phase != .Confirmed || receipt.generation != generation { continue }
+            let v = receipt.verdict
+            let q = v.subject
+            let index = for i in 0..g.validators.len() {
+                if g.validators[i].registration == q.registration && g.validators[i].activation == q.activation { break i }
+            } else { continue }
+            let id = row.run
+            let run = load(tx,id)? ?? fail sql.Error.Decode
+            if run.number <= floor { continue }
+            let c = run.graph.checkout ?? fail sql.Error.Decode
+            if !run.graph.parent.is_empty() || !snapshots.matches_checkout(entries[index],c) || !report_matches(tx,run,v)? { fail sql.Error.Decode }
+            let revision = row.revision
+            let end = tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE run=$id AND revision=$revision")?
+            let elapsed = instant(end)? - instant(run.started)?
+            if elapsed < 0 { fail sql.Error.Decode }
+            let pull = if c.pull_request is .Some(pr) { pr.number } else { 0 }
+            let item = PublishedCheck { commit:q.commit.clone(),branch:c.branch.clone(),pull,check:receipt.provider_id,
+                state:v.state,started:run.started.clone(),milliseconds:elapsed/1000000 }
+            for stage in run.graph.stages {
+                for job in stage.jobs {
+                    let status = flow.observe_job(id,job.id,run.graph) ?? fail sql.Error.Decode
+                    match status.outcome {
+                        .Some(.Succeeded) => item.passed += 1,
+                        .Some(.Failed) => item.failed += 1,
+                        .Some(.Cancelled) => item.cancelled += 1,
+                        .None => { if status.state != .Blocked { fail sql.Error.Decode }; item.blocked += 1 },
+                    }
+                }
+            }
+            result.checks.push(item)
+            if result.checks.len() == 12 { break }
+        }
+        result
+    }?
+}
+
+priv fn public_status(req:http.Request, host:str, origin:str) -> http.Response needs { sql.Db, std.sys.Fs, AttemptVerifier } {
+    if !workspace_headers(WEB_SESSION,req,host,origin) || req.header("cookie").is_some() || req.header("origin").is_some() ||
+        req.header("danube-client").is_some() { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(res) { return res }
+    let hidden = http.Response.status(404)
+    let g = status_grant(origin) ?? return hidden
+    let entries:Vec<snapshots.Registration> = []
+    for v in g.validators {
+        let (head,reg) = current_registration(v.registration,v.activation) ?? return hidden
+        if head.paused || !status_activation(g,reg) { return hidden }
+        entries.push(reg.clone())
+    }
+    let page = published_checks(g,entries) ?? return http.Response.status(503)
+    for v in g.validators {
+        let head = registration_head(v.registration) ?? return hidden
+        if head.paused || head.activation != v.activation { return hidden }
+    }
+    http.Response.json(200,page).with_header("Danube-Web","web-1")
+}
+
+test "public board pins pipeline, repository id and canonical name independently of login" {
+    let repo = snapshots.GitHubRepository { id:123,name:"example/widget",connection:.Some(snapshots.GitHubApp {app:1,installation:2}) }
+    let g = StatusGrant { origin:"https://ci.example.org",repository:PublishedRepository {id:123,name:"example/widget"},pipeline:"build",validators:[] }
+    let r = snapshots.Registration {name:"ci",pipeline:"build",branch:"main",repository:"/private",definition:"def",snapshot:"snap",fixed:[],previous:"",github:.Some(repo)}
+    assert status_activation(g,r)
+    g.repository.id = 124
+    assert !status_activation(g,r)
+    g.repository.id = 123
+    g.repository.name = "example/other"
+    assert !status_activation(g,r)
+    g.repository.name = "example/widget"
+    g.pipeline = "other"
+    assert !status_activation(g,r)
+}

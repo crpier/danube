@@ -186,6 +186,12 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
           <Icon name="overview" />
           Overview
         </a>
+        <Show when={p.source.publicEnabled?.()}>
+          <a class="home" href="/public" target="_blank" rel="noreferrer">
+            <Icon name="external" />
+            Public view
+          </a>
+        </Show>
         <div class="filter">
           <h2>
             Pipelines <span>{sidebar().length}</span>

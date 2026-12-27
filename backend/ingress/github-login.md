@@ -125,3 +125,32 @@ With `job_times: true` on the same duration request, each visible job that
 ran also gets its own worker-assigned time. This sums assigned and bound
 intervals across attempts, excluding queue time and retry waits. A job that
 was blocked or reused has no execution time on that run.
+
+### Optional anonymous status board
+
+`/public` serves the workspace shell but starts only its public renderer. It
+never requests a session. When enabled, the signed-out home page also shows
+this board; `/#signin` goes directly to login. Use the exact nginx locations
+in `workspace.nginx.conf`; an outer proxy must also forward `GET /public`.
+The browser requests `GET /api/v1/public/status` without credentials once a
+minute. It accepts no selectors, body, credentials or session scope. Do not
+forward any other new controller routes. Responses are no-store.
+
+Default off. An operator must decide to publish a **public** repository's
+results separately from all private access grants. Put `public-status.json`
+in controller state (owner-only regular file, 0600, max 4096 bytes):
+
+```json
+{"origin":"https://ci.example.org","repository":{"id":123,"name":"example/widget"},"pipeline":"build","validators":[{"registration":"ci","activation":"FULL_ACTIVATION_DIGEST"}]}
+```
+
+List up to eight exact branch or PR activations. Newly discovered PRs do
+not opt in automatically. Both repository name and ID must match. A missing,
+paused, or changed activation suppresses the board. It shows up to 12 of the
+last 32 reporting intents, only confirmed GitHub results in the current
+recovery generation. Includes commit, branch, PR number, public check ID,
+conclusion, start time, elapsed duration and aggregate job counts. It excludes
+local runs, later retries, individual job names, diagnostics and controls.
+Remove the file **before** making a repository private; the controller does
+not query GitHub for visibility changes. Removing the file stops new reads,
+not copies of previously published information.

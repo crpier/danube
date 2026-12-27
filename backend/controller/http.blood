@@ -637,6 +637,7 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
         b.add_endpoint(http.post_route("/api/v1/session/sign-in"), WEB_SIGN_IN)?
         b.add_endpoint(http.post_route("/api/v1/views/evidence"), WEB_EVIDENCE)?
         b.add_endpoint(http.post_route("/api/v1/check/retry"), WEB_RETRY)?
+        b.add_endpoint(http.get_route("/api/v1/public/status"), WEB_PUBLIC_STATUS)?
         b.add_endpoint(http.get_route("/api/v1/session"), WEB_SESSION)?
         b.add_endpoint(http.post_route("/api/v1/session/sign-out"), WEB_SIGN_OUT)?
         b.add_endpoint(http.post_route("/api/v1/views/check"), WEB_CHECK)?
@@ -694,6 +695,10 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
         if meta.route_id == POLL_ROUTE { return .Reply(http.Response.status(503)) }
         let limit = match meta.route_id { 1 => REPORT_LIMIT, 50 | 111 => GITHUB_BODY_LIMIT, _ => 32768u64 }
         if req.body_span.len.to_u64() > limit { return .Reply(http.Response.status(413)) }
+        if meta.route_id == WEB_PUBLIC_STATUS {
+            let response = public_status(req,host,browser_origin)
+            return .Reply(response.with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff"))
+        }
         if meta.route_id == 77 || meta.route_id == WEB_RETRY || meta.route_id == 107 {
             let result = if meta.route_id == 77 || meta.route_id == WEB_RETRY {
                 browser_retry_request(grants,req,host,browser_origin,access.port) ?? http.Response.status(503)
@@ -724,6 +729,9 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
             if browser_stream(meta.route_id) {
                 if response.status == 200 { return check_stream(req.header("danube-scope") ?? "",meta.route_id == 85) }
                 forget_stream(viewers,meta.conn_id)
+            }
+            if meta.route_id == WEB_SESSION && (response.status == 401 || response.status == 200) && status_grant(browser_origin).is_some() {
+                response = response.with_header("Danube-Public","status")
             }
             return .Reply(response.with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff"))
         }
