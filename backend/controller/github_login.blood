@@ -68,7 +68,7 @@ priv fn github_claim(state:std.sync.Mutex<CheckSessions>, bearer:str, b:GithubBi
 
 priv fn github_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Request, browser:BrowserCheck,
     bearer:str, roster:flow.Roster, revision:str, deadline:i64) -> Option<http.Response>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
     let b = github_binding(browser.origin) ?? return .None
     if b.roster != revision || !b.remember.is_empty() { return .None }
     let binding = sha(std.bytes.of_str(std.json.encode(b)))
@@ -148,7 +148,7 @@ priv fn local_owner(b:GithubBinding, revision:str, record:flow.RosterRecord) -> 
 /// an exact binding; they cannot resurrect a deleted or rotated device.
 priv fn remembered_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Request, browser:BrowserCheck,
     bearer:str, roster:flow.Roster, deadline:i64, b:GithubBinding) -> Option<http.Response>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
     let unavailable = http.Response.status(503)
     let denied = http.Response.status(401)
     let binding = sha(std.bytes.of_str(std.json.encode(b)))

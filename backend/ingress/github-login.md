@@ -69,3 +69,22 @@ binding denies access immediately; rotate its epoch before re-enabling it.
 Revoking on GitHub alone does not end a local session. Run
 `node checks/check-login.mjs --github-sessions` with the login fixture
 environment to test the real controller without a GitHub account.
+
+### Overview links for a public repository
+
+Only the GitHub workspace's existing latest-jobs read accepts the expanded
+projection (`overview: true`); no new route or grant is required. Partial job
+access stays flat. For a fully visible graph, the start and duration come from
+controller transitions. A branch update means that a recorded tracking decision
+coincided with admission, not that a particular actor pushed or merged code.
+The current branch verdict is still the original check, not a later retry.
+
+To show GitHub links and commit subjects for **one public repository**, an
+operator may place `dashboard-public.json` in controller state (owner-only,
+0600, regular file, up to 512 bytes), for example
+`{"id":123,"name":"example/project"}`. Confirm both the numeric GitHub ID and
+canonical name before opting in. Omit or remove this file for private sources.
+This shares the public repository name, the first subject line if available
+from the local mirror, and matching public pull request links for registrations
+in the reader's directory. It does not grant PR run access. No GitHub query,
+commit body, email, installation credential or local path goes to the client.

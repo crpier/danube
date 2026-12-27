@@ -1,0 +1,231 @@
+.live-dashboard .check-card,
+.live-dashboard .other-pipelines {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  box-shadow: 0 2px 6px #00000006;
+}
+.live-dashboard .check-card {
+  padding: 20px 24px 22px;
+  position: relative;
+}
+.live-dashboard .check-card + .check-card {
+  margin-top: 14px;
+}
+.live-dashboard .check-lead,
+.live-dashboard .check-title,
+.live-dashboard .source-links,
+.live-dashboard .source-links :is(span, a),
+.live-dashboard .trigger,
+.live-dashboard .job-rollup,
+.live-dashboard .job-links,
+.live-dashboard .job-links a,
+.live-dashboard .other-pipelines div,
+.live-dashboard .other-pipelines a,
+.live-dashboard .check-time span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.live-dashboard .check-lead {
+  gap: 18px 30px;
+}
+.live-dashboard .check-origin {
+  flex: 1;
+  min-width: 0;
+}
+.live-dashboard .check-title {
+  gap: 12px;
+}
+.live-dashboard .check-title > a:first-child {
+  font-size: 20px;
+  color: var(--ink);
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+.live-dashboard .check-title .run-number {
+  color: var(--sub);
+  font: 12px var(--mono);
+}
+.live-dashboard .trigger,
+.live-dashboard .check-time,
+.live-dashboard .job-rollup,
+.live-dashboard .other-pipelines span {
+  font-size: 13px;
+  color: var(--sub);
+}
+.live-dashboard .trigger {
+  margin-top: 6px;
+  gap: 6px 14px;
+}
+.live-dashboard .source-links {
+  gap: 6px 16px;
+  font-size: 13px;
+}
+.live-dashboard .source-links :is(a, span),
+.live-dashboard .other-pipelines a {
+  gap: 5px;
+  font-weight: 550;
+  min-height: 26px;
+}
+.live-dashboard .source-links .icon,
+.live-dashboard .other-pipelines a .icon,
+.live-dashboard .check-time .icon {
+  width: 15px;
+  height: 15px;
+}
+.live-dashboard :is(.source-links, .check-title, .other-pipelines) a:is(:hover, :focus-visible) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: var(--accent);
+}
+.live-dashboard .check-time {
+  display: grid;
+  justify-items: end;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.live-dashboard .check-time span {
+  gap: 5px;
+}
+.live-dashboard .job-rollup {
+  gap: 6px 15px;
+  border-top: 1px solid var(--border);
+  padding-top: 15px;
+  margin-top: 16px;
+}
+.live-dashboard .job-rollup strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.live-dashboard .job-links {
+  margin-top: 10px;
+}
+.live-dashboard .job-links a {
+  background: var(--faint);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.35;
+  border-radius: 7px;
+  min-height: 34px;
+  padding: 6px 10px;
+  overflow-wrap: anywhere;
+  gap: 7px;
+}
+.live-dashboard .job-links a[data-result="failed"] {
+  color: var(--red);
+  background: var(--rose);
+  border-color: color-mix(in srgb, var(--red) 40%, var(--border));
+  font-weight: 600;
+}
+.live-dashboard .job-links a[data-result="blocked"] {
+  color: var(--sub);
+  border-style: dashed;
+  background: transparent;
+}
+.live-dashboard .blocked-mark {
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  background: linear-gradient(-45deg, transparent 44%, currentColor 45% 55%, transparent 56%);
+}
+.live-dashboard .job-links a:is(:hover, :focus-visible) {
+  border-color: currentColor;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.live-dashboard .other-pipelines div {
+  gap: 8px 12px;
+  padding: 14px 22px;
+}
+.live-dashboard .other-pipelines div + div {
+  border-top: 1px solid var(--border);
+}
+.live-dashboard .other-pipelines span {
+  margin-left: auto;
+}
+.live-dashboard .other-pipelines strong {
+  font-weight: 550;
+}
+.live-dashboard .other-pipelines div > .icon {
+  color: var(--sub);
+}
+.live-dashboard .other-pipelines a {
+  font-size: 14px;
+}
+@container (max-width:760px) {
+  .live-dashboard .check-card {
+    padding: 16px;
+  }
+  .live-dashboard .check-origin {
+    flex-basis: 100%;
+  }
+  .live-dashboard .check-lead {
+    gap: 10px;
+  }
+  .live-dashboard .check-time {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    flex: 1;
+    min-width: 120px;
+  }
+  .live-dashboard .check-title {
+    gap: 6px 9px;
+  }
+  .live-dashboard .job-links {
+    gap: 6px;
+  }
+  .live-dashboard .job-links a {
+    min-height: 38px;
+  }
+  .live-dashboard .other-pipelines div {
+    padding: 12px 16px;
+  }
+  .live-dashboard .other-pipelines span {
+    margin-left: 0;
+  }
+}
+.blood .live-dashboard :is(.check-card, .other-pipelines) {
+  background: var(--faint);
+}
+.blood .live-dashboard .job-links a:not([data-result="failed"]) {
+  background: var(--nav-field);
+}
+.live-dashboard .change-title {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 7px;
+  line-height: 1.45;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 510;
+}
+.live-dashboard .change-title .icon {
+  width: 13px;
+  height: 13px;
+  vertical-align: middle;
+  color: var(--link);
+}
+.live-dashboard .change-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: var(--link);
+}
+.live-dashboard .check-time time {
+  text-align: right;
+}
+@container (max-width:760px) {
+  .live-dashboard .check-time time {
+    text-align: left;
+  }
+}
+.live-dashboard .crumb a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

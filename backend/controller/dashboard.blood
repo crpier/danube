@@ -1,0 +1,102 @@
+namespace controller
+
+/// Nothing here is an authority for fetching a run. Source links are opt-in
+/// for a public repository and never accept a URL or a local checkout path.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PublishedRepository { id:i64, name:str }
+@derive(std.Json)
+priv struct DashboardPull { validator:flow.BranchValidator, number:i64 }
+@derive(std.Json)
+priv struct DashboardContext {
+    started:str, tracked:bool, revision:i64,
+    @std.Json(omit_empty) finished:str = "",
+    @std.Json(omit_empty) repository:str = "",
+    @std.Json(omit_empty) title:str = "",
+    @std.Json(omit_empty) pulls:Vec<DashboardPull> = [],
+}
+
+priv fn published_repository(pin:PublishedRepository, repo:snapshots.GitHubRepository) -> bool {
+    pin.id == repo.id && pin.name == repo.name && snapshots.valid_github(repo)
+}
+
+priv fn dashboard_times(run:Run) -> DashboardContext needs { sql.Db } fails { sql.Error } {
+    let id = run.id
+    let revision = run.revision
+    sql.tx { mut tx:sql.Tx =>
+        let first = tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE run=$id AND revision=1")?
+        if first != run.started { fail sql.Error.Decode }
+        let result = DashboardContext { started:first.clone(),revision,tracked:false }
+        if flow.conclusion(run.graph).is_some() {
+            let end = tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE run=$id AND revision=$revision")?
+            if instant(end)? >= instant(first)? { result.finished = end.clone() }
+        }
+        // A later poll can refer to an existing check. Only attribute the
+        // trigger to tracking when the decision and admission coincide.
+        if tx.query_opt<StoredDelivery>(sql"SELECT rowid AS sequence,registration,delivery,event,observed,run FROM deliveries WHERE run=$id ORDER BY rowid LIMIT 1")? is .Some(row) {
+            let d = checked_delivery(tx,row)?
+            if d.event.tip is .Some(t) && t.decided == first { result.tracked = true }
+        }
+        result
+    }?
+}
+
+priv fn dashboard_context(run:Run, roster:flow.Roster, login:flow.CheckLogin) -> Option<DashboardContext>
+    needs { sql.Db, std.sys.Fs, std.sys.Process, AttemptVerifier } {
+    let result = dashboard_times(run) ?? return .None
+    let checkout = run.graph.checkout ?? return .None
+    let raw = statefiles.private_text("dashboard-public.json",512) ?? return .Some(result)
+    let pin = std.json.decode<PublishedRepository>(raw) ?? return .Some(result)
+    let (head,reg) = current_registration(checkout.registration,checkout.activation) ?? return .None
+    let repo = reg.github ?? return .Some(result)
+    if head.paused || !snapshots.matches_checkout(reg,checkout) || !published_repository(pin,repo) { return .Some(result) }
+    result.repository = repo.name.clone()
+    result.title = public_subject(reg.repository,checkout.subject) ?? ""
+    // Only decorate PR names already visible in this directory. No head,
+    // verdict, job, or other private PR information is projected.
+    for v in flow.listed_validators(roster,login) {
+        if !v.registration.starts_with("pr-") { continue }
+        let (current,child) = current_registration(v.registration,v.activation) ?? continue
+        let remote = child.github ?? continue
+        let pull = remote.pull_request ?? continue
+        if current.paused || !published_repository(pin,remote) || !v.registration.starts_with("pr-${pull.number}-") { continue }
+        result.pulls.push(DashboardPull { validator:v.clone(),number:pull.number })
+    }
+    .Some(result)
+}
+
+test "dashboard repository links require both public name and immutable GitHub identity" {
+    let pin = PublishedRepository { id:123,name:"example/project" }
+    let repo = snapshots.GitHubRepository {id:123,name:"example/project"}
+    assert published_repository(pin,repo)
+    repo.id = 124
+    assert !published_repository(pin,repo)
+    repo.id = 123
+    repo.name = "example/other"
+    assert !published_repository(pin,repo)
+}
+
+/// Best-effort presentation only. Never resolve a ref or fetch a missing
+/// object, and never expose the commit body, author address or local path.
+priv fn public_subject(repository:str, commit:str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !flow.github_sha(commit) || (std.sys.Fs.resolve(repository) ?? return .None) != repository { return .None }
+    let cmd = gittransport.local_read(repository,["cat-file","commit",commit.clone()])
+    cmd.timeout_ns = 350_000_000
+    let reply = std.sys.run_bytes(cmd,16384) ?? return .None
+    if reply.truncated || reply.timed_out || !(reply.status is .Code {code:0}) { return .None }
+    subject_line(std.bytes.to_str(reply.stdout) ?? return .None)
+}
+
+priv fn subject_line(raw:str) -> Option<str> {
+    let body = std.text.split_once(raw,"\n\n") ?? return .None
+    let title = std.text.trim(std.text.split(body.after,"\n")[0])
+    if title.is_empty() || title.len() > 256 { return .None }
+    for c in std.bytes.of_str(title) { if c < 32 || c == 127 { return .None } }
+    .Some(title)
+}
+
+test "public subject is a single bounded line, never commit headers or body" {
+    assert subject_line("author example\n\nA change\n\nBody") == .Some("A change")
+    assert subject_line("not a commit").is_none()
+    assert subject_line("tree abc\n\nline\rbreak").is_none()
+}

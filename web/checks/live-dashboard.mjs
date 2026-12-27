@@ -26,7 +26,18 @@ const jobs = ["build", "test"].map((job) => ({
     outcome: job === "build" ? "succeeded" : "failed",
   },
 }))
+const pull = { registration: "pr-1-" + "e".repeat(64), activation: "e".repeat(64) }
+const context = {
+  tracked: true,
+  title: "Merge pull request #1 from example/ci-improvements",
+  repository: "example/project",
+  revision: 3,
+  pulls: [{ validator: pull, number: 1 }],
+  started: "2026-12-27T13:42:00.000000001Z",
+  finished: "2026-12-27T13:58:24Z",
+}
 const graph = {
+  context,
   branch: "main",
   stages: [
     { label: "Build", nodes: [{ id: "build", needs: [] }] },
@@ -35,6 +46,17 @@ const graph = {
 }
 assert(!latestJobs.safeParse({ run, jobs: jobs.slice(1), graph }).success)
 assert(!latestJobs.safeParse({ run, jobs, graph: { ...graph, stages: [...graph.stages].reverse() } }).success)
+for (const repository of [
+  "example/..",
+  "example/.",
+  "https://bad.example/repo",
+  "org/repo#tag",
+  "example/abc/def",
+]) {
+  assert(
+    !latestJobs.safeParse({ run, jobs, graph: { ...graph, context: { ...context, repository } } }).success,
+  )
+}
 const session = {
   signedView: "branches",
   inspectLatest: true,
@@ -50,9 +72,13 @@ const session = {
 const browser = await launchChromium(chromium)
 try {
   await Promise.all(
-    [390, 1440].map(async (width) => {
+    [390, 1000, 1440, 2458].map(async (width) => {
       const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: "reduce" })
       page.setDefaultTimeout(5000)
+      await page.addInitScript(
+        (theme) => localStorage.setItem("danube.theme", theme),
+        width === 1440 ? "Light" : width === 1000 ? "Dark" : "Blood",
+      )
       const errors = []
       page.on("pageerror", (e) => errors.push(e.message))
       let changed = false
@@ -85,6 +111,12 @@ try {
           })
         if (path === "/api/v1/views/evidence") {
           const body = request.postDataJSON()
+          if (changed)
+            return route.fulfill({
+              status: 409,
+              headers: { "Danube-Web": "web-1", "Danube-Scope": "scope" },
+              json: {},
+            })
           assert.deepEqual(body.subject, subject)
           if (body.read.kind === "jobs") return respond({ run, jobs, graph })
           assert.equal(body.job, "test")
@@ -103,11 +135,43 @@ try {
       })
       await page.goto("https://ci.example.org/")
       try {
+        await page.getByText("Branch update").waitFor()
+        const checks = page.locator(".check-card")
+        assert.equal(
+          await checks.locator("a:has(code)").getAttribute("href"),
+          `https://github.com/example/project/commit/${subject.commit}`,
+        )
+        assert.equal(
+          await checks.getByText("main").getAttribute("href"),
+          "https://github.com/example/project/tree/main",
+        )
+        assert.equal(
+          await page.locator(".other-pipelines a").getAttribute("href"),
+          "https://github.com/example/project/pull/1",
+        )
+        await page.getByText("16m 24s").waitFor()
+        await page.getByText("Merge pull request", { exact: false }).waitFor()
+        await page.getByRole("button", { name: "Dashboard updates" }).click()
+        await page
+          .getByRole("dialog", { name: "Dashboard updates" })
+          .getByRole("button", { name: "Close" })
+          .click()
+        assert(
+          await page.evaluate(
+            () => document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth,
+          ),
+        )
+        if (process.env.DANUBE_PREVIEW_DIR)
+          await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `overview-${width}.png`) })
+        await page.locator(".job-links a[data-result=failed]").click()
+        await page.locator(".inspector").waitFor()
+        assert(page.url().endsWith("/job/test"))
+        await page.goBack()
         await page.getByText("View run").click()
         await page.locator(".graph .node").filter({ hasText: "test" }).click()
         await page.getByText("Test report").click()
         await page.getByText("expected case", { exact: false }).waitFor()
-        assert.equal(await page.locator(".edges path").count(), 1)
+        assert.equal(await page.locator(".edges > path, .edges > .river-link").count(), 1)
         assert(
           await page.evaluate(
             () => document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth,
@@ -115,9 +179,9 @@ try {
         )
         // An unchanged refresh must leave the open inspector and evidence intact.
         const same = await page.locator(".inspector").elementHandle()
-        await page.waitForResponse(r => r.url().endsWith("/views/check"), { timeout: 8000 })
+        await page.waitForResponse((r) => r.url().endsWith("/views/check"), { timeout: 8000 })
         await page.getByText("expected case", { exact: false }).waitFor()
-        assert(await same.evaluate(el => el === document.querySelector(".inspector")))
+        assert(await same.evaluate((el) => el === document.querySelector(".inspector")))
         changed = true
         await page.getByText("This check is not among", { exact: false }).waitFor({ timeout: 8000 })
         assert.equal(await page.locator(".inspector").count(), 0)

@@ -152,7 +152,29 @@ export function validateActivity(
   }
 }
 
+const timestamp = z.iso.datetime().refine((value) => Number.isFinite(Date.parse(value)))
+const publicRepo = z
+  .string()
+  .regex(/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/)
+  .refine((name) => ![".", ".."].includes(name.split("/")[1]!))
 const dashboardGraph = z.strictObject({
+  context: z
+    .strictObject({
+      started: timestamp,
+      finished: timestamp.optional(),
+      tracked: z.boolean(),
+      revision: z.int().positive().max(64),
+      title: z.string().min(1).max(256).optional(),
+      repository: publicRepo.optional(),
+      pulls: z
+        .array(z.strictObject({ validator, number: z.int().positive() }))
+        .max(64)
+        .optional(),
+    })
+    .refine(
+      (c) => (!c.finished || Date.parse(c.finished) >= Date.parse(c.started)) && (!c.pulls || !!c.repository),
+    )
+    .optional(),
   branch: z.string().min(1).max(1024),
   stages: z
     .array(
