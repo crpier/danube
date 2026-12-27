@@ -558,12 +558,7 @@ function explore(kind: "setup" | "recovery") {
   return (
     <div class="side-facts">
       <h2>First setup</h2>
-      <p>Explore a separate installation. Your current workspace stays open.</p>
-      <ol class="steps">
-        <For each={["Sign in", "Organization", "Worker", "Recovery", "Repository", "First check"]}>
-          {(s) => <li>{s}</li>}
-        </For>
-      </ol>
+      <p>Try setup in a separate installation.</p>
       <a class="button primary" href="/setup" target="_blank" rel="noopener">
         Explore first setup ↗
       </a>

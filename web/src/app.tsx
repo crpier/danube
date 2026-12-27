@@ -135,10 +135,6 @@ function Server(p: { tab: "workers" | "reservations" | "health" }) {
             <h1>Server status</h1>
             <Badge state={server().health} />
           </div>
-          <p>
-            Installation · {w.activity().status}{" "}
-            {w.activity().confirmed ? `as of ${clock(w.activity().confirmed!)} UTC` : ""}
-          </p>
           <ServerTabs />
           <div class="metrics">
             <article>
@@ -147,13 +143,11 @@ function Server(p: { tab: "workers" | "reservations" | "health" }) {
               <strong>
                 {server().workersOnline} / {server().workersEnrolled}
               </strong>
-              <p>{server().workersEnrolled - server().workersOnline} offline</p>
             </article>
             <article>
               <Icon name="clock" />
               <h2>Queued jobs</h2>
               <strong>{server().queuedJobs}</strong>
-              <p>Across this installation</p>
             </article>
           </div>
           <ServerDetails tab={p.tab} />

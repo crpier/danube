@@ -225,18 +225,20 @@ export function Inspection(p: {
                   <code>{i().input}</code>
                 </dd>
               </div>
-              <div>
-                <dt>Output receipts</dt>
-                <dd>
-                  <For each={i().outputReceipts} fallback="None">
-                    {(id) => (
-                      <Show when={w.viewer.resources?.includes("artifacts")} fallback={<code>{id}</code>}>
-                        <a href={`/orgs/${p.org}/artifacts/${id}`}>{id}</a>
-                      </Show>
-                    )}
-                  </For>
-                </dd>
-              </div>
+              <Show when={i().outputReceipts.length}>
+                <div>
+                  <dt>Output receipts</dt>
+                  <dd>
+                    <For each={i().outputReceipts}>
+                      {(id) => (
+                        <Show when={w.viewer.resources?.includes("artifacts")} fallback={<code>{id}</code>}>
+                          <a href={`/orgs/${p.org}/artifacts/${id}`}>{id}</a>
+                        </Show>
+                      )}
+                    </For>
+                  </dd>
+                </div>
+              </Show>
             </dl>
           )}
         </Show>

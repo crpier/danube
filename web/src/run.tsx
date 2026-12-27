@@ -438,7 +438,11 @@ export function Run(p: { org: string; id: string }) {
                 <Show when={about()}>
                   {(a) => (
                     <span>
-                      Definition {a().definition} · {label(a().trigger)}
+                      {label(a().trigger)} ·{" "}
+                      <code title="Pipeline definition">
+                        <span class="sr">Definition </span>
+                        {a().definition}
+                      </code>
                     </span>
                   )}
                 </Show>

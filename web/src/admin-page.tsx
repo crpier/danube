@@ -4,7 +4,7 @@ import { useLocation } from "@solidjs/router"
 import { Workspace, clock } from "./workspace"
 import { ChangeResult, useResource, useReview, type Review } from "./resource-page"
 import type { AdminKind, AdminAction, AdminData, AdminView } from "./admin"
-import { Badge, Icon, label, Unavailable } from "./ui"
+import { Badge, label, Unavailable } from "./ui"
 import "./admin.css"
 
 type Props<K extends AdminKind> = { v: AdminData<K>; controls: Review; section?: string; id?: string }
@@ -245,8 +245,8 @@ function Account(p: Props<"account">) {
             </p>
           }
         >
-          <p>Each session has an idle and an absolute deadline. Live updates cannot extend a session.</p>
-          <p>Ending a session leaves independently authorized runs and prior decisions in history.</p>
+          <p>Live updates do not extend sessions.</p>
+          <p>Signing out preserves runs and decisions.</p>
         </Show>
       </div>
     </div>
@@ -325,30 +325,6 @@ function Installation(p: Props<"administration">) {
                 <a href="/server/health">Server health</a>
                 <a href="/administration/backups">Backup · {b().snapshot}</a>
               </div>
-            </div>
-            <h2>Project administration</h2>
-            <p>Project permissions are granted separately. Select an area to inspect the current scope.</p>
-            <div class="admin-cards">
-              <a href={`/orgs/${p.v.orgId}/access`}>
-                <Icon name="user" />
-                <strong>People and access</strong>
-                <small>Trace grants, teams and services</small>
-              </a>
-              <a href={`/orgs/${p.v.orgId}/environments`}>
-                <Icon name="branch" />
-                <strong>Environments</strong>
-                <small>Compare branch and protected workloads</small>
-              </a>
-              <a href={`/orgs/${p.v.orgId}/credentials`}>
-                <Icon name="approval" />
-                <strong>Credentials</strong>
-                <small>Inspect bindings and remaining exposure</small>
-              </a>
-              <a href="/repositories">
-                <Icon name="folder" />
-                <strong>Repositories</strong>
-                <small>Manage checks and discovery</small>
-              </a>
             </div>
           </div>
           {links?.("setup")}

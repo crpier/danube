@@ -462,12 +462,8 @@ export function Repositories(p: { org?: string; id?: string }) {
                           <article class="panel">
                             <h2>Connect with checks only</h2>
                             <p>
-                              Scan <code>danube/pipelines/*.blood</code> on {r().branch}. Enable checks
-                              separately. Connection starts zero jobs.
-                            </p>
-                            <p>
-                              Push and pull request events are recorded after connection. No publication or
-                              deployment grants.
+                              Record pushes and pull requests on connection. Enable checks separately.
+                              No jobs start and no publish or deploy access is granted.
                             </p>
                             <button
                               class="button primary"
@@ -681,7 +677,7 @@ export function Repositories(p: { org?: string; id?: string }) {
                       </Show>
                     </div>
                     <div class="side-facts">
-                      <h2>Checks only</h2>
+                      <h2>{r().access === "connected" ? "Checks only" : "Check limits"}</h2>
                       <p>
                         {r().isolation} · {r().maxAttempts} concurrent attempts
                       </p>
@@ -730,7 +726,7 @@ export function ServerDetails(p: { tab: "workers" | "reservations" | "health" })
           <>
             <Show when={p.tab === "workers"}>
               <h2>Worker capacity</h2>
-              <p>Linux x86-64 · Reserved / allocatable after host headroom · {v().dispatch}</p>
+              <p>Linux x86-64 · Reserved / allocatable · {v().dispatch}</p>
               <ChangeResult controls={controls} />
               <For each={v().workers} keyed={(worker) => worker.id}>
                 {(worker) => {
@@ -798,7 +794,7 @@ export function ServerDetails(p: { tab: "workers" | "reservations" | "health" })
             </Show>
             <Show when={p.tab === "reservations"}>
               <h2>Shared resources</h2>
-              <p>Approval alone holds neither compute nor the production target.</p>
+              <p>Approval does not reserve resources.</p>
               <For each={v().reservations} keyed={(r) => r.id}>
                 {(r) => (
                   <article class="panel">

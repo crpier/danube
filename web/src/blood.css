@@ -275,7 +275,6 @@
       aside a,
       .attention,
       .receipt-list a,
-      .admin-cards a,
       .sections a,
       .admin-links a,
       .sections button
@@ -501,7 +500,6 @@
   background: transparent;
 }
 .blood .delivery :is(.milestones, .versions, .observations, .review-facts),
-.blood .admin .admin-cards a,
 .blood .resources .receipt-list a {
   position: relative;
   isolation: isolate;
@@ -557,7 +555,7 @@
 .blood .resources .receipt-list a {
   margin-block: 5px;
 }
-.blood .page :is(.receipt-list, .admin-cards) a:hover {
+.blood .page .receipt-list a:hover {
   background: #221f20;
   border-color: #655958;
 }
@@ -634,7 +632,6 @@
       .wait-row,
       .attention,
       .receipt-list a,
-      .admin-cards a,
       .review-facts,
       .versions,
       .observations,

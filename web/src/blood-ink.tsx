@@ -130,7 +130,7 @@ function Liquid(p: { ribbon: boolean; braid?: number; art?: Artwork }) {
     function trail(event: PointerEvent) {
       if (stopped || event.pointerType === "touch" || !(event.target instanceof Element)) return dry()
       const next = event.target.closest<HTMLElement>(
-        ".panel,.metrics article,.wait-row,.attention,.receipt-list a,.admin-cards a,.review-facts,.versions,.milestones,.observations",
+        ".panel,.metrics article,.wait-row,.attention,.receipt-list a,.review-facts,.versions,.milestones,.observations",
       )
       if (!next) return dry()
       const box = next.getBoundingClientRect()

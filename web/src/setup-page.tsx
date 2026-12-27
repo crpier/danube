@@ -276,7 +276,7 @@ export function Setup(p: {
   }
   const step = () => stages[view().phase]
   return (
-    <Shell title="First setup" subtitle="Separate installation · Guided setup" tools={p.tools}>
+    <Shell title="First setup" subtitle="Separate installation" tools={p.tools}>
       <ol class="guide-steps">
         <For each={steps}>
           {(s, i) => (

@@ -814,6 +814,14 @@ async function delivery(width) {
   if (width < 860) await click("Open navigation")
   await link("Approvals")
   await text("Review pending")
+  const request = p.locator(".review-facts details")
+  assert.equal(await request.locator("dl").isVisible(), false)
+  // The mobile drawer restores focus on the next animation frame.
+  await p.evaluate(() => new Promise(requestAnimationFrame))
+  await request.locator("summary").press("Enter")
+  await text("Decision revision")
+  await p.keyboard.press("Enter")
+  assert.equal(await request.locator("dl").isVisible(), false)
   if (width > 860) {
     await click("Toggle theme")
     await click("Toggle theme")
@@ -840,6 +848,8 @@ async function delivery(width) {
     // at the pointer on every entry, including from the opposite edge.
     await p.emulateMedia({ reducedMotion: "no-preference" })
     await click("Play ink animation")
+    assert.equal(await p.locator(".planned-operation").count(), 5)
+    assert.equal(await p.locator(".observed").count(), 0)
     const observations = p.locator(".observations").first()
     await observations.evaluate((el) => el.scrollIntoView({ block: "center" }))
     const box = await observations.boundingBox()
@@ -1111,6 +1121,9 @@ async function resources(width) {
   await text(/Production review required/)
   assert.equal(await p.getByLabel("Search artifacts").inputValue(), "api")
   await scan("artifact evidence")
+  const identity = p.locator(".artifact-detail details")
+  await identity.locator("summary").click()
+  await identity.locator("p").waitFor()
   await link(/api-preview · #182/)
   await text("Production denied")
   await link(/Attempt 1 \(aa182\)/)

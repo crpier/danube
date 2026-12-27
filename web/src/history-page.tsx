@@ -60,10 +60,10 @@ function Attention(p: { data: Directory }) {
                 </small>
                 <strong>
                   {item().kind === "retry"
-                    ? "Failed attempt · Awaiting retry"
+                    ? "Awaiting retry"
                     : item().kind === "review"
                       ? "Production review pending"
-                      : "Failed run · Unresolved"}
+                      : "Failed run"}
                 </strong>
                 <Show when={item().kind !== "review"}>
                   <span>{run().diagnostic}</span>
@@ -71,7 +71,8 @@ function Attention(p: { data: Directory }) {
                 <Show when={deadline()}>{(v) => <span>Retry by {clock(v()).slice(0, 5)} UTC</span>}</Show>
               </div>
               <b>
-                Inspect run <Icon name="right" />
+                <span class="sr">Inspect run</span>
+                <Icon name="right" />
               </b>
             </a>
           )
@@ -88,7 +89,7 @@ function DirectoryRows(p: { data: Directory }) {
         <div class="columns">
           <span>Pipeline</span>
           <span>Active runs</span>
-          <span>Last on default branch</span>
+          <span>Default branch</span>
           <span>Recent · all branches</span>
         </div>
         <For each={p.data.registrations} keyed={pipeKey}>
@@ -311,7 +312,7 @@ function Runs(p: {
               </p>
             </Show>
             <Show when={/^#\d+$/.test(filters().term.trim()) && page().total > 1}>
-              <p>Several runs share this number. Select the project and pipeline you need.</p>
+              <p>Multiple matches. Check the project and pipeline.</p>
             </Show>
             <Show
               when={page().items.length}
@@ -354,7 +355,9 @@ function Runs(p: {
                               </time>
                             )}
                           </Show>
-                          <span>{r().actor}</span>
+                          <Show when={r().responsibility !== "initiator"}>
+                            <span>{r().actor}</span>
+                          </Show>
                           <Show when={r().responsibility}>
                             {(role) => (
                               <span class="role">
@@ -560,14 +563,15 @@ export function HistoryPage(props: { org?: string; pipeline?: string; section?: 
                   when={current()}
                   fallback={
                     <>
-                      <p>
-                        {scope().mine ? "My work" : "Accessible work"} ·{" "}
-                        {countLabel(d().registrations.length, "pipeline")} ·{" "}
-                        {countLabel(
-                          d().registrations.reduce((n, r) => n + r.active.length, 0),
-                          "active run",
-                        )}
-                      </p>
+                      <Show when={scope().mine || scope().project}>
+                        <p>
+                          {countLabel(d().registrations.length, "pipeline")} ·{" "}
+                          {countLabel(
+                            d().registrations.reduce((n, r) => n + r.active.length, 0),
+                            "active run",
+                          )}
+                        </p>
+                      </Show>
                       <Attention data={d()} />
                       <Show when={!scope().project}>
                         <For
@@ -609,7 +613,7 @@ export function HistoryPage(props: { org?: string; pipeline?: string; section?: 
                 >
                   {(p) => (
                     <>
-                      <small>{p().project}</small>
+                      <small class="mobile">{p().project}</small>
                       <div class="pipeline-heading">
                         <h1 class="pipeline-name" tabindex="-1">
                           {p().name}

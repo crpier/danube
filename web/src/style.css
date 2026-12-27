@@ -574,9 +574,6 @@ aside .dot {
   display: block;
   margin-top: 16px;
 }
-.metrics article p {
-  margin: 4px 0 0;
-}
 /* Run */
 .run-head {
   padding: 24px var(--pad);
@@ -962,3 +959,28 @@ aside .dot {
 }
 
 .page > .theme-switch { float: right; }
+
+/* Keep keyboard-accessible secondary facts within the current page. */
+.context-details > summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 550;
+  padding-block: 6px;
+}
+.context-details > summary:hover {
+  color: var(--ink);
+}
+.context-details > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  margin-right: 3px;
+}
+.context-details[open] > summary::before {
+  transform: rotate(45deg);
+}

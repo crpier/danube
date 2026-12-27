@@ -123,6 +123,9 @@
   align-items: flex-start;
 }
 .audit-line {
+  & time {
+    flex: none;
+  }
   font-size: 12px;
 }
 .audit-line time,
@@ -413,4 +416,18 @@
   .delivery .delivery-columns {
     margin-top: 16px;
   }
+}
+
+/* Planned operations have a requested value but no observation or receipt yet. */
+.observations .planned-operation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding-block: 16px;
+  overflow-wrap: anywhere;
+}
+.planned-operation > span {
+  color: var(--sub);
+  font-size: 12px;
 }

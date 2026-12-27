@@ -2,8 +2,7 @@
   max-width: 1220px;
 }
 .admin .admin-links,
-.admin .people-list,
-.admin .admin-cards {
+.admin .people-list {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 20px;
@@ -13,8 +12,7 @@
   margin: 14px 0 24px;
 }
 .admin .admin-links a,
-.admin .people-list a,
-.admin .admin-cards a {
+.admin .people-list a {
   color: var(--sub);
   text-decoration: none;
   font-weight: 560;
@@ -27,30 +25,6 @@
 .admin .admin-links a:hover {
   color: var(--accent);
   border-color: var(--focus);
-}
-.admin .admin-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(224px, 100%), 1fr));
-  gap: 12px;
-}
-.admin .admin-cards a {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 7px 10px;
-  padding: 17px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  color: var(--ink);
-}
-.admin .admin-cards a:hover {
-  background: var(--faint);
-  border-color: var(--accent);
-}
-.admin .admin-cards svg {
-  color: var(--accent);
-}
-.admin .admin-cards small {
-  grid-column: 2;
 }
 .admin small {
   display: block;

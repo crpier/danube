@@ -26,24 +26,34 @@ export function DeliveryPage(p: { kind: Kind; org?: string; id?: string }) {
         when={w.deliveryIndex()}
         fallback={<Unavailable status={w.activity().view ? "Unavailable" : w.activity().status} />}
       >
-        <p>
-          {reviewing
-            ? `${items().filter((i) => i.canReview).length} awaiting your review`
-            : `${items().filter((i) => i.needsRecovery).length} awaiting your observation`}{" "}
-          · {items().length} visible
-        </p>
-        <nav class="sections" aria-label={title}>
-          <For each={items()} keyed={(r) => deliveryPath(p.kind, r)}>
-            {(row) => (
-              <a href={deliveryPath(p.kind, row())}>
-                <Dot state={status(row(), p.kind)} />
-                {row().name ? `${row().name} · ` : ""}
-                {reviewing && !row().name ? row().approvalId : row().releaseId}
-              </a>
-            )}
-          </For>
-        </nav>
-        <Show when={target} fallback={<p>Choose {reviewing ? "a request" : "a release"} to see details.</p>}>
+        <Show
+          when={
+            items().length &&
+            (!target ||
+              items().length > 1 ||
+              deliveryPath(p.kind, items()[0]!) !== `/orgs/${target.org}/${target.kind}s/${target.id}`)
+          }
+        >
+          <nav class="sections" aria-label={title}>
+            <For each={items()} keyed={(r) => deliveryPath(p.kind, r)}>
+              {(row) => (
+                <a href={deliveryPath(p.kind, row())}>
+                  <Dot state={status(row(), p.kind)} />
+                  {row().name ? `${row().name} · ` : ""}
+                  {reviewing && !row().name ? row().approvalId : row().releaseId}
+                </a>
+              )}
+            </For>
+          </nav>
+        </Show>
+        <Show
+          when={target}
+          fallback={
+            <Show when={!items().length}>
+              <p>No {title.toLowerCase()}.</p>
+            </Show>
+          }
+        >
           {(t) => <Selected target={t()} />}
         </Show>
       </Show>
@@ -175,16 +185,13 @@ function description(v: Packet, reviewing: boolean) {
   if (v.state === "awaiting_approval") {
     const slot = v.review.eligibleSlots[0]
     return slot
-      ? [
-          `${label(slot)} needs your review`,
-          `As ${label(v.viewer)}, you fill the ${label(slot)} slot. Your vote covers the complete coordinated rollout.`,
-        ]
+      ? [`${label(slot)} needs your review`, `Voting as ${label(v.viewer)} applies to the entire rollout.`]
       : [
           "Review pending",
           `Waiting for ${v.binding.components
             .filter((c) => !v.review.votes.some((x) => x.slot === c.slot))
             .map((c) => c.name)
-            .join(", ")}. You have no eligible slot.`,
+            .join(", ")}. You can’t vote.`,
         ]
   }
   if (v.review.handoff !== "dispatched")
@@ -323,17 +330,17 @@ function ReviewPacket(p: { packet: Packet; kind: Kind; authority?: Authority; li
   return (
     <>
       <div class="title delivery-title">
-        <h2>{v().name} / Production</h2>
-        <Badge state={state()} />
+        <h2>
+          {v().name} · {v().releaseId} / Production
+        </h2>
+        <Show when={state() !== "waiting" && state() !== "awaiting_approval"}>
+          <Badge state={state()} />
+        </Show>
         <a class="button" href={deliveryPath(reviewing ? "release" : "approval", v())}>
           View {reviewing ? "release" : "approval"} <IconRight />
         </a>
         <p class="delivery-meta">
-          <code>{b().target}</code> ·{" "}
-          {b()
-            .components.map((c) => c.name)
-            .join(" and ")}{" "}
-          · {reviewing ? "Deployment review" : "Coordinated rollout"}
+          <code>{b().target}</code>
         </p>
       </div>
       <div class="delivery-columns">
@@ -399,7 +406,7 @@ function ReviewPacket(p: { packet: Packet; kind: Kind; authority?: Authority; li
               </For>
             </div>
             <p>
-              <Dot state="verified" /> Intermediate versions are compatible. Components roll out in order.
+              <Dot state="verified" /> Intermediate versions are compatible.
             </p>
           </Show>
           <h3>Evidence</h3>
@@ -420,7 +427,7 @@ function ReviewPacket(p: { packet: Packet; kind: Kind; authority?: Authority; li
             <Dot state="verified" />
             <div>
               <b>Queue prerequisite verified</b>
-              <p>{e().prerequisite} · Required before deployment</p>
+              <p>{e().prerequisite}</p>
             </div>
           </div>
           <Show when={reviewing}>
@@ -479,32 +486,41 @@ function ReviewPacket(p: { packet: Packet; kind: Kind; authority?: Authority; li
               )
             }}
           </For>
-          <p>{r().eligibility} Distinct reviewers required. The requester cannot vote.</p>
+          <Show when={reviewing || r().eligibility}>
+            <p>
+              {r().eligibility} {reviewing ? "Distinct reviewers required. Requesters can’t vote." : ""}
+            </p>
+          </Show>
           <dl>
-            <dt>Request</dt>
-            <dd>
-              {v().approvalId} · {b().id}
-            </dd>
-            <dt>Decision revision</dt>
-            <dd>{r().revision}</dd>
             <dt>Requested by</dt>
             <dd class="requester">{b().requester}</dd>
-            <dt>Target version</dt>
-            <dd>{b().expectedGeneration}</dd>
-            <dt>Publication</dt>
-            <dd class="publication-ref">
-              {b().registry}
-              <span> · {b().publicationSubject}</span>
-            </dd>
-            <dt>Configuration</dt>
-            <dd>{b().config}</dd>
-            <dt>Policy</dt>
-            <dd>{b().policy}</dd>
             <dt>Deadline</dt>
             <dd>
               {b().deadline.slice(0, 10)} · {clock(b().deadline).slice(0, 5)} UTC
             </dd>
           </dl>
+          <details class="context-details">
+            <summary>Request details</summary>
+            <dl>
+              <dt>Request</dt>
+              <dd>
+                {v().approvalId} · {b().id}
+              </dd>
+              <dt>Decision revision</dt>
+              <dd>{r().revision}</dd>
+              <dt>Target version</dt>
+              <dd>{b().expectedGeneration}</dd>
+              <dt>Publication</dt>
+              <dd class="publication-ref">
+                {b().registry}
+                <span> · {b().publicationSubject}</span>
+              </dd>
+              <dt>Configuration</dt>
+              <dd>{b().config}</dd>
+              <dt>Policy</dt>
+              <dd>{b().policy}</dd>
+            </dl>
+          </details>
           <h3>
             History <small>UTC</small>
           </h3>
@@ -550,9 +566,20 @@ function ReleaseProgress(p: { packet: Packet }) {
         name: "Handoff",
         text: v.review.handoff === "dispatched" ? "Dispatched" : label(v.review.handoff),
         done: v.review.handoff === "dispatched",
+        waiting: v.review.handoff === "waiting_for_review",
       },
-      { name: "Publication", text: label(v.publication), done: v.publication === "verified" },
-      { name: "Deployment", text: label(v.deployment), done: v.deployment === "verified" },
+      {
+        name: "Publication",
+        text: label(v.publication),
+        done: v.publication === "verified",
+        waiting: v.publication === "waiting",
+      },
+      {
+        name: "Deployment",
+        text: label(v.deployment),
+        done: v.deployment === "verified",
+        waiting: v.deployment === "waiting",
+      },
     ]
     const current = stages.findIndex((s) => !s.done)
     const interrupted =
@@ -573,7 +600,9 @@ function ReleaseProgress(p: { packet: Packet }) {
               {step().done ? "✓" : step().phase === "blocked" ? "!" : index() + 1}
             </span>
             {step().name}
-            <b>{step().text}</b>
+            <Show when={step().phase !== "next" || !step().waiting}>
+              <b>{step().text}</b>
+            </Show>
           </div>
         )}
       </For>
@@ -583,56 +612,83 @@ function ReleaseProgress(p: { packet: Packet }) {
 
 function Rollout(p: { packet: Packet; enabled: boolean; choose: (choice: Choice) => void }) {
   const v = () => p.packet
+  const planned = (o: Operation) =>
+    o.state === "waiting" && !o.observed && !o.receipt && !o.allowedActions.length
   return (
     <>
       <ReleaseProgress packet={v()} />
       <For each={["Deployment at target", "Publication"]}>
-        {(name, i) => (
-          <>
-            <h3>{name}</h3>
-            <Show when={i() === 1}>
-              <p>{v().binding.registry}</p>
-            </Show>
-            <div class="observations">
-              <For
-                each={v().operations.filter((o) => (o.kind === "component") === (i() === 0))}
-                keyed={(o) => o.id}
-              >
-                {(o) => (
-                  <article>
-                    <div class="title">
-                      <b>{o().name}</b>
-                      <Badge state={o().state} />
-                    </div>
-                    <div class="observed">
-                      <span>
-                        Requested<code>{o().subject}</code>
-                      </span>
-                      <span>
-                        Observed<code>{o().observed ?? "—"}</code>
-                      </span>
-                      <span>
-                        Receipt<code>{o().receipt ?? "—"}</code>
-                      </span>
-                    </div>
-                    <Show when={o().allowedActions.includes("reconcile")}>
-                      <button
-                        class="button primary"
-                        disabled={!p.enabled}
-                        onClick={() => p.choose({ action: "observe", op: o() })}
-                      >
-                        Reconcile {o().name}
-                      </button>
+        {(name, i) => {
+          const operations = createMemo(() =>
+            v().operations.filter((o) => (o.kind === "component") === (i() === 0)),
+          )
+          const allPlanned = () => operations().length > 0 && operations().every(planned)
+          return (
+            <>
+              <h3>
+                {name}
+                <Show when={allPlanned()}>
+                  {" "}
+                  <small>· Waiting</small>
+                </Show>
+              </h3>
+              <Show when={i() === 1}>
+                <p>{v().binding.registry}</p>
+              </Show>
+              <div class="observations">
+                <For each={operations()} keyed={(o) => o.id}>
+                  {(o) => (
+                    <Show
+                      when={planned(o())}
+                      fallback={
+                        <article>
+                          <div class="title">
+                            <b>{o().name}</b>
+                            <Badge state={o().state} />
+                          </div>
+                          <div class="observed">
+                            <span>
+                              Requested<code>{o().subject}</code>
+                            </span>
+                            <span>
+                              Observed<code>{o().observed ?? "—"}</code>
+                            </span>
+                            <span>
+                              Receipt<code>{o().receipt ?? "—"}</code>
+                            </span>
+                          </div>
+                          <Show when={o().allowedActions.includes("reconcile")}>
+                            <button
+                              class="button primary"
+                              disabled={!p.enabled}
+                              onClick={() => p.choose({ action: "observe", op: o() })}
+                            >
+                              Reconcile {o().name}
+                            </button>
+                          </Show>
+                        </article>
+                      }
+                    >
+                      <article class="planned-operation">
+                        <b>{o().name}</b>
+                        <code>
+                          <span class="sr">Requested </span>
+                          {o().subject}
+                        </code>
+                        <Show when={!allPlanned()}>
+                          <span>Waiting</span>
+                        </Show>
+                      </article>
                     </Show>
-                  </article>
-                )}
-              </For>
-            </div>
-            <Show when={i() === 0}>
-              <p>Target reservation: {v().targetClaim}</p>
-            </Show>
-          </>
-        )}
+                  )}
+                </For>
+              </div>
+              <Show when={i() === 0 && v().targetClaim !== "waiting"}>
+                <p>Target reservation: {v().targetClaim}</p>
+              </Show>
+            </>
+          )
+        }}
       </For>
     </>
   )

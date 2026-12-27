@@ -24,11 +24,10 @@ export function Artifacts(p: { org?: string; id?: string }) {
     <Show when={view.data()} fallback={<Unavailable status={view.empty()} />}>
       {(data) => (
         <section class="page resources">
-          <h1>Artifacts and evidence</h1>
-          <p>
-            {items().length} accepted receipts · Select a producer to inspect its evidence and permitted
-            use.
-          </p>
+          <div class="title">
+            <h1>Artifacts</h1>
+            <span class="count">{items().length}</span>
+          </div>
           <div class="artifact-grid">
             <div>
               <label class="find-artifact">
@@ -75,7 +74,7 @@ export function Artifacts(p: { org?: string; id?: string }) {
               fallback={
                 <div class="panel">
                   <h2>{p.id ? "Receipt unavailable" : "Select an artifact"}</h2>
-                  <p>Only accepted outputs count. Failed attempts and staged uploads have no receipt.</p>
+                  <p>Receipts are available only for accepted outputs.</p>
                 </div>
               }
             >
@@ -130,6 +129,11 @@ function Receipt(p: { item: Artifact; all: Artifact[]; cursor: string; live: boo
       <p>
         {i().type} · {i().size} · {i().type === "OCI image" ? "OCI manifest · Linux x86-64" : "File digest"}
       </p>
+      <div class="callout">
+        <strong>{i().decision}</strong>
+        <p>{i().use}</p>
+        <Show when={i().eligible}>Meets target evidence requirements. Separate authorization applies.</Show>
+      </div>
       <div class="digest">
         <code>{i().digest}</code>
         <button
@@ -172,18 +176,16 @@ function Receipt(p: { item: Artifact; all: Artifact[]; cursor: string; live: boo
         {i().check} · {i().coverage}
       </p>
       <strong>
-        {i().builder.level} · builder and signer verification: {i().verification}
+        {i().builder.level} · Verification: {i().verification}
       </strong>
-      <p>
-        {i().builder.id}
-        <br />
-        {i().builder.signer}
-      </p>
-      <div class="callout">
-        <strong>{i().decision}</strong>
-        <p>{i().use}</p>
-        <Show when={i().eligible}>Meets target evidence requirements. Separate authorization applies.</Show>
-      </div>
+      <details class="context-details">
+        <summary>Builder and signer</summary>
+        <p>
+          {i().builder.id}
+          <br />
+          {i().builder.signer}
+        </p>
+      </details>
       <h3>Payload and retention</h3>
       <p>{i().retention}</p>
       <div class="fields">
