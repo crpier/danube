@@ -46,7 +46,8 @@ priv fn measure_slot(mut h: SlotHistory, now: i64) -> bool {
     h.phase_ms = if h.clock_regressed { .None } else { .Some((now-start)/1000000) }
     h.past_lease_limit = .None
     if h.lease_limit_seconds is .Some(limit) {
-        if h.phase != .Bound || (limit != lease_seconds(.None) && limit != lease_seconds(.Some(.Build))) { return false }
+        if h.phase != .Bound || (limit != lease_seconds(.None) && limit != lease_seconds(.Some(.Build)) &&
+            limit != lease_seconds(.Some(.LongBuild))) { return false }
         if !h.clock_regressed { h.past_lease_limit = .Some(now-start >= limit*1000000000) }
     }
     true
@@ -115,6 +116,13 @@ test "a slot distinguishes the maximum lease window from verified retirement" {
     worker.link_budget = .Some(.Build)
     let .Some(long) = slot_history(timing,"one",.Bound,worker,t) else { assert false; return }
     assert long.lease_limit_seconds == .Some(144) && long.past_lease_limit == .Some(false)
+    worker.link_budget = .Some(.LongBuild)
+    let .Some(slow) = slot_history(timing,"one",.Bound,worker,t) else { assert false; return }
+    assert slow.lease_limit_seconds == .Some(624) && slow.past_lease_limit == .Some(false)
+    view.held = [slow.clone()]
+    assert valid_worker_reservations(a,view)
+    view.held[0].lease_limit_seconds = .Some(625)
+    assert !valid_worker_reservations(a,view)
     assert slot_history(timing,"one",.Cleanup,worker,t).is_none()
     timing.recorded.push(due.clone())
     timing.jobs[0].steps.push(TimingStep { phase:.AwaitingRetry,from:4,attempt:"one" })
