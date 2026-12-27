@@ -866,6 +866,7 @@ aside .dot {
 .signed-workspace section {
   margin-top: 20px;
 }
+.live-output pre,
 .signed-workspace pre {
   font: 13px/1.6 var(--mono);
   white-space: pre-wrap;

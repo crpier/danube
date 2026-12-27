@@ -113,7 +113,7 @@ priv fn workspace_check(reader:SignedCheck, roster:flow.Roster, req:http.Request
     http.Response.json(200,WebCheck {verdict:v.clone(),status,access,invited_retry:reader.login.invited_retry})
 }
 
-priv fn workspace_read(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, revision:str, req:http.Request, route:u32)
+priv fn workspace_read(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, revision:str, req:http.Request, route:u32, dashboard:bool = false)
     -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier } {
     let installation = reader.login.installation ?? return http.Response.status(403)
     let org = reader.login.organization ?? return http.Response.status(403)
@@ -135,7 +135,7 @@ priv fn workspace_read(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, 
             let cache = BranchBatch {}
             branch_response(state,reader,roster,revision,BrowserCheck {},mut cache)
         } else if branches && route == WEB_EVIDENCE && reader.login.inspect_latest == .Some(true) {
-            latest_evidence(state,reader,roster,req) ?? return http.Response.status(503)
+            latest_evidence(state,reader,roster,req,dashboard) ?? return http.Response.status(503)
         } else if !branches && (route == WEB_CHECK || route == WEB_EVIDENCE) && !listing { workspace_check(reader,roster,req,route == WEB_EVIDENCE) }
         else if route == WEB_DIRECTORY && listing { workspace_directory(reader,roster,org,req) }
         else { http.Response.status(403) }
@@ -177,12 +177,43 @@ priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.
 @derive(std.Json)
 priv struct LatestJob { status:flow.JobObservation, access:flow.DiagnosticAccess }
 @derive(std.Json)
-priv struct LatestJobs { run:str, jobs:Vec<LatestJob> = [] }
+priv struct DashboardNode { id:str, needs:Vec<str> }
+@derive(std.Json)
+priv struct DashboardStage { label:str, nodes:Vec<DashboardNode> = [] }
+@derive(std.Json)
+priv struct DashboardGraph { branch:str, stages:Vec<DashboardStage> = [] }
+@derive(std.Json)
+priv struct LatestJobs {
+    run:str, jobs:Vec<LatestJob> = [],
+    @std.Json(omit_empty) graph:Option<DashboardGraph> = .None,
+}
+
+/// A partially visible run must not disclose hidden jobs through edges,
+/// stage names or counts. Fall back to the existing flat authorized list.
+priv fn dashboard_graph(graph:flow.Graph, visible:[LatestJob]) -> Option<DashboardGraph> {
+    let checkout = graph.checkout ?? return .None
+    let result = DashboardGraph { branch:checkout.branch.clone() }
+    let seen:Vec<str> = []
+    for stage in graph.stages {
+        let out = DashboardStage { label:stage.label.clone() }
+        for job in stage.jobs {
+            let allowed = for item in visible { if item.status.job == job.id { break true } } else { false }
+            if !allowed || seen.contains(job.id) { return .None }
+            for id in job.dependencies { if !seen.contains(id) { return .None } }
+            out.nodes.push(DashboardNode { id:job.id.clone(),needs:job.dependencies.clone() })
+        }
+        if out.nodes.is_empty() { return .None }
+        for node in out.nodes { seen.push(node.id.clone()) }
+        result.stages.push(out)
+    }
+    if seen.is_empty() || seen.len() != visible.len() { return .None }
+    .Some(result)
+}
 
 /// Never resolve an arbitrary client-provided commit. Recompute the signed
 /// branch's current admission for every page, then compare both subject and
 /// run. The signed branch window and roster are rechecked by check_request.
-priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, req:http.Request)
+priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, req:http.Request, dashboard:bool)
     -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
     let denied = http.Response.status(403)
     let q = req.json<LatestEvidence>() ?? return http.Response.status(400)
@@ -213,6 +244,7 @@ priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck,
                 page.jobs.push(LatestJob { status,access })
             }
         }
+        if dashboard { page.graph = dashboard_graph(run.graph,page.jobs) }
         page.jobs.sort_by(|a:LatestJob,b:LatestJob| -> std.Ordering { a.status.job.cmp(b.status.job) })
         return http.Response.json(200,page)
     }
@@ -234,4 +266,19 @@ priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck,
         },
         _ => denied,
     }
+}
+
+test "scoped dashboards never infer hidden jobs or dependencies from partial grants" {
+    let graph = flow.Graph { checkout:.Some(flow.Checkout { registration:"ci",activation:"pin",branch:"main",definition:"recipe",subject:"commit" }), stages:[
+        flow.Stage { label:"Build",jobs:[flow.Job { id:"build",label:"Build",dependencies:[],phase:.Queued }] },
+        flow.Stage { label:"Test",jobs:[flow.Job { id:"test",label:"Test",dependencies:["build"],phase:.Queued }] }] }
+    let job = LatestJob { access:.Inspection,status:flow.JobObservation { run:"run",job:"build",state:.Queued,attempt:.None,previous:.None,outcome:.None } }
+    let test_job = job.clone()
+    test_job.status.job = "test"
+    assert dashboard_graph(graph,[job.clone()]).is_none() && dashboard_graph(graph,[test_job.clone()]).is_none()
+    let view = dashboard_graph(graph,[job.clone(),test_job.clone()])
+    assert view.is_some()
+    if view is .Some(v) { assert v.branch == "main" && v.stages[1].nodes[0].needs == ["build"] }
+    graph.stages[1].jobs[0].dependencies = ["private"]
+    assert dashboard_graph(graph,[job,test_job]).is_none()
 }

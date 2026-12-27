@@ -11,7 +11,7 @@ import { attempts, Inspection, Members } from "./inspection"
 import { runPath, selection, type Selection } from "./run-path"
 import { RunActions, ExecutionStatus } from "./execution"
 
-function layout(stages: NonNullable<Detail["stages"]>) {
+export function layout(stages: NonNullable<Detail["stages"]>) {
   const height = Math.max(2, ...stages.map((s) => s.nodes.length)) * 110
   // Route the bend through the visible gap instead of hiding most of the
   // curve behind the two node cards. Keep the ends under the card centers.
@@ -239,77 +239,19 @@ function Graph(p: { view: Detail; openInitially: boolean; org: string }) {
           </div>
         )}
       </Show>
-      <section
-        class="graph"
-        aria-label="Dependency graph"
-        style={`--columns:${graph().columns.length};--height:${graph().height}px`}
-      >
-        <BloodInk />
-        <svg
-          class="edges"
-          viewBox={`0 0 1000 ${graph().height}`}
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          <For each={graph().paths} keyed={false}>
-            {(edge) => (
-              <>
-                <Show
-                  when={status(nodes().get(edge().to)!) !== "waiting" && edge().flow}
-                  fallback={<path d={edge().d} class={connection(nodes().get(edge().to)!)} />}
-                >
-                  {(flow) => (
-                    <g
-                      class="river-link"
-                      style={{ "--phase": `${flow().delay}s`, "--drift": `${flow().speed}s` }}
-                    >
-                      <path d={flow().bank} class="bank" />
-                      <path d={flow().inner} class="inner" />
-                      <path d={flow().strand} class="strand" />
-                      <path d={flow().d} class="channel-line" />
-                      <path d={flow().d} class="glint" />
-                    </g>
-                  )}
-                </Show>
-                <Show when={running(nodes().get(edge().to)!)}>
-                  <path class="edge-pulse" d={edge().flow?.d ?? edge().d} pathLength="100" />
-                </Show>
-              </>
-            )}
-          </For>
-        </svg>
-        <For each={graph().columns} keyed={false}>
-          {(column) => (
-            <div class="stage">
-              <h2>{column().label}</h2>
-              <div class="nodes">
-                <For each={column().nodes} keyed={(n) => n.id}>
-                  {(entry) => {
-                    const node = () => nodes().get(entry().id)!
-                    return (
-                      <button
-                        class="node"
-                        aria-expanded={current()?.id === node().id ? "true" : "false"}
-                        ref={(n) => {
-                          buttons.set(node().id, n)
-                        }}
-                        onClick={() => (current()?.id === node().id ? close() : pick(node().id))}
-                      >
-                        <Dot state={status(node())} />
-                        <code>{node().label}</code>
-                        <span>{nodeLabel(node())}</span>
-                        <Show when={entry().needs.length}>
-                          <span class="sr">Depends on {needs(entry()).join(", ")}</span>
-                        </Show>
-                      </button>
-                    )
-                  }}
-                </For>
-              </div>
-            </div>
-          )}
-        </For>
-      </section>
+      <DependencyGraph
+        graph={graph()}
+        nodes={nodes()}
+        state={status}
+        running={running}
+        connection={connection}
+        nodeLabel={nodeLabel}
+        needs={needs}
+        current={current()?.id}
+        buttons={buttons}
+        close={close}
+        pick={pick}
+      />
       <Show
         when={current()}
         fallback={
@@ -508,5 +450,89 @@ export function Run(p: { org: string; id: string }) {
         )
       }}
     </Show>
+  )
+}
+
+// Both the complete workspace and the scoped reader use the same graph.
+export function DependencyGraph<T extends { id: string; label: string }>(p: {
+  graph: ReturnType<typeof layout>
+  nodes: Map<string, T>
+  state: (node: T) => string
+  running: (node: T) => boolean | undefined
+  connection: (node: T) => string
+  nodeLabel: (node: T) => string | undefined
+  needs: (entry: { needs: string[] }) => string[]
+  current: string | undefined
+  buttons: Map<string, HTMLButtonElement>
+  close: () => void
+  pick: (id: string) => void
+}) {
+  return (
+    <section
+      class="graph"
+      aria-label="Dependency graph"
+      style={`--columns:${p.graph.columns.length};--height:${p.graph.height}px`}
+    >
+      <BloodInk />
+      <svg class="edges" viewBox={`0 0 1000 ${p.graph.height}`} preserveAspectRatio="none" aria-hidden="true">
+        <For each={p.graph.paths} keyed={false}>
+          {(edge) => (
+            <>
+              <Show
+                when={p.state(p.nodes.get(edge().to)!) !== "waiting" && edge().flow}
+                fallback={<path d={edge().d} class={p.connection(p.nodes.get(edge().to)!)} />}
+              >
+                {(flow) => (
+                  <g
+                    class="river-link"
+                    style={{ "--phase": `${flow().delay}s`, "--drift": `${flow().speed}s` }}
+                  >
+                    <path d={flow().bank} class="bank" />
+                    <path d={flow().inner} class="inner" />
+                    <path d={flow().strand} class="strand" />
+                    <path d={flow().d} class="channel-line" />
+                    <path d={flow().d} class="glint" />
+                  </g>
+                )}
+              </Show>
+              <Show when={p.running(p.nodes.get(edge().to)!)}>
+                <path class="edge-pulse" d={edge().flow?.d ?? edge().d} pathLength="100" />
+              </Show>
+            </>
+          )}
+        </For>
+      </svg>
+      <For each={p.graph.columns} keyed={false}>
+        {(column) => (
+          <div class="stage">
+            <h2>{column().label}</h2>
+            <div class="nodes">
+              <For each={column().nodes} keyed={(n) => n.id}>
+                {(entry) => {
+                  const node = () => p.nodes.get(entry().id)!
+                  return (
+                    <button
+                      class="node"
+                      aria-expanded={p.current === node().id ? "true" : "false"}
+                      ref={(n) => {
+                        p.buttons.set(node().id, n)
+                      }}
+                      onClick={() => (p.current === node().id ? p.close() : p.pick(node().id))}
+                    >
+                      <Dot state={p.state(node())} />
+                      <code>{node().label}</code>
+                      <span>{p.nodeLabel(node())}</span>
+                      <Show when={entry().needs.length}>
+                        <span class="sr">Depends on {p.needs(entry()).join(", ")}</span>
+                      </Show>
+                    </button>
+                  )
+                }}
+              </For>
+            </div>
+          </div>
+        )}
+      </For>
+    </section>
   )
 }

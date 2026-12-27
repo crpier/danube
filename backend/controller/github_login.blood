@@ -99,7 +99,7 @@ priv fn github_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Request, 
         })
         return .Some(http.Response.status(204).with_header("Danube-Scope",reader.scope).with_header("Set-Cookie",host_cookie(CHECK_COOKIE,"",0)))
     }
-    let response = workspace_read(state,reader,roster,revision,req,browser.workspace)
+    let response = workspace_read(state,reader,roster,revision,req,browser.workspace,true)
     .Some(response.with_header("Danube-Login","github"))
 }
 
