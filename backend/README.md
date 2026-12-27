@@ -1871,6 +1871,15 @@ lease and renewal interval stay the same. The controller checks the
 original placement at renewal and again when verifying the final report.
 The worker and its native supervisor enforce the same ceiling.
 
+For a linked workspace, the worker verifies the full installed runtime
+before signing preparation. The transient supervisor verifies it again
+before spawning the job. The second scan runs under the execution lease,
+so the link can service renewals even while hashing a large toolchain.
+The scan has an 18-second limit, not extra lease or job time. A mismatch,
+interruption, stop or expired lease prevents the job from starting.
+The controller records `lease_renew` and `lease_refused` request timings;
+the driver logs refused renewals and round trips of at least one second.
+
 The worker checks the signature and sequence before persisting a renewal.
 The [native supervisor](local/leases.blood) checks UTC and elapsed time
 independently of either SSH process and starts stopping Casket 250 ms before
