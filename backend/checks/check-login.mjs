@@ -199,6 +199,10 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
   assert.match(invalidOrigin.stderr, /canonical HTTPS origin/)
   git("init", "-q", "-b", "main")
   const first = commit("1.0.0")
+  if (process.argv[2] === "--github-sessions") {
+    const { githubSessions } = await import("./github-sessions.mjs")
+    return githubSessions({ home, first, state, key, json, serve, stop })
+  }
   if (process.argv[2] === "--inspection") {
     const { inspection } = await import("./browser-inspection.mjs")
     if (installInspection) {

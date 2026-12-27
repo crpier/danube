@@ -1,7 +1,8 @@
 namespace controller
 
 /// Separate tables and limits for unsigned challenges and authenticated
-/// readers. Restart discards both. No bearer is retained in plaintext.
+/// signed readers. Restart discards both; opted-in GitHub readers must
+/// revalidate against their separate device ledger. No plaintext bearer.
 priv struct CheckWindow {
     roster: str, tick: u64, wall: i64, until: i64, period: Option<u64> = .None,
     watched: Vec<u64> = [],
@@ -26,13 +27,13 @@ priv struct CheckSessions {
 /// Keep one decoded record for the check reactor. The locks already
 /// protect both policy pointers. Read and hash the complete object even
 /// on a hit, then check live authority separately for every reader.
-priv fn check_directory(state: std.sync.Mutex<CheckSessions>, now: i64) -> Directory
+priv fn check_directory(state: std.sync.Mutex<CheckSessions>, now: i64, owner: Option<GithubBinding> = .None) -> Directory
     needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { BackupError } {
     let previous = std.sync.Mutex.with<CheckSessions,Option<ParsedRoster>>(state,|mut store: CheckSessions| -> Option<ParsedRoster> {
         std.mem.replace(mut store.parsed,.None)
     })
     let parsed = RosterDecoder { remember:true,previous }
-    let directory = directory_at(now,mut parsed)?
+    let directory = directory_at(now,mut parsed,owner)?
     if directory is .Active { .. } {
         std.sync.Mutex.with<CheckSessions,()>(state,|mut store: CheckSessions| {
             store.parsed = std.mem.replace(mut parsed.previous,.None)
@@ -235,6 +236,7 @@ priv fn claim_check(state: std.sync.Mutex<CheckSessions>, intent: flow.CheckInte
                 .Revoke { id } => {
                     // The same reply covers absent, already ended and out-of-scope handles.
                     let only = SessionTarget.Selected { person:identity.person.clone(),organization:login.organization.clone(),id:id.clone() }
+                    if !end_devices(only,wall) { return http.Response.status(503) }
                     let ids = end_sessions(state,only,revision,tick,wall)
                     if (try record_endings(ids,.SignOutOne,wall,.Some(proof))).is_err() { return http.Response.status(503) }
                     flow.SessionReceipt { sessions:[],revoked:id.clone() }
@@ -242,6 +244,7 @@ priv fn claim_check(state: std.sync.Mutex<CheckSessions>, intent: flow.CheckInte
             }
             return http.Response.json(200,flow.ReaderReceipt { challenge:claim.challenge.clone(),result })
         }
+        if !end_devices(target,wall) { return http.Response.status(503) }
         let ids = end_sessions(state,target,revision,tick,wall)
         if (try record_endings(ids,.SignOutAll,wall,.Some(proof))).is_err() { return http.Response.status(503) }
         return http.Response.status(204)
@@ -312,6 +315,18 @@ priv fn check_request(state: std.sync.Mutex<CheckSessions>, route: u32, req: htt
     // roster interval, even if the wall clock rolls back during a read.
     let opened = std.sys.Clock.wall().ns
     let started = std.sys.Clock.now()
+    // Only the read-only workspace routes can select a persistent reader.
+    // Never pass a local owner directory into the signed-login path.
+    if browser.workspace >= WEB_SESSION && browser.workspace <= WEB_EVIDENCE && flow.digest(browser.session) {
+        if github_binding(browser.origin) is .Some(b) && !b.remember.is_empty() {
+            let owner:Option<GithubBinding> = if b.local_owner { .Some(b.clone()) } else { .None }
+            let view = check_directory(state,opened,owner) ?? return http.Response.status(503)
+            if view is .Active { revision,roster,deadline } && revision == b.roster {
+                let hash = check_secret(browser.session)
+                if remembered_workspace(state,req,browser,hash,roster,deadline,b) is .Some(reply) { return reply }
+            }
+        }
+    }
     let directory = check_directory(state,opened) ?? Directory.Closed
     let .Active { revision,roster,deadline } = directory else {
         forget_check(state,"")

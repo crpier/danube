@@ -21,17 +21,51 @@ permissions before enabling it. Set its callback to exactly
    `{"user":123,"roster":"REVIEWED_REVISION","login":WELCOME_OBJECT}`.
    Use an installation-bound `login welcome --inspect-latest` selection for
    ordinary branches only. The ID must match both configurations. Review
-   each roster revision before updating the pin. This does **not** renew
-   membership. A stale roster stops access, including new sign-ins.
+   each roster revision before updating the pin. A stale roster stops
+   access by default, including new sign-ins.
 4. Exercise login, reload, evidence and sign-out. Verify denial for unlinked
    accounts with `python backend/checks/github-login.py` (mock GitHub).
 
-The provider drops the user token after `/user`; it never persists it. The
-controller consumes a single-use assertion within one minute and keeps up to
-16 sessions in memory for at most 12 hours, bounded by roster freshness.
-The browser cookie survives a browser restart; a controller restart requires
-re-authentication. These sessions are read-only and separate from signed SSH
-history and signed-session listings. Use Account & sessions to sign out all
-GitHub sessions. For emergency revocation stop the ingress, remove the binding
-and restart the controller before re-enabling. Revoking on GitHub alone does
-not terminate an existing local session. Never back up runtime grants.
+The provider discards its user token after `/user`. The controller consumes
+one assertion within a minute. Without persistence, the controller retains
+up to 16 sessions in memory for at most 12 hours or until restart, subject
+to the earlier roster deadline. GitHub sessions are read-only and separate
+from signed SSH history and signed-session listings.
+
+## Remember this browser
+
+1. As the controller user with umask 0077, create `github-sessions` (0700)
+   inside the private controller state. Keep this directory on local storage
+   across restarts. Never export, back up or restore it or `github-grants`.
+   The controller owns a separate disposable SQLite file there; deleting it
+   while stopped signs out every remembered browser. Do not copy it when
+   migrating an installation.
+2. Add `"remember":"<64 lowercase hex characters>"` to the binding. Use a
+   fresh random value (`openssl rand -hex 32`) for each authorization. The
+   complete binding, including this epoch, is pinned to each device. Never
+   reuse an epoch after disabling, replacing or restoring the binding.
+3. By default the roster deadline is still enforced. **Personal installations
+   only:** an operator may explicitly add `"local_owner":true` to authorize
+   the one named local owner until revoked, rather than relying on daily
+   observations for this GitHub workspace. This is a standing read grant, not
+   a refresh of membership. It requires the exact pinned installation and
+   roster, one person and organization, no delegated teams or recovery guard.
+   Roster changes, suspension, a changed watch period or a different mapping
+   invalidate access. It cannot extend signed login, retry, administrative or
+   delivery authority. Do not enable this on a shared installation.
+
+After the first successful `/session`, a new Secure, HttpOnly, SameSite=Strict
+host cookie replaces the callback cookie. Its lifetime is 30 days, subject to
+any earlier membership deadline. The first use after 12 hours rotates the
+secret and restarts the lifetime, without a provider request. Only the digest,
+scope, binding and revocation metadata are stored, never the cookie, GitHub
+user token or refresh token. At most 16 devices are retained. The next login
+clears expired devices. The controller checks the device row and current
+permissions on every read and revalidates enrollment after restart.
+
+Use Account & sessions to sign out one browser or all GitHub devices, or
+`danube sessions revoke-person PERSON` for operator revocation. Removing the
+binding denies access immediately; rotate its epoch before re-enabling it.
+Revoking on GitHub alone does not end a local session. Run
+`node checks/check-login.mjs --github-sessions` with the login fixture
+environment to test the real controller without a GitHub account.
