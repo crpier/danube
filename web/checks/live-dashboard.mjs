@@ -194,6 +194,7 @@ try {
         assert(page.url().endsWith("/job/test"))
         await page.goBack()
         await page.getByText("View run").click()
+        await page.locator(".run-head").getByText("Run #20").waitFor()
         await page.locator(".graph .node").filter({ hasText: "test" }).click()
         await page.getByText("Test report").click()
         await page.getByText("expected case", { exact: false }).waitFor()

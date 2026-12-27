@@ -78,6 +78,10 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
   }
   const current = () => latest() ?? past()?.tip
   const selectedPipeline = () => latest() ?? anchor()
+  const selectedNumber = () => {
+    const tip = selectedPipeline()
+    return tip && pageFor(tip)?.history?.items.find((row) => row.tip.run === current()?.run)?.number
+  }
   const selection = () => (past() && anchor() ? pastHref(anchor()!, past()!, before()) : href(current()!))
   const selectedPage = createMemo(() => {
     const row = past()
@@ -257,7 +261,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
                   <a href={pageFor(tip())?.history ? runsHref(tip()) : href(tip())}>{title(tip())}</a>
                   <Show when={current()}>
                     <Icon name="right" />
-                    <a href={selection()}>Run {past() ? `#${past()!.number}` : current()!.run.slice(0, 8)}</a>
+                    <a href={selection()}>Run {selectedNumber() ? `#${selectedNumber()}` : current()!.run.slice(0, 8)}</a>
                   </Show>
                 </>
               )}
@@ -373,7 +377,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
                       data={p.viewer.inspectLatest ? selectedPage() : null}
                       title={title(selectedPipeline()!)}
                       base={selection()}
-                      number={past()?.number}
+                      number={selectedNumber()}
                       pull={past()?.pull}
                       retry={past()?.retry}
                       runs={
