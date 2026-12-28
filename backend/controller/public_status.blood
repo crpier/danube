@@ -61,8 +61,8 @@ priv fn published_checks(g:StatusGrant, entries:[snapshots.Registration]) -> Pub
             let elapsed = instant(end)? - instant(run.started)?
             if elapsed < 0 { fail sql.Error.Decode }
             let pull = if c.pull_request is .Some(pr) { pr.number } else { 0 }
-            // Only stage names, edges and status cross this boundary. In
-            // particular, never serialize a verdict or an attempt selector.
+            // Only stage names, edges, status and fixed cache categories.
+            // Never serialize a verdict, attempt selector or reuse link.
             let visible:Vec<LatestJob> = []
             let jobs:Vec<PublishedJob> = []
             for stage in run.graph.stages {

@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
 import { readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { githubPoll } from "./linked-github-poll.mjs"
+import { discoveredPull, githubPoll } from "./linked-github-poll.mjs"
 import * as native from "./native.mjs"
 
 export function branchReuseCheck({ controller, verifier, cwd, state, github, env, cli, admin, generation, pin, image, remember }) {
@@ -19,15 +19,18 @@ export function branchReuseCheck({ controller, verifier, cwd, state, github, env
   const pipeline = "danube/pipelines/check.blood"
   writeFileSync(join(cwd, pipeline), `namespace pipeline
 priv fn build(id: str, script: str) -> ci.Task {
-    ci.Task { id:id.clone(),label:id.clone(),files:[id.clone()],artifact:id.clone(),reuse:ci.reusable(),
+    ci.Task { id:id.clone(),label:id.clone(),files:[id.clone()],stdout:ci.log_only(),artifact:id.clone(),reuse:ci.reusable(),
         script:script.clone() }
 }
 pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     let core = build("core",r#"cat core > "$DANUBE_ARTIFACT""#)
-    let ui = build("ui",r#"cat ui > "$DANUBE_ARTIFACT""#)
+    let ui = build("ui",r#"head -c 3 ui > "$DANUBE_ARTIFACT""#)
+    let bundle = ci.Task { id:"bundle",label:"Bundle",artifact:"bundle",reuse:ci.reusable(),stdout:ci.log_only(),
+        mounts:[ci.materialize(ci.artifact(core),"a"),ci.materialize(ci.artifact(ui),"b")],script:r#"cat a b > "$DANUBE_ARTIFACT""# }
     let verify = ci.Task { id:"verify",label:"Verify",
-        mounts:[ci.materialize(ci.artifact(core),"a"),ci.materialize(ci.artifact(ui),"b")],script:r#"if [ "$(cat b)" = two ]; then sleep 10; fi; cat a b"# }
+        mounts:[ci.materialize(ci.artifact(bundle),"payload")],script:r#"if [ "$(cat payload)" = stable:two ]; then sleep 10; fi; cat payload"# }
     plan.stages.push(ci.Stage { label:"Build",tasks:[core,ui] })
+    plan.stages.push(ci.Stage { label:"Package",tasks:[bundle] })
     plan.stages.push(ci.Stage { label:"Verify",tasks:[verify] })
 }
 `)
@@ -48,26 +51,33 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     // authorized PR still needs its own fresh success before it can borrow.
     const { revision } = json("workers", "withdraw", generation, String(main.revision), pin)
     git("switch", "-qc", "feature")
-    exercise("review", commit("one"), revision, { number: 42, base: main.base })
+    const pull = { number: 42, base: main.base }
+    const manual = exercise("review", commit("one"), revision, pull)
+    const next = json("workers", "withdraw", generation, String(manual.revision), pin)
+    exercise("discovery", commit("one"), next.revision, pull, true)
   }
 
   return borrowed
 
-  function exercise(registration, first, prior, pull) {
+  function exercise(registration, first, prior, pull, automatic = false) {
     const args = ["activate", registration, definition, "main", "--input", "core", "--input", "ui"]
     if (github) args.push("--definitions", defs, "--github", "465", "example/project")
-    if (pull) args.push("--pull-request", String(pull.number), pull.base)
+    if (automatic) args.push("--github-app", "123", "456")
+    else if (pull) args.push("--pull-request", String(pull.number), pull.base)
     const { after } = json(...args, "--plan")
-    const { activation } = json(...args, "--expect", after.activation)
+    let { activation } = json(...args, "--expect", after.activation)
+    const validator = { registration, activation }
+    const derived = automatic && discoveredPull({ cwd, env, registration, activation, pull, first })
+    if (derived) ({ registration, activation } = derived.target)
     const target = [pin, image, "--validation", registration, activation]
     const invited = json("workers", "invite", generation, String(prior), ...target)
     const { revision } = json("workers", "allow", generation, String(invited.revision), ...target)
-    const policy = join(state, "branch-reuse.json")
-    writeFileSync(policy, JSON.stringify({ registration, activation, worker: pin, generation, revision, after: 0 }), {
+    const policy = join(state, automatic ? "pull-reuse.json" : "branch-reuse.json")
+    writeFileSync(policy, JSON.stringify({ ...validator, worker: pin, generation, revision, after: 0, outputs: true }), {
       mode: 0o600,
     })
 
-    const read = github
+    const read = derived ? derived.read : github
       ? githubPoll({ cwd, env, registration, activation, pull })
       : () => json("poll", registration)
     const poll = (subject, pending = () => {}) => {
@@ -83,7 +93,7 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
       assert.equal(result.checkout.subject, subject)
       assert.equal(result.checkout.activation, activation)
       assert.deepEqual(result.checkout.pull_request, pull)
-      assert.deepEqual(result.jobs.map((job) => job.id), ["core", "ui", "verify"])
+      assert.deepEqual(result.jobs.map((job) => job.id), ["core", "ui", "bundle", "verify"])
       const verdict = json("verdict", registration, activation, subject)
       assert.equal(verdict.state, "succeeded")
       assert.equal(verdict.run, run)
@@ -100,10 +110,10 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     const parent = poll(first)
     assert.equal(parent.borrowed_from, undefined)
     parent.jobs.forEach(fresh)
-    assert.equal(cli(["logs", parent.jobs[2].attempt]), "stable:one")
+    assert.equal(cli(["logs", parent.jobs[3].attempt]), "stable:one")
 
     const child = poll(commit("two"), (id) => {
-      if (github) return
+      if (github && !automatic) return
       const queued = json("status", id)
       assert.equal(queued.borrowed_from, parent.run)
       const refused = (corrupt = false) => {
@@ -129,6 +139,14 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
       try {
         rmSync(policy)
         blocked()
+        if (automatic) {
+          // The same parent grant in the ordinary file confers no authority.
+          const ordinary = join(state, "branch-reuse.json")
+          writeFileSync(ordinary, grant, { mode: 0o600 })
+          try { blocked() } finally { rmSync(ordinary) }
+          writeFileSync(policy, JSON.stringify({ ...JSON.parse(grant), activation }), { mode: 0o600 })
+          blocked()
+        }
         writeFileSync(policy, JSON.stringify({ ...JSON.parse(grant), revision: revision + 1 }), { mode: 0o600 })
         blocked()
       } finally { writeFileSync(policy, grant, { mode: 0o600 }) }
@@ -144,11 +162,12 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     })
     assert.equal(child.borrowed_from, parent.run)
     assert.notEqual(child.source, parent.source)
-    const [core, ui, verify] = child.jobs
+    const [core, ui, bundle, verify] = child.jobs
     assert.equal(core.attempt, null)
     assert.equal(core.reused_attempt, parent.jobs[0].attempt)
     assert.deepEqual(core.artifact, parent.jobs[0].artifact)
     fresh(ui)
+    fresh(bundle)
     fresh(verify)
     assert.ok(verify.lease.renewals >= 2)
     assert.notEqual(ui.artifact.digest, parent.jobs[1].artifact.digest)
@@ -156,19 +175,30 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     assert.deepEqual(json("status", parent.run), parent)
 
     // The newer child is not an eligible source, even for its fresh jobs.
-    const later = poll(commit("later"))
+    const later = poll(commit("one more"))
     assert.equal(later.borrowed_from, parent.run)
     assert.equal(later.jobs[0].reused_attempt, parent.jobs[0].attempt)
 
+    fresh(later.jobs[1])
+    assert.deepEqual(later.jobs[1].artifact, parent.jobs[1].artifact)
+    assert.equal(later.jobs[2].reused_attempt, parent.jobs[2].attempt)
+    assert.equal(later.jobs[2].attempt, null)
+    fresh(later.jobs[3])
+    assert.equal(cli(["logs", later.jobs[3].attempt]), "stable:one")
+    assert.deepEqual(json("timings", later.run).jobs[2].steps.map(step => step.phase), ["waiting", "reused"])
     borrowed.push(child, later)
 
     // Removing the opt-in must not change an existing receipt or authorize new reuse.
-    rmSync(policy)
+    if (automatic) {
+      cli(["pause", validator.registration, validator.activation])
+      cli(["unpause", validator.registration, validator.activation])
+    } else rmSync(policy)
     assert.equal(read().receipt.run, later.run)
     const disabled = poll(commit("three"))
     assert.equal(disabled.borrowed_from, undefined)
     disabled.jobs.forEach(fresh)
-    assert.equal(cli(["logs", disabled.jobs[2].attempt]), "stable:three")
+    assert.equal(cli(["logs", disabled.jobs[3].attempt]), "stable:thr")
+    if (automatic) rmSync(policy)
     return { revision, base: disabled.checkout.subject }
   }
 }

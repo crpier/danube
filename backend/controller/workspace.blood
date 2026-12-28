@@ -177,7 +177,7 @@ priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.
 @derive(std.Json)
 priv struct LatestJob { status:flow.JobObservation, access:flow.DiagnosticAccess }
 @derive(std.Json)
-priv struct DashboardNode { id:str, needs:Vec<str> }
+priv struct DashboardNode { id:str, needs:Vec<str>, cache:DashboardCache }
 @derive(std.Json)
 priv struct DashboardStage { label:str, nodes:Vec<DashboardNode> = [] }
 @derive(std.Json)
@@ -199,13 +199,16 @@ priv fn dashboard_graph(graph:flow.Graph, visible:[LatestJob]) -> Option<Dashboa
     let checkout = graph.checkout ?? return .None
     let result = DashboardGraph { branch:checkout.branch.clone() }
     let seen:Vec<str> = []
+    let finished:Vec<str> = []
     for stage in graph.stages {
         let out = DashboardStage { label:stage.label.clone() }
         for job in stage.jobs {
             let allowed = for item in visible { if item.status.job == job.id { break true } } else { false }
             if !allowed || seen.contains(job.id) { return .None }
             for id in job.dependencies { if !seen.contains(id) { return .None } }
-            out.nodes.push(DashboardNode { id:job.id.clone(),needs:job.dependencies.clone() })
+            let cache = dashboard_cache(graph,job,finished)
+            out.nodes.push(DashboardNode { id:job.id.clone(),needs:job.dependencies.clone(),cache })
+            if job.phase is .Finished { .. } { finished.push(job.id.clone()) }
         }
         if out.nodes.is_empty() { return .None }
         for node in out.nodes { seen.push(node.id.clone()) }

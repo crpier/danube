@@ -513,9 +513,13 @@ priv fn validation_commit(cmd: flow.Command, graph: flow.Graph, fresh: str, veri
     if graph.borrowed.is_some() {
         let .Some(checked) = retained_inputs(graph)? else { return replay_or_refuse(cmd)? }
         if !check_origins(checked) { return replay_or_refuse(cmd)? }
+        let guard = reuse_reader(graph) ?? return replay_or_refuse(cmd)?
+        defer std.sys.Fs.close_quiet(move guard)
         return provide { LiveTime } { write_decision(cmd,fresh,.Some(reg),.None,verified,.Imports(checked.clone()))? }
     }
     if cmd is .Submit { source, .. } && choose_branch(graph,source)? is .Some(choice) {
+        let guard = reuse_reader(choice.graph) ?? return replay_or_refuse(cmd)?
+        defer std.sys.Fs.close_quiet(move guard)
         return provide { LiveTime } { write_decision(cmd,fresh,.Some(reg),.None,verified,.Branch(choice.clone()))? }
     }
     validation_write(cmd,fresh,verified,.Some(reg),.None)?
@@ -629,6 +633,8 @@ priv fn delivery_request(route: flow.Routing, fresh: str)
             }
         }
         if choose_branch(graph,source)? is .Some(choice) {
+            let guard = reuse_reader(choice.graph) ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move guard)
             return provide { LiveTime } {
                 route_checked(route,fresh,.None,queue,event.external,reg.github.is_some(),head.resumes ?? 0,.Some(choice.clone()))?
             }

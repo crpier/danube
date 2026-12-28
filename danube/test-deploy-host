@@ -8,7 +8,7 @@ export base
 mkdir "$base/bin" "$base/opt" "$base/opt/danube"
 # Rewrite only this private test copy; the installed adapter has no path overrides.
 printf '%064d\n' 0 | tr 0 1 >"$base/worker.pin"
-for service in danube-track@self-v2 danube-pulls@self-v2 danube-github-check@self-v2; do
+for service in danube-track@self-v3 danube-pulls@self-v3 danube-github-check@self-v3; do
   mkdir -p "$base/drop/$service.service.d"
   printf '[Unit]\nConditionPathExists=!%s/hold\n' "$base" >"$base/drop/$service.service.d/deploy-hold.conf"
 done
@@ -69,12 +69,12 @@ if [[ $1 == systemctl ]]; then
   echo "$user $*" >>log
   case $3 in
     stop) [[ $4 != danube-controller && $4 != danube-workspace ]] || echo inactive >controller
-          if [[ $4 == danube-track@self-v2 && -f race ]]; then echo '[1]' >held; fi ;;
+          if [[ $4 == danube-track@self-v3 && -f race ]]; then echo '[1]' >held; fi ;;
     start) if [[ $4 == danube-controller ]]; then echo active >controller; fi ;;
     show)
       case ${!#} in
         danube-controller) cat controller ;;
-        danube-pulls@self-v2) printf 'ActiveState=activating\nSubState=auto-restart\nResult=%s\n' "$(cat result)" ;;
+        danube-pulls@self-v3) printf 'ActiveState=activating\nSubState=auto-restart\nResult=%s\n' "$(cat result)" ;;
         *) echo ActiveState=active ;;
       esac ;;
     is-active) [[ ! -f down || $(cat down) != "$5" ]] ;;
@@ -165,7 +165,7 @@ expect 75 switch full "$new"
 echo '[]' >held
 touch race
 expect 75 switch full "$new"
-[[ $(wc -l <log) == 2 && $(tail -1 log) == *'start danube-track@self-v2'* ]]
+[[ $(wc -l <log) == 2 && $(tail -1 log) == *'start danube-track@self-v3'* ]]
 rm race
 echo '[]' >held
 echo changed >"$new/danube-evaluate"

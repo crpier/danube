@@ -8,6 +8,7 @@ namespace controller
 priv struct BorrowRecord { reuse: flow.BranchLink, request: flow.Command }
 
 priv fn stored_request(raw: str) -> flow.Command fails { sql.Error } {
+    if raw.starts_with(r#"{"outputs":"#) { return output_record(raw)?.request }
     if raw.starts_with(r#"{"reuse":"#) {
         let entry = std.json.decode<BorrowRecord>(raw) ?? fail sql.Error.Decode
         if !(entry.request is .Submit { .. }) || std.json.encode(entry) != raw { fail sql.Error.Decode }
@@ -20,31 +21,77 @@ priv fn branch_grant(graph: flow.Graph) -> Option<flow.BranchGrant> needs { std.
     let c = graph.checkout ?? return .None
     if !flow.digest(c.activation) { return .None }
     if graph.worker.is_empty() || graph.branch_queue.is_some() { return .None }
-    let bytes = statefiles.private_bytes("branch-reuse.json",8192) ?? return .None
-    let raw = bytes.into_str() ?? return .None
-    let grant = matching_grant(raw,graph) ?? return .None
-    let head = registration_head(c.registration) ?? return .None
-    if flow.reading_period(head,c.activation) != .Some(0u64) { return .None }
-    .Some(grant)
+    if active_period(c.registration,c.activation) != .Some(0u64) { return .None }
+    if policy_text("branch-reuse.json") is .Some(raw) && matching_grant(raw,graph) is .Some(direct) {
+        return .Some(direct.clone())
+    }
+    let pin = c.pull_request ?? return .None
+    let raw = policy_text("pull-reuse.json") ?? return .None
+    for grant in policy_grants(raw) ?? return .None {
+        if grant.worker != graph.worker || snapshots.pull_name(grant.activation,pin) != c.registration { continue }
+        let parent = flow.PullParent { registration:grant.registration.clone(),digest:grant.activation.clone() }
+        if active_period(parent.registration,parent.digest) != .Some(0u64) { return .None }
+        let derived = grant.clone()
+        derived.pull_parent = .Some(parent)
+        derived.registration = c.registration.clone()
+        derived.activation = c.activation.clone()
+        if flow.eligible_branch(graph,derived) && exact_pull(derived,c) { return .Some(derived) }
+    }
+    .None
 }
 
-/// No implicit parent-to-pull inheritance. Duplicate activation policies are
-/// ambiguous even if one of them would not authorize this worker.
+priv fn policy_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = statefiles.private_bytes(path,8192) ?? return .None
+    .Some(bytes.into_str() ?? return .None)
+}
+
+/// The historical check reads only immutable objects. The child digest
+/// covers the repository, App installation, snapshot, route and PR base.
+priv fn exact_pull(grant: flow.BranchGrant, c: flow.Checkout) -> bool needs { std.sys.Fs } {
+    let parent = grant.pull_parent ?? return false
+    let pin = c.pull_request ?? return false
+    let bytes = object(parent.digest) ?? return false
+    let reg = activation_record(parent.registration,bytes.into_str() ?? return false) ?? return false
+    let child = snapshots.derived_pull(reg,pin) ?? return false
+    snapshots.matches_checkout(child,c) &&
+        sha(std.json.encode(child)) == c.activation
+}
+
+/// The caller already holds the child reader. Fence the other mutable
+/// activation too, then resample policy after expensive verification.
+priv fn reuse_reader(graph: flow.Graph) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
+    let link = graph.borrowed ?? fail refuse("Missing reuse link")
+    let name = if link.grant.pull_parent is .Some(p) { p.registration.clone() } else { link.grant.registration.clone() }
+    let reader = registration_reader(name)?
+    if branch_grant(graph) != .Some(link.grant.clone()) {
+        std.sys.Fs.close_quiet(move reader)
+        fail refuse("Reuse grant changed")
+    }
+    move reader
+}
+
 priv fn matching_grant(raw: str, graph: flow.Graph) -> Option<flow.BranchGrant> {
+    for grant in policy_grants(raw) ?? return .None {
+        if flow.eligible_branch(graph,grant) { return .Some(grant.clone()) }
+    }
+    .None
+}
+
+/// Duplicate activation policies are ambiguous even if one of them
+/// would not authorize this worker. Reject derived journal records.
+priv fn policy_grants(raw: str) -> Option<Vec<flow.BranchGrant>> {
     let grants: Vec<flow.BranchGrant> = if (try std.json.decode<flow.BranchGrant>(raw)) is .Ok(single) {
         [single.clone()]
     } else { std.json.decode<Vec<flow.BranchGrant>>(raw) ?? return .None }
     if grants.len() > 16 { return .None }
     let seen: Vec<str> = []
-    let selected: Option<flow.BranchGrant> = .None
     for grant in grants {
-        if seen.contains(grant.activation) || !flow.token(grant.registration) || !flow.digest(grant.activation) ||
+        if grant.pull_parent.is_some() || seen.contains(grant.activation) || !flow.token(grant.registration) || !flow.digest(grant.activation) ||
             !flow.digest(grant.worker) || !flow.digest(grant.generation) || grant.revision == 0 || grant.revision > 128 ||
             grant.after < 0 { return .None }
         seen.push(grant.activation.clone())
-        if flow.eligible_branch(graph,grant) { selected = .Some(grant.clone()) }
     }
-    selected
+    .Some(grants)
 }
 
 /// The producer was admitted and completed under this exact approval
@@ -79,13 +126,7 @@ priv fn linked_start(tx: sql.Tx, current: Run, raw: str, first: flow.Graph) -> f
     let origin = direct_branch(tx,link,current.number)?
     let expected = flow.borrow_branch(first,origin.graph,link) ?? fail sql.Error.Decode
     if !keeps_admission(expected,current.graph) { fail sql.Error.Decode }
-    for s in 0..expected.stages.len() {
-        for j in 0..expected.stages[s].jobs.len() {
-            let a = expected.stages[s].jobs[j]
-            let b = current.graph.stages[s].jobs[j]
-            if (a.phase is .Reused { .. } || b.phase is .Reused { .. }) && a != b { fail sql.Error.Decode }
-        }
-    }
+    if !flow.same_reuse(expected,current.graph,origin.graph) { fail sql.Error.Decode }
     expected
 }
 
@@ -115,6 +156,7 @@ priv fn branch_inventory(link: flow.BranchLink, graph: flow.Graph, from_origin: 
         !(if from_origin { left == graph } else { keeps_admission(right,graph) }) { return .None }
     let c = left.checkout ?? return .None
     let d = right.checkout ?? return .None
+    if link.grant.pull_parent.is_some() && !exact_pull(link.grant,c) { return .None }
     let data = object(c.activation) ?? return .None
     let reg = activation_record(c.registration,data.into_str() ?? return .None) ?? return .None
     if !matches_capture(reg,c,a,flow.validator_digest(left)) || !matches_capture(reg,d,b,flow.validator_digest(right)) ||
@@ -128,6 +170,13 @@ priv struct BranchChoice { graph: flow.Graph, inputs: CheckedImports }
 priv fn choose_branch(first: flow.Graph, source: str) -> Option<BranchChoice>
     needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
     let grant = branch_grant(first) ?? return .None
+    if grant.pull_parent is .Some(parent) {
+        // As in pulls, the registration binds the recovery generation
+        // (empty before first restore), not the worker fleet generation.
+        let (_,reg) = current_registration(parent.registration,parent.digest) ?? return .None
+        let recovery = sql.tx { mut tx: sql.Tx => recovery_generation(tx)? }?
+        if reg.approval_generation != recovery { return .None }
+    }
     let after = grant.after
     let pattern = "%\"activation\":\"${grant.activation}\"%"
     let keys = sql.tx { mut tx: sql.Tx =>
@@ -194,4 +243,47 @@ test "a branch policy binds one worker and activation, with no ambiguous or malf
     assert matching_grant("[$sibling,$raw]",graph).is_some()
     graph.worker = other.clone()
     assert matching_grant(raw,graph).is_none()
+}
+
+test "pull reuse reconstructs the exact App child, never a parent, sibling, or edited checkout" {
+    provide { std.sys.MemFs } {
+        let digest = std.text.repeat("a",64)
+        let base = std.text.repeat("b",40)
+        let repo = snapshots.GitHubRepository { id:465,name:"org/repo",
+            connection:.Some(snapshots.GitHubApp { app:123,installation:456 }) }
+        let reg = snapshots.Registration { name:"checks",repository:"/repo/.git",branch:"main",definition:base.clone(),
+            snapshot:digest.clone(),fixed:[],previous:"",provider:digest.clone(),validator:digest.clone(),
+            github:.Some(repo.clone()),approval_generation:digest.clone() }
+        let raw = std.json.encode(reg)
+        let parent = flow.PullParent { registration:reg.name.clone(),digest:sha(raw) }
+        std.sys.Fs.make_dir_all("objects")?
+        std.sys.write_text("objects/${parent.digest}",raw)?
+        let pin = flow.PullRequest { number:42,base:base.clone() }
+        let .Some(child) = snapshots.derived_pull(reg,pin) else { assert false; return }
+        let c = flow.Checkout { registration:child.name.clone(),activation:sha(std.json.encode(child)),
+            definition:base.clone(),branch:"main",provider:digest.clone(),subject:std.text.repeat("c",40),pull_request:.Some(pin.clone()) }
+        let grant = flow.BranchGrant { registration:c.registration.clone(),activation:c.activation.clone(),
+            worker:digest.clone(),generation:digest.clone(),revision:1,after:0,pull_parent:.Some(parent.clone()) }
+        assert exact_pull(grant,c) && policy_grants(std.json.encode(grant)).is_none()
+        let encoded = std.json.encode(grant)
+        assert !encoded.contains("\"activation\":\"${parent.digest}\"")
+        assert encoded.contains("\"activation\":\"${c.activation}\"")
+        assert snapshots.derived_pull(child,pin).is_none()
+        for other in [flow.PullRequest {number:43,base:base.clone()},flow.PullRequest {number:42,base:std.text.repeat("d",40)}] {
+            c.pull_request = .Some(other.clone())
+            assert !exact_pull(grant,c)
+        }
+        c.pull_request = .None
+        assert !exact_pull(grant,c)
+        c.pull_request = .Some(pin.clone())
+        for changed in [snapshots.GitHubRepository { id:466,name:repo.name.clone(),connection:repo.connection },
+            snapshots.GitHubRepository { id:465,name:repo.name.clone(),connection:.Some(snapshots.GitHubApp {app:123,installation:457}) }] {
+            let edited = child.clone()
+            let github = changed.clone()
+            github.pull_request = .Some(pin.clone())
+            edited.github = .Some(github)
+            c.activation = sha(std.json.encode(edited))
+            assert !exact_pull(grant,c)
+        }
+    }
 }

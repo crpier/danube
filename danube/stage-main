@@ -2,8 +2,8 @@
 # Operator-side handoff only. Never unpack, execute or promote the candidate.
 set -euo pipefail
 umask 077
-if [[ $# -lt 2 || $# -gt 3 || ! ${3-self} =~ ^(self|self-v2)$ || ! $1 =~ ^[0-9a-f]{64}$ || $2 != /* ]]; then
-  echo 'Usage: stage-main SELF_ACTIVATION /private/existing-inbox [self|self-v2]' >&2
+if [[ $# -lt 2 || $# -gt 3 || ! ${3-self} =~ ^(self|self-v2|self-v3)$ || ! $1 =~ ^[0-9a-f]{64}$ || $2 != /* ]]; then
+  echo 'Usage: stage-main SELF_ACTIVATION /private/existing-inbox [self|self-v2|self-v3]' >&2
   exit 2
 fi
 bin=${DANUBE_BACKEND:?}/danube
@@ -51,7 +51,7 @@ check_blob() {
   [[ ${actual%% *} == "$2" ]] || { echo "Review changed input: $1" >&2; exit 2; }
 }
 check_blob web/package-lock.json c224283b914e7e23556e91df0d55c029c38fc8cf59579bb65b4eddca78519c07
-check_blob danube/pipelines/danube.blood 3c9ba12ade088f0eb7b29389b1de2cb88893cb1969cc52de1dd956d2ad712cc8
+check_blob danube/pipelines/danube.blood 960cad4b5838543e3acc8dff9d7584999b69e142fe5228ef3a0f8ca3ec5e661b
 fixed=$(jq -er '[.files[] | select(.fixed)] | select(length > 0) | .[] | [.path,.digest] | @tsv' <<<"$policy")
 while IFS=$'\t' read -r path pin; do check_blob "$path" "$pin"; done <<<"$fixed"
 

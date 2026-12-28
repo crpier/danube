@@ -1,4 +1,4 @@
-// Run with a developer kit and workspace-0.0.23. Two disposable commits,
+// Run with a developer kit and workspace-0.0.23. Disposable commits,
 // no provider, no real installation, no network or other worker routes.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
@@ -127,5 +127,32 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
   assert.equal(done.jobs[0].reused_attempt, parent.jobs[0].attempt)
   assert.deepEqual(done.jobs[3].artifact, child.jobs[3].artifact)
   controller("audit")
-  console.log("Two commits: direct reuse, changed products, replay, refusals, tamper checks and audit passed")
+  // Change a declared tree but restore the exact product bytes. UI must run;
+  // the bundle cannot hit until its direct producer has really finished.
+  writeFileSync(join(cwd, "ui/note"), "not consumed")
+  const stable = capture("one")
+  const same = run([...stable, "--reuse-from", parent.run])
+  assert.ok(same.jobs[1].attempt && same.jobs[1].attempt !== parent.jobs[1].attempt)
+  assert.equal(same.jobs[2].reused_attempt, parent.jobs[2].attempt)
+  assert.equal(same.jobs[2].attempt, null)
+  assert.ok(same.jobs[3].attempt && !same.jobs[3].reused_attempt)
+  assert.deepEqual(same.jobs[3].artifact, parent.jobs[3].artifact)
+  const timing = JSON.parse(cli("timings", same.run))
+  assert.deepEqual(timing.jobs[2].steps.map(step => step.phase), ["waiting", "reused"])
+  assert.equal(timing.jobs[2].steps[1].from, timing.jobs[1].steps.at(-1).from)
+  const journal = new DatabaseSync(join(state, "danube.db"))
+  const row = journal.prepare("SELECT command FROM transitions WHERE run=? AND revision=?").get(same.run, timing.jobs[2].steps[1].from)
+  const recorded = JSON.parse(row.command)
+  assert.deepEqual(recorded.outputs, ["bundle"])
+  assert.equal(submit(recorded.request).Replayed[0].run, same.run)
+  const rewrite = journal.prepare("UPDATE transitions SET command=? WHERE run=? AND revision=?")
+  for (const invalid of [recorded.request, { ...recorded, outputs:["verify"] }]) {
+    rewrite.run(JSON.stringify(invalid), same.run, timing.jobs[2].steps[1].from)
+    try {
+      assert.equal(spawnSync(bin + "-controller", ["audit"], { cwd:state, env }).status, 1)
+    } finally { rewrite.run(row.command, same.run, timing.jobs[2].steps[1].from) }
+  }
+  journal.close()
+  controller("audit")
+  console.log("Incremental checks: changed products, output hits, replay, refusals, tamper checks and audit passed")
 } finally { rmSync(home, { recursive: true, force: true }) }

@@ -39,9 +39,7 @@ for (const [i, row] of actual.jobs.entries()) {
     assert.equal(jobs[i].before, row.before)
     assert.equal(jobs[i].after, "")
     assert(["workspace", "dependency", "context", "match"].includes(reason))
-    continue
-  }
-  assert.deepEqual(row, jobs[i])
+  } else assert.deepEqual(row, jobs[i])
   if (reason !== "match") continue
   assert.match(row.before, /^[a-f0-9]{64}$/)
   assert.equal(row.before, row.after)
@@ -54,3 +52,21 @@ for (const [i, row] of actual.jobs.entries()) {
 }
 // Do not interpret summed attempt times as elapsed savings on parallel workers.
 console.log(JSON.stringify({ run, matches, matchedAttemptMs, elapsedMs: timing.elapsed_ms }))
+
+// Optional third run: the incremental child of BEFORE on the same input as
+// the cold control. Compare actual results, not just predicted cache keys.
+const childId = process.argv[4]
+if (childId !== undefined) {
+  assert.match(childId, /^[a-f0-9-]{36}$/)
+  assert.notEqual(childId, run)
+  assert.ok(!status.parent && !status.borrowed_from)
+  const child = cli("status", childId)
+  assert.equal(child.parent, before)
+  assert.equal(child.source, after)
+  assert.equal(child.conclusion, "succeeded")
+  const outputs = result => result.jobs.map(({ id, artifact, tests, outcome }) => ({ id, artifact, tests, outcome }))
+  assert.deepEqual(outputs(child), outputs(status))
+  const reused = child.jobs.filter(job => job.reused_attempt).map(job => job.id)
+  assert.ok(reused.length > 0 && reused.every(id => matches.includes(id)))
+  console.log(JSON.stringify({ childId, reused, identicalJobs: child.jobs.length }))
+}

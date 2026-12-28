@@ -39,8 +39,22 @@ verified durations, including failed and cancelled runs when timed. Check the
 coverage count as timings arrive: missing durations never count as zero.
 
 **Jobs reused** counts jobs marked Reused out of all listed jobs in those
-completed runs, including runs without timing data. It doesn't estimate time
-saved. Opening the summary makes no extra requests.
+completed runs, including runs without timing data. This includes results
+carried over from the parent of a rerun.
+
+**Cache hit rate** divides hits by eligible jobs in those same runs. Eligible
+jobs include hits, jobs that couldn't reuse a result because their inputs or
+dependencies changed, and jobs with no selected source. For example, one hit,
+one changed job and one job with no selected source give **33.3% · 1 of 3
+eligible jobs**. Reruns, disabled caching, pending or skipped decisions and
+jobs without a reported reason are excluded. If nothing qualifies, the rate
+is unavailable, not zero. Neither measure estimates time saved or requires an
+extra request.
+
+Open a run and select a job to see its reason when available. A **cache hit**
+can occur even if an upstream job ran again: its output matched. **No earlier
+run was selected** doesn't mean there were no earlier runs; it only tells you
+that none supplied results for reuse. It doesn't establish that a lookup ran.
 
 ## Start a build
 

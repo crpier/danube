@@ -60,6 +60,31 @@ against a reviewed hash of `git ls-files -z -- sdk flow compiler` from `backend/
 Normal `make bundle` still requires Git. Review additions and deletions before
 changing this inventory pin.
 
+## Binary build inputs
+
+`native` still checks the entire Blood workspace. Each executable receives
+only the package trees it needs, plus the same complete `workspace.blood`,
+`package.lock` and fixed `backend/ci` recipe. A change to a shared lock or
+workspace declaration therefore invalidates **all four** binaries. A source
+change under `backend/controller` invalidates the controller and native suite,
+not the CLI, evaluator or report tool. Packaging and verification run again.
+
+Blood requires every declared member to exist and checks grants against the
+lock. Inside each disposable binary job, `backend/ci/project.mjs` follows the
+mounted package declarations and locked dependencies, retaining the selected
+members, their existing grants and whole lock records in order. It expects
+this repository's manifest format; it is not a general Blood parser. Missing
+or unnecessary local dependencies fail the job rather than granting more files.
+No compiler cache directory is shared. The full native check and packaging
+still use the original files.
+
+When dependencies change, review the tree lists in `pipelines/danube.blood`
+and run `node backend/checks/project-inputs.mjs` plus a fresh full build.
+Changing these grants or the projection helper requires an independently
+reviewed validator activation and corresponding staging pins. Old validators
+keep their original recipes; their successful checks are not cache donors for
+the new activation.
+
 ## Evidence and output
 
 - `native` checks and lints Blood and runs the uncached native suite. `frontend`
@@ -310,7 +335,10 @@ image, grants and material observations of both captures, reconstructs the
 parent attempts and checks live custody and artifact bytes. The journal binds
 both source digests and the ordered list of jobs with changed workspaces.
 An opted-in job can borrow a direct result only if its own inputs match and
-all upstream jobs are borrowed. `verify` always runs for Danube. An identical
+all upstream jobs are borrowed at admission. A waiting artifact consumer
+may also hit later under the exact output rules below. Upgrade readers and
+rehearse recovery **before** using local refresh: the first late hit writes
+an output report envelope that old readers cannot replay. `verify` always runs for Danube. An identical
 source uses ordinary selective rerun instead. If there are no eligible jobs,
 no fresh work, a different plan or an incompatible context, request a full
 check without `--reuse-from`. No automatic fallback or recursive cache hits.
@@ -319,9 +347,20 @@ This experiment excludes registered checks, remote workers, trials, imports,
 services, dynamic discovery, guests and shards. Keep the original retained:
 its evidence remains necessary for replay. `node backend/checks/incremental.mjs`
 exercises disposable commits, queued recovery, refusal and audit using the
-workspace kit. For a known frontend-only or backend-only self-CI change,
-`node backend/checks/self-workspace.mjs CHILD PARENT --frontend-change`
-or `--backend-change` checks the expected split and original evidence.
+workspace kit. Check the expected split and original evidence with
+`node backend/checks/self-workspace.mjs CHILD PARENT --controller-change`
+for an edit confined to `backend/controller`. Use `--frontend-change` for a
+frontend edit, or `--backend-change` for a shared input such as `backend/flow`
+that invalidates every binary. To compare a linked run with a separate
+all-executed control on the exact same changed source, save the comparison
+preview above and run:
+
+```bash
+node backend/checks/compare-inputs.mjs /private/preview.json COLD_RUN CHILD_ID
+```
+
+This also compares all artifact digests and sizes, test reports and outcomes.
+The control must execute every job, including those predicted to match.
 
 ## Automatic reuse on an approved SSH branch worker
 
@@ -353,7 +392,8 @@ means a normal full check; corrupt durable history can instead stop admission.
 {"registration":"self-v2","activation":"<activation>","worker":"<worker pin>","generation":"<fleet generation>","revision":5,"after":29}
 ```
 
-A PR needs its **own** reviewed entry. A main grant cannot supply PR jobs,
+A PR needs its **own** reviewed entry here or the separate, explicitly
+reviewed [App parent policy](pr-cache.md). A main grant cannot supply PR jobs,
 a PR cannot supply main jobs, and a different PR number, base, activation,
 worker or approval period cannot match. A new approval requires a new
 baseline. Only static supervised branches and pinned PRs with a signed
@@ -361,7 +401,20 @@ linked worker qualify. No tags, schedules, merge queues, latest-only queues,
 imports, trial, guest, service, scratch or dynamic discovery workloads.
 
 The controller compares the full execution context and ordered task grants,
-including tree membership, and invalidates downstream consumers transitively.
+including tree membership. By default a changed producer invalidates its
+downstream consumers transitively. To allow output-based hits as well, add
+`"outputs":true` to the exact branch or pull grant after upgrading readers.
+The run still needs at least one direct hit and one fresh job at admission.
+When a producer finishes successfully, a waiting consumer with unchanged
+inputs may borrow its direct execution if all dependencies have identical
+artifacts and test evidence. Both producers and consumer must use log-only
+stdout and declared artifacts. The original signed reports stay with the
+donor. Missing evidence, a failed producer or cancellation cannot grant a
+hit. `verify` always runs, as do explicitly selected retry closures. A late
+hit records waiting then reuse, not a fictional execution time. Keep a
+compatible recovery kit; do not roll back to a reader predating these journal
+envelopes. See also [compiler cache measurements](compiler-cache.md).
+
 It checks signed preparations and results, live custody and artifact bytes.
 Removing the grant stops new borrowing and blocks outstanding transfers and
 lease extensions that need it. Cancel and drain an affected run rather than

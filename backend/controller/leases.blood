@@ -183,6 +183,11 @@ priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo, preflight: bool = fa
             let .Some(permit) = upstreams_current(evidence.graph)? else { return .Conflict }
             return confirm_renewal(q,next,prior,evidence.graph,.Some(permit.clone()))?
         }
+        if evidence.graph.borrowed.is_some() {
+            let guard = reuse_reader(evidence.graph) ?? return .Conflict
+            defer std.sys.Fs.close_quiet(move guard)
+            return confirm_renewal(q,next,prior,evidence.graph,.None)?
+        }
         return confirm_renewal(q,next,prior,evidence.graph,.None)?
     }
     confirm_renewal(q,next,prior,evidence.graph,.None)?

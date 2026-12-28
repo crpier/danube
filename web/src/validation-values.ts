@@ -162,6 +162,36 @@ export const publicRepo = z
   .string()
   .regex(/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/)
   .refine((name) => ![".", ".."].includes(name.split("/")[1]!))
+const cacheDecision = z.enum([
+  "reused",
+  "reused_output",
+  "reused_parent",
+  "disabled",
+  "inputs_changed",
+  "dependency",
+  "retry",
+  "no_match",
+  "pending",
+  "skipped",
+])
+export type CacheDecision = z.output<typeof cacheDecision>
+
+// A reason can explain the recorded status, never replace it.
+function matchesStatus(reason: CacheDecision, state: string) {
+  switch (reason) {
+    case "reused":
+    case "reused_output":
+    case "reused_parent":
+      return state === "reused"
+    case "pending":
+      return state === "waiting"
+    case "skipped":
+      return state === "blocked" || state === "cancelled"
+    default:
+      return !["reused", "waiting", "blocked", "cancelled"].includes(state)
+  }
+}
+
 const dashboardGraph = z.strictObject({
   context: z
     .strictObject({
@@ -187,7 +217,7 @@ const dashboardGraph = z.strictObject({
       z.strictObject({
         label: z.string().min(1).max(512),
         nodes: z
-          .array(z.strictObject({ id: token, needs: z.array(token).max(16) }))
+          .array(z.strictObject({ id: token, needs: z.array(token).max(16), cache: cacheDecision.optional() }))
           .min(1)
           .max(16),
       }),
@@ -206,24 +236,19 @@ const runJobs = z
     jobs.every(({ status: s }, i) => s.run === run && (!i || jobs[i - 1]!.status.job < s.job)),
   )
   .refine(({ graph, jobs }) => {
-    return (
-      !graph ||
-      validTopology(
-        graph,
-        jobs.map((j) => j.status.job),
-      )
-    )
+    return !graph || validTopology(graph, jobs.map((j) => j.status))
   })
-function validTopology(graph: z.output<typeof dashboardGraph>, ids: string[]) {
-  const visible = new Set(ids)
-  if (visible.size !== ids.length) return false
+function validTopology(graph: z.output<typeof dashboardGraph>, jobs: { job: string; state: string }[]) {
+  const visible = new Map(jobs.map((j) => [j.job, j.state]))
+  if (visible.size !== jobs.length) return false
   const seen = new Set<string>()
   for (const stage of graph.stages) {
     for (const { needs } of stage.nodes) {
       if (new Set(needs).size !== needs.length || needs.some((id) => !seen.has(id))) return false
     }
-    for (const { id } of stage.nodes) {
-      if (!visible.has(id) || seen.has(id)) return false
+    for (const { id, cache } of stage.nodes) {
+      const state = visible.get(id)
+      if (!state || seen.has(id) || (cache && !matchesStatus(cache, state))) return false
       seen.add(id)
     }
   }
@@ -320,10 +345,7 @@ const publishedCheck = z
   .refine(
     (r) =>
       Date.parse(r.started) <= Date.parse(r.finished) &&
-      validTopology(
-        r.graph,
-        r.jobs.map((j) => j.job),
-      ),
+      validTopology(r.graph, r.jobs),
   )
 export const publishedChecks = z
   .strictObject({ repository: publicRepo, pipeline: token, checks: z.array(publishedCheck).max(12) })

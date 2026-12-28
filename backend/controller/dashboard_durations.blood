@@ -141,7 +141,7 @@ priv fn duration_response(state:std.sync.Mutex<CheckSessions>, subject:flow.Vali
 }
 
 test "stage time spans parallel attempts once, omits blocked stages and respects clock regression" {
-    let stage = DashboardStage { label:"Build",nodes:[DashboardNode {id:"a",needs:[]},DashboardNode {id:"b",needs:[]}] }
+    let stage = DashboardStage { label:"Build",nodes:[DashboardNode {id:"a",needs:[],cache:.Disabled},DashboardNode {id:"b",needs:[],cache:.Disabled}] }
     let view = flow.RunTiming { run:"run",revision:4,terminal:true,
         recorded:[utc(1000000000),utc(3000000000),utc(4000000000),utc(7000000000)],
         jobs:[flow.JobTiming {job:"a",steps:[flow.TimingStep {phase:.Assigned,from:1,attempt:"one"},flow.TimingStep {phase:.Finished,from:3}]},

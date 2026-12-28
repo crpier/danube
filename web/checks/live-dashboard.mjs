@@ -45,6 +45,9 @@ assert(
 )
 const review = history.items.find((row) => row.tip.run === "review")
 Object.assign(review.jobs[0].status, { state: "reused", attempt: null })
+review.graph = structuredClone(review.graph)
+review.graph.stages[0].nodes[0].cache = "reused"
+review.graph.stages[1].nodes[0].cache = "inputs_changed"
 const topic = past(17, "earlier")
 topic.branch = topic.graph.branch = "feature/test"
 const browser = await launchChromium(chromium)
@@ -169,6 +172,10 @@ try {
         const rows = page.locator(".with-stages a:visible")
         await select("Main")
         assert.deepEqual(await rows.locator("strong").allTextContents(), ["#21", "#20"])
+        const toggle = page.getByRole("button", { name: "Performance" })
+        await toggle.click()
+        await page.locator(".run-performance").getByText("Cache hit rate unavailable").waitFor()
+        await toggle.click()
         await rows.last().click()
         await page.locator(".graph .node").first().click()
         await page.locator(".inspector .dismiss").click()
@@ -183,7 +190,16 @@ try {
         assert.deepEqual(await page.locator(".node .job-time").allTextContents(), ["14m 33s"])
         await page.locator(".graph .node").filter({ hasText: "Reused" }).click()
         await page.locator(".inspector").getByText(/did not run here/).waitFor()
+        assert.match(await page.locator(".inspector").innerText(), /Cache hit/)
         assert.equal(await page.locator(".inspector button:not(.dismiss)").count(), 0)
+        await page.locator(".graph .node").last().click()
+        await page.locator(".inspector").getByText(/Job inputs changed/).waitFor()
+        if (process.env.DANUBE_PREVIEW_DIR)
+          await page.locator(".inspector").screenshot({
+            path: resolve(process.env.DANUBE_PREVIEW_DIR, `miss-${width}.png`),
+          })
+        await page.goBack()
+        await page.locator(".inspector").getByText(/Cache hit/).waitFor()
         await page.goBack()
         await page.locator(".inspector").waitFor({ state: "hidden" })
         await page.goBack()

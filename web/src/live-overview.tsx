@@ -193,6 +193,19 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
 function PerformanceSummary(p: { rows: PastRun[]; times: Map<string, Timing>; pending: Set<string> }) {
   const completed = createMemo(() => p.rows.filter((row) => row.finished && row.tip.state !== "pending"))
   const jobs = createMemo(() => completed().flatMap((row) => row.jobs))
+  const cache = createMemo(() => {
+    let hits = 0,
+      eligible = 0
+    for (const row of completed()) {
+      for (const { cache } of row.graph.stages.flatMap((stage) => stage.nodes)) {
+        if (cache === "reused" || cache === "reused_output") {
+          hits++
+          eligible++
+        } else if (cache === "inputs_changed" || cache === "dependency" || cache === "no_match") eligible++
+      }
+    }
+    return { hits, eligible }
+  })
   const timed = createMemo(() =>
     completed()
       .flatMap((row) => {
@@ -231,10 +244,17 @@ function PerformanceSummary(p: { rows: PastRun[]; times: Map<string, Timing>; pe
           )}
         </Show>
         <span>
-          Jobs reused across completed runs{" "}
+          Jobs reused{" "}
           <strong>
             {jobs().filter((j) => j.status.state === "reused").length} of {jobs().length}
           </strong>
+        </span>
+        <span>
+          Cache hit rate{" "}
+          <Show when={cache().eligible} fallback="unavailable">
+            <strong>{Math.round((1000 * cache().hits) / cache().eligible) / 10}%</strong> · {cache().hits} of{" "}
+            {cache().eligible} eligible jobs
+          </Show>
         </span>
       </Show>
     </div>
