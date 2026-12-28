@@ -1006,3 +1006,5 @@ function LiveRun(
     </div>
   )
 }
+
+// Disposable unchanged-output test.
