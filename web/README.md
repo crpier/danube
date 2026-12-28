@@ -37,6 +37,17 @@ IM Fell DW Pica Italic (Fontsource Latin, [SIL OFL](src/fonts/IM-Fell-DW-Pica-LI
 Preview it in the scenario build at `/orgs/o1/runs/r184?theme=blood` without
 changing the saved preference.
 
+## Slow dashboard exercise
+
+From `web/`, run `npm run build` then `node checks/slow-dashboard.mjs`.
+Playwright serves the packaged app in disposable desktop and phone contexts
+at `danube.invalid`. All requests are intercepted, including the simulated
+GitHub round trip; no accounts, server or credentials are needed. The test
+slows assets, session establishment, branch polls, history, timings and
+evidence independently. It measures the history waterfall, switches jobs
+and runs before completion, and checks cancellation, error recovery and
+session expiry. Printed wall times are observations, not pass thresholds.
+
 ## Run locally
 
 Use Node.js 24.12+ with built-in TypeScript stripping and npm. Tested with

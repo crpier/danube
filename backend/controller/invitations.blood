@@ -45,7 +45,7 @@ test "a repeated roster decode requires the entire canonical record" {
     assert parse_directory(std.json.encode(record),mut decoder)?.is_none()
 }
 
-priv fn directory_at(now: i64, mut parsed: RosterDecoder) -> Directory
+priv fn directory_at(now: i64, mut parsed: RosterDecoder, owner: Option<GithubBinding> = .None) -> Directory
     needs { std.sys.Fs, sql.Db, AttemptVerifier } fails { BackupError } {
     let restored = recovery() ?? fail refuse("Cannot verify recovery generation")
     if !(std.sys.Fs.exists("roster.json") ?? fail refuse("Cannot inspect roster")) {
@@ -77,7 +77,15 @@ priv fn directory_at(now: i64, mut parsed: RosterDecoder) -> Directory
     } else if !head.generation.is_empty() { return .Closed }
     let installed = std.time.parse_rfc3339(record.installed) ?? return Directory.Closed
     let .Some(end) = flow.roster_deadline(record.roster) else { return .Closed }
-    if now < installed.ns || now >= end { return .Closed }
+    if now < installed.ns { return .Closed }
+    if owner is .Some(b) {
+        // A separate operator decision, restricted to this exact private
+        // GitHub workspace mapping. Never change signed directory freshness.
+        if root != "1" || !local_owner(b,head.revision,record) { return .Closed }
+        if now > 9223372036854775807i64-REMEMBER_NS { return .Closed }
+        end = now+REMEMBER_NS
+    }
+    if now >= end { return .Closed }
     .Active { revision: head.revision, roster: record.roster, deadline: end }
 }
 

@@ -136,9 +136,10 @@ if (import.meta.filename === "/provider.mjs") {
     } else if (path.startsWith("repos/example/project/commits/")) {
       assert.ok(checks)
       const { name, head_sha } = JSON.parse(readFileSync("/input/expected"))
+      if (mode === "inspect-empty" && /check_name=Danube-[0-9a-f]{64}&/.test(path)) { emit({total_count:0,check_runs:[]}); process.exit(0) }
       assert.equal(
         path,
-        `repos/example/project/commits/${head_sha}/check-runs?app_id=123&check_name=${name}&filter=all&per_page=2`,
+        `repos/example/project/commits/${head_sha}/check-runs?app_id=123&check_name=${encodeURIComponent(name)}&filter=all&per_page=2`,
       )
       const check_runs = []
       if (mode === "publish-existing") {

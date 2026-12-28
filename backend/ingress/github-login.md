@@ -21,17 +21,141 @@ permissions before enabling it. Set its callback to exactly
    `{"user":123,"roster":"REVIEWED_REVISION","login":WELCOME_OBJECT}`.
    Use an installation-bound `login welcome --inspect-latest` selection for
    ordinary branches only. The ID must match both configurations. Review
-   each roster revision before updating the pin. This does **not** renew
-   membership. A stale roster stops access, including new sign-ins.
+   each roster revision before updating the pin. A stale roster stops
+   access by default, including new sign-ins.
 4. Exercise login, reload, evidence and sign-out. Verify denial for unlinked
    accounts with `python backend/checks/github-login.py` (mock GitHub).
 
-The provider drops the user token after `/user`; it never persists it. The
-controller consumes a single-use assertion within one minute and keeps up to
-16 sessions in memory for at most 12 hours, bounded by roster freshness.
-The browser cookie survives a browser restart; a controller restart requires
-re-authentication. These sessions are read-only and separate from signed SSH
-history and signed-session listings. Use Account & sessions to sign out all
-GitHub sessions. For emergency revocation stop the ingress, remove the binding
-and restart the controller before re-enabling. Revoking on GitHub alone does
-not terminate an existing local session. Never back up runtime grants.
+The provider discards its user token after `/user`. The controller consumes
+one assertion within a minute. Without persistence, the controller retains
+up to 16 sessions in memory for at most 12 hours or until restart, subject
+to the earlier roster deadline. GitHub sessions are read-only and separate
+from signed SSH history and signed-session listings.
+
+## Remember this browser
+
+1. As the controller user with umask 0077, create `github-sessions` (0700)
+   inside the private controller state. Keep this directory on local storage
+   across restarts. Never export, back up or restore it or `github-grants`.
+   The controller owns a separate disposable SQLite file there; deleting it
+   while stopped signs out every remembered browser. Do not copy it when
+   migrating an installation.
+2. Add `"remember":"<64 lowercase hex characters>"` to the binding. Use a
+   fresh random value (`openssl rand -hex 32`) for each authorization. The
+   complete binding, including this epoch, is pinned to each device. Never
+   reuse an epoch after disabling, replacing or restoring the binding.
+3. By default the roster deadline is still enforced. **Personal installations
+   only:** an operator may explicitly add `"local_owner":true` to authorize
+   the one named local owner until revoked, rather than relying on daily
+   observations for this GitHub workspace. This is a standing read grant, not
+   a refresh of membership. It requires the exact pinned installation and
+   roster, one person and organization, no delegated teams or recovery guard.
+   Roster changes, suspension, a changed watch period or a different mapping
+   invalidate access. It cannot extend signed login, retry, administrative or
+   delivery authority. Do not enable this on a shared installation.
+
+After the first successful `/session`, a new Secure, HttpOnly, SameSite=Strict
+host cookie replaces the callback cookie. Its lifetime is 30 days, subject to
+any earlier membership deadline. The first use after 12 hours rotates the
+secret and restarts the lifetime, without a provider request. Only the digest,
+scope, binding and revocation metadata are stored, never the cookie, GitHub
+user token or refresh token. At most 16 devices are retained. The next login
+clears expired devices. The controller checks the device row and current
+permissions on every read and revalidates enrollment after restart.
+
+Use Account & sessions to sign out one browser or all GitHub devices, or
+`danube sessions revoke-person PERSON` for operator revocation. Removing the
+binding denies access immediately; rotate its epoch before re-enabling it.
+Revoking on GitHub alone does not end a local session. Run
+`node checks/check-login.mjs --github-sessions` with the login fixture
+environment to test the real controller without a GitHub account.
+
+### Overview links for a public repository
+
+Only the GitHub workspace's existing latest-jobs read accepts the expanded
+projection (`overview: true`); no new route or grant is required. Partial job
+access stays flat. For a fully visible graph, the start and duration come from
+controller transitions. A branch update means that a recorded tracking decision
+coincided with admission, not that a particular actor pushed or merged code.
+The current branch verdict is still the original check, not a later retry.
+
+To show GitHub links and commit subjects for **one public repository**, an
+operator may place `dashboard-public.json` in controller state (owner-only,
+0600, regular file, up to 512 bytes), for example
+`{"id":123,"name":"example/project"}`. Confirm both the numeric GitHub ID and
+canonical name before opting in. Omit or remove this file for private sources.
+This shares the public repository name, the first subject line if available
+from the local mirror, and matching public pull request links for registrations
+in the reader's directory. It does not grant PR run access. No GitHub query,
+commit body, email, installation credential or local path goes to the client.
+
+### Owner-only pipeline history
+
+For a personal installation, `dashboard-history.json` is a separate, optional
+status-only grant (regular controller state file, owner-only mode 0600, max
+4096 bytes). The operator must explicitly approve the account, installation,
+roster revision, pipeline and every registration plus activation. Example
+(placeholders stand for complete approved digests):
+
+```json
+{"user":123,"installation":"INSTALLATION","roster":"ROSTER","pipeline":"build","validators":[{"registration":"ci","activation":"ACTIVATION"}]}
+```
+
+This requires `local_owner`, a matching public repository opt-in, a followed
+branch with full graph access and live directory membership for every entry.
+All jobs must independently match listed recipe rules. Only the exact pinned
+registrations in the current recovery generation are included. No discovery
+of unrelated local runs, inherited runs or automatically created PRs. Review
+additional PR registrations individually. Remove the file to stop new reads.
+`overview` jobs responses can include 16 run summaries with status-only graphs;
+`before` pages backward by admission number. These are stored run projections,
+not reissued verdicts. The original followed check remains the only source of
+latest-job reports and logs. No new mutation rights or public endpoint.
+
+With `"durations":true` in that same owner history grant, a run detail page
+may request elapsed times for one run on the authorized history page. The
+controller replays its timing journal and verifies attempt proofs. It returns
+only run and stage elapsed milliseconds, not attempt records or native metrics.
+Run time starts at admission. A stage spans its first assignment to the end of
+its last assigned or bound attempt, counting overlapping work once. Stages
+may overlap each other. Stages with no attempts have no duration. A regressed
+clock suppresses the timing projection.
+
+With `job_times: true` on the same duration request, each visible job that
+ran also gets its own worker-assigned time. This sums assigned and bound
+intervals across attempts, excluding queue time and retry waits. A job that
+was blocked or reused has no execution time on that run.
+
+### Optional anonymous dashboard access
+
+Overview, All runs and check links use the same routes and components with
+or without a session. `/#signin` goes directly to login. Use the exact nginx
+configuration in `workspace.nginx.conf`. The browser requests the anonymous
+projection with `GET /api/v1/views/check` without credentials once a minute.
+It accepts no body, credentials or session scope. With `durations: true` in
+this same grant, `Danube-Timing: RUN_ID` requests verified stage and job
+elapsed times for one of the currently published checks only. Omit the flag
+to keep timing details private. The existing
+POST on that same resource still requires authentication and scope. Responses
+are no-store.
+
+Default off. An operator must decide to publish a **public** repository's
+results separately from all private access grants. Put `public-status.json`
+in controller state (owner-only regular file, 0600, max 4096 bytes):
+
+```json
+{"publish_graph":true,"origin":"https://ci.example.org","repository":{"id":123,"name":"example/widget"},"pipeline":"build","validators":[{"registration":"ci","activation":"FULL_ACTIVATION_DIGEST"}]}
+```
+
+List up to eight exact branch or PR activations. Newly discovered PRs do
+not opt in automatically. Both repository name and ID must match. A missing,
+paused, or changed activation suppresses anonymous access. It shows up to 12 of the
+last 32 reporting intents, only confirmed GitHub results in the current
+recovery generation. `publish_graph` explicitly publishes run numbers and IDs, check links
+(registration, activation and commit), branch, PR number, revision, conclusion,
+start and finish times, stage labels, job names, dependencies and outcomes.
+No local runs, later retries, attempt IDs, source digests, diagnostics or
+controls. Existing aggregate-only configurations must opt in explicitly.
+Remove the file **before** making a repository private; the controller does
+not query GitHub for visibility changes. Removing the file stops new reads,
+not copies of previously published information.

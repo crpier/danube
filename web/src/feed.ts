@@ -22,6 +22,8 @@ export type ReportTransport = (mode: Transport) => void
 export type Receive = (packet: unknown) => string | void
 export interface Source {
   readonly managementAvailable: boolean
+  publicStatus?(signal: AbortSignal, timing?: string): Promise<unknown>
+  publicEnabled?(): boolean
   githubLogin?(): boolean
   revokeGithubSessions?(signal: AbortSignal): Promise<void>
   signedLogin?(step: "challenge" | "sign-in", body: unknown, signal: AbortSignal): Promise<unknown>

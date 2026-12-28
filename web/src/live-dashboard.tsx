@@ -1,41 +1,188 @@
-import { createMemo, createSignal, For, onSettled, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js"
 import { InkMasks } from "./blood-marks"
 import { InkMotion, PageInk } from "./blood-ink"
 import { ThemeButton, theme } from "./theme"
 import { Badge, DanubeMark, Dot, Icon, label } from "./ui"
 import { DependencyGraph, layout } from "./run"
 import { edgeState } from "./edge-state"
-import { linkedCheck, matchesLink, latestJobs, type Activity, type LatestJobs } from "./validation-values"
+import {
+  runDurations,
+  linkedCheck,
+  matchesLink,
+  type Activity,
+  publishedChecks,
+  type DashboardTip as Tip,
+  type DashboardPage as LatestJobs,
+} from "./validation-values"
 import type { Session } from "./contracts"
 import type { Source } from "./feed"
+import {
+  elapsed,
+  fetchJobs,
+  requestTiming,
+  OverviewCard,
+  pipelineTitle,
+  runsHref,
+  RunList,
+  pastHref,
+  runHref as href,
+  SourceLinks,
+  tipKey,
+} from "./live-overview"
 import { Evidence } from "./signed-evidence"
 
-type Tip = NonNullable<Activity["branches"][number]["latest"]>
-type Viewer = { source: Source; signal: AbortSignal; viewer: Session }
+type Viewer = { source: Source; signal: AbortSignal; viewer?: Session }
 const name = (id: string) => id.replace(/^pr-(\d+)-[a-f0-9]{64}$/, "Pull request #$1")
-const href = (tip: Tip) =>
-  `#check/${tip.subject.registration}/${tip.subject.activation}/${tip.subject.commit}`
+
+const jobSuffix = /\/job\/([a-z0-9][a-z0-9-]{0,95})$/
 
 // Only the granted branch snapshot is polled. Hash navigation doesn't require
 // exposing any additional HTTP routes or a global activity subscription.
-export function LiveDashboard(p: Viewer & { view: Activity | undefined; message: string }) {
+export function LiveDashboard(p: Viewer & { view?: Activity; message?: string }) {
+  const [published, setPublished] = createSignal<ReturnType<typeof publishedChecks.parse>>()
+  const [failed, setFailed] = createSignal(false)
+  const available = () => (p.viewer ? p.view : published())
+  const message = () =>
+    p.message ?? (failed() ? "Checks unavailable. Retrying in a minute." : "Loading checks…")
+  onSettled(() => {
+    if (p.viewer) return
+    const request = new AbortController()
+    const signal = AbortSignal.any([request.signal, p.signal])
+    let timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const value = publishedChecks.parse(await p.source.publicStatus?.(signal))
+        if (signal.aborted) return
+        setPublished((old) => (JSON.stringify(old) === JSON.stringify(value) ? old : value))
+        setFailed(false)
+      } catch {
+        if (!signal.aborted) {
+          setPublished(undefined)
+          setFailed(true)
+        }
+      }
+      if (!signal.aborted) timer = setTimeout(refresh, 60000)
+    }
+    void refresh()
+    return () => {
+      clearTimeout(timer)
+      request.abort()
+    }
+  })
   const [hash, setHash] = createSignal(location.hash)
   const [filter, setFilter] = createSignal("")
   const [open, setOpen] = createSignal(false)
   const [error, setError] = createSignal(false)
-  let main!: HTMLElement, account!: HTMLDialogElement
-  const org = () => p.viewer.organizations[0]!.name
-  const link = () => linkedCheck(hash())
-  const rows = createMemo(
-    () =>
-      p.view?.directory.registrations.map((v) => {
-        const branch = p.view!.branches.find(
-          (b) => b.validator.activation === v.activation && b.validator.registration === v.registration,
-        )
-        return { ...v, tip: branch?.latest, title: name(v.registration), listedOnly: !branch }
-      }) ?? [],
+  let main!: HTMLElement, account!: HTMLDialogElement, updates!: HTMLDialogElement
+  const org = () => p.viewer?.organizations[0]!.name ?? published()?.org ?? ""
+  const link = () => linkedCheck(hash().replace(jobSuffix, ""))
+  const rows = createMemo(() =>
+    !p.viewer
+      ? published()?.tip
+        ? [
+            {
+              ...published()!.tip!.subject,
+              tip: published()!.tip,
+              title: published()!.page?.graph?.context?.pipeline ?? "",
+              listedOnly: false,
+            },
+          ]
+        : []
+      : (p.view?.directory.registrations.map((v) => {
+          const branch = p.view!.branches.find(
+            (b) => b.validator.activation === v.activation && b.validator.registration === v.registration,
+          )
+          return { ...v, tip: branch?.latest, title: name(v.registration), listedOnly: !branch }
+        }) ?? []),
   )
-  const current = () => rows().find((r) => link() && r.tip && matchesLink(link()!, r.tip.subject))?.tip
+  const latest = () => rows().find((r) => link() && r.tip && matchesLink(link()!, r.tip.subject))?.tip
+  const [retry, reload] = createSignal(0)
+  const [details, setDetails] = createSignal(new Map<string, LatestJobs | null>())
+  const active = createMemo(() => rows().flatMap((r) => (r.tip ? [{ title: r.title, tip: r.tip }] : [])))
+  const route = () =>
+    /^#runs\/([a-z0-9-]+)(?:\/before\/([1-9]\d{0,14}))?(?:\/run\/([a-z0-9-]+))?$/.exec(
+      hash().replace(jobSuffix, ""),
+    )
+  const before = () => Number(route()?.[2] ?? 0)
+  const pageCursor = createMemo(before)
+  const pageFor = (tip: Tip) => (!p.viewer ? published()?.page : (details().get(tipKey(tip)) ?? undefined))
+  const title = (tip: Tip) =>
+    pipelineTitle(pageFor(tip), details().has(tipKey(tip)) ? name(tip.subject.registration) : "Pipeline")
+  const pipeline = () => active().find((r) => r.tip.subject.registration === route()?.[1])?.tip
+  const anchor = () =>
+    pipeline() ??
+    active().find((r) =>
+      pageFor(r.tip)?.history?.items.some(
+        (row) => !row.retry && link() && matchesLink(link()!, row.tip.subject),
+      ),
+    )?.tip
+  const past = () => {
+    const tip = anchor()
+    if (!tip || latest()) return
+    return pageFor(tip)?.history?.items.find((row) =>
+      route()?.[3]
+        ? row.tip.run === route()![3]
+        : !row.retry && link() && matchesLink(link()!, row.tip.subject),
+    )
+  }
+  const current = () => latest() ?? past()?.tip
+  const selectedPipeline = () => latest() ?? anchor()
+  const selectedNumber = () => {
+    const tip = selectedPipeline()
+    return tip && pageFor(tip)?.history?.items.find((row) => row.tip.run === current()?.run)?.number
+  }
+  const selection = () => (past() && anchor() ? pastHref(anchor()!, past()!, before()) : href(current()!))
+  const selectedPage = createMemo(() => {
+    const row = past()
+    if (row) return { run: row.tip.run, graph: row.graph, jobs: row.jobs }
+    const tip = latest()
+    return tip ? (p.viewer ? details().get(tipKey(tip)) : pageFor(tip)) : undefined
+  })
+  const sidebar = createMemo(() =>
+    rows()
+      .filter((r) => !r.listedOnly)
+      .map((r) => ({ ...r, title: r.tip ? title(r.tip) : r.title })),
+  )
+  // Fetch only the latest scoped job lists, never reports or logs. Keep the
+  // number of concurrent requests bounded even in a large directory.
+  createEffect(
+    createMemo(() => [active(), retry(), pageCursor()] as const),
+    ([items, , cursor]) => {
+      if (!p.viewer?.inspectLatest) return
+      const request = new AbortController()
+      const signal = AbortSignal.any([p.signal, request.signal])
+      const pending = items
+        .slice()
+        .sort((a, b) => Number(b.tip.run === current()?.run) - Number(a.tip.run === current()?.run))
+      setDetails(new Map<string, LatestJobs | null>())
+      async function load() {
+        while (!signal.aborted && pending.length) {
+          const { tip } = pending.shift()!
+          const value = await fetchJobs(p.source, tip, signal, cursor).catch(() => null)
+          if (!signal.aborted)
+            setDetails((previous) =>
+              JSON.stringify(previous.get(tipKey(tip))) === JSON.stringify(value)
+                ? previous
+                : new Map(previous).set(tipKey(tip), value),
+            )
+        }
+      }
+      let timer: ReturnType<typeof setTimeout>
+      async function cycle() {
+        await Promise.all([load(), load()])
+        if (!signal.aborted && items.length)
+          timer = setTimeout(() => {
+            pending.push(...items)
+            void cycle()
+          }, 30000)
+      }
+      void cycle()
+      return () => {
+        clearTimeout(timer)
+        request.abort()
+      }
+    },
+  )
   function close() {
     setOpen(false)
     requestAnimationFrame(() => main.focus({ preventScroll: true }))
@@ -83,24 +230,26 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
             <Icon name="close" />
           </button>
         </div>
-        <a class="home" href="#overview" data-area={!link() ? "current" : undefined}>
+        <a class="home" href="#overview" data-area={!link() && !route() ? "current" : undefined}>
           <Icon name="overview" />
           Overview
         </a>
         <div class="filter">
           <h2>
-            Pipelines <span>{rows().length}</span>
+            Pipelines <span>{sidebar().length}</span>
           </h2>
-          <label>
-            <Icon name="search" />
-            <input
-              type="search"
-              placeholder="Filter pipelines"
-              aria-label="Filter pipelines"
-              value={filter()}
-              onInput={(e) => setFilter(e.currentTarget.value)}
-            />
-          </label>
+          <Show when={sidebar().length > 4}>
+            <label>
+              <Icon name="search" />
+              <input
+                type="search"
+                placeholder="Filter pipelines"
+                aria-label="Filter pipelines"
+                value={filter()}
+                onInput={(e) => setFilter(e.currentTarget.value)}
+              />
+            </label>
+          </Show>
         </div>
         <nav aria-label="Pipelines">
           <details open>
@@ -110,29 +259,24 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
               {org()}
             </summary>
             <For
-              each={rows().filter((r) => r.title.toLowerCase().includes(filter().trim().toLowerCase()))}
+              each={sidebar().filter((r) => r.title.toLowerCase().includes(filter().trim().toLowerCase()))}
               keyed={(r) => r.activation}
-              fallback={<p>{p.view ? "No matching pipelines" : p.message}</p>}
+              fallback={<p>{available() ? "No matching pipelines" : message()}</p>}
             >
               {(r) => (
                 <div class="tree">
-                  <Show
-                    when={r().tip}
-                    fallback={
-                      <div class="leaf" title={r().listedOnly ? "Listed only" : "No check yet"}>
-                        {r().title}
-                      </div>
-                    }
-                  >
+                  <Show when={r().tip} fallback={<div class="leaf">{r().title}</div>}>
                     {(tip) => (
                       <a
                         class="leaf"
-                        href={href(tip())}
-                        data-active={current()?.run === tip().run ? "" : undefined}
+                        href={pageFor(tip())?.history ? runsHref(tip()) : href(tip())}
+                        data-active={selectedPipeline()?.run === tip().run ? "" : undefined}
                       >
-                        <Dot state={tip().state} />
+                        <Icon name="graph" />
                         {r().title}
-                        <span>{tip().subject.commit.slice(0, 7)}</span>
+                        <Show when={pageFor(tip())?.history}>
+                          <span>Runs</span>
+                        </Show>
                       </a>
                     )}
                   </Show>
@@ -159,28 +303,46 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
               <DanubeMark width={25} />
               Overview
             </a>
-            <Icon name="right" />
-            {org()}
-            <Show when={current()}>
+            <Show when={selectedPipeline()}>
               {(tip) => (
                 <>
                   <Icon name="right" />
-                  {name(tip().subject.registration)}
+                  <a href={pageFor(tip())?.history ? runsHref(tip()) : href(tip())}>{title(tip())}</a>
+                  <Show when={current()}>
+                    <Icon name="right" />
+                    <a href={selection()}>
+                      Run {selectedNumber() ? `#${selectedNumber()}` : current()!.run.slice(0, 8)}
+                    </a>
+                  </Show>
                 </>
               )}
             </Show>
           </div>
-          <span class="plain" title={p.view ? "Checking for updates every five seconds" : p.message}>
-            <Icon name="pulse" />
-          </span>
           <button
             class="plain"
-            aria-label="My account"
-            title={p.viewer.actorId}
-            onClick={() => account.showModal()}
+            aria-label="Dashboard updates"
+            title="Dashboard updates"
+            onClick={() => updates.showModal()}
           >
-            <Icon name="user" />
+            <Icon name="pulse" />
           </button>
+          <Show
+            when={p.viewer}
+            fallback={
+              <a href="#signin" class="button">
+                Sign in
+              </a>
+            }
+          >
+            <button
+              class="plain"
+              aria-label="My account"
+              title={p.viewer?.actorId}
+              onClick={() => account.showModal()}
+            >
+              <Icon name="user" />
+            </button>
+          </Show>
           <Show when={!current()}>
             <InkMotion />
           </Show>
@@ -196,10 +358,10 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
             <PageInk path="/" />
           </Show>
           <Show
-            when={p.view}
+            when={available()}
             fallback={
               <p class="page" role="status">
-                {p.message}
+                {message()}
               </p>
             }
           >
@@ -207,84 +369,100 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
               when={current()}
               fallback={
                 <section class="page browse">
-                  <div class="scope">
-                    <h1>Overview</h1>
-                  </div>
-                  <Show when={link()}>
-                    <p role="status">This check is not among your current branch results.</p>
-                  </Show>
-                  <For each={rows().filter((r) => r.tip?.state === "failed")} keyed={(r) => r.activation}>
-                    {(r) => (
-                      <a class="attention" href={href(r().tip!)}>
-                        <Dot state="failed" />
-                        <div>
-                          <small>
-                            {org()} / {r().title}
-                          </small>
-                          <strong>Latest check failed</strong>
+                  <Show
+                    when={pipeline()}
+                    fallback={
+                      <>
+                        <div class="scope">
+                          <h1>Overview</h1>
                         </div>
-                        <code>{r().tip!.subject.commit.slice(0, 12)}</code>
-                        <Icon name="right" />
-                      </a>
-                    )}
-                  </For>
-                  <h2>Pipelines</h2>
-                  <div class="table directory">
-                    <div class="columns">
-                      <span>Pipeline</span>
-                      <span>Latest check</span>
-                      <span>Commit</span>
-                      <span>Run</span>
-                    </div>
-                    <For each={rows()} keyed={(r) => r.activation}>
-                      {(r) => (
-                        <div class="columns">
-                          <Show
-                            when={r().tip}
-                            fallback={
-                              <>
-                                <div class="identity">
-                                  <Icon name="graph" />
-                                  <div>
-                                    <small>{org()}</small>
-                                    <strong>{r().title}</strong>
-                                  </div>
-                                </div>
-                                <span>{r().listedOnly ? "Directory only" : "No check yet"}</span>
-                                <span>—</span>
-                                <span>—</span>
-                              </>
-                            }
-                          >
-                            {(tip) => (
-                              <>
-                                <a class="identity" href={href(tip())}>
-                                  <Icon name="graph" />
-                                  <div>
-                                    <small>{org()}</small>
-                                    <strong>{r().title}</strong>
-                                  </div>
-                                </a>
-                                <div>
-                                  <Badge state={tip().state} />
-                                </div>
-                                <code title={tip().subject.commit}>{tip().subject.commit.slice(0, 12)}</code>
-                                <a class="button" href={href(tip())}>
-                                  View run <Icon name="right" />
-                                </a>
-                              </>
-                            )}
+                        <Show when={link() || route()}>
+                          <p role="status">
+                            {p.viewer?.inspectLatest && active().some((r) => !details().has(tipKey(r.tip)))
+                              ? "Looking up check…"
+                              : "This check is not among your current branch results."}
+                          </p>
+                        </Show>
+                        <For each={active()} keyed={(r) => r.tip.subject.activation}>
+                          {(row) => (
+                            <OverviewCard
+                              title={title(row().tip)}
+                              tip={row().tip}
+                              page={pageFor(row().tip)}
+                              retry={() => reload((n) => n + 1)}
+                              inspect={!p.viewer || !!p.viewer.inspectLatest}
+                              unavailable={details().get(tipKey(row().tip)) === null}
+                            />
+                          )}
+                        </For>
+                        <For each={sidebar().filter((r) => !r.tip)} keyed={(r) => r.activation}>
+                          {(r) => <p>{r().title} · No check yet</p>}
+                        </For>
+                        <Show when={!sidebar().length}>
+                          <p>No pipelines to follow.</p>
+                        </Show>
+                      </>
+                    }
+                  >
+                    {(tip) => (
+                      <>
+                        <div class="scope">
+                          <h1 class="pipeline-name">{title(tip())}</h1>
+                        </div>
+
+                        <Show
+                          when={pageFor(tip())?.history}
+                          fallback={
+                            <p role="status">
+                              {details().has(tipKey(tip())) ? "Run history unavailable" : "Loading runs…"}
+                            </p>
+                          }
+                        >
+                          <Show when={route()?.[3]}>
+                            <p role="status">This run is not on the current page.</p>
                           </Show>
-                        </div>
-                      )}
-                    </For>
-                  </div>
+                          <RunList
+                            tip={tip()}
+                            data={pageFor(tip())!}
+                            before={before()}
+                            timing={{ source: p.source, signal: p.signal, guest: !p.viewer }}
+                          />
+                        </Show>
+                      </>
+                    )}
+                  </Show>
                 </section>
               }
             >
               {(tip) => (
                 <For each={[tip()]} keyed={(t) => `${t.run}/${t.revision}`}>
-                  {(t) => <LiveRun viewer={p.viewer} signal={p.signal} source={p.source} tip={t()} />}
+                  {(t) => (
+                    <LiveRun
+                      viewer={p.viewer}
+                      signal={p.signal}
+                      source={p.source}
+                      tip={t()}
+                      job={hash().match(jobSuffix)?.[1]}
+                      data={!p.viewer || p.viewer.inspectLatest ? selectedPage() : null}
+                      title={title(selectedPipeline()!)}
+                      base={selection()}
+                      number={selectedNumber()}
+                      anchor={selectedPipeline()!}
+                      before={before()}
+                      timing={past() ?? pageFor(t())?.graph?.context}
+                      pull={past()?.pull}
+                      retry={past()?.retry}
+                      runs={
+                        pageFor(selectedPipeline()!)?.history
+                          ? runsHref(selectedPipeline()!, before())
+                          : undefined
+                      }
+                      closeJob={() => {
+                        history.replaceState(null, "", selection())
+                        setHash(location.hash)
+                      }}
+                    />
+                  )}
                 </For>
               )}
             </Show>
@@ -292,42 +470,148 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
         </main>
       </div>
       <dialog
+        aria-label="Dashboard updates"
         ref={(el) => {
-          account = el
+          updates = el
         }}
-        aria-label="Account and sessions"
       >
         <div class="title">
-          <h2>{p.viewer.actorId}</h2>
-          <button class="plain dismiss" aria-label="Close" onClick={() => account.close()}>
+          <h2>Dashboard updates</h2>
+          <button class="plain dismiss" aria-label="Close" onClick={() => updates.close()}>
             <Icon name="close" />
           </button>
         </div>
-        <p>Signed in with GitHub · {org()}</p>
-        <button class="button" onClick={() => void p.source.signOut(p.signal).catch(() => setError(true))}>
-          Sign out
-        </button>{" "}
-        <button
-          class="button"
-          onClick={() => {
-            if (confirm("Sign out of all Danube sessions started with GitHub?"))
-              void p.source.revokeGithubSessions?.(p.signal).catch(() => setError(true))
-          }}
-        >
-          Sign out on all devices
+        <p>
+          {available()
+            ? p.viewer
+              ? "Checking for branch changes every five seconds."
+              : "Checking for published results every minute."
+            : message()}
+        </p>
+        <p>Each branch shows the original check. Later retries don’t replace its result.</p>
+        <button class="button" onClick={() => location.reload()}>
+          Reload dashboard
         </button>
-        <Show when={error()}>
-          <p role="alert">Sign-out failed. Try again.</p>
-        </Show>
       </dialog>
+      <Show when={p.viewer}>
+        <dialog
+          ref={(el) => {
+            account = el
+          }}
+          aria-label="Account and sessions"
+        >
+          <div class="title">
+            <h2>{p.viewer?.actorId}</h2>
+            <button class="plain dismiss" aria-label="Close" onClick={() => account.close()}>
+              <Icon name="close" />
+            </button>
+          </div>
+          <p>Signed in with GitHub · {org()}</p>
+          <button class="button" onClick={() => void p.source.signOut(p.signal).catch(() => setError(true))}>
+            Sign out
+          </button>{" "}
+          <button
+            class="button"
+            onClick={() => {
+              if (confirm("Sign out of all Danube sessions started with GitHub?"))
+                void p.source.revokeGithubSessions?.(p.signal).catch(() => setError(true))
+            }}
+          >
+            Sign out on all devices
+          </button>
+          <Show when={error()}>
+            <p role="alert">Sign-out failed. Try again.</p>
+          </Show>
+        </dialog>
+      </Show>
     </div>
   )
 }
 
-function LiveRun(p: Viewer & { tip: Tip }) {
-  const [page, setPage] = createSignal<LatestJobs>()
-  const [message, setMessage] = createSignal("Loading jobs…")
-  const [selected, select] = createSignal<string>()
+function LiveRun(
+  p: Viewer & {
+    tip: Tip
+    title: string
+    base: string
+    runs?: string
+    number?: number
+    anchor: Tip
+    before: number
+    timing?: { started: string; finished?: string }
+    pull?: number
+    retry?: boolean
+    job?: string
+    closeJob: () => void
+    data: LatestJobs | null | undefined
+  },
+) {
+  const page = () => p.data
+  const message = () =>
+    p.viewer && !p.viewer.inspectLatest
+      ? "Job details not shared"
+      : p.data === null
+        ? "Jobs unavailable. Reload to check the latest result."
+        : "Loading jobs…"
+  const [duration, setDuration] = createSignal<ReturnType<typeof runDurations.parse>>()
+  const [tick, setTick] = createSignal(0)
+  const [waiting, setWaiting] = createSignal(false)
+  const live = () => p.tip.state === "pending"
+  const total = () => {
+    const source = p.timing
+    if (duration()) return duration()!.milliseconds + tick()
+    if (!source?.finished) return
+    const ms = Date.parse(source.finished) - Date.parse(source.started)
+    if (ms >= 0) return ms
+  }
+  createEffect(
+    createMemo(() => p.number),
+    (number) => {
+      setDuration(undefined)
+      setTick(0)
+      setWaiting(!!number)
+      if (!number) return
+      const request = new AbortController()
+      const signal = AbortSignal.any([p.signal, request.signal])
+      const anchor = p.anchor
+      const tip = p.tip
+      let timer: ReturnType<typeof setInterval>
+      void (async () => {
+        const result = await requestTiming(p.source, !p.viewer, anchor, p.before, tip, signal)
+        if (
+          signal.aborted ||
+          result.run !== tip.run ||
+          result.revision !== tip.revision ||
+          result.jobs?.some((span) => {
+            const job = jobs().get(span.job)
+            return !job || ["reused", "blocked", "waiting"].includes(job.state) || (span.active && !live())
+          }) ||
+          result.stages.some(
+            (s) => !page()?.graph?.stages.some((g) => g.nodes[0]?.id === s.first) || (s.active && !live()),
+          )
+        )
+          return
+        setDuration(result)
+        const start = performance.now()
+        if (live()) timer = setInterval(() => setTick(performance.now() - start), 1000)
+      })()
+        .catch(() => {
+          /* Keep the run usable without optional timing access. */
+        })
+        .finally(() => {
+          if (!signal.aborted) setWaiting(false)
+        })
+      return () => {
+        request.abort()
+        clearInterval(timer)
+      }
+    },
+  )
+  function spanText(span: { milliseconds: number; active: boolean } | undefined) {
+    if (!span) return
+    const ms = span.milliseconds + (span.active ? tick() : 0)
+    return ms < 1000 ? `${Math.floor(ms)}ms` : elapsed(ms)
+  }
+  const selected = () => p.job
   const buttons = new Map<string, HTMLButtonElement>()
   const jobs = createMemo(
     () =>
@@ -346,34 +630,25 @@ function LiveRun(p: Viewer & { tip: Tip }) {
   const picked = () => jobs().get(selected() ?? "")
   const graph = createMemo(() => page()?.graph && layout(page()!.graph!.stages))
   function pick(id: string) {
-    select(id)
-    requestAnimationFrame(() => {
-      const panel = document.querySelector<HTMLElement>(".live-dashboard .inspector")
-      panel?.focus({ preventScroll: true })
-      panel?.scrollIntoView({ block: "nearest" })
-    })
+    location.hash = `${p.base}/job/${id}`
   }
   function close() {
-    buttons.get(selected() ?? "")?.focus()
-    select(undefined)
+    const previous = selected()
+    p.closeJob()
+    requestAnimationFrame(() => buttons.get(previous ?? "")?.focus())
   }
-  onSettled(() => {
-    const request = new AbortController()
-    const signal = AbortSignal.any([p.signal, request.signal])
-    const { subject, run } = p.tip
-    void (async () => {
-      try {
-        const value = latestJobs.parse(
-          await p.source.signedEvidence?.({ subject, job: "", read: { kind: "jobs", run } }, signal),
-        )
-        if (value.run !== run) throw Error("Unexpected run")
-        if (!signal.aborted) setPage(value)
-      } catch {
-        if (!signal.aborted) setMessage("Jobs unavailable. Return to Overview to check the latest result.")
-      }
-    })()
-    return () => request.abort()
-  })
+  createEffect(
+    () => picked()?.id,
+    (id) => {
+      if (!id) return
+      const frame = requestAnimationFrame(() => {
+        const panel = document.querySelector<HTMLElement>(".live-dashboard .inspector")
+        panel?.focus({ preventScroll: true })
+        panel?.scrollIntoView({ block: "nearest" })
+      })
+      return () => cancelAnimationFrame(frame)
+    },
+  )
   return (
     <div
       onKeyDown={(e) => {
@@ -382,20 +657,34 @@ function LiveRun(p: Viewer & { tip: Tip }) {
     >
       <section class="run-head">
         <div class="title">
-          <h1>{name(p.tip.subject.registration)}</h1>
+          <h1 class="pipeline-name">{p.title}</h1>
           <Badge state={p.tip.state} />
-        </div>
-        <div class="meta">
-          <Show when={page()?.graph}>
-            {(g) => (
-              <span>
-                <Icon name="branch" />
-                {g().branch}
-              </span>
+          <Show when={p.runs}>
+            {(url) => (
+              <a class="button history-back" href={url()}>
+                All runs
+              </a>
             )}
           </Show>
-          <code title={p.tip.subject.commit}>{p.tip.subject.commit.slice(0, 12)}</code>
-          <span title={p.tip.run}>Run {p.tip.run.slice(0, 8)}</span>
+        </div>
+        <div class="meta">
+          <Show when={total() !== undefined}>
+            <span class="total-time">
+              <Icon name="clock" />
+              {live() ? "Elapsed" : "Duration"} <strong>{elapsed(total()!)}</strong>
+            </span>
+          </Show>
+          <Show when={waiting()}>
+            <span role="status">Loading timings…</span>
+          </Show>
+          <Show when={p.retry}>
+            <span>Rerun</span>
+          </Show>
+          <Show when={p.pull} fallback={<SourceLinks tip={p.tip} graph={page()?.graph} />}>
+            <span>PR #{p.pull}</span>
+            <code>{p.tip.subject.commit.slice(0, 8)}</code>
+          </Show>
+          <span title={p.tip.run}>Run {p.number ? `#${p.number}` : p.tip.run.slice(0, 8)}</span>
           <Show when={page()}>
             {(data) => (
               <span>
@@ -442,6 +731,8 @@ function LiveRun(p: Viewer & { tip: Tip }) {
                     : ""
                   : edgeState(j.state === "running" ? "executing" : j.state)
               }
+              stageDuration={(first) => spanText(duration()?.stages.find((s) => s.first === first))}
+              jobDuration={(id) => spanText(duration()?.jobs?.find((j) => j.job === id))}
               nodeLabel={(j) => label(j.state)}
               needs={(entry) => entry.needs}
               current={selected()}
@@ -450,6 +741,9 @@ function LiveRun(p: Viewer & { tip: Tip }) {
               pick={pick}
             />
           )}
+        </Show>
+        <Show when={selected() && !picked()}>
+          <p role="status">This job is not available in the current check.</p>
         </Show>
         <Show keyed when={picked()}>
           {(job) => (
@@ -469,19 +763,25 @@ function LiveRun(p: Viewer & { tip: Tip }) {
                   ].filter((id): id is string => !!id)}
                   keyed={(id) => id}
                   fallback={
-                    <p>{job.state === "blocked" ? "Blocked by an earlier job." : "No completed attempts."}</p>
+                    <p>
+                      {job.state === "blocked"
+                        ? "Blocked by an earlier job."
+                        : !p.viewer
+                          ? "Status only"
+                          : "No completed attempts."}
+                    </p>
                   }
                 >
                   {(id, i) => (
                     <section>
                       <strong title={id()}>Attempt {i() + 1}</strong>
-                      <Show when={job.access === "inspection"} fallback={<p>Status only</p>}>
+                      <Show when={p.viewer && job.access === "inspection"} fallback={<p>Status only</p>}>
                         <Evidence
                           source={p.source}
                           signal={p.signal}
                           run={p.tip.run}
                           tip={p.tip}
-                          org={p.viewer.organizations[0]!.id}
+                          org={p.viewer!.organizations[0]!.id}
                           job={job.id}
                           attempt={id()}
                         />

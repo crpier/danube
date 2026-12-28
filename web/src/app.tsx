@@ -1,3 +1,4 @@
+import { LiveDashboard } from "./live-dashboard"
 import { PageInk, InkMotion } from "./blood-ink"
 import { InkMasks } from "./blood-marks"
 import { ThemeButton } from "./theme"
@@ -581,6 +582,9 @@ function Shell(p: { children: JSX.Element; tools: JSX.Element }) {
 type AppProps = { source: Source; tools?: () => JSX.Element }
 export function App(p: AppProps) {
   const [access, set] = createSignal<Session | string>("Loading")
+  const dashboardRoute = () => !["#signin", "#github-return", "#github-denied"].includes(location.hash)
+  const [landing, setLanding] = createSignal(dashboardRoute())
+  const board = () => access() === "Sign in required" && landing() && p.source.publicEnabled?.()
   let lifetime = new AbortController()
   const root = new AbortController()
   async function reset() {
@@ -592,13 +596,17 @@ export function App(p: AppProps) {
       const raw = await p.source.session(signal)
       if (signal.aborted) return
       const error = problem.safeParse(raw)
-      if (!error.success && ["#github-return", "#github-denied"].includes(location.hash)) history.replaceState(null, "", "/")
+      if (!error.success && ["#github-return", "#github-denied"].includes(location.hash))
+        history.replaceState(null, "", "/")
       set(error.success && error.data.status === 401 ? "Sign in required" : session.parse(raw))
     } catch {
       if (!signal.aborted) set("Session unavailable")
     }
   }
   onSettled(() => {
+    window.addEventListener("hashchange", () => setLanding(dashboardRoute()), {
+      signal: root.signal,
+    })
     p.source.onReset(root.signal, reset)
     void reset()
     return () => {
@@ -615,43 +623,69 @@ export function App(p: AppProps) {
       keyed
       when={viewer()}
       fallback={
-        <main class={access() === "Sign in required" && p.source.githubLogin?.() ? "page provider-page" : "page"}>
-          <PageInk />
-          <InkMotion />
-          <ThemeButton />
-          <strong class="wordmark">
-            <DanubeMark width={28} /> Danube
-          </strong>
-          <Show when={access() === "Sign in required" && p.source.githubLogin?.()} fallback={<h1>{String(access())}</h1>}>
-            <section class="github-login">
-              <DanubeMark width={60} />
-              <h1>Sign in to Danube</h1>
-              <Show when={location.hash === "#github-denied"}>
-                <p role="alert">GitHub sign-in didn’t finish. Try again with the GitHub account linked to this workspace.</p>
-              </Show>
-              <Show when={location.hash === "#github-return"}>
-                <p role="alert">Your workspace access couldn’t be confirmed. Ask your operator to check your membership.</p>
-              </Show>
-              <a class="github-continue" href="/auth/github/start">Continue with GitHub</a>
-              <details>
-                <summary>Use a signing key instead</summary>
-                <SignedLogin source={p.source} signal={lifetime.signal} reset={reset} />
-              </details>
-            </section>
-          </Show>
-          <Show when={!p.tools && access() !== "Loading" && !(access() === "Sign in required" && p.source.githubLogin?.())}>
+        <Show when={!board()} fallback={<LiveDashboard source={p.source} signal={lifetime.signal} />}>
+          <main
+            class={
+              access() === "Sign in required" && p.source.githubLogin?.() ? "page provider-page" : "page"
+            }
+          >
+            <PageInk />
+            <InkMotion />
+            <ThemeButton />
+            <strong class="wordmark">
+              <DanubeMark width={28} /> Danube
+            </strong>
             <Show
-              when={access() === "Sign in required" && p.source.signedLogin}
-              fallback={<p>Verify your session with the installation, then retry.</p>}
+              when={access() === "Sign in required" && p.source.githubLogin?.()}
+              fallback={<h1>{String(access())}</h1>}
             >
-              <SignedLogin source={p.source} signal={lifetime.signal} reset={reset} />
+              <section class="github-login">
+                <DanubeMark width={60} />
+                <h1>Sign in to Danube</h1>
+                <Show when={location.hash === "#github-denied"}>
+                  <p role="alert">
+                    GitHub sign-in didn’t finish. Try again with the GitHub account linked to this workspace.
+                  </p>
+                </Show>
+                <Show when={location.hash === "#github-return"}>
+                  <p role="alert">
+                    Your workspace access couldn’t be confirmed. Ask your operator to check your membership.
+                  </p>
+                </Show>
+                <a class="github-continue" href="/auth/github/start">
+                  Continue with GitHub
+                </a>
+                <details>
+                  <summary>Use a signing key instead</summary>
+                  <SignedLogin source={p.source} signal={lifetime.signal} reset={reset} />
+                </details>
+              </section>
             </Show>
-            <button class="button" onClick={() => void reset()}>
-              Retry session
-            </button>
-          </Show>
-          {p.tools?.()}
-        </main>
+            <Show
+              when={
+                !p.tools &&
+                access() !== "Loading" &&
+                !(access() === "Sign in required" && p.source.githubLogin?.())
+              }
+            >
+              <Show
+                when={access() === "Sign in required" && p.source.signedLogin}
+                fallback={<p>Verify your session with the installation, then retry.</p>}
+              >
+                <SignedLogin source={p.source} signal={lifetime.signal} reset={reset} />
+              </Show>
+              <button class="button" onClick={() => void reset()}>
+                Retry session
+              </button>
+            </Show>
+            <Show when={access() === "Sign in required" && p.source.publicEnabled?.()}>
+              <a class="public-return" href="#overview">
+                Back to Overview
+              </a>
+            </Show>
+            {p.tools?.()}
+          </main>
+        </Show>
       }
     >
       {(v) => {

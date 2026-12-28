@@ -24,6 +24,7 @@ priv fn manage_sessions(state: std.sync.Mutex<CheckSessions>, req: http.Request)
     if action is .RevokePerson { person } {
         if !flow.token(person.name) { return http.Response.status(400) }
         let wall = std.sys.Clock.wall().ns
+        if !end_devices(.Person(person.clone()),wall) { return http.Response.status(503) }
         let ids = end_sessions(state,.Person(person.clone()),"",std.sys.Clock.now(),wall)
         if (try record_endings(ids,.RevokePerson,wall,.None)).is_err() { return http.Response.status(503) }
         return http.Response.json(200,flow.SessionReceipt { sessions:[],revoked_person:.Some(person.clone()) })
@@ -31,6 +32,7 @@ priv fn manage_sessions(state: std.sync.Mutex<CheckSessions>, req: http.Request)
     if action is .Revoke { id } {
         if !flow.digest(id) { return http.Response.status(400) }
         let wall = std.sys.Clock.wall().ns
+        if !end_devices(.Handle(id.clone()),wall) { return http.Response.status(503) }
         let ids = end_sessions(state,.Handle(id.clone()),"",std.sys.Clock.now(),wall)
         if (try record_endings(ids,.Revoke,wall,.None)).is_err() { return http.Response.status(503) }
         return http.Response.json(200,flow.SessionReceipt { sessions:[],revoked:id.clone() })

@@ -1,0 +1,705 @@
+.live-dashboard .check-card,
+.live-dashboard .other-pipelines {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  box-shadow: 0 2px 6px #00000006;
+}
+.live-dashboard .check-card {
+  padding: 20px 24px 22px;
+  position: relative;
+}
+.live-dashboard .check-card + .check-card {
+  margin-top: 14px;
+}
+.live-dashboard .check-lead,
+.live-dashboard .check-title,
+.live-dashboard .source-links,
+.live-dashboard .source-links :is(span, a),
+.live-dashboard .trigger,
+.live-dashboard .job-rollup,
+.live-dashboard .job-links,
+.live-dashboard .job-links a,
+.live-dashboard .other-pipelines div,
+.live-dashboard .other-pipelines a,
+.live-dashboard .check-time span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.live-dashboard .check-lead {
+  gap: 18px 30px;
+}
+.live-dashboard .check-origin {
+  flex: 1;
+  min-width: 0;
+}
+.live-dashboard .check-title {
+  gap: 12px;
+}
+.live-dashboard .check-title > a:first-child {
+  font-size: 20px;
+  color: var(--ink);
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+.live-dashboard .check-title .run-number {
+  color: var(--sub);
+  font: 12px var(--mono);
+}
+.live-dashboard .trigger,
+.live-dashboard .check-time,
+.live-dashboard .job-rollup,
+.live-dashboard .other-pipelines span {
+  font-size: 13px;
+  color: var(--sub);
+}
+.live-dashboard .trigger {
+  margin-top: 6px;
+  gap: 6px 14px;
+}
+.live-dashboard .source-links {
+  gap: 6px 16px;
+  font-size: 13px;
+}
+.live-dashboard .source-links :is(a, span),
+.live-dashboard .other-pipelines a {
+  gap: 5px;
+  font-weight: 550;
+  min-height: 26px;
+}
+.live-dashboard .source-links .icon,
+.live-dashboard .other-pipelines a .icon,
+.live-dashboard .check-time .icon {
+  width: 15px;
+  height: 15px;
+}
+.live-dashboard :is(.source-links, .check-title, .other-pipelines) a:is(:hover, :focus-visible) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: var(--accent);
+}
+.live-dashboard .check-time {
+  display: grid;
+  justify-items: end;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.live-dashboard .check-time span {
+  gap: 5px;
+}
+.live-dashboard .job-rollup {
+  gap: 6px 15px;
+  border-top: 1px solid var(--border);
+  padding-top: 15px;
+  margin-top: 16px;
+}
+.live-dashboard .job-rollup strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.live-dashboard .job-links {
+  margin-top: 10px;
+}
+.live-dashboard .job-links a {
+  background: var(--faint);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.35;
+  border-radius: 7px;
+  min-height: 34px;
+  padding: 6px 10px;
+  overflow-wrap: anywhere;
+  gap: 7px;
+}
+.live-dashboard .job-links a[data-result="failed"] {
+  color: var(--red);
+  background: var(--rose);
+  border-color: color-mix(in srgb, var(--red) 40%, var(--border));
+  font-weight: 600;
+}
+.live-dashboard .job-links a[data-result="blocked"] {
+  color: var(--sub);
+  border-style: dashed;
+  background: transparent;
+}
+.live-dashboard .blocked-mark {
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  background: linear-gradient(-45deg, transparent 44%, currentColor 45% 55%, transparent 56%);
+}
+.live-dashboard .job-links a:is(:hover, :focus-visible) {
+  border-color: currentColor;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.live-dashboard .other-pipelines div {
+  gap: 8px 12px;
+  padding: 14px 22px;
+}
+.live-dashboard .other-pipelines div + div {
+  border-top: 1px solid var(--border);
+}
+.live-dashboard .other-pipelines span {
+  margin-left: auto;
+}
+.live-dashboard .other-pipelines strong {
+  font-weight: 550;
+}
+.live-dashboard .other-pipelines div > .icon {
+  color: var(--sub);
+}
+.live-dashboard .other-pipelines a {
+  font-size: 14px;
+}
+@container (max-width:760px) {
+  .live-dashboard .check-card {
+    padding: 16px;
+  }
+  .live-dashboard .check-origin {
+    flex-basis: 100%;
+  }
+  .live-dashboard .check-lead {
+    gap: 10px;
+  }
+  .live-dashboard .check-time {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    flex: 1;
+    min-width: 120px;
+  }
+  .live-dashboard .check-title {
+    gap: 6px 9px;
+  }
+  .live-dashboard .job-links {
+    gap: 6px;
+  }
+  .live-dashboard .job-links a {
+    min-height: 38px;
+  }
+  .live-dashboard .other-pipelines div {
+    padding: 12px 16px;
+  }
+  .live-dashboard .other-pipelines span {
+    margin-left: 0;
+  }
+}
+.blood .live-dashboard :is(.check-card, .other-pipelines) {
+  background: var(--faint);
+}
+.blood .live-dashboard .job-links a:not([data-result="failed"]) {
+  background: var(--nav-field);
+}
+.live-dashboard .change-title {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 7px;
+  line-height: 1.45;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 510;
+}
+.live-dashboard .change-title .icon {
+  width: 13px;
+  height: 13px;
+  vertical-align: middle;
+  color: var(--link);
+}
+.live-dashboard .change-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: var(--link);
+}
+.live-dashboard .check-time time {
+  text-align: right;
+}
+@container (max-width:760px) {
+  .live-dashboard .check-time time {
+    text-align: left;
+  }
+}
+.live-dashboard .crumb a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.live-dashboard .pipeline-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 22px 0 12px;
+}
+.live-dashboard .pipeline-bar h2,
+.live-dashboard .run-head .title h1,
+.app.live-dashboard .browse .pipeline-bar h2 {
+  font:
+    650 22px/1.3 "Inter Variable",
+    sans-serif;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+  margin: 0;
+}
+.live-dashboard .pipeline-bar h2 a {
+  color: inherit;
+}
+.live-dashboard .pipeline-bar h2 a:hover {
+  text-decoration: underline;
+}
+.live-dashboard .pipeline-bar span {
+  font-size: 13px;
+  color: var(--sub);
+}
+.live-dashboard .pipeline-bar .button,
+.live-dashboard .history-back {
+  margin-left: auto;
+}
+.live-dashboard .check-title > a:first-child {
+  font-size: 15px;
+  letter-spacing: 0;
+}
+.live-dashboard .pipeline-entry h3 {
+  margin: 24px 0 12px;
+  font-size: 16px;
+  font-weight: 600;
+}
+.live-dashboard .past-runs {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.live-dashboard .past-runs a {
+  display: grid;
+  grid-template-columns: 58px 98px minmax(100px, 1fr) minmax(80px, 1fr) 1fr 90px 160px 16px;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 20px;
+  font-size: 13px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.live-dashboard .past-runs a + a {
+  border-top: 1px solid var(--border);
+}
+.live-dashboard .past-runs a:hover,
+.live-dashboard .past-runs a:focus-visible {
+  background: var(--tint);
+}
+.live-dashboard .past-runs a:hover strong {
+  text-decoration: underline;
+}
+.live-dashboard .past-runs .badge {
+  justify-self: start;
+}
+.live-dashboard .past-runs .run-ref {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.live-dashboard .past-runs :is(.history-duration, time) {
+  text-align: right;
+  color: var(--sub);
+}
+.live-dashboard .past-runs .icon {
+  flex: none;
+}
+.live-dashboard .past-runs strong {
+  color: var(--link);
+}
+.live-dashboard .paging {
+  margin-top: 16px;
+}
+.blood .live-dashboard .past-runs {
+  background: var(--faint);
+}
+@container (max-width:920px) {
+  .live-dashboard .past-runs a {
+    grid-template-columns: 48px 98px 1fr 1fr;
+    gap: 8px 10px;
+    padding: 12px;
+  }
+  .live-dashboard .past-runs a > .icon {
+    display: none;
+  }
+  .live-dashboard .past-runs time {
+    grid-column: span 2;
+  }
+  .live-dashboard .past-runs code {
+    grid-column: span 2;
+  }
+  .live-dashboard .past-runs .history-duration {
+    display: none;
+  }
+}
+@container (max-width:480px) {
+  .live-dashboard .past-runs a {
+    grid-template-columns: 40px 1fr auto;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .live-dashboard .past-runs code {
+    display: none;
+  }
+  .live-dashboard .past-runs .run-ref {
+    grid-column: 1/3;
+  }
+  .live-dashboard .past-runs time {
+    grid-column: 3/4;
+  }
+  .live-dashboard .pipeline-bar span {
+    display: none;
+  }
+}
+
+.live-dashboard .retry-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 550;
+  padding-left: 14px;
+  border-left: 1px solid var(--border);
+}
+.live-dashboard .retry-link > .icon {
+  width: 14px;
+  height: 14px;
+}
+@container (max-width:620px) {
+  .live-dashboard .retry-link {
+    border: 0;
+    padding: 0;
+    flex-basis: 100%;
+  }
+}
+.live-dashboard .run-head .total-time,
+.live-dashboard .stage-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.live-dashboard .total-time strong {
+  color: var(--ink);
+  font-weight: 620;
+}
+.live-dashboard .stage-time {
+  margin-left: 10px;
+  font:
+    500 12px/1.2 "Inter Variable",
+    sans-serif;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--sub);
+  vertical-align: middle;
+}
+.live-dashboard .stage-time .icon {
+  width: 13px;
+  height: 13px;
+}
+.live-dashboard .stage h2 {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  min-width: 0;
+}
+.live-dashboard .stage h2 .stage-time {
+  align-self: baseline;
+}
+@media (max-width: 860px) {
+  .live-dashboard .stage h2 {
+    justify-content: flex-start;
+  }
+}
+.live-dashboard .node > span:nth-child(3) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px 8px;
+  flex-wrap: wrap;
+}
+.live-dashboard .job-time {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.live-dashboard .job-time .icon {
+  width: 13px;
+  height: 13px;
+}
+@media (max-width: 650px) {
+  .live-dashboard .node {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .live-dashboard .node > span:nth-child(3) {
+    grid-column: 2;
+  }
+}
+.live-dashboard .history-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.live-dashboard .history-title h2 {
+  margin: 0;
+}
+.live-dashboard .past-runs.with-stages a {
+  grid-template-columns:
+    48px 98px minmax(100px, 0.7fr) minmax(76px, 0.6fr) 82px minmax(440px, 4fr)
+    78px 150px 16px;
+  gap: 10px;
+  padding: 12px 16px;
+}
+.stage-strip {
+  display: flex;
+  align-items: start;
+  gap: 10px 0;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.stage-stop {
+  flex: 1 0 100px;
+  position: relative;
+  font-size: 12px;
+  line-height: 18px;
+  min-width: 0;
+  display: grid;
+  justify-items: center;
+  overflow-wrap: anywhere;
+}
+.stage-label {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  font-weight: 600;
+  min-width: 0;
+  max-width: 100%;
+}
+.stage-strip .dot,
+.stage-strip .blocked-mark {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+.stage-strip .dot .icon {
+  width: 11px;
+  height: 11px;
+}
+.strip-time,
+.stage-stop[data-status="blocked"],
+.job-elapsed {
+  color: var(--sub);
+}
+.stage-stop[data-status="failed"] .stage-label {
+  color: var(--red);
+}
+.stage-stop + .stage-stop:before {
+  content: "";
+  position: absolute;
+  top: 17px;
+  left: 0;
+  width: 1px;
+  height: 18px;
+  transform: translateY(-50%);
+  background: var(--border);
+}
+@container (max-width:1210px) {
+  .live-dashboard .past-runs.with-stages a {
+    grid-template-columns: 46px 94px 1fr 1fr 1fr 80px 148px 16px;
+  }
+  .with-stages .stage-strip {
+    grid-column: 1/-1;
+    grid-row: 2;
+  }
+  .live-dashboard .past-runs.with-stages .history-duration,
+  .live-dashboard .past-runs.with-stages a > .icon {
+    display: block;
+  }
+  .live-dashboard .past-runs.with-stages :is(code, time) {
+    grid-column: auto;
+  }
+}
+@container (max-width:810px) {
+  .live-dashboard .past-runs.with-stages a {
+    grid-template-columns: 42px 95px 1fr 1fr 75px;
+    font-size: 12px;
+    padding: 12px;
+  }
+  .live-dashboard .past-runs.with-stages :is(.run-event, time),
+  .live-dashboard .past-runs.with-stages a > .icon {
+    display: none;
+  }
+  .live-dashboard .past-runs.with-stages .run-ref {
+    grid-column: auto;
+  }
+}
+@container (max-width:500px) {
+  .live-dashboard .past-runs.with-stages a {
+    grid-template-columns: 40px 86px 1fr 68px;
+    gap: 10px 4px;
+    padding: 12px 8px;
+  }
+  .live-dashboard .past-runs.with-stages code {
+    display: none;
+  }
+  .stage-stop {
+    flex-basis: 50%;
+    justify-items: start;
+    padding-left: 9px;
+  }
+  .stage-stop:nth-child(odd):before {
+    display: none;
+  }
+  .strip-time {
+    padding-left: 18px;
+  }
+}
+@container (max-width:810px) {
+  .live-dashboard .past-runs.with-stages time {
+    display: block;
+    grid-row: 3;
+    grid-column: 3/-1;
+    font-size: 11px;
+  }
+  .live-dashboard .past-runs.with-stages .run-event {
+    display: block;
+    grid-row: 3;
+    grid-column: 1/3;
+    color: var(--sub);
+    font-size: 11px;
+  }
+}
+/* Expanded runs use the full row for job groups, not just the timeline column. */
+.live-dashboard .past-runs.expanded-runs {
+  display: grid;
+  gap: 10px;
+  border: none;
+  background: transparent;
+}
+.live-dashboard .past-runs.expanded-runs a {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 16px 12px;
+  row-gap: 9px;
+}
+.blood .live-dashboard .expanded-runs a {
+  background: var(--faint);
+}
+.live-dashboard .expanded-runs a:is(:hover, :focus-visible) {
+  border-color: var(--accent);
+}
+@container (min-width:1211px) {
+  .live-dashboard .past-runs.expanded-runs a {
+    grid-template-columns: 58px 98px 1fr 1fr 1fr 90px 160px 16px;
+  }
+}
+.expanded-runs .stage-strip {
+  grid-column: 1/-1;
+  grid-row: 2;
+  gap: 10px 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
+}
+.expanded-runs .stage-stop {
+  flex: 1 1 264px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  justify-items: stretch;
+  gap: 5px 8px;
+  padding: 0;
+  font-size: 14px;
+}
+.expanded-runs .stage-stop[data-multiple] {
+  flex-basis: 100%;
+}
+.expanded-runs .stage-stop:before {
+  display: none;
+}
+.expanded-runs .stage-label {
+  gap: 8px;
+}
+.expanded-runs .strip-time {
+  font-size: 13px;
+  font-weight: 550;
+  padding: 0;
+}
+.expanded-runs .stage-stop:not([data-multiple]) :is(.stage-label .dot, .stage-label .blocked-mark) {
+  display: none;
+}
+.expanded-runs .stage-stop:not([data-multiple]) .stage-label {
+  color: var(--sub);
+  font-size: 13px;
+}
+.strip-jobs {
+  grid-column: 1/-1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 264px), 1fr));
+  gap: 5px 8px;
+}
+.history-job {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--faint);
+  border: 1px solid var(--border);
+  font-size: 13px;
+}
+.blood .history-job {
+  background: var(--bg);
+}
+.history-job .job-name {
+  font: 550 13px/1.45 var(--mono);
+  letter-spacing: -0.02em;
+}
+.history-job .job-elapsed {
+  white-space: nowrap;
+  font-weight: 550;
+}
+.history-job[data-status="failed"] {
+  color: var(--red);
+  background: var(--rose);
+  border-color: color-mix(in srgb, var(--red) 40%, var(--border));
+}
+.history-job[data-status="failed"] .job-elapsed {
+  color: inherit;
+}
+.history-job[data-status="blocked"] {
+  border-style: dashed;
+  background: transparent;
+  color: var(--sub);
+}
+.expanded-runs .stage-strip :is(.dot, .blocked-mark) {
+  width: 16px;
+  height: 16px;
+}
+.expanded-runs .stage-strip .dot .icon {
+  width: 13px;
+  height: 13px;
+}
+@container (max-width:810px) {
+  .live-dashboard .past-runs.expanded-runs a {
+    padding: 10px;
+    row-gap: 8px;
+  }
+  .expanded-runs .stage-strip {
+    grid-row: 3;
+    gap: 9px 8px;
+    padding-top: 8px;
+  }
+  .live-dashboard .past-runs.expanded-runs :is(time, .run-event) {
+    grid-row: 2;
+  }
+}

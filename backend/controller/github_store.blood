@@ -1,0 +1,145 @@
+namespace controller
+
+/// Controller-private, disposable, never part of a portable CI backup.
+/// The provider token, cookie value and login grants never enter SQLite.
+priv const GITHUB_DB:str = "github-sessions/readers.db"
+priv const REMEMBER_NS:i64 = 2_592_000_000_000_000
+priv const REMEMBER_SECONDS:u64 = 2592000
+
+@derive(sql.Row)
+priv struct GithubDevice {
+    bearer:str, binding:str, scope:str, person:str, organization:str, periods:str, touched:i64, expires:i64,
+}
+priv enum DeviceOp {
+    Read(str), Issue { device:GithubDevice, asserted:i64 }, Rotate { prior:str, device:GithubDevice },
+    End(SessionTarget),
+}
+
+priv fn device_live(d:GithubDevice, binding:str, now:i64) -> bool {
+    d.binding == binding && flow.digest(d.bearer) && flow.digest(d.scope) && d.touched > 0 &&
+        d.touched <= now && now < d.expires && d.expires-d.touched <= REMEMBER_NS
+}
+
+priv fn device_target(target:SessionTarget, d:GithubDevice) -> bool {
+    match target {
+        .Handle(id) => session_id(d.scope) == id,
+        .Person(p) => d.person == p.name,
+        .Context { person,organization } => d.person == person.name && organization == .Some(flow.OrganizationId { name:d.organization.clone() }),
+        .Selected { person,organization,id } => d.person == person.name && session_id(d.scope) == id &&
+            organization == .Some(flow.OrganizationId { name:d.organization.clone() }),
+    }
+}
+
+priv fn device_tables(tx:sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS ended (person TEXT NOT NULL, organization TEXT NOT NULL, cutoff INTEGER NOT NULL, PRIMARY KEY(person,organization))")?
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS devices (bearer TEXT PRIMARY KEY NOT NULL, binding TEXT NOT NULL, scope TEXT NOT NULL UNIQUE, person TEXT NOT NULL, organization TEXT NOT NULL, periods TEXT NOT NULL, touched INTEGER NOT NULL, expires INTEGER NOT NULL)")?
+}
+
+priv fn device_change(tx:sql.Tx, op:DeviceOp, now:i64) -> Option<GithubDevice> needs { sql.Db } fails { sql.Error } {
+    match op {
+        .Read(key) => tx.query_opt<GithubDevice>(sql"SELECT bearer,binding,scope,person,organization,periods,touched,expires FROM devices WHERE bearer=$key")?,
+        .End(target) => {
+            // An unconsumed assertion from before sign-out must not undo it.
+            let person = match target { .Person(p) => p.name.clone(), .Context {person:p,..} => p.name.clone(), _ => "" }
+            let org = match target { .Context {organization:.Some(o),..} => o.name.clone(), _ => "" }
+            if !person.is_empty() && (target is .Person(_) || !org.is_empty()) {
+                let floor = now-60_000_000_000
+                let _ = tx.exec(sql"DELETE FROM ended WHERE cutoff <= $floor")?
+                let _ = tx.exec(sql"INSERT INTO ended VALUES ($person,$org,$now) ON CONFLICT(person,organization) DO UPDATE SET cutoff=max(cutoff,excluded.cutoff)")?
+            }
+            let rows = tx.query_as<GithubDevice>(sql"SELECT bearer,binding,scope,person,organization,periods,touched,expires FROM devices LIMIT 17")?
+            if rows.len() > 16 { fail sql.Error.Decode }
+            for d in rows {
+                if !device_target(target,d) { continue }
+                let key = d.bearer
+                if tx.exec(sql"DELETE FROM devices WHERE bearer=$key")? != 1 { fail sql.Error.Decode }
+            }
+            .None
+        },
+        .Issue { device:d, asserted } => {
+            let key = d.bearer
+            let binding = d.binding
+            let scope = d.scope
+            let person = d.person
+            let org = d.organization
+            let periods = d.periods
+            let expires = d.expires
+            if asserted <= 0 || asserted > now || now-asserted >= 60_000_000_000 || d.touched != now || !device_live(d,binding,now) { fail sql.Error.Decode }
+            if tx.scalar<i64>(sql"SELECT count(*) FROM ended WHERE person=$person AND (organization='' OR organization=$org) AND cutoff >= $asserted")? != 0 { return .None }
+            let _ = tx.exec(sql"DELETE FROM devices WHERE expires <= $now OR binding <> $binding")?
+            if tx.scalar<i64>(sql"SELECT count(*) FROM devices")? >= 16 { return .None }
+            let _ = tx.exec(sql"INSERT INTO devices VALUES ($key,$binding,$scope,$person,$org,$periods,$now,$expires)")?
+            .Some(d.clone())
+        },
+        .Rotate { prior, device:d } => {
+            let key = d.bearer
+            let binding = d.binding
+            let scope = d.scope
+            let expires = d.expires
+            if key == prior || d.touched != now || !device_live(d,binding,now) { fail sql.Error.Decode }
+            if tx.exec(sql"UPDATE devices SET bearer=$key,touched=$now,expires=$expires WHERE bearer=$prior AND binding=$binding AND scope=$scope AND touched <= $now AND expires > $now")? != 1 { return .None }
+            .Some(d.clone())
+        },
+    }
+}
+
+priv fn device_store(op:DeviceOp, now:i64) -> Option<GithubDevice>
+    needs { std.sys.Fs, std.sys.Clock } fails { BackupError, std.sys.IoError, sql.Error } {
+    folder("github-sessions")?
+    let exists = false
+    for path in [GITHUB_DB,"github-sessions/readers.db-wal","github-sessions/readers.db-shm","github-sessions/readers.db-journal"] {
+        match (try std.sys.Fs.lstat(path)) {
+            .Err(e) => if !(e.kind is .NotFound) { fail e.clone() },
+            .Ok(stat) => {
+                if !statefiles.single(stat) || (stat.mode & 0o077u16) != 0 { fail refuse("Unsafe GitHub session store") }
+                if path == GITHUB_DB { exists = true }
+            },
+        }
+    }
+    if !exists && !(op is .Issue { .. }) { return .None }
+    provide { sql.sqlite.Open(GITHUB_DB,busy_ms:250) } {
+        if op is .Read(_) { sql.tx { mut tx:sql.Tx => device_change(tx,op,now)? }? }
+        else {
+            require_database_settings()?
+            sql.tx_write { mut tx:sql.Tx =>
+                if op is .Issue { .. } { device_tables(tx)? }
+                device_change(tx,op,now)?
+            }?
+        }
+    }
+}
+
+priv fn end_devices(target:SessionTarget, now:i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists("github-sessions") ?? return false) { return true }
+    let _ = device_store(.End(target.clone()),now) ?? return false
+    true
+}
+
+test "GitHub device rotation is conditional, scoped, expires exclusively and never revives a signed-out device" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        let key = std.text.repeat("a",64)
+        let binding = std.text.repeat("b",64)
+        let d = GithubDevice { bearer:key.clone(),binding:binding.clone(),scope:std.text.repeat("c",64),person:"ana",organization:"north",
+            periods:"one",touched:1,expires:1+REMEMBER_NS }
+        assert !device_live(d,binding,0) && device_live(d,binding,1) && device_live(d,binding,REMEMBER_NS)
+        assert !device_live(d,binding,d.expires) && !device_live(d,key,1)
+        sql.tx_write { mut tx:sql.Tx =>
+            device_tables(tx)?
+            assert device_change(tx,.Issue {device:d.clone(),asserted:1},1)?.is_some()
+            let other = SessionTarget.Context {person:flow.PersonId { name:"ana" },organization:.Some(flow.OrganizationId {name:"south"})}
+            let _ = device_change(tx,.End(other),2)?
+            assert device_change(tx,.Read(key.clone()),2)?.is_some()
+            let next = d.clone()
+            next.touched = GITHUB_WINDOW+1
+            next.expires += GITHUB_WINDOW
+            next.bearer = std.text.repeat("e",64)
+            let rotate = DeviceOp.Rotate {prior:key.clone(),device:next.clone()}
+            assert device_change(tx,rotate,next.touched)?.is_some()
+            assert device_change(tx,rotate,next.touched)?.is_none()
+            assert device_change(tx,.Read(key.clone()),next.touched)?.is_none()
+            let _ = device_change(tx,.End(.Person(flow.PersonId { name:"ana" })),next.touched)?
+            assert device_change(tx,.Read(next.bearer.clone()),next.touched)?.is_none()
+            assert device_change(tx,.Issue {device:next.clone(),asserted:next.touched-1},next.touched)?.is_none()
+        }?
+    }
+}

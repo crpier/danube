@@ -30,6 +30,7 @@ priv layer LiveReaders(move previews: str): CheckReaders needs { sql.Db, std.sys
         response
     }
     fn browser(meta: http.RequestMeta, req: http.Request, host: str, origin: str, port: i64) -> http.Response {
+        if meta.route_id == WEB_PUBLIC_STATUS { return public_status(checks,req,host,origin) }
         let response = browser_request(checks,meta,req,host,origin,port)
         if meta.route_id == 72 || meta.route_id == WEB_SIGN_OUT { refresh_checks(checks,.Change) }
         response

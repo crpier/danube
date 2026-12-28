@@ -42,24 +42,55 @@ priv fn viewer_origin(state: str) -> str needs { std.sys.Fs } fails { Error } {
     origin
 }
 
-priv fn exchange(repo: snapshots.GitHubRepository, branch: str, receipt: flow.CheckReceipt, token: str, origin: str)
+/// The full activation still binds the external ID and the journal. Never
+/// adopt another registration's check simply because its label matches.
+priv fn check_label(repo:snapshots.GitHubRepository, branch:str, pipeline:str) -> str {
+    let prefix = if pipeline.is_empty() || repo.name.ends_with("/$pipeline") { "Danube CI" } else { "Danube CI - $pipeline" }
+    let target = if repo.pull_request is .Some(pr) { "PR #${pr.number}" }
+        else if !repo.queue_base.is_empty() { "Merge queue" } else { branch.clone() }
+    "$prefix - $target"
+}
+
+priv fn context_query(name:str) -> str {
+    // Registration pipeline and branch are restricted ASCII tokens/refs.
+    std.text.replace(std.text.replace(std.text.replace(name," ","%20"),"#","%23"),"/","%2F")
+}
+
+test "readable branch and pull labels have query-safe exact lookup names" {
+    let repo = snapshots.GitHubRepository { id:123,name:"example/widget" }
+    assert check_label(repo,"main","widget") == "Danube CI - main"
+    assert context_query(check_label(repo,"release/v2","web")) == "Danube%20CI%20-%20web%20-%20release%2Fv2"
+    repo.pull_request = .Some(flow.PullRequest { number:42,base:std.text.repeat("a",40) })
+    assert context_query(check_label(repo,"main","widget")) == "Danube%20CI%20-%20PR%20%2342"
+}
+
+priv fn exchange(repo: snapshots.GitHubRepository, branch: str, pipeline:str, receipt: flow.CheckReceipt, token: str, origin: str)
     -> Option<i64> needs { std.sys.Process, CheckGate } {
     let .Some(c) = repo.connection else { return .None }
     let subject = receipt.verdict.subject
-    let expected = CreateCheck { name:"Danube-${subject.activation}",head_sha:subject.commit.clone(),
+    let expected = CreateCheck { name:check_label(repo,branch,pipeline),head_sha:subject.commit.clone(),
         external_id:receipt.external_id.clone(),status:"completed",
         details_url:if origin.is_empty() || !subject.merge_group.is_empty() { "" } else {
             "$origin/#check/${subject.registration}/${subject.activation}/${subject.commit}"
         },
         conclusion:flow.check_conclusion(receipt.verdict.state) ?? return .None }
     let data = app_request(.Checks { name:repo.name.clone(),commit:subject.commit.clone(),
-        app:c.app,context:expected.name.clone() },token) ?? return .None
+        app:c.app,context:context_query(expected.name) },token) ?? return .None
     let page = std.json.decode<CheckPage>(data) ?? return .None
     // A previous create may have reached GitHub. Even an empty complete
     // listing cannot exclude a late write, so this path never creates.
     if receipt.phase == .Unknown {
-        if page.total_count != 1 || page.check_runs.len() != 1 { return .None }
-        return matching_check(page.check_runs[0],expected,repo.name,c.app)
+        if page.total_count == 1 && page.check_runs.len() == 1 {
+            return matching_check(page.check_runs[0],expected,repo.name,c.app)
+        }
+        if page.total_count != 0 || !page.check_runs.is_empty() { return .None }
+        // A pre-upgrade ambiguous write can only be reconciled, never retried.
+        expected.name = "Danube-${subject.activation}"
+        let prior = app_request(.Checks { name:repo.name.clone(),commit:subject.commit.clone(),
+            app:c.app,context:expected.name.clone() },token) ?? return .None
+        let old = std.json.decode<CheckPage>(prior) ?? return .None
+        if old.total_count != 1 || old.check_runs.len() != 1 { return .None }
+        return matching_check(old.check_runs[0],expected,repo.name,c.app)
     }
     if receipt.phase != .Pending || page.total_count != 0 || !page.check_runs.is_empty() { return .None }
     let reference = observe(repo,branch,subject.merge_group,token) ?? return .None
@@ -87,7 +118,7 @@ pub fn report(state: str, reg: snapshots.Registration, receipt: flow.CheckReceip
     let access = std.json.decode<AppAccess>(raw) ?? fail problem("Unconfirmed GitHub token; it may remain active until expiry")
     defer std.text.zeroize(mut access.token)
     let verified = app_scope(repo,raw,access.token,std.sys.Clock.wall().ns/1_000_000_000,scope)
-    let result: Option<i64> = if verified.is_none() { .None } else { exchange(repo,reg.branch,receipt,access.token,origin) }
+    let result: Option<i64> = if verified.is_none() { .None } else { exchange(repo,reg.branch,reg.pipeline,receipt,access.token,origin) }
     revoke(access.token)?
     if verified.is_none() { fail problem("Cannot verify repository and check permissions; token revoked") }
     result ?? fail problem("GitHub check could not be confirmed; token revoked")

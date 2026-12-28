@@ -1891,15 +1891,22 @@ It cannot eliminate contention on the database, CPU or worker. Lease times,
 signatures, final reservation checks and denial on timeout are unchanged.
 The live supervisor forwards each signed extension directly over a fresh
 private relay socket, without starting a CLI subprocess. The relay and
-worker still validate the route and request. Transient database contention
-during a deadline run read allows two more reads, never a repeated write.
+worker still validate the route and request. On the linked worker, the
+runtime probe and grant verification run concurrently under the worker
+lock. Both must finish before the worker can write a successor; it checks
+for exit, stop and expiry again before writing. Transient database contention
+during a deadline run read or a renewal snapshot allows two more reads,
+never a repeated write. A renewal retries only the affected SQL read while
+the previous permit is live, not signing or worker dispatch.
 A fatal deadline sweep now exits nonzero for `Restart=on-failure`.
 
 Dedicated mode gives ordinary SELECTs two WAL readers in the same pool;
 transactions still use the one writer. The supervisor can send the previous
 permit 1.8 seconds ahead of the boundary. The listener accepts at most two
-seconds of lead for signature preflight and waits without holding a SQL
-transaction. It checks the signed boundary and current reservation again
+seconds of lead for signature and snapshot preflight. It may hash the source
+and template during this request, then reopen each after the boundary and
+require exact byte equality. No snapshot bytes survive the request, and the
+listener waits without holding a SQL transaction. It checks the signed boundary and current reservation again
 before checking live inputs and signing. The worker never receives a grant
 early. The ordinary endpoint still rejects early requests. Upgrade the
 controller before enabling preflight on the supervisor.
@@ -6754,7 +6761,9 @@ The command reports the **original terminal branch, PR or group verdict** for an
 active App registration without imported artifacts. It excludes schedules,
 linked reruns and runs inherited from a backup. The controller determines
 the verdict and destination. The request to GitHub contains the check name
-`Danube-ACTIVATION`, commit, opaque correlation digest, completed status
+`Danube CI - main` or `Danube CI - PR #42` (with the pipeline name
+inserted when it differs from the repository name), commit, opaque
+activation-bound correlation digest, completed status
 and `success`, `failure` or `cancelled`. It includes no logs or checkout
 paths. The CLI exit code describes delivery: 0 confirmed (including a
 failed build), 3 unconfirmed, 2 invalid or unavailable. Read
@@ -6773,7 +6782,10 @@ branch tip or exact PR or queue head and base, and the original verdict. It
 commits `unknown` before the POST.
 The branch can move after observation; the create always names the tested
 SHA. Recovery requires one completed check with the expected App, canonical
-URL, SHA, name, correlation digest and conclusion. An empty listing after a
+URL, SHA, name, correlation digest and conclusion. Existing confirmed checks
+are not renamed. Recovery can still inspect an old `Danube-ACTIVATION` name.
+An existing check on the same SHA with a matching display name blocks a
+second creation, even across activations. An empty listing after a
 possible write never authorizes another POST. This can leave a receipt
 unknown indefinitely, including a crash immediately before sending.
 GitHub limits listings to the latest 1,000 check suites per ref. A confirmed

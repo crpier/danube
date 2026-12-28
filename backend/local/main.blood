@@ -783,8 +783,10 @@ pub fn main() -> u8 {
         }
         if !args.is_empty() && args[0] == "worker" { return worker(args) }
         if !args.is_empty() && args[0] == "connect" && (args.len() < 2 || args[1] != "--repository") {
-            try { return connect_worker(args)? } catch {
-                err => { std.sys.Stdio.eprintln(err.message); return 2 },
+            provide { std.tasks.PoolTasks } {
+                try { return connect_worker(args)? } catch {
+                    err => { std.sys.Stdio.eprintln(err.message); return 2 },
+                }
             }
         }
         if !args.is_empty() && (args[0] == "link-call" || args[0] == "link-serve" || args[0] == "link-pin") {

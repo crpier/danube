@@ -113,8 +113,8 @@ priv fn workspace_check(reader:SignedCheck, roster:flow.Roster, req:http.Request
     http.Response.json(200,WebCheck {verdict:v.clone(),status,access,invited_retry:reader.login.invited_retry})
 }
 
-priv fn workspace_read(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, revision:str, req:http.Request, route:u32, dashboard:bool = false)
-    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier } {
+priv fn workspace_read(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, revision:str, req:http.Request, route:u32, dashboard:bool = false, owner:i64 = 0)
+    -> http.Response needs { std.sys.Process, sql.Db, std.sys.Clock, std.sys.Fs, http.SseHub, AttemptVerifier } {
     let installation = reader.login.installation ?? return http.Response.status(403)
     let org = reader.login.organization ?? return http.Response.status(403)
     let branches = !reader.login.follow.is_empty()
@@ -135,7 +135,7 @@ priv fn workspace_read(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, 
             let cache = BranchBatch {}
             branch_response(state,reader,roster,revision,BrowserCheck {},mut cache)
         } else if branches && route == WEB_EVIDENCE && reader.login.inspect_latest == .Some(true) {
-            latest_evidence(state,reader,roster,req,dashboard) ?? return http.Response.status(503)
+            latest_evidence(state,reader,roster,req,dashboard,owner) ?? return http.Response.status(503)
         } else if !branches && (route == WEB_CHECK || route == WEB_EVIDENCE) && !listing { workspace_check(reader,roster,req,route == WEB_EVIDENCE) }
         else if route == WEB_DIRECTORY && listing { workspace_directory(reader,roster,org,req) }
         else { http.Response.status(403) }
@@ -172,7 +172,7 @@ priv fn workspace_directory(reader:SignedCheck, roster:flow.Roster, org:flow.Org
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.CheckRead }
+priv struct LatestEvidence { subject:flow.ValidationSubject, job:str, read:flow.CheckRead, overview:bool = false, before:i64 = 0, durations:str = "", job_times:bool = false }
 
 @derive(std.Json)
 priv struct LatestJob { status:flow.JobObservation, access:flow.DiagnosticAccess }
@@ -181,11 +181,15 @@ priv struct DashboardNode { id:str, needs:Vec<str> }
 @derive(std.Json)
 priv struct DashboardStage { label:str, nodes:Vec<DashboardNode> = [] }
 @derive(std.Json)
-priv struct DashboardGraph { branch:str, stages:Vec<DashboardStage> = [] }
+priv struct DashboardGraph {
+    branch:str, stages:Vec<DashboardStage> = [],
+    @std.Json(omit_empty) context:Option<DashboardContext> = .None,
+}
 @derive(std.Json)
 priv struct LatestJobs {
     run:str, jobs:Vec<LatestJob> = [],
     @std.Json(omit_empty) graph:Option<DashboardGraph> = .None,
+    @std.Json(omit_empty) history:Option<PipelineHistory> = .None,
 }
 
 /// A partially visible run must not disclose hidden jobs through edges,
@@ -213,8 +217,8 @@ priv fn dashboard_graph(graph:flow.Graph, visible:[LatestJob]) -> Option<Dashboa
 /// Never resolve an arbitrary client-provided commit. Recompute the signed
 /// branch's current admission for every page, then compare both subject and
 /// run. The signed branch window and roster are rechecked by check_request.
-priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, req:http.Request, dashboard:bool)
-    -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster, req:http.Request, dashboard:bool, owner:i64)
+    -> http.Response needs { std.sys.Process, sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
     let denied = http.Response.status(403)
     let q = req.json<LatestEvidence>() ?? return http.Response.status(400)
     let validator = flow.BranchValidator { registration:q.subject.registration.clone(),activation:q.subject.activation.clone() }
@@ -244,7 +248,26 @@ priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck,
                 page.jobs.push(LatestJob { status,access })
             }
         }
-        if dashboard { page.graph = dashboard_graph(run.graph,page.jobs) }
+        if dashboard {
+            page.graph = dashboard_graph(run.graph,page.jobs)
+            if q.overview && page.graph is .Some(visible) {
+                let graph = visible.clone()
+                graph.context = dashboard_context(run,roster,reader.login)
+                if owner > 0 && q.before >= 0 && graph.context is .Some(c) {
+                    page.history = pipeline_history(owner,reader,roster,validator,c,q.before,!q.durations.is_empty())
+                }
+                page.graph = .Some(graph)
+            }
+        }
+        if !q.durations.is_empty() {
+            let history = page.history ?? return denied
+            for row in history.items {
+                if row.tip.run == .Some(q.durations.clone()) {
+                    return duration_response(state,row.tip.subject,row.graph,row.started,row.tip.revision,q.durations,q.job_times)?
+                }
+            }
+            return denied
+        }
         page.jobs.sort_by(|a:LatestJob,b:LatestJob| -> std.Ordering { a.status.job.cmp(b.status.job) })
         return http.Response.json(200,page)
     }

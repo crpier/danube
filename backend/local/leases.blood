@@ -114,18 +114,42 @@ priv fn watch_state(root: str, b: Binding, worker: str, image: str, mut seen: Se
 }
 
 priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<flow.Lease>, mut seen: SeenSandbox) -> Answer
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Problem } {
     let lock = worker_lock(host.dir)?
     defer std.sys.Fs.close_quiet(move lock)
-    let (current,_) = authorize_worker(host.dir,host.root,req)?
+    let (current,_) = enrolled_identity(host.dir,host.root,req)?
     let r = bound_attempt(host.dir,current,bound)?
     let .Some(launch) = r.launch else { fail problem("Missing linked launch") }
     if current.launch_key != host.route.launch_key || current.launch_key.is_empty() || r.phase != .StartIssued ||
         current.budget != host.route.budget ||
         req.version != WORKER_VERSION { fail problem("Inactive linked launch") }
     let dir = "${host.root}/attempts/${bound.container}"
+    // The runtime probe includes a systemd round trip. It is independent of
+    // the controller signature. Join both under the same worker lock before
+    // returning an observation or making a single durable change.
+    scope {
+        let runtime = fork { (try preflight(host.root,current.image)).is_ok() }
+        let observation = try observe_lease(host,bound,current,r,launch,next,mut seen)
+        if !runtime.join_ok() { fail problem("Linked worker runtime preflight failed") }
+        let .Some(prior) = observation? else { return .Exited }
+        if next is .Some(grant) {
+            if present("$dir/result")? { return .Exited }
+            if !flow.renewable(prior,std.sys.Clock.wall().ns) || present("$dir/stop")? {
+                fail problem("Execution lease closed")
+            }
+            write_lease(dir,grant)?
+            return .Ok
+        }
+        .Lease(prior.clone())
+    }
+}
+
+priv fn observe_lease(host: LinkHost, bound: Binding, current: Enrollment, r: WorkerAttempt, launch: flow.Launch,
+    next: Option<flow.Lease>, mut seen: SeenSandbox) -> Option<flow.Lease>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let dir = "${host.root}/attempts/${bound.container}"
     let state = watch_state(host.root,bound,current.id,current.image,mut seen)?
-    if state == "exited" { return .Exited }
+    if state == "exited" { return .None }
     if state != "running" { fail problem("Expected running sandbox") }
     let prior = read_lease(dir,launch)?
     if next is .Some(grant) {
@@ -133,14 +157,8 @@ priv fn worker_lease(host: LinkHost, req: Request, bound: Binding, next: Option<
             fail problem("Invalid lease successor")
         }
         verify_controller(host.dir,current.launch_key,grant,prepared_packet(host.route,r)?)?
-        if present("$dir/result")? { return .Exited }
-        if !flow.renewable(prior,std.sys.Clock.wall().ns) || present("$dir/stop")? {
-            fail problem("Execution lease closed")
-        }
-        write_lease(dir,grant)?
-        return .Ok
     }
-    .Lease(prior)
+    .Some(prior)
 }
 
 /// At most one ordinary polling sleep after an acknowledged extension.

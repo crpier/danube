@@ -271,7 +271,7 @@ priv fn ssh_frame(mut child: std.sys.IoChild, limit: u64, message: str) -> str n
 priv struct LinkHost { root: str, dir: str, client: str, route: LinkRoute, backend: str }
 
 priv fn linked_operation(host: LinkHost, req: Request, mut source: Option<BlockSource>, mut inputs: Option<InputTransfer>, mut seen: SeenSandbox) -> Answer
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
     if input_operation(req.op) {
         source = .None
         return input_operation_reply(host,req,mut inputs)?
@@ -318,7 +318,7 @@ priv fn link_signature(host: LinkHost, purpose: signatures.Purpose, packet: str)
 }
 
 priv fn linked_session(mut child: std.sys.IoChild, host: LinkHost)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
     let route = host.route
     let pin = link_pin(route)?
     child.write_all("$pin\n") ?? fail problem("Worker handshake failed")
@@ -353,7 +353,7 @@ priv fn linked_session(mut child: std.sys.IoChild, host: LinkHost)
 /// Run on the Casket host. Only this process holds the outbound client
 /// key. A reconnect always requires a fresh authenticated SSH connection.
 priv fn connect_worker(args: [str]) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Problem } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Problem } {
     if args.len() != 4 { fail problem("Usage: danube connect NATIVE_DIR ENROLLMENT_DIR CONTROLLER_DIR") }
     let dir = args[2]
     let client = args[3]

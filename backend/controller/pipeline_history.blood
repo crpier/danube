@@ -1,0 +1,109 @@
+namespace controller
+
+/// Separate, installation-local opt-in. Neither directory membership nor a
+/// latest-check grant by itself authorizes reading past runs or PR results.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HistoryGrant {
+    durations:bool = false, user:i64, installation:str, roster:str, pipeline:str, validators:Vec<flow.BranchValidator>,
+}
+@derive(std.Json)
+priv struct PastRun {
+    number:i64, started:str, finished:str, retry:bool, branch:str, pull:i64,
+    tip:flow.ValidationVerdict, jobs:Vec<LatestJob>, graph:DashboardGraph,
+}
+@derive(std.Json)
+priv struct PipelineHistory { items:Vec<PastRun> = [], before:i64 = 0 }
+
+priv fn history_bound(g:HistoryGrant, user:i64, installation:str, revision:str, pipeline:str, anchor:flow.BranchValidator) -> bool {
+    user > 0 && g.user == user && g.installation == installation && g.roster == revision &&
+        flow.token(pipeline) && g.pipeline == pipeline && g.validators.len() <= 8 && g.validators.contains(anchor)
+}
+
+/// The same validated stored projections as the local run list. Never use
+/// this summary as a verdict, a log selector, or an authorization decision.
+priv fn past_page(v:flow.BranchValidator, reg:snapshots.Registration, before:i64, roster:flow.Roster, login:flow.CheckLogin)
+    -> Vec<PastRun> needs { sql.Db } fails { sql.Error } {
+    let pattern = "%\"activation\":\"${v.activation}\"%"
+    sql.tx { mut tx:sql.Tx =>
+        let floor = recovery_floor(read_recovery(tx)?)?
+        let upper = if before == 0 { std.i64.MAX } else { before }
+        let keys = tx.query_as<RunKey>(sql"SELECT id FROM runs WHERE number>$floor AND number<$upper AND graph LIKE $pattern ORDER BY number DESC LIMIT 17")?
+        let rows:Vec<PastRun> = []
+        for key in keys {
+            let id = key.id
+            let run = load(tx,id)? ?? fail sql.Error.Decode
+            let c = run.graph.checkout ?? fail sql.Error.Decode
+            if c.activation != v.activation || !snapshots.matches_checkout(reg,c) || !c.intended.is_empty() ||
+                !c.merge_group.is_empty() || !flow.github_sha(c.subject) { fail sql.Error.Decode }
+            let subject = flow.ValidationSubject { registration:v.registration.clone(),activation:v.activation.clone(),commit:c.subject.clone() }
+            let first = tx.query_one<Recorded>(sql"SELECT rowid AS sequence,revision,request_key,command,attempt,recorded FROM transitions WHERE run=$id AND revision=1")?
+            if first.recorded != run.started { fail sql.Error.Decode }
+            if run.graph.parent.is_empty() {
+                let .Submit { graph,source,key:request,.. } = decode_record(first)? else { fail sql.Error.Decode }
+                if source != run.source || request != flow.check_key(flow.validation_event(subject)) || !keeps_admission(graph,run.graph) { fail sql.Error.Decode }
+            }
+            let jobs:Vec<LatestJob> = []
+            for stage in run.graph.stages {
+                for job in stage.jobs {
+                    if !flow.listed_history_job(roster,login,v,job.id,job.recipe) || jobs.len() >= 16 { fail sql.Error.Usage }
+                    let status = flow.observe_job(id,job.id,run.graph) ?? fail sql.Error.Decode
+                    if !flow.matches_job_status(id,job.id,status) { fail sql.Error.Decode }
+                    jobs.push(LatestJob { status,access:.Status })
+                }
+            }
+            jobs.sort_by(|a:LatestJob,b:LatestJob| -> std.Ordering { a.status.job.cmp(b.status.job) })
+            let graph = dashboard_graph(run.graph,jobs) ?? fail sql.Error.Decode
+            let revision = run.revision
+            let state:flow.ValidationState = match flow.conclusion(run.graph) {
+                .Some(.Succeeded) => .Succeeded, .Some(.Failed) => .Failed, .Some(.Cancelled) => .Cancelled, .None => .Pending,
+            }
+            let finished = if state == .Pending { "" } else { tx.scalar<str>(sql"SELECT recorded FROM transitions WHERE run=$id AND revision=$revision")? }
+            let tip = flow.ValidationVerdict { subject,definition:c.definition.clone(),state,run:.Some(id.clone()),revision,source:run.source.clone() }
+            let pull = if c.pull_request is .Some(pr) { pr.number } else { 0 }
+            rows.push(PastRun { number:run.number,started:run.started.clone(),finished,retry:!run.graph.parent.is_empty(),branch:c.branch.clone(),pull,tip,jobs,graph })
+        }
+        rows
+    }?
+}
+
+priv fn pipeline_history(user:i64, reader:SignedCheck, roster:flow.Roster, anchor:flow.BranchValidator, context:DashboardContext, before:i64, durations:bool)
+    -> Option<PipelineHistory> needs { std.sys.Fs, sql.Db, AttemptVerifier } {
+    let raw = statefiles.private_text("dashboard-history.json",4096) ?? return .None
+    let g = std.json.decode<HistoryGrant>(raw) ?? return .None
+    if durations && !g.durations { return .None }
+    let installation = reader.login.installation ?? return .None
+    if !history_bound(g,user,installation.id,reader.window.roster,context.pipeline,anchor) { return .None }
+    let pin = std.json.decode<PublishedRepository>(statefiles.private_text("dashboard-public.json",512) ?? return .None) ?? return .None
+    if pin.name != context.repository { return .None }
+    let cache:Vec<CheckedValidator> = []
+    let directory = directory_snapshot(mut cache,roster,reader.login,.None,true) ?? return .None
+    let results:Vec<PastRun> = []
+    let seen:Vec<flow.BranchValidator> = []
+    for v in g.validators {
+        if !directory.registrations.contains(v) || seen.contains(v) { return .None }
+        seen.push(v.clone())
+        let (head,reg) = current_registration(v.registration,v.activation) ?? return .None
+        let remote = reg.github ?? return .None
+        if reg.pipeline != g.pipeline || head.paused || !published_repository(pin,remote) || reg.tag.is_some() || !remote.queue_base.is_empty() { return .None }
+        let page = past_page(v,reg,before,roster,reader.login) ?? return .None
+        for row in page { results.push(row.clone()) }
+    }
+    results.sort_by(|a:PastRun,b:PastRun| -> std.Ordering { b.number.cmp(a.number) })
+    let out = PipelineHistory {}
+    for row in results {
+        if out.items.len() == 16 { out.before = out.items[15].number; break }
+        out.items.push(row.clone())
+    }
+    .Some(out)
+}
+
+test "history grant cannot move between owner, installation, roster, pipeline or activation" {
+    let v = flow.BranchValidator { registration:"test",activation:"active" }
+    let g = HistoryGrant { user:1,installation:"site",roster:"head",pipeline:"build",validators:[v.clone()] }
+    assert history_bound(g,1,"site","head","build",v)
+    assert !history_bound(g,2,"site","head","build",v) && !history_bound(g,1,"other","head","build",v)
+    assert !history_bound(g,1,"site","old","build",v) && !history_bound(g,1,"site","head","other",v)
+    v.activation = "other"
+    assert !history_bound(g,1,"site","head","build",v)
+}

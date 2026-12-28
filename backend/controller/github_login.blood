@@ -4,7 +4,10 @@ namespace controller
 /// It can attest a numeric GitHub ID, never select a Danube login or grant.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct GithubBinding { user:i64, roster:str, login:flow.CheckLogin }
+priv struct GithubBinding {
+    user:i64, roster:str, login:flow.CheckLogin,
+    @std.Json(omit_empty) remember:str = "", local_owner:bool = false,
+}
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct GithubGrant { user:i64, issued:i64, origin:str }
@@ -15,6 +18,7 @@ priv fn github_binding(origin:str) -> Option<GithubBinding> needs { std.sys.Fs }
     let raw = statefiles.private_text("github-login.json",4096) ?? return .None
     let b = std.json.decode<GithubBinding>(raw) ?? return .None
     let q = b.login
+    if (!b.remember.is_empty() && !flow.digest(b.remember)) || (b.local_owner && b.remember.is_empty()) { return .None }
     if b.user <= 0 || !flow.digest(b.roster) || origin.is_empty() || q.browser != origin ||
         !flow.valid_check_login(q) || q.inspect_latest != .Some(true) || q.check.is_some() || q.diagnostic.is_some() ||
         q.invited_retry.is_some() || q.directory != .Some(.Registrations) { return .None }
@@ -29,11 +33,7 @@ priv fn github_fresh(g:GithubGrant, b:GithubBinding, revision:str, now:i64) -> b
 priv fn github_claim(state:std.sync.Mutex<CheckSessions>, bearer:str, b:GithubBinding, binding:str,
     roster:flow.Roster, revision:str, deadline:i64) -> Option<SignedCheck>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, sql.Db, AttemptVerifier } {
-    if !flow.digest(bearer) { return .None }
-    let path = "github-grants/$bearer"
-    let raw = statefiles.private_text(path,512) ?? return .None
-    std.sys.Fs.remove(path) ?? return .None
-    let grant = std.json.decode<GithubGrant>(raw) ?? return .None
+    let grant = consume_github(bearer) ?? return .None
     let login = b.login
     if !github_fresh(grant,b,revision,std.sys.Clock.wall().ns) { return .None }
     let identity = flow.check_account(roster,login) ?? return .None
@@ -68,9 +68,9 @@ priv fn github_claim(state:std.sync.Mutex<CheckSessions>, bearer:str, b:GithubBi
 
 priv fn github_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Request, browser:BrowserCheck,
     bearer:str, roster:flow.Roster, revision:str, deadline:i64) -> Option<http.Response>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
     let b = github_binding(browser.origin) ?? return .None
-    if b.roster != revision { return .None }
+    if b.roster != revision || !b.remember.is_empty() { return .None }
     let binding = sha(std.bytes.of_str(std.json.encode(b)))
     let found = std.sync.Mutex.with<CheckSessions,Option<SignedCheck>>(state,|mut store:CheckSessions| -> Option<SignedCheck> {
         for item in store.github {
@@ -115,4 +115,150 @@ test "GitHub identity requires a live assertion for the pinned account, roster a
     g.user = 12
     g.origin = "https://other.example.org"
     assert !github_fresh(g,b,"head",1)
+}
+
+priv fn consume_github(bearer:str) -> Option<GithubGrant> needs { std.sys.Fs } {
+    if !flow.digest(bearer) { return .None }
+    let path = "github-grants/$bearer"
+    let raw = statefiles.private_text(path,512) ?? return .None
+    std.sys.Fs.remove(path) ?? return .None
+    let grant = std.json.decode<GithubGrant>(raw) ?? return .None
+    .Some(grant)
+}
+
+/// Standing read access only for a locally administered personal instance.
+/// Shared, governed, service and delegated rosters cannot opt into this.
+priv fn local_owner(b:GithubBinding, revision:str, record:flow.RosterRecord) -> bool {
+    let r = record.roster
+    if !b.local_owner || !flow.digest(b.remember) || record.installation.is_none() || b.login.installation != record.installation || revision != b.roster || record.guard.is_some() ||
+        record.share_policy != .Some(.Organization) || record.review_scope != .Some(.Organization) || r.login_policy.is_some() ||
+        !r.observers.is_empty() || !r.shares.is_empty() || !r.stops.is_empty() ||
+        r.members.len() != 1 || r.check_organizations.len() != 1 { return false }
+    let m = r.members[0]
+    let org = r.check_organizations[0]
+    m.kind == .Person && m.active && m.id == b.login.person && m.teams.is_empty() &&
+        b.login.organization == .Some(org.id.clone()) && org.members.len() == 1 && org.members[0].active &&
+        org.members[0].person.name == m.id && org.members[0].teams.is_empty() && org.membership_team.is_none() &&
+        org.managed_teams.is_empty() && org.reader_owners.is_empty() && org.share_owners.is_empty() &&
+        org.review_targets.is_empty() && org.review_signers.is_empty()
+}
+
+/// The SQL row is the revocation authority on every request. In-memory
+/// entries only retain the monotonic clock and verified enrollment for
+/// an exact binding; they cannot resurrect a deleted or rotated device.
+priv fn remembered_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Request, browser:BrowserCheck,
+    bearer:str, roster:flow.Roster, deadline:i64, b:GithubBinding) -> Option<http.Response>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
+    let unavailable = http.Response.status(503)
+    let denied = http.Response.status(401)
+    let binding = sha(std.bytes.of_str(std.json.encode(b)))
+    let login = b.login
+    let org = login.organization ?? return .Some(denied)
+    let at = std.sys.Clock.wall().ns
+    let device = device_store(.Read(bearer.clone()),at) ?? return .Some(unavailable)
+    let grant:Option<GithubGrant> = .None
+    if device.is_none() {
+        if browser.workspace != WEB_SESSION { return .None }
+        grant = consume_github(bearer)
+        let .Some(assertion) = grant else { return .None }
+        if !github_fresh(assertion,b,b.roster,at) { return .Some(denied) }
+    }
+    let identity = flow.check_account(roster,login) ?? return .Some(denied)
+    let periods = reader_periods(roster)
+    let watched = watch_periods(periods,login)
+    let stamp = sha(std.json.encode(watched))
+    let cached = std.sync.Mutex.with<CheckSessions,Option<SignedCheck>>(state,|mut store:CheckSessions| -> Option<SignedCheck> {
+        for item in store.github {
+            if item.binding == binding && std.crypto.ct_eq(item.reader.bearer,bearer) { return .Some(item.reader.clone()) }
+        }
+        .None
+    })
+    if device is .Some(d) {
+        if !device_live(d,binding,at) || d.periods != stamp || d.person != login.person || d.organization != org.name { return .Some(denied) }
+        if browser.workspace != WEB_SESSION && req.header("danube-scope") != .Some(d.scope.clone()) { return .Some(http.Response.status(412)) }
+        if cached is .Some(old) && (old.identity != identity || old.scope != d.scope || old.window.until != d.expires ||
+            !within_check(old.window,b.roster,std.sys.Clock.now(),at)) { return .Some(denied) }
+    }
+    if cached.is_none() {
+        if !verified_login_key(b.roster,identity,login) { return .Some(denied) }
+        for v in login.follow { if !active_branch(v) { return .Some(denied) } }
+    }
+    let tick = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    if wall < at || wall >= deadline || wall > 9223372036854775807i64-REMEMBER_NS { return .Some(denied) }
+    let until = if deadline-wall < REMEMBER_NS { deadline } else { wall+REMEMBER_NS }
+    let window = CheckWindow { roster:b.roster.clone(),tick,wall,until,watched }
+    if !matching_periods(periods,login,window) { return .Some(denied) }
+    let scope = if device is .Some(d) { d.scope.clone() } else { credential() ?? return .Some(unavailable) }
+    let reader = SignedCheck { window,login:login.clone(),identity,bearer:bearer.clone(),scope:scope.clone() }
+    if !current_watch(reader) { return .Some(denied) }
+    if browser.workspace == WEB_SIGN_OUT {
+        let all = req.body_bytes() == std.bytes.of_str("{\"all\":true}")
+        let target = if all { SessionTarget.Context { person:reader.identity.person.clone(),organization:login.organization.clone() } }
+            else { SessionTarget.Handle(session_id(scope)) }
+        let _ = device_store(.End(target),wall) ?? return .Some(unavailable)
+        std.sync.Mutex.with<CheckSessions,()>(state,|mut store:CheckSessions| {
+            for i in 0..store.github.len() {
+                if store.github[i].binding == binding && (all || store.github[i].reader.scope == scope) { store.github[i].reader.window.until = 0 }
+            }
+        })
+        return .Some(http.Response.status(204).with_header("Danube-Scope",scope).with_header("Set-Cookie",host_cookie(CHECK_COOKIE,"",0)))
+    }
+    let cookie = ""
+    let rotate = if device is .Some(d) {
+        if !device_live(d,binding,wall) || d.expires > deadline { return .Some(denied) }
+        wall-d.touched >= GITHUB_WINDOW
+    } else { true }
+    if rotate {
+        let secret = credential() ?? return .Some(unavailable)
+        let key = check_secret(secret)
+        let next = GithubDevice { bearer:key.clone(),binding:binding.clone(),scope:scope.clone(),person:login.person.clone(),
+            organization:org.name.clone(),periods:stamp,touched:wall,expires:until }
+        let op = if grant is .Some(g) {
+            if !github_fresh(g,b,b.roster,wall) { return .Some(denied) }
+            DeviceOp.Issue { device:next,asserted:g.issued }
+        } else { DeviceOp.Rotate { prior:bearer.clone(),device:next } }
+        let saved = device_store(op,wall) ?? return .Some(unavailable)
+        if saved.is_none() { return .Some(denied) }
+        reader.bearer = key
+        let seconds = (until-wall).to_u64()/1000000000
+        cookie = host_cookie(CHECK_COOKIE,secret,if b.local_owner { REMEMBER_SECONDS } else { seconds })
+    } else if cached is .Some(old) {
+        reader.window = old.window.clone()
+    } else if device is .Some(d) { reader.window.until = d.expires }
+    std.sync.Mutex.with<CheckSessions,()>(state,|mut store:CheckSessions| {
+        let kept:Vec<GithubReader> = []
+        for item in store.github {
+            if kept.len() < 15 && item.binding == binding && item.reader.scope != scope &&
+                within_check(item.reader.window,b.roster,tick,wall) { kept.push(item.clone()) }
+        }
+        kept.push(GithubReader { binding:binding.clone(),reader:reader.clone() })
+        store.github = kept
+    })
+    let response = workspace_read(state,reader,roster,b.roster,req,browser.workspace,true,if b.local_owner { b.user } else { 0 }).with_header("Danube-Login","github")
+    if !cookie.is_empty() { return .Some(response.with_header("Set-Cookie",cookie)) }
+    .Some(response)
+}
+
+test "standing owner mapping cannot extend a shared roster or move between revisions or installations" {
+    let site = flow.InstallationId { id:std.text.repeat("a",64) }
+    let org = flow.OrganizationId { name:"personal" }
+    let b = GithubBinding { user:12,roster:"head",remember:std.text.repeat("d",64),local_owner:true,
+        login:flow.CheckLogin {person:"ana",organization:.Some(org.clone()),installation:.Some(site.clone())} }
+    let m = flow.Member {id:"ana",kind:.Person,active:true,key:"test"}
+    let r = flow.Roster { observed:"2026-01-01T00:00:00Z",members:[m.clone()],check_organizations:[flow.CheckOrganization {
+        id:org,registrations:["one"],members:[flow.OrganizationMember {person:flow.PersonId {name:"ana"},period:1,active:true}]}] }
+    let rec = flow.RosterRecord {roster:r,installed:"2026-01-01T00:00:00Z",number:2,previous:"old",reset:false,
+        installation:.Some(site),share_policy:.Some(.Organization),review_scope:.Some(.Organization)}
+    assert local_owner(b,"head",rec) && !local_owner(b,"other",rec)
+    b.local_owner = false
+    assert !local_owner(b,"head",rec)
+    b.local_owner = true
+    rec.roster.members[0].active = false
+    assert !local_owner(b,"head",rec)
+    rec.roster.members = [m.clone(),m.clone()]
+    assert !local_owner(b,"head",rec)
+    rec.roster.members = [m]
+    rec.installation = .None
+    assert !local_owner(b,"head",rec)
 }

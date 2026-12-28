@@ -96,7 +96,7 @@ priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo, preflight: bool = fa
     let entered = std.sys.Clock.wall().ns
     let early = !flow.renewable(q,entered)
     if early && (!preflight || !flow.lease_live(q,entered) || !flow.renewable(q,entered+2_000_000_000)) { return .Conflict }
-    let prior = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
+    let prior = renewal_snapshot(q)?
     let .Some(evidence) = prior else { return .Conflict }
     // Check the signature now and validate its inputs together with the
     // retained plan below. Preserve the unmodified proof for the final SQL fence.
@@ -106,16 +106,25 @@ priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo, preflight: bool = fa
     let purpose: signatures.Purpose = if q.step == 0 { .Launch } else { .Renewal }
     if !verify_host(purpose,proof.launch_key,flow.lease_packet(q,proof.packet),q.signature) ||
         !historical_signature(proof,mut memo.verified) { return .Conflict }
-    // Only immutable signature work crosses the boundary. Never hold a
+    let origin: Option<RenewalBytes> = .None
+    let template: Option<RenewalBytes> = .None
+    // Only immutable evidence work crosses the boundary. Never hold a
     // transaction while waiting, sign early, or reuse preflight authority.
     if early {
         let issued = std.time.parse_rfc3339(q.launch.issued) ?? return .Conflict
         let due = issued.ns+(q.step.to_i64()+1)*flow.LEASE_STEP_NS
+        if std.sys.Clock.wall().ns < due && same_capture(memo.capture,evidence.source,evidence.graph,preparation) {
+            if (try folder("objects")).is_err() { return .Conflict }
+            origin = .Some(preflight_bytes(evidence.source) ?? return .Conflict)
+            if !memo.capture.template.is_empty() && std.sys.Clock.wall().ns < due {
+                template = .Some(preflight_bytes(memo.capture.template) ?? return .Conflict)
+            }
+        }
         let now = std.sys.Clock.wall().ns
         if now < entered { return .Conflict }
         if now < due { std.sys.Clock.sleep(std.time.millis((due-now+999999)/1000000)) }
         if !flow.renewable(q,std.sys.Clock.wall().ns) { return .Conflict }
-        let current = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
+        let current = renewal_snapshot(q)?
         if current != prior { return .Conflict }
     }
     if !signatures.launch_ready(proof.launch_key) { return .Conflict }
@@ -124,7 +133,7 @@ priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo, preflight: bool = fa
     // does: verify every direct producer outside the SQL reader.
     // Use the same SQL snapshot for placement, retained inputs and binding.
     // confirm_renewal rereads it and checks the graph and source too.
-    if retained_preparation(evidence.source,evidence.graph,preparation,mut memo.capture).is_some() { return .Conflict }
+    if retained_preparation(evidence.source,evidence.graph,preparation,mut memo.capture,origin,template).is_some() { return .Conflict }
     if evidence.imports is .Some(checked) && !renewal_inputs(checked,evidence,mut memo) { return .Conflict }
     let next = q.clone()
     next.step += 1
@@ -134,11 +143,7 @@ priv fn renew_capture(q: flow.Lease, mut memo: RenewalMemo, preflight: bool = fa
         defer std.sys.Fs.close_quiet(move reader)
         let (head,reg) = current_registration(v.registration,v.activation) ?? return .Conflict
         if head.paused { return .Conflict }
-        let admission: Option<flow.Command> = sql.tx { mut tx: sql.Tx =>
-            let .Some(snapshot) = load(tx,q.launch.run)? else { return .None }
-            if snapshot.revision != evidence.revision || snapshot.graph != evidence.graph || snapshot.source != evidence.source { return .None }
-            .Some(reconstruct(tx,snapshot)?)
-        }?
+        let admission = renewal_admission(q,evidence)?
         let .Some(.Submit { graph, .. }) = admission else { return .Conflict }
         if !matches_validator(reg,graph) { return .Conflict }
         if !evidence.graph.imports.is_empty() {
@@ -159,10 +164,44 @@ priv fn confirm_renewal(q: flow.Lease, next: flow.Lease, prior: Option<RenewalEv
     -> flow.Reply needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     // No signer runs under SQL locks. A withdrawal, cancellation or report
     // that committed during verification prevents delivery of this grant.
-    let current = sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }?
+    let current = renewal_snapshot(q)?
     // The final SQL read may span the roster deadline even while the
     // worker's previous lease is still renewable.
     let now = std.sys.Clock.wall().ns
     if current.is_none() || current != prior || !flow.renewable(q,now) || !share_authorized(graph,permit,utc(now)) { return .Conflict }
     .Renewed(next.clone())
+}
+
+/// Deferred transactions also borrow the single writer. Retry only an
+/// interrupted read, never the signer or the operation it authorizes.
+/// Each iteration takes a new snapshot; the final time fence still applies.
+priv fn renewal_snapshot(q: flow.Lease) -> Option<RenewalEvidence>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for _ in 0..3 {
+        if !flow.lease_live(q,std.sys.Clock.wall().ns) { return .None }
+        match (try sql.tx { mut tx: sql.Tx => renewal_proof(tx,q)? }) {
+            .Ok(value) => return value.clone(),
+            .Err(.Busy) => continue,
+            .Err(e) => fail e,
+        }
+    }
+    fail sql.Error.Busy
+}
+
+priv fn renewal_admission(q: flow.Lease, evidence: RenewalEvidence) -> Option<flow.Command>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for _ in 0..3 {
+        if !flow.renewable(q,std.sys.Clock.wall().ns) { return .None }
+        let admission: Result<Option<flow.Command>,sql.Error> = try sql.tx { mut tx: sql.Tx =>
+            let .Some(snapshot) = load(tx,q.launch.run)? else { return .None }
+            if snapshot.revision != evidence.revision || snapshot.graph != evidence.graph || snapshot.source != evidence.source { return .None }
+            .Some(reconstruct(tx,snapshot)?)
+        }
+        match admission {
+            .Ok(value) => return value.clone(),
+            .Err(.Busy) => continue,
+            .Err(e) => fail e,
+        }
+    }
+    fail sql.Error.Busy
 }

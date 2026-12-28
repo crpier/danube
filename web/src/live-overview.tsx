@@ -1,0 +1,549 @@
+import { createEffect, createSignal, For, onSettled, Show } from "solid-js"
+import { Badge, Dot, Icon, label } from "./ui"
+import {
+  latestJobs,
+  runDurations,
+  type DashboardTip as Tip,
+  type DashboardPage as LatestJobs,
+  type DashboardRow as PastRun,
+} from "./validation-values"
+import type { Source } from "./feed"
+import "./live-overview.css"
+
+type Graph = NonNullable<LatestJobs["graph"]>
+export const runHref = (tip: Tip) =>
+  `#check/${tip.subject.registration}/${tip.subject.activation}/${tip.subject.commit}`
+export const tipKey = (tip: Tip) => `${tip.run}/${tip.revision}`
+export async function fetchJobs(source: Source, tip: Tip, signal: AbortSignal, before = 0) {
+  const { subject, run } = tip
+  const page = latestJobs.parse(
+    await source.signedEvidence?.(
+      { subject, job: "", read: { kind: "jobs", run }, overview: true, before },
+      signal,
+    ),
+  )
+  const context = page.graph?.context
+  if (page.run !== run || (context && context.revision !== tip.revision)) throw Error("Check moved")
+  return page
+}
+
+// Links never use a checkout path, arbitrary remote URL, or inferred owner.
+const repoUrl = (repo: string) => `https://github.com/${repo}`
+export function pipelineTitle(page: LatestJobs | undefined, fallback: string) {
+  const id = page?.graph?.context?.pipeline
+  return id ? id[0]!.toUpperCase() + id.slice(1) : fallback
+}
+export function runsHref(tip: Tip, before = 0) {
+  return `#runs/${tip.subject.registration}${before ? `/before/${before}` : ""}`
+}
+export function pastHref(tip: Tip, row: PastRun, before = 0) {
+  return row.tip.run === tip.run ? runHref(tip) : `${runsHref(tip, before)}/run/${row.tip.run}`
+}
+export async function requestTiming(
+  source: Source,
+  guest: boolean,
+  anchor: Tip,
+  before: number,
+  tip: Tip,
+  signal: AbortSignal,
+) {
+  const value = guest
+    ? await source.publicStatus?.(signal, tip.run)
+    : await source.signedEvidence?.(
+        {
+          subject: anchor.subject,
+          job: "",
+          read: { kind: "jobs", run: anchor.run },
+          overview: true,
+          before,
+          durations: tip.run,
+          job_times: true,
+        },
+        signal,
+      )
+  const result = runDurations.parse(value)
+  if (result.run !== tip.run || result.revision !== tip.revision) throw Error("Timing moved")
+  return result
+}
+type Timing = ReturnType<typeof runDurations.parse>
+type Reader = { source: Source; guest: boolean; signal: AbortSignal }
+function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: boolean }) {
+  const status = (id: string) => {
+    const j = p.row.jobs.find((j) => j.status.job === id)!.status
+    return j.outcome ?? j.state
+  }
+  const state = (ids: string[]) => {
+    const states = ids.map(status)
+    for (const name of [
+      "failed",
+      "cancelled",
+      "running",
+      "preparing",
+      "queued",
+      "waiting",
+      "awaiting_retry",
+      "stopping",
+      "blocked",
+    ])
+      if (states.some((s) => s === name)) return name
+    return "succeeded"
+  }
+  const time = (ms?: number) => (ms === undefined ? "—" : ms < 1000 ? `${ms}ms` : elapsed(ms))
+  return (
+    <span class="stage-strip">
+      <For each={p.row.graph.stages} keyed={(s) => s.nodes[0]!.id}>
+        {(s) => {
+          const first = () => s().nodes[0]!.id
+          const result = () => state(s().nodes.map((n) => n.id))
+          const span = () => p.timing?.stages.find((t) => t.first === first())
+          const jobTime = (id: string) => time(p.timing?.jobs?.find((j) => j.job === id)?.milliseconds)
+          return (
+            <span
+              class="stage-stop"
+              data-status={result()}
+              data-multiple={s().nodes.length > 1 ? "" : undefined}
+              title={
+                p.expanded
+                  ? undefined
+                  : s()
+                      .nodes.map((n) => `${n.id} · ${label(status(n.id))} · ${jobTime(n.id)}`)
+                      .join("\n")
+              }
+            >
+              <span class="stage-label">
+                <Show when={result() !== "blocked"} fallback={<span class="blocked-mark" />}>
+                  <Dot state={result()} />
+                </Show>
+                <span class="sr">{label(result())} </span>
+                {s().label}
+              </span>
+              <Show
+                when={
+                  !p.expanded ||
+                  s().nodes.length > 1 ||
+                  (span() && time(span()!.milliseconds) !== jobTime(first()))
+                }
+              >
+                <span class="strip-time">
+                  {span()
+                    ? time(span()!.milliseconds)
+                    : result() === "blocked"
+                      ? "Blocked"
+                      : p.pending
+                        ? "…"
+                        : time()}
+                </span>
+              </Show>
+              <Show when={p.expanded}>
+                <span class="strip-jobs">
+                  <For each={s().nodes} keyed={(n) => n.id}>
+                    {(n) => {
+                      const id = () => n().id
+                      const outcome = () => status(id())
+                      return (
+                        <span class="history-job" data-status={outcome()}>
+                          <Show when={outcome() !== "blocked"} fallback={<span class="blocked-mark" />}>
+                            <Dot state={outcome()} />
+                          </Show>
+                          <span class="job-name">
+                            <span class="sr">{label(outcome())} </span>
+                            {id()}
+                          </span>
+                          <span class="job-elapsed">
+                            {outcome() === "blocked" ? "Blocked" : jobTime(id())}
+                          </span>
+                        </span>
+                      )
+                    }}
+                  </For>
+                </span>
+              </Show>
+            </span>
+          )
+        }}
+      </For>
+    </span>
+  )
+}
+export function RunList(p: {
+  tip: Tip
+  data: LatestJobs
+  preview?: boolean
+  before: number
+  timing?: Reader
+}) {
+  const history = () => p.data.history!
+  const [times, setTimes] = createSignal(new Map<string, Timing>())
+  const [expanded, setExpanded] = createSignal(false)
+  const [pendingIds, setPendingIds] = createSignal(new Set<string>())
+  createEffect(
+    () => p.data,
+    (page) => {
+      const reader = p.timing
+      if (!reader || p.preview) return
+      const request = new AbortController(),
+        signal = AbortSignal.any([reader.signal, request.signal])
+      const pending = page.history!.items.slice(),
+        anchor = p.tip,
+        before = p.before
+      setTimes(new Map())
+      setPendingIds(new Set(pending.map((r) => tipKey(r.tip))))
+      // Leave headroom for navigation and polls under the ingress limits.
+      // Allow three starts immediately, then two/s for guests or six/s signed in.
+      const spacing = reader.guest ? 500 : 167
+      let next = performance.now() - 2 * spacing
+      async function pace() {
+        const now = performance.now(),
+          at = Math.max(now - 2 * spacing, next)
+        next = at + spacing
+        if (at > now)
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(done, at - now)
+            function done() {
+              clearTimeout(timer)
+              signal.removeEventListener("abort", done)
+              resolve()
+            }
+            signal.addEventListener("abort", done, { once: true })
+          })
+      }
+      const { source, guest } = reader
+      async function load() {
+        while (!signal.aborted && pending.length) {
+          const row = pending.shift()!
+          try {
+            await pace()
+            if (signal.aborted) return
+            const value = await requestTiming(source, guest, anchor, before, row.tip, signal)
+            if (signal.aborted) return
+            if (
+              value.stages.some(
+                (t) =>
+                  !row.graph.stages.some((s) => s.nodes[0]?.id === t.first) || (t.active && !!row.finished),
+              ) ||
+              value.jobs?.some(
+                (t) => !row.jobs.some((j) => j.status.job === t.job) || (t.active && !!row.finished),
+              )
+            )
+              continue
+            setTimes((old) => new Map(old).set(tipKey(row.tip), value))
+          } catch {
+            /* Timing is optional; the status and link remain usable. */
+          } finally {
+            if (!signal.aborted)
+              setPendingIds((old) => {
+                const left = new Set(old)
+                left.delete(tipKey(row.tip))
+                return left
+              })
+          }
+        }
+      }
+      // A quick Back → select should not queue a page of background reads
+      // ahead of the selected run on the single controller.
+      const start = setTimeout(() => {
+        for (let i = 0; i < (guest ? 2 : 3); i++) void load()
+      }, 150)
+      return () => {
+        clearTimeout(start)
+        request.abort()
+      }
+    },
+  )
+  return (
+    <>
+      <Show when={!p.preview}>
+        <div class="history-title">
+          <h2>All runs</h2>
+          <button
+            class="button"
+            aria-pressed={expanded() ? "true" : "false"}
+            onClick={() => setExpanded(!expanded())}
+          >
+            {expanded() ? "Hide jobs" : "Show jobs"}
+          </button>
+        </div>
+      </Show>
+      <div
+        class={
+          p.preview
+            ? "past-runs"
+            : expanded()
+              ? "past-runs with-stages expanded-runs"
+              : "past-runs with-stages"
+        }
+      >
+        <For
+          each={p.preview ? history().items.slice(0, 4) : history().items}
+          keyed={(r) => r.tip.run}
+          fallback={<p>No runs yet.</p>}
+        >
+          {(row) => (
+            <a href={pastHref(p.tip, row(), p.before)}>
+              <strong>#{row().number}</strong>
+              <Badge state={row().tip.state} />
+              <span class="run-event">
+                {row().retry ? "Rerun" : row().pull ? "Pull request" : "Branch update"}
+              </span>
+              <span class="run-ref">
+                <Icon name={row().pull ? "pull" : "branch"} />
+                {row().pull ? `PR #${row().pull}` : row().branch}
+              </span>
+              <code>{row().tip.subject.commit.slice(0, 8)}</code>
+              <Show when={!p.preview}>
+                <Strip
+                  pending={pendingIds().has(tipKey(row().tip))}
+                  row={row()}
+                  timing={times().get(tipKey(row().tip))}
+                  expanded={expanded()}
+                />
+              </Show>
+              <span class="history-duration">
+                {row().finished
+                  ? elapsed(Date.parse(row().finished) - Date.parse(row().started))
+                  : "In progress"}
+              </span>
+              <time datetime={row().started} title={new Date(row().started).toString()}>
+                {new Date(row().started).toLocaleString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                  hour: "numeric",
+                  minute: "2-digit",
+                })}
+              </time>
+              <Icon name="right" />
+            </a>
+          )}
+        </For>
+      </div>
+      <Show when={!p.preview && (p.before || history().before)}>
+        <div class="paging">
+          <Show when={p.before}>
+            <a class="button" href={runsHref(p.tip)}>
+              Newest runs
+            </a>
+          </Show>
+          <Show when={history().before}>
+            <a class="button" href={runsHref(p.tip, history().before)}>
+              Older runs
+            </a>
+          </Show>
+        </div>
+      </Show>
+    </>
+  )
+}
+export function SourceLinks(p: { tip: Tip; graph?: Graph }) {
+  const repo = () => p.graph?.context?.repository
+  const branch = () => p.graph?.branch
+  const sha = () => p.tip.subject.commit
+  return (
+    <div class="source-links">
+      <Show when={branch()}>
+        {(b) => (
+          <span>
+            <Icon name="branch" />
+            {b()}
+          </span>
+        )}
+      </Show>
+      <Show when={repo()} fallback={<code title={sha()}>{sha().slice(0, 12)}</code>}>
+        {(r) => (
+          <a
+            href={`${repoUrl(r())}/commit/${sha()}`}
+            target="_blank"
+            rel="noreferrer"
+            title={`View commit ${sha()} on GitHub`}
+          >
+            <Icon name="commit" />
+            <code>{sha().slice(0, 12)}</code>
+          </a>
+        )}
+      </Show>
+    </div>
+  )
+}
+export function elapsed(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  return seconds < 60
+    ? `${seconds}s`
+    : seconds < 3600
+      ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+      : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`
+}
+function RunTime(p: { context: NonNullable<Graph["context"]>; pending: boolean }) {
+  const [now, setNow] = createSignal(Date.now())
+  onSettled(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30000)
+    return () => clearInterval(timer)
+  })
+  const start = () => Date.parse(p.context.started)
+  const end = () => (p.context.finished ? Date.parse(p.context.finished) : p.pending ? now() : undefined)
+  const stamp = () =>
+    new Date(start()).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    })
+  const age = () => {
+    const mins = Math.floor((now() - start()) / 60000)
+    if (mins < 0 || mins >= 1440) return ""
+    return mins < 1 ? "just now" : mins < 60 ? `${mins}m ago` : `${Math.floor(mins / 60)}h ago`
+  }
+  return (
+    <div class="check-time">
+      <time datetime={p.context.started} title={new Date(start()).toString()}>
+        Started {stamp()}
+        {age() ? ` · ${age()}` : ""}
+      </time>
+      <Show when={end()}>
+        {(value) => (
+          <span title={p.context.finished ? `Finished ${new Date(value()).toString()}` : "Elapsed"}>
+            <Icon name="clock" />
+            {elapsed(value() - start())}
+          </span>
+        )}
+      </Show>
+    </div>
+  )
+}
+export function OverviewCard(p: {
+  tip: Tip
+  title: string
+  page?: LatestJobs
+  unavailable: boolean
+  inspect: boolean
+  retry: () => void
+}) {
+  const graph = () => p.page?.graph
+  const context = () => graph()?.context
+  const link = () => runHref(p.tip)
+  const number = () => p.page?.history?.items.find((i) => i.tip.run === p.tip.run)?.number
+  const rerun = () =>
+    p.page?.history?.items.find(
+      (i) =>
+        i.retry &&
+        i.tip.subject.activation === p.tip.subject.activation &&
+        i.tip.subject.commit === p.tip.subject.commit,
+    )
+  const jobs = () => {
+    const page = p.page
+    if (!page) return []
+    const byId = new Map(page.jobs.map((j) => [j.status.job, j.status]))
+    return page.graph
+      ? page.graph.stages.flatMap((stage) => stage.nodes.map((n) => byId.get(n.id)!))
+      : [...byId.values()]
+  }
+  const counts = () => {
+    const totals = new Map<string, number>()
+    for (const job of jobs()) {
+      const state = job.outcome ?? job.state
+      totals.set(state, (totals.get(state) ?? 0) + 1)
+    }
+    return [...totals]
+      .map(([state, count]) => `${count} ${(label(state) ?? state).toLowerCase()}`)
+      .join(" · ")
+  }
+  return (
+    <article class="pipeline-entry">
+      <div class="pipeline-bar">
+        <h2>
+          <a href={p.page?.history ? runsHref(p.tip) : link()}>{p.title}</a>
+        </h2>
+        <span>{context()?.repository}</span>
+        <Show when={p.page?.history}>
+          <a class="button" href={runsHref(p.tip)}>
+            All runs <Icon name="right" />
+          </a>
+        </Show>
+      </div>
+      <div class="check-card">
+        <div class="check-lead">
+          <div class="check-origin">
+            <div class="check-title">
+              <a href={link()}>Original check</a>
+              <Badge state={p.tip.state} />
+              <span class="run-number" title={p.tip.run}>
+                Run {number() ? `#${number()}` : p.tip.run.slice(0, 8)}
+              </span>
+              <Show when={rerun()}>
+                {(r) => (
+                  <a class="retry-link" href={pastHref(p.tip, r())}>
+                    Latest rerun #{r().number} <Badge state={r().tip.state} />
+                    <Icon name="right" />
+                  </a>
+                )}
+              </Show>
+            </div>
+            <Show when={context()?.title}>
+              {(title) => (
+                <div class="change-title">
+                  <bdi>{title()}</bdi>
+                </div>
+              )}
+            </Show>
+            <div class="trigger">
+              <Show when={context()?.tracked}>
+                <span>Branch update</span>
+              </Show>
+              <SourceLinks tip={p.tip} graph={graph()} />
+            </div>
+          </div>
+          <Show when={context()}>{(c) => <RunTime context={c()} pending={p.tip.state === "pending"} />}</Show>
+          <a class="button" href={link()}>
+            View run <Icon name="right" />
+          </a>
+        </div>
+        <Show
+          when={jobs().length}
+          fallback={
+            <p role="status">
+              {!p.inspect
+                ? "Job details not shared"
+                : p.unavailable
+                  ? "Job details unavailable"
+                  : p.page
+                    ? "No jobs shared"
+                    : "Loading jobs…"}{" "}
+              <Show when={p.unavailable}>
+                <button class="button" onClick={p.retry}>
+                  Reload details
+                </button>
+              </Show>
+            </p>
+          }
+        >
+          <div class="job-rollup">
+            <strong>{graph() ? "Jobs" : "Shared jobs"}</strong>
+            <span>{counts()}</span>
+          </div>
+          <nav class="job-links" aria-label={`${p.title} jobs`}>
+            <For each={jobs()} keyed={(j) => j.job}>
+              {(j) => {
+                const state = () => j().outcome ?? j().state
+                return (
+                  <a
+                    href={`${link()}/job/${j().job}`}
+                    data-result={state()}
+                    title={`${j().job} · ${label(state())}`}
+                    aria-label={`${j().job}: ${label(state())}`}
+                  >
+                    <Show when={state() !== "blocked"} fallback={<span class="blocked-mark" />}>
+                      <Dot state={state()} />
+                    </Show>
+                    {j().job}
+                  </a>
+                )
+              }}
+            </For>
+          </nav>
+        </Show>
+      </div>
+      <Show when={p.page?.history}>
+        <h3>Recent runs</h3>
+        <RunList tip={p.tip} data={p.page!} preview before={0} />
+      </Show>
+    </article>
+  )
+}

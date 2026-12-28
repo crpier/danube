@@ -3,7 +3,7 @@ namespace controller
 /// This reactor serves one bounded request type. It shares the controller's
 /// SQL pool, signing authority and metrics, never the main HTTP request queue.
 priv layer RenewalLane(move host: str, move secret: str, database: std.sys.FileId): http.App
-    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier, ControllerTimings } {
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier, ControllerTimings, std.sys.Stdio } {
     let captures: std.sync.Mutex<RenewalMemo> = std.sync.Mutex.new(RenewalMemo {})
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_endpoint(http.post_route("/dev/workers/renew"),35)?
@@ -17,8 +17,18 @@ priv layer RenewalLane(move host: str, move secret: str, database: std.sys.FileI
         let token = bearer_token(req.header("authorization") ?? "") ?? return http.Response.status(401)
         if !std.crypto.ct_eq(token,secret) { return http.Response.status(401) }
         let start = std.sys.Clock.now()
-        let result = if checkpoint_file(database) { renewal_reply(req,captures,true) ?? http.Response.status(503) }
-            else { http.Response.status(503) }
+        let result = if !checkpoint_file(database) {
+            std.sys.Stdio.eprintln("Lease renewal refused: database identity changed")
+            http.Response.status(503)
+        } else {
+            match (try renewal_reply(req,captures,true)) {
+                .Ok(response) => response.clone(),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(if e is .Busy { "Lease renewal refused: database busy" } else { "Lease renewal refused: database error" })
+                    http.Response.status(503)
+                },
+            }
+        }
         ControllerTimings.elapsed(if result.status == 200 { "lease_renew" } else { "lease_refused" },start)
         result.with_header("Cache-Control","no-store")
     }
