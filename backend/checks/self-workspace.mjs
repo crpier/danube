@@ -56,7 +56,7 @@ if (parent) {
   // never from the consumer status or a planner response.
   for (const id of [...prerequisites, "browser", "package"]) {
     const old = parent.jobs.find((j) => j.id === id)
-    const rebuild = selected === "--frontend-change" ? id === "frontend" :
+    const rebuild = selected === "--frontend-change" ? id === "frontend" || id === "package" :
       selected === "--controller-change" ? id === "native" || id === "danube-controller" :
       selected === "--backend-change" ? prerequisites.includes(id) && id !== "frontend" : id === selected
     if (!rebuild && old.outcome === "succeeded" && old.attempt && old.dependencies.every((dep) => {

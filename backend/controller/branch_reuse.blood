@@ -29,8 +29,8 @@ priv fn branch_grant(graph: flow.Graph) -> Option<flow.BranchGrant> needs { std.
     let raw = policy_text("pull-reuse.json") ?? return .None
     for grant in policy_grants(raw) ?? return .None {
         if grant.worker != graph.worker || snapshots.pull_name(grant.activation,pin) != c.registration { continue }
-        let parent = flow.BranchValidator { registration:grant.registration.clone(),activation:grant.activation.clone() }
-        if active_period(parent.registration,parent.activation) != .Some(0u64) { return .None }
+        let parent = flow.PullParent { registration:grant.registration.clone(),digest:grant.activation.clone() }
+        if active_period(parent.registration,parent.digest) != .Some(0u64) { return .None }
         let derived = grant.clone()
         derived.pull_parent = .Some(parent)
         derived.registration = c.registration.clone()
@@ -50,7 +50,7 @@ priv fn policy_text(path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn exact_pull(grant: flow.BranchGrant, c: flow.Checkout) -> bool needs { std.sys.Fs } {
     let parent = grant.pull_parent ?? return false
     let pin = c.pull_request ?? return false
-    let bytes = object(parent.activation) ?? return false
+    let bytes = object(parent.digest) ?? return false
     let reg = activation_record(parent.registration,bytes.into_str() ?? return false) ?? return false
     let child = snapshots.derived_pull(reg,pin) ?? return false
     snapshots.matches_checkout(child,c) &&
@@ -173,7 +173,7 @@ priv fn choose_branch(first: flow.Graph, source: str) -> Option<BranchChoice>
     if grant.pull_parent is .Some(parent) {
         // As in pulls, the registration binds the recovery generation
         // (empty before first restore), not the worker fleet generation.
-        let (_,reg) = current_registration(parent.registration,parent.activation) ?? return .None
+        let (_,reg) = current_registration(parent.registration,parent.digest) ?? return .None
         let recovery = sql.tx { mut tx: sql.Tx => recovery_generation(tx)? }?
         if reg.approval_generation != recovery { return .None }
     }
@@ -255,9 +255,9 @@ test "pull reuse reconstructs the exact App child, never a parent, sibling, or e
             snapshot:digest.clone(),fixed:[],previous:"",provider:digest.clone(),validator:digest.clone(),
             github:.Some(repo.clone()),approval_generation:digest.clone() }
         let raw = std.json.encode(reg)
-        let parent = flow.BranchValidator { registration:reg.name.clone(),activation:sha(raw) }
+        let parent = flow.PullParent { registration:reg.name.clone(),digest:sha(raw) }
         std.sys.Fs.make_dir_all("objects")?
-        std.sys.write_text("objects/${parent.activation}",raw)?
+        std.sys.write_text("objects/${parent.digest}",raw)?
         let pin = flow.PullRequest { number:42,base:base.clone() }
         let .Some(child) = snapshots.derived_pull(reg,pin) else { assert false; return }
         let c = flow.Checkout { registration:child.name.clone(),activation:sha(std.json.encode(child)),
@@ -265,6 +265,9 @@ test "pull reuse reconstructs the exact App child, never a parent, sibling, or e
         let grant = flow.BranchGrant { registration:c.registration.clone(),activation:c.activation.clone(),
             worker:digest.clone(),generation:digest.clone(),revision:1,after:0,pull_parent:.Some(parent.clone()) }
         assert exact_pull(grant,c) && policy_grants(std.json.encode(grant)).is_none()
+        let encoded = std.json.encode(grant)
+        assert !encoded.contains("\"activation\":\"${parent.digest}\"")
+        assert encoded.contains("\"activation\":\"${c.activation}\"")
         assert snapshots.derived_pull(child,pin).is_none()
         for other in [flow.PullRequest {number:43,base:base.clone()},flow.PullRequest {number:42,base:std.text.repeat("d",40)}] {
             c.pull_request = .Some(other.clone())

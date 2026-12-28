@@ -117,6 +117,12 @@ test "refresh requires an original success, fresh work and a dependency-closed r
     assert rerun("prior",g,"",true,.Some(r.clone())).is_none()
 }
 
+/// Parent provenance is not the run's activation. Branch history and
+/// admission queries scan canonical JSON for the exact activation field.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PullParent { pub registration: str, pub digest: str }
+
 /// Private controller decision, never an input to Submit. Keep this separate
 /// from parent: this is an original check of the new subject, not a retry.
 @derive(Eq, Show, std.Json)
@@ -126,7 +132,7 @@ pub struct BranchGrant {
     pub generation: str, pub revision: u64, pub after: i64,
     @std.Json(omit_empty) pub outputs: Option<bool> = .None,
     /// Controller-derived provenance only, never accepted in policy files.
-    @std.Json(omit_empty) pub pull_parent: Option<BranchValidator> = .None,
+    @std.Json(omit_empty) pub pull_parent: Option<PullParent> = .None,
 }
 
 @derive(Eq, Show, std.Json)

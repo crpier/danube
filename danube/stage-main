@@ -2,8 +2,8 @@
 # Operator-side handoff only. Never unpack, execute or promote the candidate.
 set -euo pipefail
 umask 077
-if [[ $# -lt 2 || $# -gt 3 || ! ${3-self} =~ ^(self|self-v2)$ || ! $1 =~ ^[0-9a-f]{64}$ || $2 != /* ]]; then
-  echo 'Usage: stage-main SELF_ACTIVATION /private/existing-inbox [self|self-v2]' >&2
+if [[ $# -lt 2 || $# -gt 3 || ! ${3-self} =~ ^(self|self-v2|self-v3)$ || ! $1 =~ ^[0-9a-f]{64}$ || $2 != /* ]]; then
+  echo 'Usage: stage-main SELF_ACTIVATION /private/existing-inbox [self|self-v2|self-v3]' >&2
   exit 2
 fi
 bin=${DANUBE_BACKEND:?}/danube

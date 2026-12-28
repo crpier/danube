@@ -49,12 +49,12 @@ This does not make repository code safe for hostile inputs. Keep write access
 restricted. The supervisor does not upload history, change GitHub settings,
 manage grants, activate registrations, or grant PRs deployment rights.
 
-The supervisor uses the `self-v2` registration in the original `github/self`
-mirror. This keeps the original `self` evidence addressable. Disable all
-three old polling/reporting services before enabling their `self-v2`
+The supervisor uses the `self-v3` registration in the original `github/self`
+mirror. This keeps the previous `self` and `self-v2` evidence addressable. Disable all
+three old polling/reporting services before enabling their `self-v3`
 counterparts. The old activation is not a fallback for new deployments.
 Point the new track and GitHub working directories at the same mirror.
-For standalone staging pass `self-v2` as the third argument; omitting it
+For standalone staging pass `self-v3` as the third argument; omitting it
 still selects `self`.
 
 ## Before enabling
@@ -76,9 +76,9 @@ still selects `self`.
   `/home/danube/.local/state/release-inbox` as `danube`, 0700. Provision the
   reviewed worker pin in `/etc/danube/deploy-worker.pin` (root, 0600).
 - For full releases, install a root-owned `deploy-hold.conf` in each of
-  `/etc/systemd/user/danube-track@self-v2.service.d/`,
-  `/etc/systemd/user/danube-pulls@self-v2.service.d/` and
-  `/etc/systemd/user/danube-github-check@self-v2.service.d/`. Use exactly these
+  `/etc/systemd/user/danube-track@self-v3.service.d/`,
+  `/etc/systemd/user/danube-pulls@self-v3.service.d/` and
+  `/etc/systemd/user/danube-github-check@self-v3.service.d/`. Use exactly these
   two lines (including final newline) and reload the user manager:
 
   ```ini
