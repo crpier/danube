@@ -49,3 +49,5 @@ evidence, not a live policy file. Restore does not install cache grants.
 
 For an offline exercise with a disposable linked Alpine worker, run
 `node checks/linked.mjs --branch-reuse-github` from `backend/`.
+
+<!-- Disposable same-PR cache qualification: cold baseline. -->
