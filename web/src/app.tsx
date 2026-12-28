@@ -1,4 +1,4 @@
-import { PublicBoard } from "./public-board"
+import { LiveDashboard } from "./live-dashboard"
 import { PageInk, InkMotion } from "./blood-ink"
 import { InkMasks } from "./blood-marks"
 import { ThemeButton } from "./theme"
@@ -582,7 +582,8 @@ function Shell(p: { children: JSX.Element; tools: JSX.Element }) {
 type AppProps = { source: Source; tools?: () => JSX.Element }
 export function App(p: AppProps) {
   const [access, set] = createSignal<Session | string>("Loading")
-  const [landing, setLanding] = createSignal(location.hash === "" || location.hash === "#overview")
+  const dashboardRoute = () => !["#signin", "#github-return", "#github-denied"].includes(location.hash)
+  const [landing, setLanding] = createSignal(dashboardRoute())
   const board = () => access() === "Sign in required" && landing() && p.source.publicEnabled?.()
   let lifetime = new AbortController()
   const root = new AbortController()
@@ -603,7 +604,7 @@ export function App(p: AppProps) {
     }
   }
   onSettled(() => {
-    window.addEventListener("hashchange", () => setLanding(!location.hash || location.hash === "#overview"), {
+    window.addEventListener("hashchange", () => setLanding(dashboardRoute()), {
       signal: root.signal,
     })
     p.source.onReset(root.signal, reset)
@@ -622,7 +623,7 @@ export function App(p: AppProps) {
       keyed
       when={viewer()}
       fallback={
-        <Show when={!board()} fallback={<PublicBoard source={p.source} />}>
+        <Show when={!board()} fallback={<LiveDashboard source={p.source} signal={lifetime.signal} />}>
           <main
             class={
               access() === "Sign in required" && p.source.githubLogin?.() ? "page provider-page" : "page"
@@ -678,8 +679,8 @@ export function App(p: AppProps) {
               </button>
             </Show>
             <Show when={access() === "Sign in required" && p.source.publicEnabled?.()}>
-              <a class="public-return" href="/public">
-                View public checks
+              <a class="public-return" href="#overview">
+                Back to Overview
               </a>
             </Show>
             {p.tools?.()}

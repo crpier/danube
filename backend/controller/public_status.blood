@@ -5,11 +5,13 @@ namespace controller
 priv const WEB_PUBLIC_STATUS:u32 = 121
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct StatusGrant { origin:str, repository:PublishedRepository, pipeline:str, validators:Vec<flow.BranchValidator> }
+priv struct StatusGrant { publish_graph:bool = false, origin:str, repository:PublishedRepository, pipeline:str, validators:Vec<flow.BranchValidator> }
+@derive(std.Json)
+priv struct PublishedJob { job:str, state:flow.ObservedState, outcome:Option<flow.Outcome> }
 @derive(std.Json)
 priv struct PublishedCheck {
-    commit:str, branch:str, pull:i64, check:i64, state:flow.ValidationState,
-    started:str, milliseconds:i64, passed:i64 = 0, failed:i64 = 0, blocked:i64 = 0, cancelled:i64 = 0,
+    number:i64, run:str, subject:flow.ValidationSubject, revision:i64, pull:i64, state:flow.ValidationState,
+    started:str, finished:str, graph:DashboardGraph, jobs:Vec<PublishedJob>,
 }
 @derive(std.Json)
 priv struct PublicStatus { repository:str, pipeline:str, checks:Vec<PublishedCheck> = [] }
@@ -17,7 +19,7 @@ priv struct PublicStatus { repository:str, pipeline:str, checks:Vec<PublishedChe
 priv fn status_grant(origin:str) -> Option<StatusGrant> needs { std.sys.Fs } {
     let raw = statefiles.private_text("public-status.json",4096) ?? return .None
     let g = std.json.decode<StatusGrant>(raw) ?? return .None
-    if origin.is_empty() || g.origin != origin || !flow.token(g.pipeline) || g.validators.is_empty() || g.validators.len() > 8 { return .None }
+    if !g.publish_graph || origin.is_empty() || g.origin != origin || !flow.token(g.pipeline) || g.validators.is_empty() || g.validators.len() > 8 { return .None }
     let seen:Vec<flow.BranchValidator> = []
     for v in g.validators {
         if !flow.token(v.registration) || !flow.digest(v.activation) || seen.contains(v) { return .None }
@@ -59,22 +61,24 @@ priv fn published_checks(g:StatusGrant, entries:[snapshots.Registration]) -> Pub
             let elapsed = instant(end)? - instant(run.started)?
             if elapsed < 0 { fail sql.Error.Decode }
             let pull = if c.pull_request is .Some(pr) { pr.number } else { 0 }
-            let item = PublishedCheck { commit:q.commit.clone(),branch:c.branch.clone(),pull,check:receipt.provider_id,
-                state:v.state,started:run.started.clone(),milliseconds:elapsed/1000000 }
+            // Only stage names, edges and status cross this boundary. In
+            // particular, never serialize a verdict or an attempt selector.
+            let visible:Vec<LatestJob> = []
+            let jobs:Vec<PublishedJob> = []
             for stage in run.graph.stages {
                 for job in stage.jobs {
                     let status = flow.observe_job(id,job.id,run.graph) ?? fail sql.Error.Decode
-                    match status.outcome {
-                        .Some(.Succeeded) => item.passed += 1,
-                        .Some(.Failed) => item.failed += 1,
-                        .Some(.Cancelled) => item.cancelled += 1,
-                        .None => { if status.state != .Blocked { fail sql.Error.Decode }; item.blocked += 1 },
-                    }
+                    if !flow.matches_job_status(id,job.id,status) || jobs.len() >= 16 { fail sql.Error.Decode }
+                    jobs.push(PublishedJob { job:job.id.clone(),state:status.state,outcome:status.outcome })
+                    visible.push(LatestJob {status,access:.Status})
                 }
             }
-            result.checks.push(item)
+            let graph = dashboard_graph(run.graph,visible) ?? fail sql.Error.Decode
+            result.checks.push(PublishedCheck { number:run.number,run:id.clone(),subject:q.clone(),revision,pull,
+                started:run.started.clone(),finished:end,state:v.state,graph,jobs })
             if result.checks.len() == 12 { break }
         }
+        result.checks.sort_by(|a:PublishedCheck,b:PublishedCheck| -> std.Ordering { b.number.cmp(a.number) })
         result
     }?
 }
@@ -101,7 +105,7 @@ priv fn public_status(req:http.Request, host:str, origin:str) -> http.Response n
 
 test "public board pins pipeline, repository id and canonical name independently of login" {
     let repo = snapshots.GitHubRepository { id:123,name:"example/widget",connection:.Some(snapshots.GitHubApp {app:1,installation:2}) }
-    let g = StatusGrant { origin:"https://ci.example.org",repository:PublishedRepository {id:123,name:"example/widget"},pipeline:"build",validators:[] }
+    let g = StatusGrant { publish_graph:true,origin:"https://ci.example.org",repository:PublishedRepository {id:123,name:"example/widget"},pipeline:"build",validators:[] }
     let r = snapshots.Registration {name:"ci",pipeline:"build",branch:"main",repository:"/private",definition:"def",snapshot:"snap",fixed:[],previous:"",github:.Some(repo)}
     assert status_activation(g,r)
     g.repository.id = 124

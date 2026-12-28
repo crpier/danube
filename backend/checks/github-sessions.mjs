@@ -111,7 +111,7 @@ export async function githubSessions({ home, first, state, key, json, serve, sto
   }
   await restart()
   const publicStatus = async (extra = {}) => {
-    const r = await fetch(`${base}/api/v1/public/status`, {headers:{"Sec-Fetch-Site":"same-origin","Danube-Web":"web-1",...extra}})
+    const r = await fetch(`${base}/api/v1/views/check`, {headers:{"Sec-Fetch-Site":"same-origin","Danube-Web":"web-1",...extra}})
     assert(!r.headers.has("set-cookie") && !r.headers.has("danube-scope"))
     await r.body?.cancel()
     return r.status
@@ -120,7 +120,7 @@ export async function githubSessions({ home, first, state, key, json, serve, sto
   assert.equal(await publicStatus({cookie:"example=1"}),403)
   assert.equal(await publicStatus({"Danube-Scope":"scope"}),403)
   const opt=join(state,"public-status.json")
-  writeFileSync(opt,JSON.stringify({origin,repository:{id:123,name:"example/widget"},pipeline:"check",validators:[{registration,activation}]}),{mode:0o600})
+  writeFileSync(opt,JSON.stringify({publish_graph:true,origin,repository:{id:123,name:"example/widget"},pipeline:"check",validators:[{registration,activation}]}),{mode:0o600})
   assert.equal(await publicStatus(),404) // local registration cannot be published
   writeFileSync(opt,"{}")
   assert.equal(await publicStatus(),404)

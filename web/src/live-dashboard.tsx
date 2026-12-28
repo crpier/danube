@@ -5,7 +5,15 @@ import { ThemeButton, theme } from "./theme"
 import { Badge, DanubeMark, Dot, Icon, label } from "./ui"
 import { DependencyGraph, layout } from "./run"
 import { edgeState } from "./edge-state"
-import { runDurations, linkedCheck, matchesLink, type Activity, type LatestJobs } from "./validation-values"
+import {
+  runDurations,
+  linkedCheck,
+  matchesLink,
+  type Activity,
+  publishedChecks,
+  type DashboardTip as Tip,
+  type DashboardPage as LatestJobs,
+} from "./validation-values"
 import type { Session } from "./contracts"
 import type { Source } from "./feed"
 import {
@@ -22,30 +30,69 @@ import {
 } from "./live-overview"
 import { Evidence } from "./signed-evidence"
 
-type Tip = NonNullable<Activity["branches"][number]["latest"]>
-type Viewer = { source: Source; signal: AbortSignal; viewer: Session }
+type Viewer = { source: Source; signal: AbortSignal; viewer?: Session }
 const name = (id: string) => id.replace(/^pr-(\d+)-[a-f0-9]{64}$/, "Pull request #$1")
 
 const jobSuffix = /\/job\/([a-z0-9][a-z0-9-]{0,95})$/
 
 // Only the granted branch snapshot is polled. Hash navigation doesn't require
 // exposing any additional HTTP routes or a global activity subscription.
-export function LiveDashboard(p: Viewer & { view: Activity | undefined; message: string }) {
+export function LiveDashboard(p: Viewer & { view?: Activity; message?: string }) {
+  const [published, setPublished] = createSignal<ReturnType<typeof publishedChecks.parse>>()
+  const [failed, setFailed] = createSignal(false)
+  const available = () => (p.viewer ? p.view : published())
+  const message = () =>
+    p.message ?? (failed() ? "Checks unavailable. Retrying in a minute." : "Loading checks…")
+  onSettled(() => {
+    if (p.viewer) return
+    const request = new AbortController()
+    const signal = AbortSignal.any([request.signal, p.signal])
+    let timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const value = publishedChecks.parse(await p.source.publicStatus?.(signal))
+        if (signal.aborted) return
+        setPublished((old) => (JSON.stringify(old) === JSON.stringify(value) ? old : value))
+        setFailed(false)
+      } catch {
+        if (!signal.aborted) {
+          setPublished(undefined)
+          setFailed(true)
+        }
+      }
+      if (!signal.aborted) timer = setTimeout(refresh, 60000)
+    }
+    void refresh()
+    return () => {
+      clearTimeout(timer)
+      request.abort()
+    }
+  })
   const [hash, setHash] = createSignal(location.hash)
   const [filter, setFilter] = createSignal("")
   const [open, setOpen] = createSignal(false)
   const [error, setError] = createSignal(false)
   let main!: HTMLElement, account!: HTMLDialogElement, updates!: HTMLDialogElement
-  const org = () => p.viewer.organizations[0]!.name
+  const org = () => p.viewer?.organizations[0]!.name ?? published()?.org ?? ""
   const link = () => linkedCheck(hash().replace(jobSuffix, ""))
-  const rows = createMemo(
-    () =>
-      p.view?.directory.registrations.map((v) => {
-        const branch = p.view!.branches.find(
-          (b) => b.validator.activation === v.activation && b.validator.registration === v.registration,
-        )
-        return { ...v, tip: branch?.latest, title: name(v.registration), listedOnly: !branch }
-      }) ?? [],
+  const rows = createMemo(() =>
+    !p.viewer
+      ? published()?.tip
+        ? [
+            {
+              ...published()!.tip!.subject,
+              tip: published()!.tip,
+              title: published()!.page?.graph?.context?.pipeline ?? "",
+              listedOnly: false,
+            },
+          ]
+        : []
+      : (p.view?.directory.registrations.map((v) => {
+          const branch = p.view!.branches.find(
+            (b) => b.validator.activation === v.activation && b.validator.registration === v.registration,
+          )
+          return { ...v, tip: branch?.latest, title: name(v.registration), listedOnly: !branch }
+        }) ?? []),
   )
   const latest = () => rows().find((r) => link() && r.tip && matchesLink(link()!, r.tip.subject))?.tip
   const [retry, reload] = createSignal(0)
@@ -57,7 +104,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
     )
   const before = () => Number(route()?.[2] ?? 0)
   const pageCursor = createMemo(before)
-  const pageFor = (tip: Tip) => details().get(tipKey(tip)) ?? undefined
+  const pageFor = (tip: Tip) => (!p.viewer ? published()?.page : (details().get(tipKey(tip)) ?? undefined))
   const title = (tip: Tip) =>
     pipelineTitle(pageFor(tip), details().has(tipKey(tip)) ? name(tip.subject.registration) : "Pipeline")
   const pipeline = () => active().find((r) => r.tip.subject.registration === route()?.[1])?.tip
@@ -88,7 +135,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
     const row = past()
     if (row) return { run: row.tip.run, graph: row.graph, jobs: row.jobs }
     const tip = latest()
-    return tip ? details().get(tipKey(tip)) : undefined
+    return tip ? (p.viewer ? details().get(tipKey(tip)) : pageFor(tip)) : undefined
   })
   const sidebar = createMemo(() =>
     rows()
@@ -100,7 +147,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
   createEffect(
     createMemo(() => [active(), retry(), pageCursor()] as const),
     ([items, , cursor]) => {
-      if (!p.viewer.inspectLatest) return
+      if (!p.viewer?.inspectLatest) return
       const request = new AbortController()
       const signal = AbortSignal.any([p.signal, request.signal])
       const pending = items
@@ -186,12 +233,6 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
           <Icon name="overview" />
           Overview
         </a>
-        <Show when={p.source.publicEnabled?.()}>
-          <a class="home" href="/public" target="_blank" rel="noreferrer">
-            <Icon name="external" />
-            Public view
-          </a>
-        </Show>
         <div class="filter">
           <h2>
             Pipelines <span>{sidebar().length}</span>
@@ -219,7 +260,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
             <For
               each={sidebar().filter((r) => r.title.toLowerCase().includes(filter().trim().toLowerCase()))}
               keyed={(r) => r.activation}
-              fallback={<p>{p.view ? "No matching pipelines" : p.message}</p>}
+              fallback={<p>{available() ? "No matching pipelines" : message()}</p>}
             >
               {(r) => (
                 <div class="tree">
@@ -284,14 +325,23 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
           >
             <Icon name="pulse" />
           </button>
-          <button
-            class="plain"
-            aria-label="My account"
-            title={p.viewer.actorId}
-            onClick={() => account.showModal()}
+          <Show
+            when={p.viewer}
+            fallback={
+              <a href="#signin" class="button">
+                Sign in
+              </a>
+            }
           >
-            <Icon name="user" />
-          </button>
+            <button
+              class="plain"
+              aria-label="My account"
+              title={p.viewer?.actorId}
+              onClick={() => account.showModal()}
+            >
+              <Icon name="user" />
+            </button>
+          </Show>
           <Show when={!current()}>
             <InkMotion />
           </Show>
@@ -307,10 +357,10 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
             <PageInk path="/" />
           </Show>
           <Show
-            when={p.view}
+            when={available()}
             fallback={
               <p class="page" role="status">
-                {p.message}
+                {message()}
               </p>
             }
           >
@@ -335,7 +385,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
                               tip={row().tip}
                               page={pageFor(row().tip)}
                               retry={() => reload((n) => n + 1)}
-                              inspect={!!p.viewer.inspectLatest}
+                              inspect={!p.viewer || !!p.viewer.inspectLatest}
                               unavailable={details().get(tipKey(row().tip)) === null}
                             />
                           )}
@@ -383,7 +433,7 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
                       source={p.source}
                       tip={t()}
                       job={hash().match(jobSuffix)?.[1]}
-                      data={p.viewer.inspectLatest ? selectedPage() : null}
+                      data={!p.viewer || p.viewer.inspectLatest ? selectedPage() : null}
                       title={title(selectedPipeline()!)}
                       base={selection()}
                       number={selectedNumber()}
@@ -421,41 +471,49 @@ export function LiveDashboard(p: Viewer & { view: Activity | undefined; message:
             <Icon name="close" />
           </button>
         </div>
-        <p>{p.view ? "Checking for branch changes every five seconds." : p.message}</p>
+        <p>
+          {available()
+            ? p.viewer
+              ? "Checking for branch changes every five seconds."
+              : "Checking for published results every minute."
+            : message()}
+        </p>
         <p>Each branch shows the original check. Later retries don’t replace its result.</p>
         <button class="button" onClick={() => location.reload()}>
           Reload dashboard
         </button>
       </dialog>
-      <dialog
-        ref={(el) => {
-          account = el
-        }}
-        aria-label="Account and sessions"
-      >
-        <div class="title">
-          <h2>{p.viewer.actorId}</h2>
-          <button class="plain dismiss" aria-label="Close" onClick={() => account.close()}>
-            <Icon name="close" />
-          </button>
-        </div>
-        <p>Signed in with GitHub · {org()}</p>
-        <button class="button" onClick={() => void p.source.signOut(p.signal).catch(() => setError(true))}>
-          Sign out
-        </button>{" "}
-        <button
-          class="button"
-          onClick={() => {
-            if (confirm("Sign out of all Danube sessions started with GitHub?"))
-              void p.source.revokeGithubSessions?.(p.signal).catch(() => setError(true))
+      <Show when={p.viewer}>
+        <dialog
+          ref={(el) => {
+            account = el
           }}
+          aria-label="Account and sessions"
         >
-          Sign out on all devices
-        </button>
-        <Show when={error()}>
-          <p role="alert">Sign-out failed. Try again.</p>
-        </Show>
-      </dialog>
+          <div class="title">
+            <h2>{p.viewer?.actorId}</h2>
+            <button class="plain dismiss" aria-label="Close" onClick={() => account.close()}>
+              <Icon name="close" />
+            </button>
+          </div>
+          <p>Signed in with GitHub · {org()}</p>
+          <button class="button" onClick={() => void p.source.signOut(p.signal).catch(() => setError(true))}>
+            Sign out
+          </button>{" "}
+          <button
+            class="button"
+            onClick={() => {
+              if (confirm("Sign out of all Danube sessions started with GitHub?"))
+                void p.source.revokeGithubSessions?.(p.signal).catch(() => setError(true))
+            }}
+          >
+            Sign out on all devices
+          </button>
+          <Show when={error()}>
+            <p role="alert">Sign-out failed. Try again.</p>
+          </Show>
+        </dialog>
+      </Show>
     </div>
   )
 }
@@ -479,7 +537,7 @@ function LiveRun(
 ) {
   const page = () => p.data
   const message = () =>
-    !p.viewer.inspectLatest
+    p.viewer && !p.viewer.inspectLatest
       ? "Job details not shared"
       : p.data === null
         ? "Jobs unavailable. Reload to check the latest result."
@@ -499,7 +557,7 @@ function LiveRun(
     (number) => {
       setDuration(undefined)
       setTick(0)
-      if (!number) return
+      if (!number || !p.viewer) return
       const request = new AbortController()
       const signal = AbortSignal.any([p.signal, request.signal])
       const { subject, run } = p.anchor
@@ -699,19 +757,25 @@ function LiveRun(
                   ].filter((id): id is string => !!id)}
                   keyed={(id) => id}
                   fallback={
-                    <p>{job.state === "blocked" ? "Blocked by an earlier job." : "No completed attempts."}</p>
+                    <p>
+                      {job.state === "blocked"
+                        ? "Blocked by an earlier job."
+                        : !p.viewer
+                          ? "Status only"
+                          : "No completed attempts."}
+                    </p>
                   }
                 >
                   {(id, i) => (
                     <section>
                       <strong title={id()}>Attempt {i() + 1}</strong>
-                      <Show when={job.access === "inspection"} fallback={<p>Status only</p>}>
+                      <Show when={p.viewer && job.access === "inspection"} fallback={<p>Status only</p>}>
                         <Evidence
                           source={p.source}
                           signal={p.signal}
                           run={p.tip.run}
                           tip={p.tip}
-                          org={p.viewer.organizations[0]!.id}
+                          org={p.viewer!.organizations[0]!.id}
                           job={job.id}
                           attempt={id()}
                         />

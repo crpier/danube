@@ -637,7 +637,7 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
         b.add_endpoint(http.post_route("/api/v1/session/sign-in"), WEB_SIGN_IN)?
         b.add_endpoint(http.post_route("/api/v1/views/evidence"), WEB_EVIDENCE)?
         b.add_endpoint(http.post_route("/api/v1/check/retry"), WEB_RETRY)?
-        b.add_endpoint(http.get_route("/api/v1/public/status"), WEB_PUBLIC_STATUS)?
+        b.add_endpoint(http.get_route("/api/v1/views/check"), WEB_PUBLIC_STATUS)?
         b.add_endpoint(http.get_route("/api/v1/session"), WEB_SESSION)?
         b.add_endpoint(http.post_route("/api/v1/session/sign-out"), WEB_SIGN_OUT)?
         b.add_endpoint(http.post_route("/api/v1/views/check"), WEB_CHECK)?

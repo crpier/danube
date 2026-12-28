@@ -1,10 +1,14 @@
 import { createSignal, For, onSettled, Show } from "solid-js"
 import { Badge, Dot, Icon, label } from "./ui"
-import { latestJobs, type Activity, type LatestJobs, type PastRun } from "./validation-values"
+import {
+  latestJobs,
+  type DashboardTip as Tip,
+  type DashboardPage as LatestJobs,
+  type DashboardRow as PastRun,
+} from "./validation-values"
 import type { Source } from "./feed"
 import "./live-overview.css"
 
-type Tip = NonNullable<Activity["branches"][number]["latest"]>
 type Graph = NonNullable<LatestJobs["graph"]>
 export const runHref = (tip: Tip) =>
   `#check/${tip.subject.registration}/${tip.subject.activation}/${tip.subject.commit}`

@@ -10,7 +10,7 @@ export function Evidence(p: {
   run: string
   job: string
   attempt: string
-  tip?: Tip
+  tip?: Pick<Tip,"subject">
   org: string
 }) {
   const [results, setResults] = createSignal<string>()

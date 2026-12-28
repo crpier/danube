@@ -1,5 +1,4 @@
 import { render } from "@solidjs/web"
-import { PublicBoard } from "./public-board"
 import { App } from "./app"
 import { httpSource } from "./http"
 
@@ -8,7 +7,6 @@ const root = document.getElementById("root")!
 // cache transition. The restored document must repeat session establishment.
 function mount() {
   const source = httpSource()
-  if (location.pathname === "/public") return render(() => <PublicBoard source={source} />, root)
   return render(() => <App source={source} />, root)
 }
 let dispose: (() => void) | undefined = mount()

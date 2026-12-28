@@ -201,20 +201,29 @@ const runJobs = z
     jobs.every(({ status: s }, i) => s.run === run && (!i || jobs[i - 1]!.status.job < s.job)),
   )
   .refine(({ graph, jobs }) => {
-    if (!graph) return true
-    const visible = new Set(jobs.map((j) => j.status.job))
-    const seen = new Set<string>()
-    for (const stage of graph.stages) {
-      for (const { needs } of stage.nodes) {
-        if (new Set(needs).size !== needs.length || needs.some((id) => !seen.has(id))) return false
-      }
-      for (const { id } of stage.nodes) {
-        if (!visible.has(id) || seen.has(id)) return false
-        seen.add(id)
-      }
-    }
-    return seen.size === visible.size
+    return (
+      !graph ||
+      validTopology(
+        graph,
+        jobs.map((j) => j.status.job),
+      )
+    )
   })
+function validTopology(graph: z.output<typeof dashboardGraph>, ids: string[]) {
+  const visible = new Set(ids)
+  if (visible.size !== ids.length) return false
+  const seen = new Set<string>()
+  for (const stage of graph.stages) {
+    for (const { needs } of stage.nodes) {
+      if (new Set(needs).size !== needs.length || needs.some((id) => !seen.has(id))) return false
+    }
+    for (const { id } of stage.nodes) {
+      if (!visible.has(id) || seen.has(id)) return false
+      seen.add(id)
+    }
+  }
+  return seen.size === visible.size
+}
 const pastRun = z
   .strictObject({
     number: z.int().positive(),
@@ -266,3 +275,72 @@ export const runDurations = z
       new Set(value.stages.map((s) => s.first)).size === value.stages.length &&
       value.stages.every((s) => s.milliseconds <= value.milliseconds),
   )
+
+// Shared presentation needs neither a signed verdict nor an attempt selector.
+export type DashboardTip = Omit<z.output<typeof verdict>, "definition" | "source">
+export type DashboardRow = Omit<PastRun, "tip"> & { tip: DashboardTip }
+export type DashboardPage = Omit<LatestJobs, "history"> & {
+  history?: { items: DashboardRow[]; before: number }
+}
+const publishedCheck = z
+  .strictObject({
+    ...verdict.omit({ definition: true, source: true }).shape,
+    state: z.enum(["succeeded", "failed", "cancelled"]),
+    number: z.int().positive(),
+    pull: z.int().nonnegative(),
+    started: timestamp,
+    finished: timestamp,
+    graph: dashboardGraph.omit({ context: true }),
+    jobs: z
+      .array(
+        z.strictObject({
+          job: token,
+          state: z.enum(["finished", "cancelled", "blocked", "reused"]),
+          outcome: status.shape.outcome,
+        }),
+      )
+      .min(1)
+      .max(16),
+  })
+  .refine(
+    (r) =>
+      Date.parse(r.started) <= Date.parse(r.finished) &&
+      validTopology(
+        r.graph,
+        r.jobs.map((j) => j.job),
+      ),
+  )
+export const publishedChecks = z
+  .strictObject({ repository: publicRepo, pipeline: token, checks: z.array(publishedCheck).max(12) })
+  .refine(
+    ({ checks }) =>
+      checks.every((r, i) => !i || checks[i - 1]!.number > r.number) &&
+      new Set(checks.map((r) => r.run)).size === checks.length,
+  )
+  .transform(({ repository, pipeline, checks }) => {
+    const items: DashboardRow[] = checks.map(({ started, finished, graph, jobs, number, pull, ...tip }) => ({
+      started,
+      finished,
+      number,
+      pull,
+      branch: graph.branch,
+      retry: false,
+      tip,
+      graph: {
+        ...graph,
+        context: { repository, pipeline, started, finished, revision: tip.revision, tracked: false },
+      },
+      jobs: jobs.map((job) => ({
+        access: "status",
+        status: { ...job, attempt: null, previous: null, run: tip.run },
+      })),
+    }))
+    const first = items.find((r) => !r.pull) ?? items[0]
+    const page: DashboardPage | undefined = first && {
+      run: first.tip.run,
+      jobs: first.jobs,
+      graph: first.graph,
+      history: { items, before: 0 },
+    }
+    return { org: repository.split("/")[0]!, tip: first?.tip, page }
+  })

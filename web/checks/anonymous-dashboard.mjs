@@ -5,33 +5,23 @@ import assert from "node:assert/strict"
 const live = process.argv.includes("--live")
 const origin = live ? "https://danube.crispier.me" : "https://ci.example.org"
 const result = {
-  commit: "a".repeat(40),
-  branch: "main",
+  subject: { registration: "self", activation: "e".repeat(64), commit: "a".repeat(40) },
+  number: 18,
+  run: "run-18",
+  revision: 8,
   pull: 0,
-  check: 123,
   state: "failed",
   started: "2026-12-27T13:42:00.000000001Z",
-  milliseconds: 979000,
-  passed: 5,
-  failed: 2,
-  blocked: 2,
-  cancelled: 0,
+  finished: "2026-12-27T13:58:19Z",
+  graph: { branch: "main", stages: [{ label: "Checks", nodes: [{ id: "test", needs: [] }] }] },
+  jobs: [{ job: "test", state: "finished", outcome: "failed" }],
 }
 const board = {
   repository: "example/project",
   pipeline: "project",
   checks: [
     result,
-    {
-      ...result,
-      commit: "b".repeat(40),
-      pull: 7,
-      check: 124,
-      state: "succeeded",
-      passed: 9,
-      failed: 0,
-      blocked: 0,
-    },
+    { ...result, subject: { ...result.subject, commit: "b".repeat(40) }, number: 17, run: "run-17", pull: 1 },
   ],
 }
 const browser = await launchChromium(chromium)
@@ -43,7 +33,7 @@ try {
       const routes = []
       page.on("pageerror", (e) => errors.push(e.message))
       page.setDefaultTimeout(7500)
-      const path = width === 390 || width === 768 ? "/public" : "/"
+      const path = "/"
       await page.addInitScript(
         (theme) => localStorage.setItem("danube.theme", theme),
         width === 1440 ? "Light" : width === 768 ? "Dark" : "Blood",
@@ -54,7 +44,7 @@ try {
         const request = route.request(),
           url = new URL(request.url())
         if (url.pathname.startsWith("/api/")) routes.push(url.pathname)
-        if (url.pathname === "/api/v1/public/status") {
+        if (url.pathname === "/api/v1/views/check") {
           const headers = await request.allHeaders()
           assert(!headers.cookie && !headers["danube-scope"] && !headers.authorization)
           assert.equal(request.method(), "GET")
@@ -88,39 +78,47 @@ try {
       })
       await page.goto(origin + path)
       try {
-        const cards = page.locator(".public-results article")
+        const cards = page.locator(".live-dashboard .pipeline-entry")
         await cards.first().waitFor()
-        assert.deepEqual(
-          routes,
-          path === "/public" ? ["/api/v1/public/status"] : ["/api/v1/session", "/api/v1/public/status"],
-        )
-        const count = await cards.count()
-        assert(
-          await page.evaluate(() =>
-            [
-              document.documentElement,
-              document.querySelector("main"),
-              ...document.querySelectorAll("article"),
-            ].every((el) => el.scrollWidth <= el.clientWidth),
-          ),
-        )
-        assert.equal(await page.locator(".job-links,.inspector,.live-dashboard").count(), 0)
+        await page.locator(".job-links a").first().waitFor()
+        assert.equal(await page.locator('[aria-label="My account"],.retry-link,[href="/public"]').count(), 0)
         if (!live && process.env.DANUBE_PREVIEW_DIR)
-          await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `board-${width}.png`) })
-        await page.getByText("Pull requests", { exact: true }).click()
-        assert((await cards.count()) > 0 && (await cards.count()) < count)
-        await page.getByText("Branches", { exact: true }).click()
-        await cards.first().getByText("main").waitFor()
+          await page.screenshot({
+            path: resolve(process.env.DANUBE_PREVIEW_DIR, `overview-guest-${width}.png`),
+          })
+        await cards.getByText("All runs").click()
+        await page.locator(".past-runs a").first().waitFor()
+        assert.equal(new URL(page.url()).hash, "#runs/self")
+        const count = await page.locator(".past-runs a").count()
+        assert(count >= 2)
+        await page.locator(".past-runs a").nth(1).click()
+        await page.locator(".graph .node").first().click()
+        await page.locator(".inspector").waitFor()
+        assert.deepEqual(routes, ["/api/v1/session", "/api/v1/views/check"])
+        await page.reload()
+        await page.locator(".inspector").waitFor()
+        assert.equal(await page.locator(".inspector button:not(.dismiss)").count(), 0)
+        await page.locator(".inspector .dismiss").click()
+        await page.locator(".history-back").click()
+        await page.locator(".past-runs a").first().click()
+        await page.locator(".graph .node").first().waitFor()
+        assert.match(new URL(page.url()).hash, /^#check\/self\//)
+        assert.deepEqual(routes, [
+          "/api/v1/session",
+          "/api/v1/views/check",
+          "/api/v1/session",
+          "/api/v1/views/check",
+        ])
         await page.getByRole("link", { name: "Sign in" }).click()
         await page.getByRole("link", { name: "Continue with GitHub" }).waitFor()
         if (!live) {
           invalid = true
-          await page.goto(origin + "/public")
-          await page.getByText("Public checks unavailable", { exact: false }).waitFor()
+          await page.goto(origin + "/")
+          await page.getByRole("status").filter({hasText:"Checks unavailable"}).waitFor()
           assert.equal(await cards.count(), 0)
         }
         assert.deepEqual(errors, [])
-        console.log(width, path, count, "public checks, filters, sign in, isolation passed")
+        console.log(width, path, count, "shared overview, history, deep links, sign in, isolation passed")
       } catch (e) {
         console.error(errors, routes, await page.locator("h1").allTextContents())
         throw e

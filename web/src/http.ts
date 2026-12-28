@@ -284,7 +284,7 @@ export function httpSource(send: typeof fetch = fetch): Source {
     },
     publicEnabled: () => published,
     async publicStatus(s) {
-      const r = await send("/api/v1/public/status", {
+      const r = await send("/api/v1/views/check", {
         credentials: "omit",
         mode: "same-origin",
         cache: "no-store",
