@@ -1,4 +1,4 @@
-import { LiveDashboard } from "./live-dashboard"
+import { DashboardPending, LiveDashboard } from "./live-dashboard"
 import { PageInk, InkMotion } from "./blood-ink"
 import { InkMasks } from "./blood-marks"
 import { ThemeButton } from "./theme"
@@ -583,7 +583,11 @@ type AppProps = { source: Source; tools?: () => JSX.Element }
 export function App(p: AppProps) {
   const [access, set] = createSignal<Session | string>("Loading")
   const dashboardRoute = () => !["#signin", "#github-return", "#github-denied"].includes(location.hash)
+  const [connecting, setConnecting] = createSignal(false)
+  const [expired, setExpired] = createSignal(false)
   const [landing, setLanding] = createSignal(dashboardRoute())
+  const opening = () =>
+    !p.tools && access() === "Loading" && (dashboardRoute() || location.hash === "#github-return")
   const board = () => access() === "Sign in required" && landing() && p.source.publicEnabled?.()
   let lifetime = new AbortController()
   const root = new AbortController()
@@ -604,10 +608,27 @@ export function App(p: AppProps) {
     }
   }
   onSettled(() => {
-    window.addEventListener("hashchange", () => setLanding(dashboardRoute()), {
-      signal: root.signal,
+    window.addEventListener(
+      "hashchange",
+      () => {
+        setConnecting(false)
+        setLanding(dashboardRoute())
+      },
+      {
+        signal: root.signal,
+      },
+    )
+    p.source.onReset(root.signal, (reason) => {
+      const current = access()
+      if (typeof current !== "string" && current.signedView === "branches" && p.source.githubLogin?.()) {
+        setExpired(reason !== "logout")
+        if (reason === "logout") {
+          history.replaceState(null, "", "#signin")
+          setLanding(false)
+        }
+      }
+      void reset()
     })
-    p.source.onReset(root.signal, reset)
     void reset()
     return () => {
       root.abort()
@@ -623,10 +644,19 @@ export function App(p: AppProps) {
       keyed
       when={viewer()}
       fallback={
-        <Show when={!board()} fallback={<LiveDashboard source={p.source} signal={lifetime.signal} />}>
+        <Show
+          when={!board() && !opening()}
+          fallback={
+            <Show when={!opening()} fallback={<DashboardPending />}>
+              <LiveDashboard source={p.source} signal={lifetime.signal} expired={expired()} />
+            </Show>
+          }
+        >
           <main
             class={
-              access() === "Sign in required" && p.source.githubLogin?.() ? "page provider-page" : "page"
+              (access() === "Sign in required" && p.source.githubLogin?.()) || access() === "Loading"
+                ? "page provider-page"
+                : "page"
             }
           >
             <PageInk />
@@ -637,23 +667,43 @@ export function App(p: AppProps) {
             </strong>
             <Show
               when={access() === "Sign in required" && p.source.githubLogin?.()}
-              fallback={<h1>{String(access())}</h1>}
+              fallback={
+                <Show when={access() === "Loading"} fallback={<h1>{String(access())}</h1>}>
+                  <section class="github-login" role="status">
+                    <DanubeMark width={60} />
+                    <h1>Sign in to Danube</h1>
+                    <p>Checking session…</p>
+                  </section>
+                </Show>
+              }
             >
               <section class="github-login">
                 <DanubeMark width={60} />
                 <h1>Sign in to Danube</h1>
                 <Show when={location.hash === "#github-denied"}>
-                  <p role="alert">
+                  <p role="alert" style={{ visibility: connecting() ? "hidden" : "visible" }}>
                     GitHub sign-in didn’t finish. Try again with the GitHub account linked to this workspace.
                   </p>
                 </Show>
                 <Show when={location.hash === "#github-return"}>
-                  <p role="alert">
+                  <p role="alert" style={{ visibility: connecting() ? "hidden" : "visible" }}>
                     Your workspace access couldn’t be confirmed. Ask your operator to check your membership.
                   </p>
                 </Show>
-                <a class="github-continue" href="/auth/github/start">
-                  Continue with GitHub
+                <a
+                  class="github-continue"
+                  href="/auth/github/start"
+                  aria-disabled={connecting() ? "true" : "false"}
+                  aria-live="polite"
+                  onClick={(e) => {
+                    if (connecting()) {
+                      e.preventDefault()
+                      return
+                    }
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) setConnecting(true)
+                  }}
+                >
+                  {connecting() ? "Connecting to GitHub…" : "Continue with GitHub"}
                 </a>
                 <details>
                   <summary>Use a signing key instead</summary>

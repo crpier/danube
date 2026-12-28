@@ -54,7 +54,7 @@ async function exercise(browser, width) {
   const context = await browser.newContext({
     viewport: { width, height: 900 },
     serviceWorkers: "block",
-    reducedMotion: "reduce",
+    reducedMotion: width === 390 ? "reduce" : "no-preference",
   })
   const page = await context.newPage()
   page.setDefaultTimeout(15000)
@@ -72,6 +72,30 @@ async function exercise(browser, width) {
   await page.addInitScript(() => {
     const send = window.fetch
     window.cancelled = []
+    // Record distinct painted loading states, not intermediate DOM mutations.
+    window.paint = { phases: [], waves: [], all: 0 }
+    function sample() {
+      const paint = window.paint
+      const phase = document.querySelector(".job-links a")
+        ? "ready"
+        : document.querySelector(".pipeline-entry")
+          ? "partial"
+          : document.querySelector(".live-dashboard")
+            ? "dashboard"
+            : document.querySelector("h1")?.innerText
+      if (phase && paint.phases.at(-1) !== phase) paint.phases.push(phase)
+      const nodes = [...document.querySelectorAll(".with-stages a")]
+      if (nodes.length) {
+        const timed = nodes.filter((n) =>
+          /\ds/.test(n.querySelector(".job-elapsed, .strip-time")?.textContent ?? ""),
+        )
+        paint.all = timed.length
+        const count = timed.filter((el) => el.getBoundingClientRect().top < innerHeight).length
+        if (paint.waves.at(-1) !== count) paint.waves.push(count)
+      }
+      requestAnimationFrame(sample)
+    }
+    requestAnimationFrame(sample)
     window.fetch = (url, init) => {
       const body = init?.body && JSON.parse(init.body)
       const abort = () => window.cancelled.push(body?.durations || body?.read?.kind || String(url))
@@ -120,20 +144,37 @@ async function exercise(browser, width) {
     const body = req.postDataJSON() ?? {}
     if (path === "/api/v1/views/check" && req.method() === "GET") {
       const id = req.headers()["danube-timing"]
-      return respond(id ? "guest:" + id : "guest", id ? 1100 : 600, {
+      return respond(id ? "guest:" + id : "guest", id ? (id === "past-6" ? 2600 : 1100) : 600, {
         json: id ? timing(id) : guest,
         headers: { "Danube-Web": "web-1" },
       })
     }
     if (!signed || req.headers()["danube-scope"] !== "scope") return fail()
+    if (path === "/api/v1/session/sign-out") {
+      assert.deepEqual(body, width === 390 ? { all: true } : {})
+      await respond("logout", 600, { status: 204, headers })
+      signed = false
+      return
+    }
     if (path === "/api/v1/views/check")
       return ok("poll", 550, {
         directory: { organization: { name: "example" }, registrations: [validator] },
         branches: [{ validator, latest }],
       })
     if (path !== "/api/v1/views/evidence") return fail()
-    if (body.durations) return ok("time:" + body.durations, 1100, timing(body.durations))
-    if (body.read.kind === "jobs") return ok("jobs", 700, { run, jobs, graph, history: { items, before: 0 } })
+    if (body.durations)
+      return ok(
+        "time:" + body.durations,
+        860 + 70 * (items.findIndex((i) => i.tip.run === body.durations) % 4),
+        timing(body.durations),
+      )
+    if (body.read.kind === "jobs")
+      return ok("jobs", 700, {
+        run,
+        jobs,
+        graph,
+        history: body.before ? { items: [past(12, "older", 9)], before: 0 } : { items, before: 13 },
+      })
     if (body.read.kind === "tests")
       return ok("tests", 1800, {
         coverage: "complete",
@@ -180,30 +221,71 @@ async function exercise(browser, width) {
       await page.getByLabel("Open navigation").click()
       await page.getByLabel("Close navigation").click()
     }
+    await page.locator(".strip-jobs").first().getByText("18s").waitFor()
+    // Even when the last response is much later, usable rows are not withheld indefinitely.
+    assert(await page.locator(".strip-jobs").last().locator("[data-pending]").count())
     await page.locator(".strip-jobs").last().getByText("13m 30s").waitFor()
     summary.guestHistory = Date.now() - begin
+    for (const id of items.map((row) => row.tip.run))
+      assert.equal(calls.filter((s) => s === `guest:${id}`).length, 1)
+    const last = page.locator(".with-stages a").last()
+    await last.scrollIntoViewIfNeeded()
+    const offset = await page.locator("main").evaluate((el) => el.scrollTop)
+    assert(offset > 0)
+    racing = true
+    await last.click()
+    await page.locator(".graph .node").first().waitFor()
+    await page.goBack()
+    await page.getByText("Hide jobs").waitFor()
+    await page.waitForFunction((y) => Math.abs(document.querySelector("main").scrollTop - y) < 2, offset)
     await click("Sign in")
+    racing = false
     await click("Continue with GitHub")
     await page.getByText(/GitHub sign-in didn’t finish/).waitFor()
     await click("Continue with GitHub")
     await page.locator('[aria-label="My account"]').waitFor()
     await page.locator(".job-links a").first().waitFor()
+    await page.waitForFunction(() => window.paint.phases.includes("ready"))
+    summary.initial = await page.evaluate(() => window.paint.phases)
+    assert.deepEqual(summary.initial, ["dashboard", "ready"])
     await click("All runs")
     await page.locator(".with-stages a").first().waitFor()
     const at = Date.now()
     await page.locator(".strip-time").last().getByText("15m 0s").waitFor()
     summary.signedHistory = Date.now() - at
+    await page.waitForFunction(() => window.paint.all === 8)
+    summary.waves = await page.evaluate(() => window.paint.waves)
+    const visible = await page
+      .locator(".with-stages a")
+      .evaluateAll((nodes) => nodes.filter((el) => el.getBoundingClientRect().top < innerHeight).length)
+    assert(visible > 0)
     assert.equal(calls.filter((s) => s === "logs" || s === "tests").length, 0)
     await page.locator(".with-stages a").first().click()
+    const geometry = () =>
+      page.evaluate(() =>
+        [
+          ...document.querySelectorAll(".node,.run-head .source-links,.run-head .meta span[title],.stage h2"),
+        ].map((el) => {
+          const r = el.getBoundingClientRect()
+          return [r.left, r.top + document.querySelector("main").scrollTop, r.height]
+        }),
+      )
+    await page.locator(".graph .node").last().waitFor()
+    const beforeTiming = await geometry()
     await page.locator(".graph .node").last().click()
     await click("Test report")
     await page.getByText("Test report", { exact: true }).waitFor()
     await delay(200)
     summary.busy = await page.locator(".inspector").innerText()
     assert.match(summary.busy, /Loading test report/)
-    await page.locator(".inspector .dismiss").click()
+    await page.keyboard.press("Escape")
+    await page.locator(".inspector").waitFor({ state: "detached" })
+    await page.waitForFunction(() => document.activeElement?.matches(".node"))
     await page.locator(".graph .node").first().click()
     await page.locator(".stage-time").first().waitFor()
+    summary.moved = (await geometry()).filter((pos, i) =>
+      pos.some((v, j) => Math.abs(v - beforeTiming[i]?.[j]) > 1),
+    ).length
     await delay(1050)
     assert(
       !(await page
@@ -216,9 +298,14 @@ async function exercise(browser, width) {
       2,
       "one history and one detail request despite three inspector changes",
     )
+    // A cold list must not wait on the slowest visible row, or repaint per packet.
+    // Closely spaced replies paint as a group. A warm return below must paint once.
+    assert.equal(summary.waves[0], 0)
+    assert.equal(summary.waves.at(-1), visible)
+    assert(summary.waves.length <= 4 && summary.waves[1] >= 2)
+    assert.equal(summary.moved, 0)
     assert.deepEqual(peak, { guest: 2, time: 3 })
     for (const id of items.map((row) => row.tip.run)) {
-      assert.equal(calls.filter((s) => s === `guest:${id}`).length, 1)
       assert.equal(calls.filter((s) => s === `time:${id}`).length, id === run ? 2 : 1)
     }
     summary.peak = peak
@@ -226,15 +313,37 @@ async function exercise(browser, width) {
     await click("Attempt logs")
     await page.getByText("Logs unavailable").waitFor()
     broken = false
-    await click("Attempt logs")
+    await click("Retry")
+    await page.getByText("Loading logs…").waitFor()
+    assert.equal(await page.getByText("Logs unavailable").count(), 0)
     await page.getByText(/synthetic output/).waitFor()
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), "Attempt logs")
     aborts.push(...(await page.evaluate(() => window.cancelled)))
     summary.cancelled = aborts
     assert(aborts.includes("tests"))
     // Go back while a selected run is still loading, then choose another one.
     racing = true
     await page.locator(".inspector .dismiss").click()
+    await page.evaluate(() => {
+      window.paint.waves = []
+    })
+    const reads = calls.filter((s) => s.startsWith("time:")).length
     await page.locator(".history-back").click()
+    await page.waitForFunction(() => window.paint.waves.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.paint.waves), [visible])
+    assert.equal(await page.locator(".with-stages [data-pending]").count(), 0)
+    assert.equal(calls.filter((s) => s.startsWith("time:")).length, reads)
+    await click("Show jobs")
+    await click("Older runs")
+    await page.locator(".paging-placeholder").waitFor()
+    await page.getByText("#12", { exact: true }).waitFor()
+    await page.getByText("Hide jobs").waitFor()
+    await click("Newest runs")
+    await page.getByText("#20", { exact: true }).waitFor()
+    assert.equal(await page.locator(".expanded-runs a").count(), 8)
+    assert.equal(await page.locator(".with-stages [data-pending]").count(), 0)
+    await delay(250)
+    assert.equal(calls.filter((s) => s.startsWith("time:") && s !== "time:older").length, reads)
     await page.locator(".with-stages a").nth(1).click()
     await page.getByText("Loading timings…").waitFor()
     await page.goBack()
@@ -249,7 +358,17 @@ async function exercise(browser, width) {
     await click("Attempt logs")
     await page.locator('[aria-label="My account"]').waitFor({ state: "detached" })
     await page.getByText("Status only").waitFor()
+    await page.getByText("Sign in again", { exact: true }).waitFor()
     assert.equal(await page.getByText(/synthetic output/).count(), 0)
+    await click("Sign in again")
+    await click("Continue with GitHub")
+    await page.getByLabel("My account").click()
+    if (width === 390) page.once("dialog", (d) => d.accept())
+    await click(width === 390 ? "Sign out on all devices" : "Sign out")
+    await page.getByText("Signing out…").waitFor()
+    assert.equal(await page.locator("dialog[open] .button:disabled").count(), 2)
+    await page.getByText("Continue with GitHub").waitFor()
+    assert.equal(calls.filter((tag) => tag === "logout").length, 1)
     assert.deepEqual(errors, [])
     console.log(JSON.stringify({ summary, calls: calls.filter((s) => s !== "asset") }))
   } catch (e) {

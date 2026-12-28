@@ -66,7 +66,10 @@ export async function requestTiming(
   return result
 }
 type Timing = ReturnType<typeof runDurations.parse>
-type Reader = { source: Source; guest: boolean; signal: AbortSignal }
+// View state, scoped to this dashboard mount and exact authorized page object.
+// Never carry it across a page replacement, session reset or a new revision.
+export type TimingViews = WeakMap<LatestJobs, Map<string, { value: Timing; until: number }>>
+type Reader = { source: Source; guest: boolean; signal: AbortSignal; views: TimingViews }
 function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: boolean }) {
   const status = (id: string) => {
     const j = p.row.jobs.find((j) => j.status.job === id)!.status
@@ -124,7 +127,7 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
                   (span() && time(span()!.milliseconds) !== jobTime(first()))
                 }
               >
-                <span class="strip-time">
+                <span class="strip-time" data-pending={p.pending && result() !== "blocked" ? "" : undefined}>
                   {span()
                     ? time(span()!.milliseconds)
                     : result() === "blocked"
@@ -149,7 +152,10 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
                             <span class="sr">{label(outcome())} </span>
                             {id()}
                           </span>
-                          <span class="job-elapsed">
+                          <span
+                            class="job-elapsed"
+                            data-pending={p.pending && outcome() !== "blocked" ? "" : undefined}
+                          >
                             {outcome() === "blocked" ? "Blocked" : jobTime(id())}
                           </span>
                         </span>
@@ -171,10 +177,13 @@ export function RunList(p: {
   preview?: boolean
   before: number
   timing?: Reader
+  expanded?: boolean
+  toggle?: () => void
 }) {
+  let list!: HTMLDivElement
   const history = () => p.data.history!
   const [times, setTimes] = createSignal(new Map<string, Timing>())
-  const [expanded, setExpanded] = createSignal(false)
+  const expanded = () => !!p.expanded
   const [pendingIds, setPendingIds] = createSignal(new Set<string>())
   createEffect(
     () => p.data,
@@ -183,11 +192,59 @@ export function RunList(p: {
       if (!reader || p.preview) return
       const request = new AbortController(),
         signal = AbortSignal.any([reader.signal, request.signal])
-      const pending = page.history!.items.slice(),
+      const saved = reader.views.get(page) ?? new Map<string, { value: Timing; until: number }>()
+      reader.views.set(page, saved)
+      const results = new Map<string, Timing>()
+      const pending = page.history!.items.filter((row) => {
+          const key = tipKey(row.tip),
+            prior = saved.get(key)
+          if (!prior || !row.finished || prior.until <= performance.now()) return true
+          results.set(key, prior.value)
+          return false
+        }),
         anchor = p.tip,
         before = p.before
-      setTimes(new Map())
-      setPendingIds(new Set(pending.map((r) => tipKey(r.tip))))
+      const remaining = new Set(pending.map((r) => tipKey(r.tip)))
+      // Publish a coherent timing column, not one repaint per network packet.
+      // Links, outcomes and wall times are usable immediately. A straggler
+      // cannot hold back completed rows beyond this first presentation budget.
+      let publishedCount = -1
+      function publish() {
+        if (signal.aborted || publishedCount === remaining.size) return
+        publishedCount = remaining.size
+        setTimes(new Map(results))
+        setPendingIds(new Set(remaining))
+      }
+      publish()
+      if (!remaining.size) return
+      // Coalesce nearby arrivals without blocking on the slowest visible row.
+      let batch: ReturnType<typeof setTimeout> | undefined
+      // Do not wait on off-screen history. Keep observation asynchronous:
+      // no forced layout on scroll, expansion or response completion.
+      const visible = new Set<string>()
+      const observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          const key = (entry.target as HTMLElement).dataset.timingKey!
+          if (entry.isIntersecting) visible.add(key)
+          else visible.delete(key)
+        }
+        flush()
+      })
+      function flush() {
+        if (signal.aborted) return
+        const ready = visible.size > 0 && [...visible].every((key) => !remaining.has(key))
+        if (!remaining.size || ready) {
+          clearTimeout(batch)
+          batch = undefined
+          publish()
+        } else if (batch === undefined && publishedCount !== remaining.size) {
+          batch = setTimeout(() => {
+            batch = undefined
+            publish()
+          }, 280)
+        }
+        if (!remaining.size) observer.disconnect()
+      }
       // Leave headroom for navigation and polls under the ingress limits.
       // Allow three starts immediately, then two/s for guests or six/s signed in.
       const spacing = reader.guest ? 500 : 167
@@ -210,7 +267,10 @@ export function RunList(p: {
       const { source, guest } = reader
       async function load() {
         while (!signal.aborted && pending.length) {
-          const row = pending.shift()!
+          // A restored scroll position or a quick scroll to older runs takes
+          // priority over unseen rows, without increasing parallelism.
+          const index = pending.findIndex((row) => visible.has(tipKey(row.tip)))
+          const row = pending.splice(Math.max(0, index), 1)[0]!
           try {
             await pace()
             if (signal.aborted) return
@@ -226,26 +286,26 @@ export function RunList(p: {
               )
             )
               continue
-            setTimes((old) => new Map(old).set(tipKey(row.tip), value))
+            results.set(tipKey(row.tip), value)
+            if (row.finished) saved.set(tipKey(row.tip), { value, until: performance.now() + 15000 })
           } catch {
             /* Timing is optional; the status and link remain usable. */
           } finally {
-            if (!signal.aborted)
-              setPendingIds((old) => {
-                const left = new Set(old)
-                left.delete(tipKey(row.tip))
-                return left
-              })
+            remaining.delete(tipKey(row.tip))
+            flush()
           }
         }
       }
       // A quick Back → select should not queue a page of background reads
       // ahead of the selected run on the single controller.
       const start = setTimeout(() => {
+        for (const row of list.children) observer.observe(row)
         for (let i = 0; i < (guest ? 2 : 3); i++) void load()
       }, 150)
       return () => {
+        observer.disconnect()
         clearTimeout(start)
+        clearTimeout(batch)
         request.abort()
       }
     },
@@ -255,16 +315,15 @@ export function RunList(p: {
       <Show when={!p.preview}>
         <div class="history-title">
           <h2>All runs</h2>
-          <button
-            class="button"
-            aria-pressed={expanded() ? "true" : "false"}
-            onClick={() => setExpanded(!expanded())}
-          >
+          <button class="button" aria-pressed={expanded() ? "true" : "false"} onClick={() => p.toggle?.()}>
             {expanded() ? "Hide jobs" : "Show jobs"}
           </button>
         </div>
       </Show>
       <div
+        ref={(el) => {
+          list = el
+        }}
         class={
           p.preview
             ? "past-runs"
@@ -279,7 +338,10 @@ export function RunList(p: {
           fallback={<p>No runs yet.</p>}
         >
           {(row) => (
-            <a href={pastHref(p.tip, row(), p.before)}>
+            <a
+              data-timing-key={p.preview ? undefined : tipKey(row().tip)}
+              href={pastHref(p.tip, row(), p.before)}
+            >
               <strong>#{row().number}</strong>
               <Badge state={row().tip.state} />
               <span class="run-event">
