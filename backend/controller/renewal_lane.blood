@@ -1,7 +1,7 @@
 namespace controller
 
 /// This reactor serves one bounded request type. It shares the controller's
-/// SQL pool, signing authority and metrics, never the main HTTP request queue.
+/// signing authority and metrics, never the main HTTP request queue.
 priv layer RenewalLane(move host: str, move secret: str, database: std.sys.FileId): http.App
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, AttemptVerifier, ControllerTimings, std.sys.Stdio } {
     let captures: std.sync.Mutex<RenewalMemo> = std.sync.Mutex.new(RenewalMemo {})
@@ -35,8 +35,29 @@ priv layer RenewalLane(move host: str, move secret: str, database: std.sys.FileI
 }
 
 priv fn serve_renewals(access: flow.Connection, database: std.sys.FileId, requests: std.sync.Channel<PollJob>, ready: std.sync.Channel<bool>)
-    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, AttemptVerifier, ControllerTimings } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, AttemptVerifier, ControllerTimings } {
     defer ready.close()
+    if !checkpoint_file(database) { return }
+    let result: Option<()> = try renewal_reader(access,database,requests,ready)
+    if result.is_none() { std.sys.Stdio.eprintln("Cannot open renewal snapshot reader") }
+}
+
+/// A deferred sql.tx borrows the pool's *writer* even for SELECTs. Use a
+/// single query-only WAL connection for this reactor's serial snapshots.
+/// Still open a fresh transaction at each evidence and authority fence.
+priv fn renewal_reader(access: flow.Connection, database: std.sys.FileId, requests: std.sync.Channel<PollJob>, ready: std.sync.Channel<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, AttemptVerifier, ControllerTimings }
+    fails { sql.Error, BackupError, std.sys.IoError } {
+    database_files(false)?
+    provide { sql.sqlite.Open(DATABASE,busy_ms:250,readers:0) } {
+        require_database_settings()?
+        if !checkpoint_file(database) { return }
+        provide { sql.ReadOnly, RenewalReads } { renewal_loop(access,database,requests,ready) }
+    }
+}
+
+priv fn renewal_loop(access: flow.Connection, database: std.sys.FileId, requests: std.sync.Channel<PollJob>, ready: std.sync.Channel<bool>)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, AttemptVerifier, ControllerTimings } {
     let listener = http.listen_on(http.LOOPBACK,0) ?? return
     defer { std.sys.Net.close(move listener) ?? () }
     let port = std.sys.Net.local_port(listener) ?? return
@@ -75,4 +96,21 @@ priv fn renewal_reply(req: http.Request, captures: std.sync.Mutex<RenewalMemo>, 
         .Conflict => http.Response.status(409),
         _ => http.Response.status(503),
     }
+}
+
+/// Shared validation routines use sql.tx (Deferred). Translate only this
+/// read path to ReadOnly; sql.ReadOnly underneath rejects mutation APIs.
+priv layer RenewalReads: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx:sql.TxScope, kind:sql.BatchKind, s:str, params:[sql.Val], id:u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx,kind,s,params,id)?
+    }
+    fn run_batch(tx:sql.TxScope, ops:[sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx,ops)? }
+    fn exec_script(_s:str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(mode:sql.TxMode) -> u64 fails { sql.Error } {
+        if !(mode is .Deferred || mode is .ReadOnly) { fail sql.Error.Usage }
+        sql.Db.begin(.ReadOnly)?
+    }
+    fn commit(id:u64) fails { sql.Error } { sql.Db.commit(id)? }
+    fn rollback(id:u64) fails { sql.Error } { sql.Db.rollback(id)? }
 }

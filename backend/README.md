@@ -1889,9 +1889,12 @@ On a busy controller, set `DANUBE_RENEWALS=dedicated` on both the
 controller and its **local supervisor** (not the SSH worker). Restart them
 while idle. The supervisor sends only renewal requests to a second
 loopback listener in the same controller process. Its separate HTTP loop
-has eight connection slots and a 4 KiB body limit. It shares the existing
-SQL pool and verification path, not the dashboard or polling request queue.
-It cannot eliminate contention on the database, CPU or worker. Lease times,
+has eight connection slots and a 4 KiB body limit. The controller still owns
+one database and one application writer. The renewal loop uses its own
+single-connection WAL reader behind `sql.ReadOnly`, since even a deferred
+transaction in the main pool would queue for its writer. Each authority
+check still opens a fresh snapshot; no transaction spans signing or a wait.
+This does not eliminate contention on the database, CPU or worker. Lease times,
 signatures, final reservation checks and denial on timeout are unchanged.
 The live supervisor forwards each signed extension directly over a fresh
 private relay socket, without starting a CLI subprocess. The relay and
