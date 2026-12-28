@@ -101,9 +101,14 @@ function Strip(p: { row: PastRun; timing?: Timing; expanded: boolean }) {
             <span
               class="stage-stop"
               data-status={result()}
-              title={s()
-                .nodes.map((n) => `${n.id} · ${label(status(n.id))} · ${jobTime(n.id)}`)
-                .join("\n")}
+              data-multiple={s().nodes.length > 1 ? "" : undefined}
+              title={
+                p.expanded
+                  ? undefined
+                  : s()
+                      .nodes.map((n) => `${n.id} · ${label(status(n.id))} · ${jobTime(n.id)}`)
+                      .join("\n")
+              }
             >
               <span class="stage-label">
                 <Show when={result() !== "blocked"} fallback={<span class="blocked-mark" />}>
@@ -112,28 +117,45 @@ function Strip(p: { row: PastRun; timing?: Timing; expanded: boolean }) {
                 <span class="sr">{label(result())} </span>
                 {s().label}
               </span>
-              <span class="strip-time">
-                {span() ? time(span()!.milliseconds) : result() === "blocked" ? "Blocked" : time()}
-              </span>
+              <Show
+                when={
+                  !p.expanded ||
+                  s().nodes.length > 1 ||
+                  (span() && time(span()!.milliseconds) !== jobTime(first()))
+                }
+              >
+                <span class="strip-time">
+                  {span() ? time(span()!.milliseconds) : result() === "blocked" ? "Blocked" : time()}
+                </span>
+              </Show>
+              <Show when={p.expanded}>
+                <span class="strip-jobs">
+                  <For each={s().nodes} keyed={(n) => n.id}>
+                    {(n) => {
+                      const id = () => n().id
+                      const outcome = () => status(id())
+                      return (
+                        <span class="history-job" data-status={outcome()}>
+                          <Show when={outcome() !== "blocked"} fallback={<span class="blocked-mark" />}>
+                            <Dot state={outcome()} />
+                          </Show>
+                          <span class="job-name">
+                            <span class="sr">{label(outcome())} </span>
+                            {id()}
+                          </span>
+                          <span class="job-elapsed">
+                            {outcome() === "blocked" ? "Blocked" : jobTime(id())}
+                          </span>
+                        </span>
+                      )
+                    }}
+                  </For>
+                </span>
+              </Show>
             </span>
           )
         }}
       </For>
-      <Show when={p.expanded}>
-        <span class="strip-jobs">
-          <For each={p.row.graph.stages.flatMap((s) => s.nodes)} keyed={(n) => n.id}>
-            {(n) => (
-              <span>
-                <Show when={status(n().id) !== "blocked"} fallback={<span class="blocked-mark" />}>
-                  <Dot state={status(n().id)} />
-                </Show>
-                <span class="sr">{label(status(n().id))} </span>
-                {n().id} <span>{time(p.timing?.jobs?.find((j) => j.job === n().id)?.milliseconds)}</span>
-              </span>
-            )}
-          </For>
-        </span>
-      </Show>
     </span>
   )
 }
@@ -198,7 +220,15 @@ export function RunList(p: {
           </button>
         </div>
       </Show>
-      <div class={p.preview ? "past-runs" : "past-runs with-stages"}>
+      <div
+        class={
+          p.preview
+            ? "past-runs"
+            : expanded()
+              ? "past-runs with-stages expanded-runs"
+              : "past-runs with-stages"
+        }
+      >
         <For
           each={p.preview ? history().items.slice(0, 4) : history().items}
           keyed={(r) => r.tip.run}

@@ -453,10 +453,9 @@
   margin: 0;
 }
 .live-dashboard .past-runs.with-stages a {
-  grid-template-columns: 48px 98px minmax(100px, 0.7fr) minmax(76px, 0.6fr) 82px minmax(
-      440px,
-      4fr
-    ) 78px 150px 16px;
+  grid-template-columns:
+    48px 98px minmax(100px, 0.7fr) minmax(76px, 0.6fr) 82px minmax(440px, 4fr)
+    78px 150px 16px;
   gap: 10px;
   padding: 12px 16px;
 }
@@ -497,7 +496,7 @@
 }
 .strip-time,
 .stage-stop[data-status="blocked"],
-.strip-jobs > span > span:last-child {
+.job-elapsed {
   color: var(--sub);
 }
 .stage-stop[data-status="failed"] .stage-label {
@@ -512,21 +511,6 @@
   height: 18px;
   transform: translateY(-50%);
   background: var(--border);
-}
-.strip-jobs {
-  flex-basis: 100%;
-  display: flex;
-  gap: 6px 14px;
-  flex-wrap: wrap;
-  border-top: 1px solid var(--border);
-  padding-top: 10px;
-  font-size: 12px;
-}
-.strip-jobs > span {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  overflow-wrap: anywhere;
 }
 @container (max-width:1210px) {
   .live-dashboard .past-runs.with-stages a {
@@ -592,5 +576,131 @@
     grid-column: 1/3;
     color: var(--sub);
     font-size: 11px;
+  }
+}
+/* Expanded runs use the full row for job groups, not just the timeline column. */
+.live-dashboard .past-runs.expanded-runs {
+  display: grid;
+  gap: 16px;
+  border: none;
+  background: transparent;
+}
+.live-dashboard .past-runs.expanded-runs a {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 20px 20px;
+  row-gap: 14px;
+}
+.blood .live-dashboard .expanded-runs a {
+  background: var(--faint);
+}
+.live-dashboard .expanded-runs a:is(:hover, :focus-visible) {
+  border-color: var(--accent);
+}
+@container (min-width:1211px) {
+  .live-dashboard .past-runs.expanded-runs a {
+    grid-template-columns: 58px 98px 1fr 1fr 1fr 90px 160px 16px;
+  }
+}
+.expanded-runs .stage-strip {
+  grid-column: 1/-1;
+  grid-row: 2;
+  gap: 16px 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.expanded-runs .stage-stop {
+  flex: 1 1 264px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  justify-items: stretch;
+  gap: 8px 12px;
+  padding: 0;
+  font-size: 14px;
+}
+.expanded-runs .stage-stop[data-multiple] {
+  flex-basis: 100%;
+}
+.expanded-runs .stage-stop:before {
+  display: none;
+}
+.expanded-runs .stage-label {
+  gap: 8px;
+}
+.expanded-runs .strip-time {
+  font-size: 13px;
+  font-weight: 550;
+  padding: 0;
+}
+.expanded-runs .stage-stop:not([data-multiple]) :is(.stage-label .dot, .stage-label .blocked-mark) {
+  display: none;
+}
+.expanded-runs .stage-stop:not([data-multiple]) .stage-label {
+  color: var(--sub);
+  font-size: 13px;
+}
+.strip-jobs {
+  grid-column: 1/-1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 264px), 1fr));
+  gap: 8px 12px;
+}
+.history-job {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--faint);
+  border: 1px solid var(--border);
+  font-size: 13px;
+}
+.blood .history-job {
+  background: var(--bg);
+}
+.history-job .job-name {
+  font: 550 13px/1.45 var(--mono);
+  letter-spacing: -0.02em;
+}
+.history-job .job-elapsed {
+  white-space: nowrap;
+  font-weight: 550;
+}
+.history-job[data-status="failed"] {
+  color: var(--red);
+  background: var(--rose);
+  border-color: color-mix(in srgb, var(--red) 40%, var(--border));
+}
+.history-job[data-status="failed"] .job-elapsed {
+  color: inherit;
+}
+.history-job[data-status="blocked"] {
+  border-style: dashed;
+  background: transparent;
+  color: var(--sub);
+}
+.expanded-runs .stage-strip :is(.dot, .blocked-mark) {
+  width: 16px;
+  height: 16px;
+}
+.expanded-runs .stage-strip .dot .icon {
+  width: 13px;
+  height: 13px;
+}
+@container (max-width:810px) {
+  .live-dashboard .past-runs.expanded-runs a {
+    padding: 14px 12px;
+    row-gap: 8px;
+  }
+  .expanded-runs .stage-strip {
+    grid-row: 3;
+    gap: 14px 12px;
+    padding-top: 12px;
+    margin-top: 4px;
+  }
+  .live-dashboard .past-runs.expanded-runs :is(time, .run-event) {
+    grid-row: 2;
   }
 }

@@ -20,7 +20,10 @@ const result = {
         label: "Build and test",
         nodes: [
           { id: "test", needs: [] },
-          { id: "compiler", needs: [] },
+          ...["frontend", "cli", "danube-controller", "danube-evaluate", "compiler"].map((id) => ({
+            id,
+            needs: [],
+          })),
         ],
       },
       { label: "Browser", nodes: [{ id: "browser", needs: ["test"] }] },
@@ -30,6 +33,11 @@ const result = {
   },
   jobs: [
     { job: "test", state: "finished", outcome: "succeeded" },
+    ...["frontend", "cli", "danube-controller", "danube-evaluate"].map((job) => ({
+      job,
+      state: "finished",
+      outcome: "succeeded",
+    })),
     { job: "compiler", state: "finished", outcome: "failed" },
     { job: "browser", state: "finished", outcome: "succeeded" },
     ...["package", "verify"].map((job) => ({ job, state: "blocked", outcome: null })),
@@ -79,7 +87,13 @@ try {
                   { first: "test", milliseconds: 78000, active: false },
                   { first: "browser", milliseconds: 59000, active: false },
                 ],
-                jobs: [{ job: "test", milliseconds: 76000, active: false }],
+                jobs: result.jobs
+                  .filter((j) => j.outcome)
+                  .map((j, i) => ({
+                    job: j.job,
+                    milliseconds: i === 0 ? 76000 : j.job === "browser" ? 59000 : (i + 1) * 8000,
+                    active: false,
+                  })),
               },
             })
           if (!live)
@@ -126,6 +140,25 @@ try {
           await page.locator(".strip-time").first().getByText("1m 18s").waitFor()
           await page.getByText("Show jobs").click()
           await page.locator(".strip-jobs").first().getByText("1m 16s").waitFor()
+          const expanded = page.locator(".expanded-runs a").first()
+          assert.deepEqual(
+            await expanded
+              .locator(".strip-jobs")
+              .evaluateAll((groups) => groups.map((g) => g.children.length)),
+            [6, 1, 1, 1],
+          )
+          assert.equal(
+            await expanded.locator('.history-job[data-status="failed"] .job-elapsed').innerText(),
+            "48s",
+          )
+          assert.equal(await expanded.locator('.history-job[data-status="blocked"]').count(), 2)
+          assert(
+            await expanded
+              .locator(".stage-stop,.history-job,.job-name")
+              .evaluateAll((nodes) => nodes.every((el) => el.scrollWidth <= el.clientWidth)),
+          )
+          if (process.env.DANUBE_PREVIEW_DIR)
+            await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `jobs-${width}.png`) })
           await page.getByText("Hide jobs").click()
         }
         assert(
