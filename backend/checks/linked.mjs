@@ -28,6 +28,7 @@ const worker = join(home, "worker")
 const runtime = process.env.DANUBE_NATIVE_DIR
 const plain = { PATH: "/usr/bin", HOME: home, TMPDIR: home }
 const github = process.argv[2] === "--branch-reuse-github"
+const preparation = process.argv[2] === "--prepare-profile"
 const branchReuse = github || process.argv[2] === "--branch-reuse"
 const wheel = process.argv[2] === "--wheel"
 const staticBuild = process.argv[2] === "--static-app"
@@ -146,7 +147,7 @@ async function exercise() {
   for (const path of [bin, home, runtime]) assert.match(path, /^\/[a-zA-Z0-9_./-]+$/)
   for (const path of [dir, client, worker, state]) mkdirSync(path, { mode: 0o700 })
   cpSync(join(import.meta.dirname, wheel ? "wheel" : "repository"), cwd, { recursive: true })
-  if (!branchReuse) cpSync(resolve(import.meta.dirname, "../slow.wasm"), join(home, "slow.wasm"))
+  if (!branchReuse && !preparation) cpSync(resolve(import.meta.dirname, "../slow.wasm"), join(home, "slow.wasm"))
   if (!wheel) writeFileSync(join(cwd, "api"), "1.2.3\n")
   const host = join(home, "host"),
     launchKey = join(state, "launch-key"),
@@ -158,7 +159,7 @@ async function exercise() {
   const verbose = process.argv[2] === "--bulk-logs"
   const bulkRetry = process.argv[2] === "--retry-bulk"
   const bulkImage = process.argv[2] === "--bulk-image"
-  const bulk = nativeBuild || nativeTest || verbose || bulkRetry || bulkImage || process.argv[2] === "--bulk-artifacts"
+  const bulk = preparation || nativeBuild || nativeTest || verbose || bulkRetry || bulkImage || process.argv[2] === "--bulk-artifacts"
   const largeLink = bulk || process.argv[2] === "--large-artifacts"
   const blockBudget = bulk ? "bulk-build" : "large-build"
   const artifacts = largeLink || process.argv[2] === "--artifacts"
@@ -318,6 +319,17 @@ PermitRootLogin no
     health.local_limits.artifact_bytes,
     nativeTest ? 0 : bulk ? 33554432 : largeLink ? 8388608 : artifacts ? 1048576 : 32768,
   )
+  if (preparation) {
+    const { prepareProfile } = await import("./prepare-profile.mjs")
+    driver.DANUBE_RENEWALS = verifier.DANUBE_RENEWALS = "dedicated"
+    api = spawn(controller, ["serve"], { cwd: state, env: verifier, stdio: ["ignore", "pipe", "inherit"] })
+    await onceLine(api.stdout)
+    driver.DANUBE_PORT = "auto"
+    prepareProfile({ cwd, driver, bin, generation, pin, image: init.image, remember: (id) => (run = id) })
+    await stop(api)
+    execFileSync(controller, ["audit"], { cwd: state, env: verifier })
+    return
+  }
   if (branchReuse) {
     const { branchReuseCheck } = await import("./linked-branch-reuse.mjs")
     const borrowed = branchReuseCheck({
