@@ -148,7 +148,7 @@ priv fn local_owner(b:GithubBinding, revision:str, record:flow.RosterRecord) -> 
 /// an exact binding; they cannot resurrect a deleted or rotated device.
 priv fn remembered_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Request, browser:BrowserCheck,
     bearer:str, roster:flow.Roster, deadline:i64, b:GithubBinding) -> Option<http.Response>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
+    needs { PassVerifier, ControllerTimings, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db, AttemptVerifier, http.SseHub } {
     let unavailable = http.Response.status(503)
     let denied = http.Response.status(401)
     let binding = sha(std.bytes.of_str(std.json.encode(b)))
@@ -235,7 +235,11 @@ priv fn remembered_workspace(state:std.sync.Mutex<CheckSessions>, req:http.Reque
         kept.push(GithubReader { binding:binding.clone(),reader:reader.clone() })
         store.github = kept
     })
-    let response = workspace_read(state,reader,roster,b.roster,req,browser.workspace,true,if b.local_owner { b.user } else { 0 }).with_header("Danube-Login","github")
+    let response = if browser.workspace == WEB_BUILD {
+        let result = manual_build(state,reader,roster,b,req) ?? http.Response.status(503)
+        result.with_header("Danube-Scope",reader.scope)
+    } else { workspace_read(state,reader,roster,b.roster,req,browser.workspace,true,if b.local_owner { b.user } else { 0 }) }
+    response = response.with_header("Danube-Login","github")
     if !cookie.is_empty() { return .Some(response.with_header("Set-Cookie",cookie)) }
     .Some(response)
 }

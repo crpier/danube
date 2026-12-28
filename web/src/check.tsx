@@ -1,3 +1,4 @@
+import { jobResult } from "./validation-values"
 import { render } from "@solidjs/web"
 import { createSignal, For, onSettled, Show } from "solid-js"
 import { DanubeMark, label } from "./ui"
@@ -734,7 +735,7 @@ function Inspection() {
                       </p>
                       <h1>{v().status.job}</h1>
                       <strong data-result={v().status.outcome}>
-                        {label(v().status.outcome ?? v().status.state)}
+                        {label(jobResult(v().status))}
                       </strong>
                       <Show when={v().status.previous && !v().status.outcome}>
                         {" "}

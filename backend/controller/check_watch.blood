@@ -21,7 +21,7 @@ priv fn reader_state(previews: str) -> std.sync.Mutex<CheckSessions> {
     std.sync.Mutex.new(CheckSessions { preview_root:previews.clone() })
 }
 
-priv layer LiveReaders(move previews: str): CheckReaders needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs,
+priv layer LiveReaders(move previews: str): CheckReaders needs { PassVerifier, ControllerTimings, sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs,
     std.sys.Process, AttemptVerifier, http.SseHub } {
     let checks: std.sync.Mutex<CheckSessions> = reader_state(previews)
     fn request(route: u32, req: http.Request, port: i64) -> http.Response {

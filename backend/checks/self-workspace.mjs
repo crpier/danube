@@ -19,14 +19,28 @@ assert.equal(timings.clock_regressed ?? false, false)
 // run with borrowed evidence satisfy the normal all-executed assertion.
 const parentId = process.argv[3]
 const selected = process.argv[4]
+const hosted = process.argv[5] === "--hosted"
+const incremental = ["--frontend-change", "--backend-change", "--outside-inputs"].includes(selected)
+if (hosted) assert.ok(incremental && !status.parent && status.borrowed_from && status.checkout && status.worker)
+else assert.equal(status.borrowed_from, undefined)
+if (incremental) assert.ok(parentId)
 let parent
 if (parentId !== undefined) {
   assert.match(parentId, /^[a-f0-9-]{36}$/)
-  assert.equal(status.parent, parentId)
+  assert.equal(hosted ? status.borrowed_from : status.parent, parentId)
   parent = JSON.parse(cli("status", parentId))
   assert.equal(parent.run, parentId)
   assert.ok(["succeeded", "failed"].includes(parent.conclusion))
-  assert.equal(parent.source, status.source)
+  if (incremental) {
+    assert.notEqual(parent.source, status.source)
+    if (hosted) {
+      assert.equal(parent.borrowed_from, undefined)
+      assert.notEqual(parent.checkout.subject, status.checkout.subject)
+      assert.deepEqual({ ...parent.checkout, subject: status.checkout.subject }, status.checkout)
+    }
+    assert.equal(parent.conclusion, "succeeded")
+    assert(!parent.parent && parent.jobs.every(job => job.attempt && !job.reused_attempt))
+  } else assert.equal(parent.source, status.source)
   assert.equal(parent.image, status.image)
   assert.equal(parent.worker, status.worker)
 }
@@ -35,13 +49,15 @@ const ids = [...prerequisites, "browser", "package", "verify"]
 assert.deepEqual(status.jobs.map((j) => j.id).sort(), ids.sort())
 const reuse = new Map()
 if (parent) {
-  assert.ok(ids.includes(selected))
+  assert.ok(incremental || ids.includes(selected))
   assert.deepEqual(parent.jobs.map((j) => j.id).sort(), ids)
   // Derive the entire expected split from direct executions, not from
   // the child or from a planner response. Visit in topological order.
   for (const id of [...prerequisites, "browser", "package"]) {
     const old = parent.jobs.find((j) => j.id === id)
-    if (id !== selected && old.outcome === "succeeded" && old.attempt && old.dependencies.every((j) => reuse.has(j)))
+    const rebuild = selected === "--frontend-change" ? id === "frontend" :
+      selected === "--backend-change" ? prerequisites.includes(id) && id !== "frontend" : id === selected
+    if (!rebuild && old.outcome === "succeeded" && old.attempt && old.dependencies.every((j) => reuse.has(j)))
       reuse.set(id, old)
   }
   assert.ok(reuse.size > 0)

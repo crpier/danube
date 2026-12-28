@@ -170,6 +170,7 @@ async function exercise() {
   const diagnostic = ` || { awk 'BEGIN { for (i=1;i<=60;i++) print "Invalid version",i }' >&2; exit 1; }`
   const instrumented = source.replace("'\"#,", `'${diagnostic}"#,`)
   assert.notEqual(source, instrumented)
+  const builds = process.argv[2] === "--manual-builds"
   const wide = process.argv[2] === "--wide-jobs"
   const jobs = wide || process.argv[2] === "--jobs" ? 8 : 0
   writeFileSync(
@@ -183,7 +184,12 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     }
     plan.stages.push(stage)
 }`
-      : instrumented,
+      : builds ? `namespace pipeline
+pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
+    let core = ci.Task { id:"core",label:"Core",input:"version",reuse:ci.reusable(),script:r#"test -n "$1""# }
+    let verify = ci.Task { id:"verify",label:"Verify",script:"true" }
+    plan.stages.push(ci.Stage { label:"Checks",tasks:[core,verify] })
+}` : instrumented,
   )
   mkdirSync(reader, { mode: 0o700 })
   mkdirSync(state, { mode: 0o700 })
@@ -199,9 +205,9 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
   assert.match(invalidOrigin.stderr, /canonical HTTPS origin/)
   git("init", "-q", "-b", "main")
   const first = commit("1.0.0")
-  if (process.argv[2] === "--github-sessions") {
+  if (builds || process.argv[2] === "--github-sessions") {
     const { githubSessions } = await import("./github-sessions.mjs")
-    return githubSessions({ home, first, state, key, json, serve, stop })
+    return githubSessions({ home, first, state, key, json, serve, stop, builds, cli, commit })
   }
   if (process.argv[2] === "--inspection") {
     const { inspection } = await import("./browser-inspection.mjs")

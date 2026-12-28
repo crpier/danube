@@ -65,7 +65,10 @@ priv fn renew(q: flow.Lease) -> flow.Reply
 
 /// The exact worker preparation is immutable across successors. Neither
 /// the controller's rotating grant nor current worker authority is cached.
+priv struct RenewalOrigin { target: str, link: flow.BranchLink, first: flow.Graph, index: snapshots.MaterialIndex }
+
 priv struct RenewalMemo {
+    origin: Option<RenewalOrigin> = .None,
     capture: LeaseCapture = LeaseCapture {}, verified: Vec<HostProof> = [], parent_signatures: Vec<HostProof> = [],
 }
 
@@ -83,6 +86,30 @@ priv fn renewal_inputs(checked: CheckedImports, evidence: RenewalEvidence, mut m
     needs { std.sys.Fs, AttemptVerifier } {
     let .Some(reuse) = checked.reuse else { return check_origins(checked) }
     let .Some(check) = evidence.proof.sources else { return check_origins(checked) }
+    if reuse.branch is .Some(link) {
+        // retained_preparation has just rechecked target, activation, template
+        // and module. Only library-free captures can enter that fast path.
+        let first = reuse.parent.initial ?? return false
+        if branch_grant(first) != .Some(link.grant.clone()) || evidence.graph.borrowed != reuse.branch ||
+            !checked.entries.is_empty() || !checked.origins.is_empty() || reuse.parent.source != link.refresh.origin ||
+            evidence.source != link.refresh.target || reuse.parent.id != link.run { return false }
+        let exact = same_capture(memo.capture,evidence.source,evidence.graph,evidence.proof.sources)
+        let index = if exact && memo.origin is .Some(prior) && prior.link == link && prior.first == first &&
+            prior.target == memo.capture.graph {
+            let _ = object(link.refresh.origin,snapshots.SNAPSHOT_BYTES) ?? return false
+            prior.index.clone()
+        } else {
+            let inventory = branch_inventory(link,first,true) ?? return false
+            if exact {
+                memo.origin = .Some(RenewalOrigin { target:memo.capture.graph.clone(),link:link.clone(),
+                    first:first.clone(),index:inventory.clone() })
+            }
+            inventory
+        }
+        if !verify_capture_proofs(reuse.parent.proofs,origin_check(link,first),index,mut memo.parent_signatures) { return false }
+        for item in reuse.artifacts { if !valid_product(item.file,item.members) { return false } }
+        return true
+    }
     let .Some(index) = local_parent_index(memo.capture,evidence) else { return check_origins(checked) }
     if !checked.entries.is_empty() || !checked.origins.is_empty() || reuse.parent.source != evidence.source ||
         reuse.parent.id != evidence.graph.parent { return false }

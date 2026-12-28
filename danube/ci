@@ -4,8 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 case "$#:${1:-}" in
   1:--plan) ;;
+  3:--plan) [[ $2 == --compare-inputs && -n $3 ]] || exit 2 ;;
+  4:--expect) [[ $3 == --reuse-from && -n $4 ]] || exit 2; set -- --expect "$2" --retain --reuse-from "$4" ;;
   2:--expect) set -- --expect "$2" --retain ;;
-  *) echo 'Usage: danube/ci --plan | --expect REVIEWED_SOURCE' >&2; exit 2 ;;
+  *) echo 'Usage: danube/ci --plan [--compare-inputs RUN] | --expect REVIEWED_SOURCE [--reuse-from RUN]' >&2; exit 2 ;;
 esac
 : "${DANUBE_BACKEND:?Set DANUBE_BACKEND to the trusted installation}"
 : "${DANUBE_STATE:?Set DANUBE_STATE to a dedicated controller state directory}"

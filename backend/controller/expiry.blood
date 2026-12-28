@@ -63,7 +63,7 @@ priv fn protects_receipt(run: Run, producer: str, job: str) -> bool {
     for entry in run.graph.imports {
         if entry.run == producer && entry.job == job { return true }
     }
-    if run.graph.parent != producer { return false }
+    if flow.product_origin(run.graph) != producer { return false }
     let .Some(task) = flow.producer(run.graph,job,run.graph.stages.len()) else { return false }
     task.phase is .Reused { .. }
 }

@@ -510,6 +510,14 @@ priv fn validation_commit(cmd: flow.Command, graph: flow.Graph, fresh: str, veri
         let .Some(permit) = upstreams_current(graph)? else { return replay_or_refuse(cmd)? }
         return validation_write(cmd,fresh,verified,.Some(reg),.Some(permit.clone()))?
     }
+    if graph.borrowed.is_some() {
+        let .Some(checked) = retained_inputs(graph)? else { return replay_or_refuse(cmd)? }
+        if !check_origins(checked) { return replay_or_refuse(cmd)? }
+        return provide { LiveTime } { write_decision(cmd,fresh,.Some(reg),.None,verified,.Imports(checked.clone()))? }
+    }
+    if cmd is .Submit { source, .. } && choose_branch(graph,source)? is .Some(choice) {
+        return provide { LiveTime } { write_decision(cmd,fresh,.Some(reg),.None,verified,.Branch(choice.clone()))? }
+    }
     validation_write(cmd,fresh,verified,.Some(reg),.None)?
 }
 
@@ -550,6 +558,7 @@ priv fn commit_request(cmd: flow.Command, fresh: str)
             if !run.graph.worker.is_empty() && flow.branch_validator(run.graph).is_some() &&
                 protected_conflict(run,job)? { return replay_or_refuse(cmd)? }
             if retained_issue(run.source,run.graph).is_some() { return replay_or_refuse(cmd)? }
+            if run.graph.borrowed.is_some() { return validation_commit(cmd,run.graph,fresh,.None)? }
             if local_inputs(run.graph) { return imports_request(cmd,run.graph,fresh,.None)? }
             if flow.branch_validator(run.graph).is_some() { return validation_commit(cmd,run.graph,fresh,.None)? }
         }
@@ -617,6 +626,11 @@ priv fn delivery_request(route: flow.Routing, fresh: str)
             let .Some(permit) = upstreams_current(graph)? else { return .Conflict }
             return provide { LiveTime } {
                 route_checked(route,fresh,.Some(permit.clone()),queue,event.external,reg.github.is_some(),head.resumes ?? 0)?
+            }
+        }
+        if choose_branch(graph,source)? is .Some(choice) {
+            return provide { LiveTime } {
+                route_checked(route,fresh,.None,queue,event.external,reg.github.is_some(),head.resumes ?? 0,.Some(choice.clone()))?
             }
         }
     } else if !GitReader.confirms(reg,event.merge_group,route.observed,.None) { return .Conflict }

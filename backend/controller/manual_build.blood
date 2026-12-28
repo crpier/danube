@@ -1,0 +1,136 @@
+namespace controller
+
+/// This is NOT a general command transport. The operator separately pins a
+/// single branch, worker, account and roster. A session alone is read-only.
+priv const WEB_BUILD:u32 = 122
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BuildGrant {
+    user:i64, installation:str, generation:str, roster:str,
+    validator:flow.BranchValidator, worker:str, jobs:Vec<str>,
+}
+@derive(std.Json)
+priv struct BuildOffer { key:str, jobs:Vec<str> }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BuildRequest { subject:flow.ValidationSubject, run:str, key:str, job:str }
+@derive(std.Json)
+priv struct BuildReply { run:str, parent:str }
+priv struct BuildFence { grant:BuildGrant, parent:str, last:str, opened:i64, until:i64 }
+
+priv fn build_grant(reader:SignedCheck, roster:flow.Roster, user:i64, v:flow.BranchValidator, run:Run)
+    -> Option<BuildGrant> needs { std.sys.Fs } {
+    if user <= 0 || !reader.login.follow.contains(v) || flow.branch_validator(run.graph) != .Some(v.clone()) ||
+        !run.graph.imports.is_empty() || flow.conclusion(run.graph).is_none() { return .None }
+    let installation = reader.login.installation ?? return .None
+    let raw = statefiles.private_text("dashboard-builds.json",4096) ?? return .None
+    let g = std.json.decode<BuildGrant>(raw) ?? return .None
+    if g.user != user || g.installation != installation.id || g.roster != reader.window.roster ||
+        g.validator != v || g.worker != run.graph.worker || g.jobs.len() > 16 { return .None }
+    let allowed:Vec<str> = []
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            if flow.latest_job_access(roster,reader.login,v,job.id,job.recipe).is_none() { return .None }
+            if g.jobs.contains(job.id) { allowed.push(job.id.clone()) }
+        }
+    }
+    if allowed.len() != g.jobs.len() { return .None }
+    .Some(g)
+}
+
+/// The latest original is independent of reruns. Serialize clicks across
+/// devices using the last admitted run for this exact activation, not a
+/// process-local debounce or a global run number exposed to the client.
+priv fn build_slot(tx:sql.Tx, g:BuildGrant, parent:str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let restored = read_recovery(tx)?
+    let generation = match restored { .None => "initial", .Some(r) => r.generation.clone() }
+    if generation != g.generation { return .None }
+    let floor = recovery_floor(restored)?
+    let v = g.validator
+    let latest = projected_branch(tx,v,floor,last_run_number(tx)?)? ?? return .None
+    if latest != parent { return .None }
+    let pattern = "%\"activation\":\"${v.activation}\"%"
+    if tx.scalar<i64>(sql"SELECT count(*) FROM runs WHERE number>$floor AND active=1 AND graph LIKE $pattern")? != 0 { return .None }
+    let run = load(tx,parent)? ?? return .None
+    let fleet = current_fleet(tx)?
+    let next = flow.rerun(parent,run.graph,"",true) ?? return .None
+    if !placement_allowed(tx,fleet,run)? || !flow.permits_graph(fleet,next) { return .None }
+    tx.scalar_opt<str>(sql"SELECT id FROM runs WHERE number>$floor AND graph LIKE $pattern ORDER BY number DESC LIMIT 1")?
+}
+
+priv fn build_current(tx:sql.Tx, fence:BuildFence, cmd:flow.Command, now:str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Rerun { parent,supervised,selected,refresh,.. } = cmd else { return false }
+    let at = instant(now)?
+    supervised && refresh.is_none() && parent == fence.parent && at >= fence.opened && at < fence.until &&
+        (selected.is_empty() || fence.grant.jobs.contains(selected)) &&
+        build_slot(tx,fence.grant,parent)? == .Some(fence.last.clone())
+}
+
+priv fn build_key(g:BuildGrant, scope:str, run:Run, last:str) -> str {
+    sha("danube-panel-v1:${std.json.encode(g)}:$scope:${run.id}:${run.revision}:${run.source}:$last")
+}
+
+priv fn build_offer(reader:SignedCheck, roster:flow.Roster, user:i64, v:flow.BranchValidator, run:Run)
+    -> Option<BuildOffer> needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let g = build_grant(reader,roster,user,v,run) ?? return .None
+    let slot = sql.tx { mut tx:sql.Tx => build_slot(tx,g,run.id)? }?
+    let last = slot ?? return .None
+    let jobs:Vec<str> = []
+    for job in g.jobs {
+        if flow.rerun(run.id,run.graph,job,true).is_some() { jobs.push(job.clone()) }
+    }
+    .Some(BuildOffer { key:build_key(g,reader.scope,run,last),jobs })
+}
+
+priv fn manual_build(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck, roster:flow.Roster,
+    b:GithubBinding, req:http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, sql.Db, AttemptVerifier, PassVerifier, ControllerTimings }
+    fails { sql.Error } {
+    let denied = http.Response.status(403)
+    let stale = http.Response.status(409)
+    if !b.local_owner || b.remember.is_empty() { return denied }
+    let q = req.json<BuildRequest>() ?? return http.Response.status(400)
+    if !flow.digest(q.key) || !flow.token(q.run) || (!q.job.is_empty() && !flow.token(q.job)) { return http.Response.status(400) }
+    let v = flow.BranchValidator { registration:q.subject.registration.clone(),activation:q.subject.activation.clone() }
+    if !reader.login.follow.contains(v) { return denied }
+    let guard = registration_reader(v.registration) ?? return stale
+    defer std.sys.Fs.close_quiet(move guard)
+    let subjects:Vec<CheckedSubject> = []
+    let modules:Vec<str> = []
+    let checked = check_branch(state,mut subjects,v,current_horizon()?,.Latest,mut modules)
+    let row = checked.result ?? return stale
+    let tip = row.latest ?? return stale
+    if tip.subject != q.subject || tip.run != .Some(q.run.clone()) || !flow.valid_verdict(q.subject,tip) { return stale }
+    let run = read_run(q.run)? ?? return stale
+    if run.source != tip.source || run.revision != tip.revision { return stale }
+    let g = build_grant(reader,roster,b.user,v,run) ?? return denied
+    if !q.job.is_empty() && !g.jobs.contains(q.job) { return denied }
+    let digest = sha("${reader.scope}:${q.key}")
+    let key = "panel-$digest"
+    let cmd = flow.Command.Rerun { key:key.clone(),parent:q.run.clone(),revision:run.revision,
+        source:run.source.clone(),selected:q.job.clone(),supervised:true }
+    let prior = sql.tx { mut tx:sql.Tx => prior_decision(tx,key,std.json.encode(cmd))? }?
+    if prior is .Some(.Replayed(receipt)) { return http.Response.json(200,BuildReply {run:receipt.run.clone(),parent:q.run.clone()}) }
+    if prior.is_some() { return stale }
+    let slot = sql.tx { mut tx:sql.Tx => build_slot(tx,g,run.id)? }?
+    let last = slot ?? return stale
+    if q.key != build_key(g,reader.scope,run,last) { return stale }
+    let proof = prepare_rerun(cmd,run,run.source)? ?? return stale
+    // Recheck the live device, policy and registration after evaluation.
+    let wall = std.sys.Clock.wall().ns
+    let binding = github_binding(reader.login.browser) ?? return denied
+    if std.json.encode(binding) != std.json.encode(b) || !within_check(reader.window,b.roster,std.sys.Clock.now(),wall) ||
+        !current_watch(reader) || !active_branch(v) || build_grant(reader,roster,b.user,v,run) != .Some(g.clone()) { return denied }
+    let saved = device_store(.Read(reader.bearer.clone()),wall) ?? return denied
+    let device = saved ?? return denied
+    if !device_live(device,sha(std.json.encode(b)),wall) || device.scope != reader.scope { return denied }
+    let fence = BuildFence {grant:g,parent:q.run.clone(),last,opened:wall,until:std.num.min(reader.window.until,device.expires)}
+    let fresh = (std.Uuid.v4() ?? return http.Response.status(503)).text()
+    let decision = provide { LiveTime } { write_decision(cmd,fresh,.None,.None,.None,.Rerun(proof.clone()),.Some(fence))? }
+    let id = match decision {
+        .Accepted { receipt,.. } | .Replayed(receipt) => receipt.run.clone(),
+        _ => return stale,
+    }
+    http.Response.json(200,BuildReply {run:id,parent:q.run.clone()})
+}

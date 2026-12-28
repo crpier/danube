@@ -15,6 +15,8 @@ instead.
    with the original source. Links and paging preserve the selected filter.
 2. Select **Show jobs** to expand the stages. Look for a failed job before a
    blocked stage. A blocked job didn't run; it isn't a second test failure.
+   **Reused** counts toward passed jobs but uses a successful result from
+   an earlier run. It has no new attempt, logs or runtime on this run.
 3. Open a run and select a job. **Status only** means this view doesn't include
    diagnostics. Where authorized, **Test report** and **Attempt logs** load on
    demand. Switching between them cancels the previous read. **Retry** after a
@@ -28,6 +30,19 @@ transient failure, but it doesn't replace the original GitHub Check. The PR
 and the commit merged into `main` also get independent checks, even when the
 source trees are identical. See [Retry or start over?](operations.md#retry-or-start-over)
 for the operator workflow.
+
+## Start a build
+
+With a build grant, open **Overview** or **View run** on a completed current
+branch check. Verify the commit SHA beside the controls. **Run build** starts
+a full rerun. To rebuild a specific job, choose an eligible job from the list
+and press **Rebuild job**. Both actions submit immediately and create a separate
+run. Follow **View new run** to watch it if you have history access; otherwise
+the confirmation shows its run ID. Neither changes the original check.
+
+If the branch changed, reload and verify the SHA again. If the reply was lost,
+check **All runs** before submitting again. The dashboard never resubmits for you.
+Guests, historical runs and accounts without a build grant have no build buttons.
 
 ## Why the times don't add up
 
@@ -52,7 +67,7 @@ that reader, not the controller's entire database.
 - **Guests** see only explicitly published, confirmed GitHub results. This
   excludes local runs, later reruns, logs, reports and artifacts. A new PR
   can have a GitHub Check without appearing in the public dashboard.
-- **GitHub sign-in** is optional and read-only. Where configured, choose
+- **GitHub sign-in** is optional. Sign-in alone grants no build access. Choose
   **Sign in → Continue with GitHub**. Only a mapped account with an approved
   reader grant gets private access. Owner history is a separate grant and
   doesn't unlock historical reports or logs. Diagnostics require permission

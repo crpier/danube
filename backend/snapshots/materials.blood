@@ -370,3 +370,110 @@ test "a captured source constrains the argument, file bytes and exact directory 
     snap.files[2].name = "src/a"
     assert !matches_inventory(snap,w)
 }
+
+/// Resolve exactly the ordered grants of one recipe, not the entire capture.
+/// Keep argument, standalone files and whole directories separate, matching
+/// the worker's Workspace observation. Missing marks never mean empty input.
+pub fn task_workspace(index: MaterialIndex, task: ci.Task) -> Option<flow.Workspace> {
+    let result = flow.Workspace {}
+    if !task.input.is_empty() { result.argument = .Some(mark_for(index.files,task.input) ?? return .None) }
+    for path in task.files { result.files.push(mark_for(index.files,path) ?? return .None) }
+    for root in task.trees { result.trees.push(mark_for(index.trees,root) ?? return .None) }
+    if !flow.valid_workspace(result) { return .None }
+    .Some(result)
+}
+
+priv fn mark_for(marks: [flow.SourceMark], path: str) -> Option<flow.SourceMark> {
+    let key = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path)))
+    for mark in marks { if mark.path == key { return .Some(mark.clone()) } }
+    .None
+}
+
+/// The two independently hashed captures must agree on every field except
+/// revision and granted source material. Consumers are invalidated transitively
+/// by flow.rerun, so a borrowed input always comes from the same direct run.
+pub fn refresh_changes(old: Snapshot, next: Snapshot) -> Option<Vec<str>> {
+    if (old.scope != .Local && old.scope != .Commit) || old.evaluator.is_none() ||
+        !old.worker.is_empty() || old.checkout.is_some() || old.guest.is_some() || old.trial.is_some() ||
+        old.shard.is_some() || !old.imports.is_empty() || !old.images.is_empty() || !old.candidate.is_empty() ||
+        old.plan.waiting.is_some() || !old.plan.reads.is_empty() || old.branch_queue.is_some() { return .None }
+    if old.trees.len() != next.trees.len() { return .None }
+    for i in 0..old.trees.len() {
+        let a = old.trees[i]
+        let b = next.trees[i]
+        if a.root != b.root || a.binary != b.binary || a.project != b.project { return .None }
+    }
+    let normalized = old.clone()
+    normalized.base = next.base.clone()
+    normalized.files = next.files.clone()
+    normalized.trees = next.trees.clone()
+    if normalized != next { return .None }
+    let left = material_index(old,false) ?? return .None
+    let right = material_index(next,false) ?? return .None
+    let changed: Vec<str> = []
+    for stage in next.plan.stages {
+        for task in stage.tasks {
+            if task.service.is_some() || task.scratch.is_some() || task.guest_service.is_some() ||
+                task.shard.is_some() { return .None }
+            let before = task_workspace(left,task) ?? return .None
+            let after = task_workspace(right,task) ?? return .None
+            if before != after { changed.push(task.id.clone()) }
+        }
+    }
+    .Some(changed)
+}
+
+@tag("core")
+test "incremental capture deltas are ordered by recipe and cannot cross execution contexts" {
+    let digest = std.text.repeat("a",64)
+    let a = Snapshot { scope:.Commit,base:std.text.repeat("1",40),module:digest.clone(),image:digest.clone(),
+        evaluator:.Some(Evaluator { executable:digest.clone(),wasmtime:digest.clone() }),
+        plan:ci.Plan { stages:[ci.Stage { label:"Build",tasks:[
+            ci.Task { id:"one",label:"Argument",script:"true",input:"version" },
+            ci.Task { id:"two",label:"Source",script:"true",trees:["src"] },
+            ci.Task { id:"three",label:"Both",script:"true",files:["version"],trees:["src"] },
+        ] }] },files:[Input { name:"version",text:"a" },Input { name:"src/x",text:"b" }],
+        trees:[Tree { root:"src",paths:["src/x"] }] }
+    let b = a.clone()
+    b.base = std.text.repeat("2",40)
+    assert refresh_changes(a,b) == .Some([])
+    b.files[0].text = "changed"
+    assert refresh_changes(a,b) == .Some(["one","three"])
+    b.files.push(Input { name:"src/y",text:"" })
+    b.trees[0].paths.push("src/y")
+    assert refresh_changes(a,b) == .Some(["one","two","three"])
+    b.files[0].text = "a"
+    assert refresh_changes(a,b) == .Some(["two","three"])
+    b.plan.stages[0].tasks[0].script = "false"
+    assert refresh_changes(a,b).is_none()
+    b = a.clone()
+    b.image = std.text.repeat("f",64)
+    assert refresh_changes(a,b).is_none()
+    b = a.clone()
+    b.worker = digest.clone()
+    assert refresh_changes(a,b).is_none() && refresh_changes(b,b).is_none()
+    b = a.clone()
+    b.evaluator = .None
+    assert refresh_changes(a,b).is_none() && refresh_changes(b,b).is_none()
+}
+
+/// Both captures have already been checked against the exact activation.
+/// Normalize only their common route; compare all remaining context and
+/// ordered material grants with the same implementation as local checks.
+pub fn branch_changes(old: Snapshot, next: Snapshot) -> Option<Vec<str>> {
+    let origin = old.checkout ?? return .None
+    let target = next.checkout ?? return .None
+    if old.scope != .Commit || next.scope != .Commit || old.base != origin.subject || next.base != target.subject ||
+        old.worker != next.worker || !flow.digest(old.worker) || old.branch_queue != next.branch_queue { return .None }
+    origin.subject = target.subject.clone()
+    if origin != target { return .None }
+    let a = old.clone()
+    let b = next.clone()
+    a.checkout = .None
+    b.checkout = .None
+    a.worker = ""
+    b.worker = ""
+    a.branch_queue = .None
+    b.branch_queue = .None
+    refresh_changes(a,b)
+}

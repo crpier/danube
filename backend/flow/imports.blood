@@ -12,7 +12,7 @@ pub struct Import {
 pub fn receipt_for(alias: str, run: str, source: str, graph: Graph, id: str) -> Option<Import> {
     // Guest and trial products have local operator custody only. Do not
     // turn an experiment into a downstream or delegated grant.
-    if graph.guest.is_some() || graph.trial.is_some() { return .None }
+    if graph.borrowed.is_some() || graph.guest.is_some() || graph.trial.is_some() { return .None }
     if !token(alias) || !token(run) || !digest(source) || conclusion(graph) != .Some(.Succeeded) { return .None }
     let .Some(job) = producer(graph, id, graph.stages.len()) else { return .None }
     let .Finished { attempt, outcome: .Succeeded } = job.phase else { return .None }

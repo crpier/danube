@@ -1,0 +1,272 @@
+#!/usr/bin/bash -p
+# Installed separately by the operator. The caller owns serialization, release
+# verification/staging, the rollback journal, health retries and backup retention.
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+umask 077
+[[ $EUID == 0 ]] || exit 1
+cd /root/danube-bootstrap
+
+units=/home/danube/.config/systemd/user
+worker_unit=/home/danube-worker/.config/systemd/user/danube-worker.service
+workspace_unit=$units/danube-workspace.service
+full_units=("$units"/danube-{controller,supervisor}.service "$units/danube-controller.service.d/workspace.conf")
+link=/home/danube/.local/opt/danube
+state=/home/danube/.local/state/danube
+integrations=(danube-track@self-v2 danube-pulls@self-v2 danube-github-check@self-v2)
+pin=$(</etc/danube/deploy-worker.pin)
+[[ $pin =~ ^[0-9a-f]{64}$ ]]
+format=danube-dev-20
+hold=/var/lib/danube-deploy-hold
+
+# Persist the admission barrier across reboots. All automatic admission units
+# must have the operator's condition loaded before the idle check can count.
+barrier_ready() {
+  local service path loaded
+  for service in "${integrations[@]}"; do
+    path=/etc/systemd/user/$service.service.d/deploy-hold.conf
+    printf '[Unit]\nConditionPathExists=!%s\n' "$hold" | cmp -s - "$path"
+    loaded=$(ctl show -p DropInPaths --value "$service")
+    [[ " $loaded " == *" $path "* ]]
+  done
+}
+resume() {
+  [[ -f $hold ]] || return 0
+  rm -- "$hold"
+  sync -f "$(dirname "$hold")"
+  ctl start "${integrations[@]}"
+}
+
+ctl() { ./as danube systemctl --user "$@"; }
+worker() { ./as danube-worker systemctl --user "$@"; }
+
+release() {
+  local bad
+  [[ $1 =~ ^/opt/danube/([0-9a-f]{8}|[0-9a-f]{40})$ ]] || return 1
+  # No symlinks, special files, foreign owners, or group/world writes.
+  bad=$(find /opt /opt/danube "$1" -maxdepth 0 \( ! -type d -o ! -uid 0 -o -perm /022 \) -print -quit)
+  [[ -z $bad ]]
+  bad=$(find "$1" \( ! -uid 0 -o -perm /6022 -o \( ! -type d ! -type f \) \) -print -quit)
+  [[ -z $bad && -x $1/danube && -x $1/danube-controller && -x $1/danube-evaluate && -f $1/workspace/index.html ]]
+}
+
+# Read each unit independently: one matching unit mustn't hide a missing pin
+# or a partially rewritten drop-in. Never source unit text or an env file.
+unit_pin() {
+  ./as "$1" grep -oP '/opt/danube/(?:[0-9a-f]{40}|[0-9a-f]{8})(?=/|\s|$)' "$2" | sort -u
+}
+full_matches() {
+  local file value
+  value=$(./as danube readlink "$link") && [[ $value == "$1" ]] || return 1
+  for file in "${full_units[@]}"; do
+    value=$(unit_pin danube "$file") && [[ $value == "$1" ]] || return 1
+  done
+  value=$(unit_pin danube-worker "$worker_unit") && [[ $value == "$1" ]]
+}
+snapshot() {
+  workspace=$(unit_pin danube "$workspace_unit")
+  full=$(./as danube readlink "$link")
+  release "$workspace"
+  release "$full"
+  full_matches "$full"
+}
+
+# The ops wrapper provides the linked worker environment but may still
+# have an older CLI on PATH. Use the actual pinned backend instead.
+cli() {
+  local backend
+  backend=$(./as danube readlink "$link") || return 1
+  [[ $backend =~ ^/opt/danube/([0-9a-f]{8}|[0-9a-f]{40})$ ]] || return 1
+  ./ops env DANUBE_BACKEND="$backend" DANUBE_EVALUATOR="$backend/danube-evaluate" "$backend/danube" "$@"
+}
+
+# 75 means positively busy, not an inaccessible controller or malformed data.
+doctor() {
+  cli doctor "$@" | jq -ces --arg pin "$pin" --arg format "$format" --arg mode "${1-}" '
+    select(length == 1) | .[0] | select(.transport == "loopback" and .controller.format == $format
+      and (.controller.runs | type == "number") and (.controller.active | type == "number")
+      and ($mode == "" or (.worker.pin == $pin and (.worker.available | type == "boolean")
+        and (.worker.capacity.free | type == "number"))))'
+}
+idle() {
+  local report held
+  report=$(doctor "$@") || return 1
+  held=$(cli workers reservations "$pin" | jq -ces '
+    select(length == 1) | .[0].held | arrays') || return 1
+  [[ $held == '[]' ]] && jq -e --arg mode "${1-}" '
+    .controller.active == 0 and ($mode == "" or (.worker.available and .worker.capacity.free == 1))' \
+    <<<"$report" >/dev/null || return 75
+  runs=$(jq -er .controller.runs <<<"$report") || return 1
+}
+quiesce() {
+  local status
+  idle "$@"
+  ctl stop "${integrations[@]}"
+  # A poll might have admitted work just before it stopped.
+  idle "$@" || {
+    status=$?
+    ctl start "${integrations[@]}"
+    return "$status"
+  }
+}
+stop_full() {
+  ctl stop danube-workspace danube-supervisor danube-controller
+  worker stop danube-worker
+}
+backup() {
+  local dest
+  mkdir -p deploy-backups
+  [[ ! -L deploy-backups && -O deploy-backups && $(stat -c %a deploy-backups) == 700 ]]
+  dest=$(mktemp -d "deploy-backups/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
+  # Read as the state owner; never follow user paths or unpack as root.
+  ./as danube tar -C "$state" --exclude=./github-sessions --exclude=./github-grants -cf - . \
+    | cat >"$dest/state.partial"
+  [[ -s $dest/state.partial ]]
+  sync "$dest/state.partial"
+  mv "$dest/state.partial" "$dest/state.tar"
+  sync -f "$dest"
+}
+audit() {
+  ./ops env DANUBE_BACKEND="$1" DANUBE_EVALUATOR="$full/danube-evaluate" \
+    bash -ec 'cd "$DANUBE_STATE"; exec "$DANUBE_BACKEND/danube-controller" audit' |
+    jq -es --arg format "$format" --argjson runs "$runs" '
+      length == 1 and (.[0] | .format == $format and .active == 0 and .runs == $runs)' >/dev/null
+}
+
+# Each replacement is atomic within its own directory. Restore can repeat
+# these edits with different starting pins in every file, even after a crash.
+rewrite() {
+  local user=$1 target=$2
+  shift 2
+  ./as "$user" sed -Ei "s#/opt/danube/([0-9a-f]{40}|[0-9a-f]{8})(/|[[:space:]]|\$)#$target\\2#g" "$@"
+}
+set_workspace() {
+  local actual
+  rewrite danube "$1" "$workspace_unit"
+  actual=$(unit_pin danube "$workspace_unit")
+  [[ $actual == "$1" ]]
+  ctl daemon-reload
+}
+set_full() {
+  rewrite danube "$1" "${full_units[@]}"
+  rewrite danube-worker "$1" "$worker_unit"
+  ./as danube ln -sfnT "$1" "$link"
+  full_matches "$1"
+}
+start_all() {
+  worker daemon-reload
+  worker start danube-worker
+  ctl start danube-controller
+  ctl restart danube-workspace
+  ctl start danube-supervisor
+  if [[ ! -f $hold ]]; then ctl start "${integrations[@]}"; fi
+}
+switch_release() {
+  release "$2"
+  snapshot
+  case $1 in
+    workspace)
+      set_workspace "$2"
+      ctl restart danube-workspace ;;
+    full)
+      cmp -s "$full/danube-evaluate" "$2/danube-evaluate"
+      [[ ! -e $hold ]]
+      barrier_ready
+      quiesce --worker
+      # No active jobs or reservations. Until resume, automatic admission is
+      # inhibited even if the machine restarts with a half-written unit set.
+      touch "$hold"
+      sync -f "$hold"
+      stop_full
+      backup
+      audit "$2"
+      set_full "$2"
+      set_workspace "$2"
+      start_all ;;
+    *) exit 2 ;;
+  esac
+}
+restore() {
+  local status
+  release "$1"
+  release "$2"
+  if [[ -f $hold ]]; then
+    # Never ask an unhealthy candidate for permission to undo the switch.
+    ctl stop "${integrations[@]}"
+    stop_full
+    set_full "$2"
+  elif ! full_matches "$2"; then
+    status=$(ctl show -p ActiveState --value danube-controller)
+    case $status in
+      # The new worker may itself have failed. Check the controller and
+      # outstanding reservations without requiring worker connectivity.
+      active) quiesce ;;
+      inactive|failed) ctl stop "${integrations[@]}" ;;
+      *) return 1 ;;
+    esac
+    stop_full
+    set_full "$2"
+  fi
+  # Also covers a crash after stopping services but before the first edit.
+  # No DB recovery, migration, or file restore from a backup here.
+  set_workspace "$1"
+  start_all
+}
+
+fetch() {
+  local code
+  code=$(curl -q -fsS --connect-timeout 5 --max-time 25 -o "$tmp/body" -w '%{http_code}' \
+    -H 'Danube-Web: web-1' -H 'Sec-Fetch-Site: same-origin' "https://danube.crispier.me/$1" "${@:2}")
+  [[ $code == 200 ]]
+}
+integration_ready() {
+  local status
+  status=$(ctl show -p ActiveState -p SubState -p Result "$1")
+  # The pollers may sleep between successful runs using Restart=always.
+  if grep -qx 'ActiveState=active' <<<"$status"; then return; fi
+  grep -qx 'ActiveState=activating' <<<"$status"
+  grep -qx 'SubState=auto-restart' <<<"$status"
+  grep -qx 'Result=success' <<<"$status"
+}
+health() {
+  local service asset
+  snapshot
+  [[ $workspace == "$1" && $full == "$2" ]]
+  worker is-active --quiet danube-worker
+  for service in danube-controller danube-supervisor danube-workspace; do
+    ctl is-active --quiet "$service"
+  done
+  if [[ ! -f $hold ]]; then
+    for service in "${integrations[@]}"; do integration_ready "$service"; done
+  fi
+  doctor --worker | jq -e '.worker.available == true or
+    (.controller.active > 0 and .worker.authorized == true and
+      .worker.capacity.state == "ready" and .worker.capacity.free == 0)' >/dev/null || return 1
+  tmp=$(mktemp -d ./health-XXXXXXXX)
+  trap 'rm -rf -- "$tmp"' EXIT
+  fetch ''
+  if ! cmp -s "$workspace/workspace/index.html" "$tmp/body"; then
+    sed 's|</head>|<meta name="danube-deployments" content="1"></head>|' \
+      "$workspace/workspace/index.html" | cmp -s - "$tmp/body"
+  fi
+  fetch danube.svg
+  cmp -s "$workspace/workspace/danube.svg" "$tmp/body"
+  for asset in "$workspace"/workspace/assets/*; do
+    [[ -f $asset && ${asset##*/} =~ ^[a-zA-Z0-9._-]+-[a-zA-Z0-9_-]+\.(js|css|woff2)$ ]]
+    fetch "assets/${asset##*/}"
+    cmp -s "$asset" "$tmp/body"
+  done
+  fetch api/v1/views/check -H 'Accept: application/json'
+  jq -es 'length == 1 and (.[0] | .repository == "crpier/danube" and .pipeline == "danube"
+    and (.checks | type == "array"))' "$tmp/body" >/dev/null || return 1
+}
+
+case ${1-}:$# in
+  snapshot:1) snapshot; jq -cn --arg workspace "$workspace" --arg full "$full" '{$workspace,$full}' ;;
+  idle:1) idle --worker ;;
+  resume:1) resume ;;
+  switch:3) switch_release "$2" "$3" ;;
+  restore:3) restore "$2" "$3" ;;
+  health:3) health "$2" "$3" ;;
+  *) echo 'Usage: deploy-host snapshot | idle | resume | switch workspace|full RELEASE | restore WORKSPACE FULL | health WORKSPACE FULL' >&2; exit 2 ;;
+esac

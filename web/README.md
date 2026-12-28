@@ -51,6 +51,7 @@ npm ci
 npm run build
 node checks/anonymous-dashboard.mjs
 node checks/live-dashboard.mjs
+node checks/build-dashboard.mjs
 node checks/slow-dashboard.mjs
 ```
 

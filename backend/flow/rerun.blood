@@ -11,10 +11,30 @@ priv fn reusable_inputs(graph: Graph, before: u64, job: Job) -> bool {
     true
 }
 
+/// A local incremental child retains both content identities. The controller
+/// must independently derive this ordered invalidation list before admission.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Refresh { pub origin: str, pub target: str, pub changed: Vec<str> }
+
+pub fn valid_refresh(r: Refresh) -> bool {
+    if !digest(r.origin) || !digest(r.target) || r.origin == r.target || r.changed.len() > 16 { return false }
+    for i in 0..r.changed.len() {
+        if !token(r.changed[i]) { return false }
+        for j in 0..i { if r.changed[i] == r.changed[j] { return false } }
+    }
+    true
+}
+
 /// Reconstruct admission from the controller's terminal parent. The caller
 /// never supplies reports, a replacement graph, or a list of cache hits.
 /// A fresh dynamic run starts at its first wait and repeats discovery.
-pub fn rerun(parent: str, old: Graph, selected: str, supervised: bool) -> Option<Graph> {
+pub fn rerun(parent: str, old: Graph, selected: str, supervised: bool, refresh: Option<Refresh> = .None) -> Option<Graph> {
+    if refresh is .Some(r) && (!valid_refresh(r) || !selected.is_empty() || !old.parent.is_empty() ||
+        !needs_snapshot(old) || !old.worker.is_empty() || old.checkout.is_some() || !old.passes.is_empty() ||
+        !old.imports.is_empty() || !old.candidate.is_empty() || conclusion(old) != .Some(.Succeeded)) { return .None }
+    let reused = false
+    let fresh = false
     if old.guest.is_some() || old.trial.is_some() { return .None }
     if !token(parent) || conclusion(old).is_none() || old.shard.is_some() { return .None }
     let selective = !selected.is_empty()
@@ -22,7 +42,7 @@ pub fn rerun(parent: str, old: Graph, selected: str, supervised: bool) -> Option
     let through = if old.passes.is_empty() { old.stages.len() } else { old.passes[0].through }
     if through == 0 || through > old.stages.len() { return .None }
     let found = false
-    let graph = Graph { stages: [], parent: parent.clone(), worker: old.worker.clone(), image: old.image.clone(), supervised,
+    let graph = Graph { stages: [], refresh:refresh.clone(), parent: parent.clone(), worker: old.worker.clone(), image: old.image.clone(), supervised,
         checkout: old.checkout.clone(), imports: old.imports.clone(), candidate: old.candidate.clone(),
         queue_seconds:old.queue_seconds,branch_queue:old.branch_queue }
     for s in 0..through {
@@ -39,16 +59,19 @@ pub fn rerun(parent: str, old: Graph, selected: str, supervised: bool) -> Option
             }
             // Only direct evidence from an executed parent attempt qualifies.
             // Do not collapse a chain of reuse into a fictitious attempt.
-            if selective && earlier.id != selected && earlier.reuse.is_some() &&
+            let eligible = if refresh is .Some(r) { !r.changed.contains(earlier.id) } else { selective && earlier.id != selected }
+            if eligible && earlier.reuse.is_some() &&
                 earlier.phase is .Finished { attempt, outcome: .Succeeded } &&
                 earlier.report.is_some() && reusable_inputs(graph, s, earlier) {
                 job.phase = .Reused { attempt: attempt.clone() }
                 job.report = earlier.report.clone()
-            }
+                reused = true
+            } else { fresh = true }
             stage.jobs.push(job)
         }
         graph.stages.push(stage)
     }
+    if refresh.is_some() && (!fresh || !reused) { return .None }
     if selective && !found { return .None }
     let count = if old.passes.is_empty() { old.messages.len() } else { old.passes[0].logged ?? 0u64 }
     if count > old.messages.len() { return .None }
@@ -56,4 +79,170 @@ pub fn rerun(parent: str, old: Graph, selected: str, supervised: bool) -> Option
     if !old.passes.is_empty() { graph.passes.push(old.passes[0].clone()) }
     if !valid(graph, 1) { return .None }
     .Some(graph)
+}
+
+@tag("core")
+test "refresh requires an original success, fresh work and a dependency-closed reuse set" {
+    let g = example()
+    let origin = std.text.repeat("a",64)
+    let target = std.text.repeat("b",64)
+    g.retained = true
+    g.image = origin.clone()
+    for i in 0..g.stages.len() {
+        for j in 0..g.stages[i].jobs.len() {
+            let job = g.stages[i].jobs[j].clone()
+            job.recipe = origin.clone()
+            job.reuse = .Some(.Verified)
+            job.phase = .Finished { outcome:.Succeeded,attempt:"attempt-${job.id}" }
+            job.report = .Some(Report { image:origin.clone(),stdout:"ok",stderr:"",code:0 })
+            g.stages[i].jobs[j] = job
+        }
+    }
+    let r = Refresh { origin,target,changed:["web"] }
+    let .Some(child) = rerun("prior",g,"",true,.Some(r.clone())) else { assert false; return }
+    assert child.stages[0].jobs[0].phase is .Reused { .. }
+    assert child.stages[0].jobs[1].phase == .Queued && child.stages[1].jobs[0].phase == .Waiting
+    assert !admissible(child) && rerun("prior",g,"web",true,.Some(r.clone())).is_none()
+    r.changed = []
+    assert rerun("prior",g,"",true,.Some(r.clone())).is_none()
+    r.changed = ["api","web"]
+    assert rerun("prior",g,"",true,.Some(r.clone())).is_none()
+    r.changed = ["web","web"]
+    assert !valid_refresh(r)
+    r.changed = ["web"]
+    g.parent = "older"
+    assert rerun("prior",g,"",true,.Some(r.clone())).is_none()
+    g.parent = ""
+    g.stages[0].jobs[1].phase = .Finished { outcome:.Failed,attempt:"bad" }
+    assert rerun("prior",g,"",true,.Some(r.clone())).is_none()
+}
+
+/// Private controller decision, never an input to Submit. Keep this separate
+/// from parent: this is an original check of the new subject, not a retry.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BranchGrant {
+    pub registration: str, pub activation: str, pub worker: str,
+    pub generation: str, pub revision: u64, pub after: i64,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BranchLink {
+    pub grant: BranchGrant, pub run: str, pub revision: i64, pub refresh: Refresh,
+}
+
+pub fn product_origin(graph: Graph) -> str {
+    if graph.borrowed is .Some(link) { return link.run.clone() }
+    graph.parent.clone()
+}
+
+pub fn eligible_branch(graph: Graph, grant: BranchGrant) -> bool {
+    let .Some(c) = graph.checkout else { return false }
+    graph.supervised && graph.parent.is_empty() && graph.refresh.is_none() && graph.trial.is_none() &&
+        graph.shard.is_none() && graph.guest.is_none() && graph.imports.is_empty() && graph.candidate.is_empty() &&
+        graph.passes.is_empty() && c.tag.is_none() && c.intended.is_empty() && c.queue_base.is_empty() &&
+        c.merge_group.is_empty() && c.registration == grant.registration && c.activation == grant.activation &&
+        digest(grant.worker) && graph.worker == grant.worker && digest(grant.generation) && grant.after >= 0 && grant.revision > 0
+}
+
+priv fn valid_branch_link(graph: Graph, link: BranchLink) -> bool {
+    eligible_branch(graph,link.grant) && token(link.run) && link.revision > 0 && valid_refresh(link.refresh)
+}
+
+/// The validator, repository, PR number and base, route and all recipes are
+/// immutable. Only the subject may differ. Never borrow a borrowed result.
+pub fn borrow_branch(first: Graph, old: Graph, link: BranchLink) -> Option<Graph> {
+    if !admissible(first) || !valid_branch_link(first,link) || !eligible_branch(old,link.grant) ||
+        old.borrowed.is_some() || conclusion(old) != .Some(.Succeeded) || old.image != first.image ||
+        old.queue_seconds != first.queue_seconds || old.branch_queue != first.branch_queue ||
+        old.messages != first.messages || first.stages.len() != old.stages.len() || !prefix(first,old) { return .None }
+    let origin = old.checkout ?? return .None
+    let target = first.checkout ?? return .None
+    if origin.subject == target.subject { return .None }
+    origin.subject = target.subject.clone()
+    if origin != target { return .None }
+    let next = first.clone()
+    next.borrowed = .Some(link.clone())
+    let reused = false
+    let fresh = false
+    for s in 0..first.stages.len() {
+        for j in 0..first.stages[s].jobs.len() {
+            let prior = old.stages[s].jobs[j]
+            let job = first.stages[s].jobs[j].clone()
+            let .Finished { outcome:.Succeeded,attempt } = prior.phase else { return .None }
+            let .Some(report) = prior.report else { return .None }
+            if report.signature.is_empty() || report.execution.is_none() || report.image != first.image ||
+                !job.service.is_empty() || job.scratch.is_some() { return .None }
+            if job.reuse.is_some() && !link.refresh.changed.contains(job.id) && reusable_inputs(next,s,job) {
+                job.phase = .Reused { attempt:attempt.clone() }
+                job.report = prior.report.clone()
+                reused = true
+            } else {
+                job.phase = readiness(next,s,job.dependencies) ?? return .None
+                fresh = true
+            }
+            next.stages[s].jobs[j] = job
+        }
+    }
+    if !reused || !fresh || !valid(next,1) { return .None }
+    .Some(next)
+}
+
+@tag("core")
+test "branch reuse is original, direct, dependency closed and scoped to one exact pull request" {
+    let graph = example()
+    let a = std.text.repeat("a",64)
+    let b = std.text.repeat("b",64)
+    let base = std.text.repeat("1",40)
+    let grant = BranchGrant { registration:"test", activation:a.clone(), worker:b.clone(),
+        generation:a.clone(),revision:2,after:0 }
+    let link = BranchLink { grant:grant.clone(),run:"earlier",revision:10,
+        refresh:Refresh {origin:a.clone(),target:b.clone(),changed:["web"]} }
+    graph.image = a.clone()
+    graph.worker = b.clone()
+    graph.supervised = true
+    let checkout = Checkout { registration:"test",activation:a.clone(),definition:base.clone(),provider:b.clone(),
+        subject:std.text.repeat("2",40),branch:"main",pull_request:.Some(PullRequest {number:7,base:base.clone()}) }
+    graph.checkout = .Some(checkout.clone())
+    for i in 0..graph.stages.len() {
+        for j in 0..graph.stages[i].jobs.len() {
+            graph.stages[i].jobs[j].recipe = a.clone()
+            graph.stages[i].jobs[j].reuse = .Some(.Verified)
+        }
+    }
+    let old = graph.clone()
+    checkout.subject = std.text.repeat("3",40)
+    graph.checkout = .Some(checkout.clone())
+    for i in 0..old.stages.len() {
+        for j in 0..old.stages[i].jobs.len() {
+            let job = old.stages[i].jobs[j].clone()
+            job.phase = .Finished {outcome:.Succeeded,attempt:"old-${job.id}"}
+            job.report = .Some(Report {image:a.clone(),code:0,stdout:"",stderr:"",memory:.Some(.NoKill),
+                signature:"-----BEGIN SSH SIGNATURE-----\nfixture\n-----END SSH SIGNATURE-----\n",
+                execution:.Some(Execution {step:0,expired:false,signature:"fixture",finished:""})})
+            old.stages[i].jobs[j] = job
+        }
+    }
+    let .Some(child) = borrow_branch(graph,old,link) else { assert false; return }
+    assert child.parent.is_empty() && product_origin(child) == "earlier" && !admissible(child)
+    assert child.stages[0].jobs[0].phase is .Reused { .. } && child.stages[0].jobs[1].phase == .Queued
+    assert child.stages[1].jobs[0].phase == .Waiting
+    assert !valid_command(.Submit {key:"test",source:b.clone(),graph:child.clone()})
+    old.borrowed = .Some(link.clone())
+    assert borrow_branch(graph,old,link).is_none()
+    old.borrowed = .None
+    for incorrect in [PullRequest {number:8,base:base.clone()},PullRequest {number:7,base:std.text.repeat("4",40)}] {
+        checkout.pull_request = .Some(incorrect.clone())
+        graph.checkout = .Some(checkout.clone())
+        assert borrow_branch(graph,old,link).is_none()
+    }
+    checkout.pull_request = .None
+    graph.checkout = .Some(checkout.clone())
+    assert borrow_branch(graph,old,link).is_none()
+    grant.activation = b.clone()
+    assert !eligible_branch(old,grant)
+    grant.activation = a.clone()
+    grant.worker = a.clone()
+    assert !eligible_branch(old,grant)
 }

@@ -9,7 +9,7 @@ priv fn local_inputs(graph: flow.Graph) -> bool {
 }
 
 priv fn reuses_parent(graph: flow.Graph) -> bool {
-    if graph.parent.is_empty() { return false }
+    if graph.parent.is_empty() && graph.borrowed.is_none() { return false }
     for stage in graph.stages {
         for job in stage.jobs { if job.phase is .Reused { .. } { return true } }
     }
@@ -28,7 +28,7 @@ priv struct CheckedImports {
 }
 
 @derive(Eq)
-priv struct CheckedReuse { parent: ImportOrigin, artifacts: Vec<ReusedProduct> }
+priv struct CheckedReuse { parent: ImportOrigin, artifacts: Vec<ReusedProduct>, branch: Option<flow.BranchLink> = .None, refresh: Option<flow.Refresh> = .None }
 
 @derive(Eq)
 priv struct ReusedProduct { file: flow.Artifact, members: Vec<str> }
@@ -86,9 +86,17 @@ priv fn check_origins(checked: CheckedImports) -> bool needs { std.sys.Fs, Attem
     if !check_producers(checked) { return false }
     for entry in checked.entries { if !valid_product(entry.artifact,entry.members) { return false } }
     if checked.reuse is .Some(reuse) {
-        // The child has the same source by construction. retained_issue
-        // checks its first pass and signatures separately from the parent.
-        if (try verify_attempts(reuse.parent.proofs)).is_err() { return false }
+        // A refresh has a distinct snapshot. Recheck both immutable grants
+        // independently of the child's own live source and policy checks.
+        if reuse.branch is .Some(link) {
+            let .Some(first) = reuse.parent.initial else { return false }
+            if !live_branch_inputs(link,first,reuse.parent.proofs) { return false }
+        }
+        if reuse.refresh is .Some(r) {
+            let .Some(first) = reuse.parent.initial else { return false }
+            if reuse.parent.source != r.origin || !refresh_materials(r,first) { return false }
+        }
+        if reuse.branch.is_none() && (try verify_attempts(reuse.parent.proofs)).is_err() { return false }
         for item in reuse.artifacts { if !valid_product(item.file,item.members) { return false } }
     }
     true
@@ -101,10 +109,22 @@ priv fn dispatch_inputs(tx: sql.Tx, graph: flow.Graph) -> Option<CheckedImports>
     needs { sql.Db } fails { sql.Error } {
     let .Some(checked) = import_evidence(tx,graph)? else { return .None }
     if !reuses_parent(graph) { return .Some(checked) }
-    let .Some(run) = load(tx,graph.parent)? else { fail sql.Error.Decode }
+    let .Some(run) = load(tx,flow.product_origin(graph))? else { fail sql.Error.Decode }
+    if graph.borrowed is .Some(link) {
+        let fleet = current_fleet(tx)?
+        if fleet.generation != link.grant.generation || fleet.revision != link.grant.revision ||
+            !placement_allowed(tx,fleet,run)? || archived_run(read_recovery(tx)?,run.number)?.is_some() ||
+            run.graph.borrowed.is_some() || run.source != link.refresh.origin || run.number <= link.grant.after ||
+            run.revision != link.revision || flow.conclusion(run.graph) != .Some(.Succeeded) { return .None }
+        let id = run.id
+        let seq = tx.scalar<i64>(sql"SELECT rowid FROM transitions WHERE run=$id AND revision=1")?
+        if !same_approval(fleet,link.grant,seq,seq) { return .None }
+    }
     let .Some(parent) = direct_origin(tx,run)? else { return .None }
     let .Some(first) = parent.initial else { return .None }
-    if !keeps_admission(first,graph) || flow.conclusion(run.graph).is_none() { return .None }
+    let expected = first.clone()
+    if graph.borrowed.is_some() { expected.checkout = graph.checkout.clone() }
+    if !keeps_admission(expected,graph) || flow.conclusion(run.graph).is_none() { return .None }
     let artifacts: Vec<ReusedProduct> = []
     for stage in graph.stages {
         for job in stage.jobs {
@@ -121,7 +141,7 @@ priv fn dispatch_inputs(tx: sql.Tx, graph: flow.Graph) -> Option<CheckedImports>
             }
         }
     }
-    checked.reuse = .Some(CheckedReuse { parent:parent.clone(),artifacts })
+    checked.reuse = .Some(CheckedReuse { parent:parent.clone(),artifacts,branch:graph.borrowed.clone(),refresh:graph.refresh.clone() })
     .Some(checked)
 }
 

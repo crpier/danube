@@ -1,5 +1,7 @@
+import { publishedChecks } from "../src/validation-values.ts"
 import { chromium } from "playwright-core"
 import { launchChromium } from "./chromium.mjs"
+import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import assert from "node:assert/strict"
 const live = process.argv.includes("--live")
@@ -39,7 +41,7 @@ const result = {
       outcome: "succeeded",
     })),
     { job: "compiler", state: "finished", outcome: "failed" },
-    { job: "browser", state: "finished", outcome: "succeeded" },
+    { job: "browser", state: "reused", outcome: "succeeded" },
     ...["package", "verify"].map((job) => ({ job, state: "blocked", outcome: null })),
   ],
 }
@@ -50,6 +52,10 @@ const board = {
     result,
     { ...result, subject: { ...result.subject, commit: "b".repeat(40) }, number: 17, run: "run-17", pull: 1 },
   ],
+}
+for (const extra of [{ attempt: "private" }, { previous: "private" }, { outcome: "failed" }]) {
+  const jobs = result.jobs.map((j) => (j.state === "reused" ? { ...j, ...extra } : j))
+  assert(!publishedChecks.safeParse({ ...board, checks: [{ ...result, jobs }] }).success)
 }
 const browser = await launchChromium(chromium)
 try {
@@ -67,6 +73,9 @@ try {
       )
       if (!live) await page.context().addCookies([{ name: "fixture", value: "not-public", url: origin }])
       let invalid = false
+      let published = board
+      let deployments = false
+      let reads = 0
       await page.route(`${origin}/**`, async (route) => {
         const request = route.request(),
           url = new URL(request.url())
@@ -85,13 +94,12 @@ try {
                 milliseconds: 979000,
                 stages: [
                   { first: "test", milliseconds: 78000, active: false },
-                  { first: "browser", milliseconds: 59000, active: false },
                 ],
                 jobs: result.jobs
-                  .filter((j) => j.outcome)
+                  .filter((j) => j.state === "finished")
                   .map((j, i) => ({
                     job: j.job,
-                    milliseconds: i === 0 ? 76000 : j.job === "browser" ? 59000 : (i + 1) * 8000,
+                    milliseconds: i === 0 ? 76000 : (i + 1) * 8000,
                     active: false,
                   })),
               },
@@ -99,10 +107,39 @@ try {
           if (!live)
             return route.fulfill({
               headers: { "Danube-Web": "web-1" },
-              json: invalid ? { ...board, extra: "private" } : board,
+              json: invalid ? { ...board, extra: "private" } : published,
             })
         }
         if (live) return route.continue()
+        if (url.pathname === "/deployments.json") {
+          reads++
+          const headers = await request.allHeaders()
+          assert(!headers.cookie && !headers.authorization && !headers["danube-scope"])
+          const current = "c".repeat(40)
+          return route.fulfill({
+            json: {
+              version: 1,
+              current,
+              events: [
+                {
+                  commit: "d".repeat(40),
+                  current,
+                  state: "rolled_back",
+                  kind: "workspace",
+                  at: "2026-03-02T10:00:00Z",
+                },
+                { commit: current, current, state: "deployed", kind: "full", at: "2026-03-01T10:00:00Z" },
+              ],
+            },
+          })
+        }
+        if (deployments && url.pathname === "/") {
+          const html = await readFile("dist/controller/index.html", "utf8")
+          return route.fulfill({
+            contentType: "text/html",
+            body: html.replace("</head>", '<meta name="danube-deployments" content="1"></head>'),
+          })
+        }
         if (url.pathname === "/api/v1/session")
           return route.fulfill({
             status: 401,
@@ -128,8 +165,10 @@ try {
       try {
         const cards = page.locator(".live-dashboard .pipeline-entry")
         await cards.first().waitFor()
+        assert.equal(await page.locator(".build-actions").count(), 0)
         await page.locator(".job-links a").first().waitFor()
         assert.equal(await page.locator('[aria-label="My account"],.retry-link,[href="/public"]').count(), 0)
+        if (!live) await cards.getByRole("link", { name: "browser: Reused" }).waitFor()
         if (!live && process.env.DANUBE_PREVIEW_DIR)
           await page.screenshot({
             path: resolve(process.env.DANUBE_PREVIEW_DIR, `overview-guest-${width}.png`),
@@ -167,6 +206,7 @@ try {
             "48s",
           )
           assert.equal(await expanded.locator('.history-job[data-status="blocked"]').count(), 2)
+          assert.equal(await expanded.locator('[data-status="reused"] .job-elapsed').innerText(), "Reused")
           assert(
             await expanded
               .locator(".stage-stop,.history-job,.job-name")
@@ -184,26 +224,31 @@ try {
         if (!live) {
           assert.deepEqual(
             await page.locator(".with-stages a").first().locator(".strip-time").allTextContents(),
-            ["1m 18s", "59s", "Blocked", "Blocked"],
+            ["1m 18s", "Reused", "Blocked", "Blocked"],
           )
           if (process.env.DANUBE_PREVIEW_DIR)
             await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `strip-${width}.png`) })
         }
-        assert.equal(new URL(page.url()).hash, "#runs/self")
+        assert.match(new URL(page.url()).hash, live ? /^#runs\/self(?:-v2)?$/ : /^#runs\/self$/)
         const count = await page.locator(".past-runs a").count()
         assert(count >= 2)
         await page.locator(".past-runs a").nth(1).click()
-        await page.locator(".graph .node").first().click()
+        const node = page.locator(".graph .node")
+        await (live ? node.first() : node.filter({ hasText: "Reused" })).click()
         await page.locator(".inspector").waitFor()
         assert.deepEqual(routes, ["/api/v1/session", "/api/v1/views/check"])
         await page.reload()
         await page.locator(".inspector").waitFor()
         assert.equal(await page.locator(".inspector button:not(.dismiss)").count(), 0)
+        if (!live) {
+          assert.match(await page.locator(".inspector").innerText(), /did not run here/)
+          assert.equal(await node.filter({ hasText: "Reused" }).locator(".job-time").count(), 0)
+        }
         await page.locator(".inspector .dismiss").click()
         await page.locator(".history-back").click()
         await page.locator(".past-runs a").first().click()
         await page.locator(".graph .node").first().waitFor()
-        assert.match(new URL(page.url()).hash, /^#check\/self\//)
+        assert.match(new URL(page.url()).hash, live ? /^#check\/self(?:-v2)?\// : /^#check\/self\//)
         assert.deepEqual(routes, [
           "/api/v1/session",
           "/api/v1/views/check",
@@ -217,6 +262,49 @@ try {
           await page.goto(origin + "/")
           await page.getByRole("status").filter({ hasText: "Checks unavailable" }).waitFor()
           assert.equal(await cards.count(), 0)
+          invalid = false
+          const self = { ...board, repository: "crpier/danube", pipeline: "danube" }
+          for (const fixture of [
+            self,
+            { ...self, repository: "example/danube" },
+            { ...self, pipeline: "other" },
+          ]) {
+            published = fixture
+            await page.reload()
+            await cards.first().waitFor()
+            assert.equal(reads, 0)
+            deployments = true
+          }
+          published = self
+          await page.reload()
+          const trigger = cards.getByRole("button", { name: "Live cccccccc" })
+          await trigger.click()
+          const history = page.getByRole("dialog", { name: "Deployment history" })
+          await history.waitFor()
+          assert.equal(reads, 1)
+          assert.match(
+            await history.innerText(),
+            /Rolled back dddddddd to cccccccc[^]*Workspace[^]*Deployed cccccccc[^]*Full/,
+          )
+          assert(await history.evaluate((el) => el.scrollWidth <= el.clientWidth))
+          await page.keyboard.press("Escape")
+          await history.waitFor({ state: "hidden" })
+          assert(await trigger.evaluate((el) => el === document.activeElement))
+          await trigger.click()
+          await history.getByRole("button", { name: "Close" }).click()
+          await history.waitFor({ state: "hidden" })
+          published = {
+            ...self,
+            checks: self.checks.map((row) => ({
+              ...row,
+              subject: { ...row.subject, registration: "self-v2", activation: "f".repeat(64) },
+            })),
+          }
+          await page.goto(origin + "/#runs/self/source/main")
+          await page.reload()
+          await page.locator(".with-stages a:visible").first().click()
+          await page.locator(".history-back").waitFor()
+          assert.match(new URL(page.url()).hash, /^#check\/self-v2\/f{64}\/a{40}\/source\/main$/)
         }
         assert.deepEqual(errors, [])
         console.log(width, path, count, "shared overview, history, deep links, sign in, isolation passed")

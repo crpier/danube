@@ -213,6 +213,9 @@ grant deployment authority or prove that a later deployment is still current.
 Keep the inbox private and outside Git. A deployment supervisor must separately
 check authorization, freshness, compatibility, backups and rollback readiness.
 
+The optional [operator release supervisor](deployment.md) consumes this
+handoff independently of the controller. It is not enabled by staging.
+
 ## Repeat only affected jobs on an identical snapshot
 
 Use `danube rerun RUN_ID --job browser --plan` to inspect the split before
@@ -227,8 +230,8 @@ recipe must opt in: this does not retrofit older runs.
 2. Failed, blocked or previously reused jobs are not cache hits. Consumers
    rebuild when any prerequisite rebuilds. Missing evidence or changed
    artifact bytes must stop reuse; do not substitute a workspace cache.
-3. Omit `--job` for a full rebuild. New commits and original branch or PR
-   verdicts still require fresh checks. A linked result never replaces a
+3. Omit `--job` for a full rebuild. Original branch and PR verdicts
+   still require fresh checks. A linked result never replaces a
    GitHub check or grants deployment authority.
 
 For a successful selective run, inspect the split with
@@ -237,3 +240,118 @@ The inspector checks borrowed products and test reports against the exact
 parent attempts, reads their original logs, and requires fresh measured
 execution for every invalidated job. Omit both extra arguments for the
 ordinary all-executed gate.
+
+## Measure input reuse without skipping jobs
+
+With a CLI that supports `compare-inputs`, use a successful retained original
+from the same private development installation. Store previews outside the
+checkout. The comparison never submits jobs, approves a digest, changes the
+source identity or authorizes reuse. All original checks still execute.
+
+```bash
+./danube/ci --plan --compare-inputs OLD_RUN > /private/preview.json
+# Review the grants, jobs, evaluator, image and source independently.
+./danube/ci --expect REVIEWED_SOURCE
+node backend/checks/compare-inputs.mjs /private/preview.json NEW_RUN
+danube compare-inputs OLD_RUN NEW_RUN
+```
+
+The preview compares each opted-in task's ordered source marks, recipe and
+upstream product observations within its captured execution context. A changed
+producer yields `await_producer` until its actual output is known. The
+historical comparison reads both evidence chains, checks retained objects,
+and flags `output_changed` for divergent products, tests or consumable stdout
+at equal input fingerprints. Log-only stdout is not an input. The inspector
+reports measured work in matching attempts, **not** guaranteed wall-time
+savings. `verify` always executes.
+
+Only static originals without imports, trials, guests or shards are supported;
+PR, queue, tag and scheduled captures are excluded. Ordinary branch keys keep
+the validator, activation and branch, not the changing commit SHA. A match is
+not a live worker authorization, a policy decision, or permission to substitute
+an older report. Ordinary reruns remain bound to the same source.
+
+## Incremental checks on a trusted local worker
+
+Use a separate development installation with the matching controller and CLI.
+Do not point an older controller at state containing incremental admissions.
+On an ordinary `check --commit SHA` or local capture, use `--reuse-from RUN`
+with `--expect SOURCE` and either `--retain` or `--enqueue`. For self-CI:
+
+```bash
+./danube/ci --plan --compare-inputs OLD_RUN
+# Review the new source, the grants and the previous run independently.
+./danube/ci --expect REVIEWED_SOURCE --reuse-from OLD_RUN
+```
+
+This produces a linked local check, **not** a new original GitHub verdict.
+The parent must be an independently executed, successful, retained original
+on this installation. The controller checks the evaluator, module, full plan,
+image, grants and material observations of both captures, reconstructs the
+parent attempts and checks live custody and artifact bytes. The journal binds
+both source digests and the ordered list of jobs with changed workspaces.
+An opted-in job can borrow a direct result only if its own inputs match and
+all upstream jobs are borrowed. `verify` always runs for Danube. An identical
+source uses ordinary selective rerun instead. If there are no eligible jobs,
+no fresh work, a different plan or an incompatible context, request a full
+check without `--reuse-from`. No automatic fallback or recursive cache hits.
+
+This experiment excludes registered checks, remote workers, trials, imports,
+services, dynamic discovery, guests and shards. Keep the original retained:
+its evidence remains necessary for replay. `node backend/checks/incremental.mjs`
+exercises disposable commits, queued recovery, refusal and audit using the
+workspace kit. For a known frontend-only or backend-only self-CI change,
+`node backend/checks/self-workspace.mjs CHILD PARENT --frontend-change`
+or `--backend-change` checks the expected split and original evidence.
+
+## Automatic reuse on an approved SSH branch worker
+
+Off by default. This is separate from local `--reuse-from` and from reruns.
+A new Git or GitHub head gets its **own original** check, source, delivery
+and verdict. There is no client-supplied cache key. The controller searches
+the last 64 runs for up to 16 completed candidates matching the activation,
+newest first. It takes the first compatible, independently successful original
+with both useful reusable work and fresh work. It never stitches together
+multiple runs or takes a result from another incremental check. No candidate
+means a normal full check; corrupt durable history can instead stop admission.
+
+1. Install matching controller, CLI and worker builds and test recovery on a
+   disposable copy first. An older reader cannot interpret the new journal
+   records. Do not opt in while relying on rollback to an older reader.
+2. Review the registration, immutable validator, worker approval and current
+   fleet generation and revision independently. Use a fresh activation that
+   has never been paused. Choose an exclusive lower run-number bound `after`:
+   set it to the last run before a new, fully executed baseline. Don't let a
+   candidate or repository generate the policy. Only use deterministic,
+   explicitly reusable jobs on trusted workers. Never trust a PR just because
+   it originates in the same repository.
+3. As the controller owner, atomically install `branch-reuse.json` in the
+   private state directory, mode 0600. The shape below is illustrative; the
+   four pins must be full lowercase SHA-256 values. One object or an array of
+   up to 16 objects is accepted (8 KiB total, one per activation).
+
+```json
+{"registration":"self-v2","activation":"<activation>","worker":"<worker pin>","generation":"<fleet generation>","revision":5,"after":29}
+```
+
+A PR needs its **own** reviewed entry. A main grant cannot supply PR jobs,
+a PR cannot supply main jobs, and a different PR number, base, activation,
+worker or approval period cannot match. A new approval requires a new
+baseline. Only static supervised branches and pinned PRs with a signed
+linked worker qualify. No tags, schedules, merge queues, latest-only queues,
+imports, trial, guest, service, scratch or dynamic discovery workloads.
+
+The controller compares the full execution context and ordered task grants,
+including tree membership, and invalidates downstream consumers transitively.
+It checks signed preparations and results, live custody and artifact bytes.
+Removing the grant stops new borrowing and blocks outstanding transfers and
+lease extensions that need it. Cancel and drain an affected run rather than
+silently changing its plan. Completed evidence remains auditable after policy
+removal. Preserve both source captures, journals and required objects.
+
+`danube status RUN` distinguishes `borrowed_from` from `parent`; a borrowed
+job names `reused_attempt`, not a new attempt. Inspect a known split with
+`node backend/checks/self-workspace.mjs RUN ORIGINAL --frontend-change --hosted`
+(or `--backend-change` or `--outside-inputs`). The final `verify` installation
+and recovery always run fresh. The handoff independently requires a fresh
+verify attempt, all nine test reports and exact package/verify artifact equality.

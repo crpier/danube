@@ -7,7 +7,8 @@ namespace flow
 pub enum Command {
     Start { key: str, source: str },
     Submit { key: str, source: str, graph: Graph },
-    Rerun { key: str, parent: str, revision: i64, source: str, selected: str, supervised: bool },
+    Rerun { key: str, parent: str, revision: i64, source: str, selected: str, supervised: bool,
+        @std.Json(omit_empty) refresh: Option<Refresh> = .None },
     Expand { key: str, run: str, source: str, revision: i64, batch: Expansion },
     Reject { key: str, run: str, source: str, revision: i64, evidence: str, reason: ReplayFailure },
     Assign { key: str, run: str, job: str, revision: i64,
@@ -49,8 +50,9 @@ pub fn valid_command(cmd: Command) -> bool {
         !p.signature.ends_with("-----END SSH SIGNATURE-----\n")) { return false }
     match cmd {
         .Start { source, .. } => token(source),
-        .Rerun { parent, revision, source, selected, .. } => token(parent) && revision > 0 && digest(source) &&
-            (selected.is_empty() || token(selected)),
+        .Rerun { parent, revision, source, selected, refresh, .. } => token(parent) && revision > 0 && digest(source) &&
+            (selected.is_empty() || token(selected)) && (refresh.is_none() ||
+            (refresh is .Some(r) && selected.is_empty() && r.target == source && valid_refresh(r))),
         .Submit { source, graph, .. } => {
             if !digest(source) || !admissible(graph) || !bound_imports(graph) { return false }
             for stage in graph.stages {

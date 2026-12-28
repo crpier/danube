@@ -85,7 +85,7 @@ priv fn replay_delivery(tx: sql.Tx, route: flow.Routing) -> flow.Reply needs { s
         let .Some(run) = old.run else { return .Conflict }
         let .Some(cmd) = route.admission else { return .Conflict }
         let raw = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run=$run AND revision=1")?
-        let original = std.json.decode<flow.Command>(raw) ?? fail sql.Error.Decode
+        let original = stored_request(raw)?
         if std.json.encode(cmd) != std.json.encode(original) || !recorded_share(tx,run)? { return .Conflict }
         let .Some(missing) = pending_imports(tx,route,old.run)? else { return .Conflict }
         if !missing.is_empty() { return .Conflict }
@@ -223,7 +223,7 @@ priv fn authorized_delivery(tx: sql.Tx, event: flow.SourceEvent, queue: bool, gi
 }
 
 priv fn route_checked(route: flow.Routing, fresh: str, permit: Option<SharePermit>, queue: bool,
-    verified: Option<flow.ExternalCheck> = .None, github: bool = false, resumes: u64 = 0)
+    verified: Option<flow.ExternalCheck> = .None, github: bool = false, resumes: u64 = 0, choice: Option<BranchChoice> = .None)
     -> flow.Reply needs { sql.Db, DecisionTime } fails { sql.Error } {
     if !flow.valid_routing(route) { return .Conflict }
     if route.admission is .Some(.Submit { graph, .. }) && graph.checkout is .Some(c) &&
@@ -260,7 +260,7 @@ priv fn route_checked(route: flow.Routing, fresh: str, permit: Option<SharePermi
             if event.upstream.is_some() && !recorded_share(tx,id)? { return flow.Reply.Conflict }
             if route.admission is .Some(cmd) {
                 let raw = tx.scalar<str>(sql"SELECT command FROM transitions WHERE request_key = $key")?
-                let prior = std.json.decode<flow.Command>(raw) ?? fail sql.Error.Decode
+                let prior = stored_request(raw)?
                 if std.json.encode(cmd) != std.json.encode(prior) { return flow.Reply.Conflict }
             }
         }
@@ -303,7 +303,7 @@ priv fn route_checked(route: flow.Routing, fresh: str, permit: Option<SharePermi
         }
         if run.is_none() && route.admission is .Some(cmd) {
             let .Submit { graph, source, .. } = cmd else { return flow.Reply.Conflict }
-            let result = admit(tx, graph, cmd, fresh, source, decided, permit)?
+            let result = admit_branch(tx,graph,cmd,fresh,source,decided,permit,choice)?
             if !(result is .Accepted { .. }) { return flow.Reply.Conflict }
             run = .Some(fresh.clone())
         }

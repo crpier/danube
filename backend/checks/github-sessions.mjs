@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { enroll, readerAccount } from "./login-keys.mjs"
 
-export async function githubSessions({ home, first, state, key, json, serve, stop }) {
+export async function githubSessions({ home, first, state, key, json, serve, stop, builds, cli, commit }) {
   const origin = "https://ci.example.test"
   const organization = { name: "north" }
   const registration = "check"
@@ -34,6 +34,9 @@ export async function githubSessions({ home, first, state, key, json, serve, sto
       },
     ],
   }
+  if (builds) roster.check_readers = after.stages[0].jobs.map(({ id, recipe }) => ({
+    ...roster.check_readers[0], diagnostic: { job: id, recipe, listed: true, logs: true, tests: true },
+  }))
   const file = join(home, "owner.json")
   writeFileSync(file, JSON.stringify(roster))
   const set = ["roster", "set", "new", file]
@@ -127,6 +130,10 @@ export async function githubSessions({ home, first, state, key, json, serve, sto
   await request(random(), 401)
   const a = await issue()
   const b = await issue()
+  if (builds) {
+    const { manualBuilds } = await import("./manual-builds.mjs")
+    return manualBuilds({ a, b, binding, activation, registration, first, state, json, cli, commit, restart, url: () => base })
+  }
   await restart()
   assert.equal((await request(a.token, 200)).get("danube-scope"), a.scope)
   await request(a.token, 412, b.scope, {}, "views/check")
