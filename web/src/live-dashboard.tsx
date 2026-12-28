@@ -29,12 +29,15 @@ import {
   SourceLinks,
   tipKey,
   type TimingViews,
+  type RunSource,
+  sourcePath,
 } from "./live-overview"
 import { Evidence } from "./signed-evidence"
 
 type Viewer = { source: Source; signal: AbortSignal; viewer?: Session }
 const name = (id: string) => id.replace(/^pr-(\d+)-[a-f0-9]{64}$/, "Pull request #$1")
 
+const sourceSuffix = /\/source\/(main|pulls|branches)$/
 const jobSuffix = /\/job\/([a-z0-9][a-z0-9-]{0,95})$/
 
 // The same neutral frame spans session, directory and first job-list reads.
@@ -121,7 +124,10 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
   }
   let main!: HTMLElement, account!: HTMLDialogElement, updates!: HTMLDialogElement
   const org = () => p.viewer?.organizations[0]!.name ?? published()?.org ?? ""
-  const link = () => linkedCheck(hash().replace(jobSuffix, ""))
+  const destination = () => hash().replace(jobSuffix, "")
+  const source = () => (destination().match(sourceSuffix)?.[1] ?? "all") as RunSource
+  const baseRoute = () => destination().replace(sourceSuffix, "")
+  const link = () => linkedCheck(baseRoute())
   const rows = createMemo(() =>
     !p.viewer
       ? published()?.tip
@@ -168,9 +174,7 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
   const [details, setDetails] = createSignal(new Map<string, LatestJobs | null>())
   const active = createMemo(() => rows().flatMap((r) => (r.tip ? [{ title: r.title, tip: r.tip }] : [])))
   const route = () =>
-    /^#runs\/([a-z0-9-]+)(?:\/before\/([1-9]\d{0,14}))?(?:\/run\/([a-z0-9-]+))?$/.exec(
-      hash().replace(jobSuffix, ""),
-    )
+    /^#runs\/([a-z0-9-]+)(?:\/before\/([1-9]\d{0,14}))?(?:\/run\/([a-z0-9-]+))?$/.exec(baseRoute())
   const before = () => Number(route()?.[2] ?? 0)
   const pageCursor = createMemo(before)
   const pageFor = (tip: Tip) => (!p.viewer ? published()?.page : (details().get(tipKey(tip)) ?? undefined))
@@ -204,7 +208,10 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
     const tip = selectedPipeline()
     return tip && pageFor(tip)?.history?.items.find((row) => row.tip.run === current()?.run)?.number
   }
-  const selection = () => (past() && anchor() ? pastHref(anchor()!, past()!, before()) : href(current()!))
+  const selection = () =>
+    past() && anchor()
+      ? pastHref(anchor()!, past()!, before(), source())
+      : href(current()!) + sourcePath(source())
   const selectedPage = createMemo(() => {
     const row = past()
     if (row) return { run: row.tip.run, graph: row.graph, jobs: row.jobs }
@@ -299,7 +306,8 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
       if (!sameRun && main?.isConnected) {
         if (saved?.route !== to) main.scrollTop = 0
       }
-      if (!sameRun) close()
+      const switchingSource = from.replace(sourceSuffix, "") === to.replace(sourceSuffix, "")
+      if (!sameRun && !switchingSource) close()
     }
     const escape = (e: KeyboardEvent) => {
       if (open() && e.key === "Escape") close()
@@ -555,6 +563,7 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
                             tip={tip()}
                             data={pageFor(tip())!}
                             before={before()}
+                            source={source()}
                             expanded={expandedPage() === tip().subject.activation}
                             toggle={() =>
                               setExpandedPage((old) =>
@@ -594,7 +603,7 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
                       retry={past()?.retry}
                       runs={
                         pageFor(selectedPipeline()!)?.history
-                          ? runsHref(selectedPipeline()!, before())
+                          ? runsHref(selectedPipeline()!, before(), source())
                           : undefined
                       }
                       closeJob={() => {
