@@ -241,6 +241,22 @@ parent attempts, reads their original logs, and requires fresh measured
 execution for every invalidated job. Omit both extra arguments for the
 ordinary all-executed gate.
 
+### Measure SSH preparation
+
+From `backend/`, run `node checks/linked.mjs --prepare-profile` with the
+same disposable Alpine runtime and bundle as `--bulk-artifacts`. The fixture
+creates a private controller, loopback SSH link and synthetic Git registration.
+It runs nine jobs, then selects `verify` on the same commit, checking eight
+reused attempts, the transferred artifact digest, lease renewal and offline
+audit. The six-second sleep deliberately exercises the renewal path.
+
+Compare the **second** JSON record between builds. Values are milliseconds
+except `bytes`. `assigned` measures assignment through binding (including
+preparation and transfer); `bound` includes execution and result collection.
+`queued` is the verifier's time in the ready queue, not upstream execution.
+Do not treat these local timings as hosted estimates or use timing thresholds
+as correctness assertions. Every transfer block still checks live authority.
+
 ## Measure input reuse without skipping jobs
 
 With a CLI that supports `compare-inputs`, use a successful retained original

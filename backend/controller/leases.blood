@@ -72,11 +72,12 @@ priv struct RenewalMemo {
     capture: LeaseCapture = LeaseCapture {}, verified: Vec<HostProof> = [], parent_signatures: Vec<HostProof> = [],
 }
 
-priv fn local_parent_index(prior: LeaseCapture, evidence: RenewalEvidence) -> Option<snapshots.MaterialIndex> {
-    if evidence.graph.checkout.is_some() || evidence.graph.trial.is_some() || evidence.graph.parent.is_empty() ||
+priv fn same_parent_index(prior: LeaseCapture, evidence: RenewalEvidence) -> Option<snapshots.MaterialIndex> {
+    if evidence.graph.checkout.is_some() == prior.template.is_empty() || evidence.graph.refresh.is_some() ||
+        evidence.graph.borrowed.is_some() || evidence.graph.trial.is_some() || evidence.graph.parent.is_empty() ||
         !evidence.graph.imports.is_empty() || !evidence.graph.candidate.is_empty() || evidence.proof.sources.is_none() ||
         !same_capture(prior,evidence.source,evidence.graph,evidence.proof.sources) { return .None }
-    prior.local_index.clone()
+    prior.parent_index.clone()
 }
 
 /// The child has just reopened and hashed its exact source and module.
@@ -110,7 +111,8 @@ priv fn renewal_inputs(checked: CheckedImports, evidence: RenewalEvidence, mut m
         for item in reuse.artifacts { if !valid_product(item.file,item.members) { return false } }
         return true
     }
-    let .Some(index) = local_parent_index(memo.capture,evidence) else { return check_origins(checked) }
+    if evidence.graph.checkout.is_some() && !one_parent_capture(check,reuse.parent.proofs) { return check_origins(checked) }
+    let .Some(index) = same_parent_index(memo.capture,evidence) else { return check_origins(checked) }
     if !checked.entries.is_empty() || !checked.origins.is_empty() || reuse.parent.source != evidence.source ||
         reuse.parent.id != evidence.graph.parent { return false }
     if !verify_capture_proofs(reuse.parent.proofs,check,index,mut memo.parent_signatures) { return false }

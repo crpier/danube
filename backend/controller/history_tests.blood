@@ -346,6 +346,31 @@ test "renewal comparisons bind the selected graph, attempt, source and observed 
     assert !same_capture(memo,"src",graph,.Some(check.clone()))
 }
 
+test "registered renewal shares one exact capture, not a second donor or changed validator" {
+    let graph = flow.example()
+    graph.parent = "original"
+    graph.checkout = .Some(flow.Checkout { registration:"branch",activation:"active",branch:"main",definition:"fixed",subject:"head" })
+    let check = SourceCheck { source:"src",checkout:graph.checkout.clone(),worker:"host",image:"image",observed:flow.Workspace {} }
+    let proof = HostProof { purpose:.Preparation,key:"key",packet:"packet",signature:"signature",sources:.Some(check.clone()) }
+    let other = check.clone()
+    other.observed.files = [flow.source_mark("x","ok")]
+    let second = proof.clone()
+    second.sources = .Some(other.clone())
+    assert one_parent_capture(check,[proof.clone(),second.clone()])
+    other.source = "another"
+    second.sources = .Some(other)
+    assert !one_parent_capture(check,[proof.clone(),second])
+    let snap = snapshots.Snapshot { scope:.Commit,plan:ci.Plan { stages:[] },files:[],worker:"host",image:"image",module:"module",base:"head" }
+    let evidence = RenewalEvidence { source:"src",graph:graph.clone(),revision:3,proof,imports:.None }
+    let prior = LeaseCapture { graph:sha(std.json.encode(graph)),source:"src",module:"module",preparation:.Some(check.clone()),
+        parent_index:snapshots.material_index(snap,false) }
+    assert same_parent_index(prior,evidence).is_none()
+    prior.template = "template"
+    assert same_parent_index(prior,evidence).is_some()
+    evidence.graph.checkout = .None
+    assert same_parent_index(prior,evidence).is_none()
+}
+
 test "a local rerun can share only its own validated capture index" {
     let snap = snapshots.Snapshot { scope:.Commit, plan:ci.Plan { stages:[] },files:[snapshots.Input { name:"x",text:"ok" }],
         worker:"host",image:"image",module:"module",base:"head" }
@@ -355,17 +380,17 @@ test "a local rerun can share only its own validated capture index" {
     graph.parent = "original"
     let evidence = RenewalEvidence { source:"src",graph:graph.clone(),revision:3,proof,imports:.None }
     let prior = LeaseCapture { graph:sha(std.json.encode(graph)),source:"src",module:"module",preparation:.Some(check.clone()),
-        local_index:snapshots.material_index(snap,false) }
-    assert local_parent_index(prior,evidence).is_some()
+        parent_index:snapshots.material_index(snap,false) }
+    assert same_parent_index(prior,evidence).is_some()
     evidence.graph.parent = "other"
-    assert local_parent_index(prior,evidence).is_none()
+    assert same_parent_index(prior,evidence).is_none()
     evidence.graph = graph.clone()
     evidence.proof.sources = .None
-    assert local_parent_index(prior,evidence).is_none()
+    assert same_parent_index(prior,evidence).is_none()
     evidence.proof.sources = .Some(check.clone())
     evidence.graph.candidate = "candidate"
     prior.graph = sha(std.json.encode(evidence.graph))
-    assert local_parent_index(prior,evidence).is_none()
+    assert same_parent_index(prior,evidence).is_none()
 }
 
 /// Simulate pool checkout contention, then a different error. Neither a

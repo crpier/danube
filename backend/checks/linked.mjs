@@ -28,6 +28,7 @@ const worker = join(home, "worker")
 const runtime = process.env.DANUBE_NATIVE_DIR
 const plain = { PATH: "/usr/bin", HOME: home, TMPDIR: home }
 const github = process.argv[2] === "--branch-reuse-github"
+const preparation = process.argv[2] === "--prepare-profile"
 const branchReuse = github || process.argv[2] === "--branch-reuse"
 const wheel = process.argv[2] === "--wheel"
 const staticBuild = process.argv[2] === "--static-app"
@@ -146,7 +147,7 @@ async function exercise() {
   for (const path of [bin, home, runtime]) assert.match(path, /^\/[a-zA-Z0-9_./-]+$/)
   for (const path of [dir, client, worker, state]) mkdirSync(path, { mode: 0o700 })
   cpSync(join(import.meta.dirname, wheel ? "wheel" : "repository"), cwd, { recursive: true })
-  if (!branchReuse) cpSync(resolve(import.meta.dirname, "../slow.wasm"), join(home, "slow.wasm"))
+  if (!branchReuse && !preparation) cpSync(resolve(import.meta.dirname, "../slow.wasm"), join(home, "slow.wasm"))
   if (!wheel) writeFileSync(join(cwd, "api"), "1.2.3\n")
   const host = join(home, "host"),
     launchKey = join(state, "launch-key"),
@@ -158,7 +159,7 @@ async function exercise() {
   const verbose = process.argv[2] === "--bulk-logs"
   const bulkRetry = process.argv[2] === "--retry-bulk"
   const bulkImage = process.argv[2] === "--bulk-image"
-  const bulk = nativeBuild || nativeTest || verbose || bulkRetry || bulkImage || process.argv[2] === "--bulk-artifacts"
+  const bulk = preparation || nativeBuild || nativeTest || verbose || bulkRetry || bulkImage || process.argv[2] === "--bulk-artifacts"
   const largeLink = bulk || process.argv[2] === "--large-artifacts"
   const blockBudget = bulk ? "bulk-build" : "large-build"
   const artifacts = largeLink || process.argv[2] === "--artifacts"
@@ -318,15 +319,61 @@ PermitRootLogin no
     health.local_limits.artifact_bytes,
     nativeTest ? 0 : bulk ? 33554432 : largeLink ? 8388608 : artifacts ? 1048576 : 32768,
   )
+  if (preparation) {
+    const { prepareProfile } = await import("./prepare-profile.mjs")
+    driver.DANUBE_RENEWALS = verifier.DANUBE_RENEWALS = "dedicated"
+    api = spawn(controller, ["serve"], { cwd: state, env: verifier, stdio: ["ignore", "pipe", "inherit"] })
+    await onceLine(api.stdout)
+    driver.DANUBE_PORT = "auto"
+    prepareProfile({ cwd, driver, bin, generation, pin, image: init.image, remember: (id) => (run = id) })
+    await stop(api)
+    execFileSync(controller, ["audit"], { cwd: state, env: verifier })
+    return
+  }
   if (branchReuse) {
     const { branchReuseCheck } = await import("./linked-branch-reuse.mjs")
-    branchReuseCheck({
+    const borrowed = branchReuseCheck({
       controller, verifier, cwd, state, github, env: driver, cli, admin, generation, pin, image: init.image, remember: (id) => (run = id),
     })
     assert.equal(json("workers", "budget", pin).free, 1)
     execFileSync(controller, ["audit"], { cwd: state, env: verifier })
+    // A compatible reader must restore linked originals without granting
+    // new execution authority or losing the donor's direct evidence.
+    const offline = (cwd) => (...args) =>
+      execFileSync(controller, args, { cwd, env: verifier, encoding: "utf8" }).trim()
+    const history = pinHistory(home, "reuse-history", offline(state))
+    const archive = join(home, "reuse-archive")
+    const digest = offline(state)("backup", archive)
+    const restored = join(home, "reuse-restored")
+    mkdirSync(restored, { mode: 0o700 })
+    const recover = offline(restored)
+    const receipt = JSON.parse(recover("restore", archive, digest, "--history", ...history.args))
+    assert.equal(receipt.history, history.args[1])
+    assert.notEqual(receipt.generation, generation)
+    assert.equal(existsSync(join(restored, "branch-reuse.json")), false)
+    assert.equal(existsSync(join(restored, "launch-key")), false)
+    const next = pinHistory(home, "reuse-next", recover, history.args)
+    assert.equal(next.data.runs, history.data.runs)
+    assert.equal(next.data.fleet.seq, history.data.fleet.seq + 1)
+    const recovered = { ...driver, DANUBE_STATE: restored }
+    assert.deepEqual(JSON.parse(cli(["workers", "show"], 0, recovered)).allowed, [])
+    assert.equal(borrowed.length, github ? 4 : 2)
+    for (const original of borrowed) {
+      const row = JSON.parse(cli(["status", original.run], 0, recovered))
+      assert.equal(row.borrowed_from, original.borrowed_from)
+      assert.equal(row.conclusion, "succeeded")
+      assert.deepEqual(row.jobs, original.jobs)
+      assert.deepEqual(row.checkout, original.checkout)
+    }
+    const product = join(restored, "objects/artifacts", borrowed[0].jobs[0].artifact.digest)
+    const bytes = readFileSync(product)
+    try {
+      writeFileSync(product, "corrupt")
+      assert.equal(spawnSync(controller, ["audit"], { cwd: restored, env: verifier }).status, 1)
+    } finally { writeFileSync(product, bytes) }
+    assert.equal(JSON.parse(recover("audit")).active, 0)
     const scope = github ? "GitHub main and same-repository PR" : "Git branch"
-    console.log(`Passed: automatic ${scope} reuse over a worker-initiated SSH link, verdicts and audit`)
+    console.log(`Passed: automatic ${scope} reuse over a worker-initiated SSH link, verdicts, backup, restore and audit`)
     return
   }
   if (process.argv[2] === "--project-size") {

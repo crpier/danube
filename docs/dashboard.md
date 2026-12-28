@@ -31,6 +31,17 @@ and the commit merged into `main` also get independent checks, even when the
 source trees are identical. See [Retry or start over?](operations.md#retry-or-start-over)
 for the operator workflow.
 
+## Compare performance
+
+In **All runs**, open **Performance** to compare completed runs matching the
+selected source on this page. The median wall time and slowest run use only
+verified durations, including failed and cancelled runs when timed. Check the
+coverage count as timings arrive: missing durations never count as zero.
+
+**Jobs reused** counts jobs marked Reused out of all listed jobs in those
+completed runs, including runs without timing data. It doesn't estimate time
+saved. Opening the summary makes no extra requests.
+
 ## Start a build
 
 With a build grant, open **Overview** or **View run** on a completed current

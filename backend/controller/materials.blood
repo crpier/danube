@@ -35,9 +35,12 @@ priv fn check_sources(check: SourceCheck) -> bool needs { std.sys.Fs } {
     (check.checkout.is_none() && check.trial.is_none()) || (try object(snap.module)).is_ok()
 }
 
-priv fn matches_materials(check: SourceCheck, snap: snapshots.Snapshot) -> bool {
-    snap.checkout == check.checkout && snap.trial == check.trial && snap.worker == check.worker &&
-        snap.image == check.image && snapshots.matches_inventory(snap,check.observed)
+priv fn checked_inventory(check: SourceCheck, snap: snapshots.Snapshot) -> Option<snapshots.MaterialIndex> {
+    if snap.checkout != check.checkout || snap.trial != check.trial || snap.worker != check.worker ||
+        snap.image != check.image { return .None }
+    let index = snapshots.material_index(snap,false) ?? return .None
+    if !snapshots.contains_workspace(index,check.observed) { return .None }
+    .Some(index)
 }
 
 priv fn matches_capture(reg: snapshots.Registration, c: flow.Checkout, snap: snapshots.Snapshot, admission: str)
@@ -52,7 +55,7 @@ priv fn matches_capture(reg: snapshots.Registration, c: flow.Checkout, snap: sna
 /// Bind the snapshot to its activation. The caller must also read and
 /// hash snap.module, either for evaluation or for retained evidence.
 priv fn matches_bindings(check: SourceCheck, snap: snapshots.Snapshot) -> bool needs { std.sys.Fs } {
-    if !matches_materials(check,snap) { return false }
+    if checked_inventory(check,snap).is_none() { return false }
     capture_binding(check,snap)
 }
 
@@ -110,6 +113,41 @@ priv fn verify_capture_proofs(proofs: [HostProof], check: SourceCheck, index: sn
         } else if !historical_signature(proof,mut verified) { return false }
     }
     true
+}
+
+/// A parent may itself be an incremental original with a separate donor.
+/// Such histories need the general verifier, not the child's capture index.
+priv fn one_parent_capture(check: SourceCheck, proofs: [HostProof]) -> bool {
+    let count = 0u64
+    for proof in proofs {
+        if proof.sources is .Some(c) {
+            let expected = check.clone()
+            expected.observed = c.observed.clone()
+            if expected != c { return false }
+            count += 1
+        }
+    }
+    count >= 2
+}
+
+/// A selective rerun may have many signed preparations from one original
+/// branch capture. Validate that immutable inventory once *per decision* and
+/// still check each preparation's own marks and complete signature tuple.
+/// Mixed histories (including borrowed origins) retain independent checks.
+priv fn parent_proofs(source: str, initial: Option<flow.Graph>, proofs: [HostProof]) -> bool
+    needs { std.sys.Fs, AttemptVerifier } {
+    let .Some(graph) = initial else { return (try verify_attempts(proofs)).is_ok() }
+    if graph.checkout.is_none() || graph.trial.is_some() || !graph.imports.is_empty() ||
+        graph.borrowed.is_some() { return (try verify_attempts(proofs)).is_ok() }
+    let check = SourceCheck { source:source.clone(),checkout:graph.checkout.clone(),worker:graph.worker.clone(),
+        image:graph.image.clone(),observed:flow.Workspace {} }
+    if !one_parent_capture(check,proofs) { return (try verify_attempts(proofs)).is_ok() }
+    if (try folder("objects")).is_err() { return false }
+    let snap = captured_inputs(source) ?? return false
+    let index = checked_inventory(check,snap) ?? return false
+    if !capture_binding(check,snap) || (try object(snap.module)).is_err() { return false }
+    let verified: Vec<HostProof> = []
+    verify_capture_proofs(proofs,check,index,mut verified)
 }
 
 /// Reuse decoding and structural checks only after hashing both complete
