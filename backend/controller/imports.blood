@@ -96,7 +96,7 @@ priv fn check_origins(checked: CheckedImports) -> bool needs { std.sys.Fs, Attem
             let .Some(first) = reuse.parent.initial else { return false }
             if reuse.parent.source != r.origin || !refresh_materials(r,first) { return false }
         }
-        if reuse.branch.is_none() && (try verify_attempts(reuse.parent.proofs)).is_err() { return false }
+        if reuse.branch.is_none() && !parent_proofs(reuse.parent.source,reuse.parent.initial,reuse.parent.proofs) { return false }
         for item in reuse.artifacts { if !valid_product(item.file,item.members) { return false } }
     }
     true

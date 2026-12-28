@@ -265,25 +265,33 @@ pub fn material_index(snap: Snapshot, template: bool) -> Option<MaterialIndex> {
     if snap.files.len() > PROJECT_FILES || !tree_budget(snap.trees) ||
         (snap.trees.is_empty() && snap.files.len() > 16) { return .None }
     let marks: Vec<flow.SourceMark> = []
-    let names: Vec<str> = []
+    let names: std.Map<str,u64> = std.Map.new()
     let budget = CaptureBudget {}
     for file in snap.files {
         if file.base64.is_some() != binary_path(snap.trees,file.name) { return .None }
         let data = input_bytes(file) ?? return .None
         if !charge(mut budget,project_path(snap.trees,file.name),data.len()) ||
-            !flow.repository_path(file.name) || names.contains(file.name) { return .None }
-        if template || snap.checkout.is_some() {
-            for other in names {
-                if below(file.name,other) || below(other,file.name) { return .None }
+            !flow.repository_path(file.name) || (try names.get(file.name)).is_ok() { return .None }
+        names.insert_str_view(file.name,marks.len())
+        marks.push(flow.source_mark(file.name,data))
+    }
+    // Look up each strict path prefix after indexing *all* names. This
+    // catches ancestors in either order, even with interleaved siblings.
+    if template || snap.checkout.is_some() {
+        for file in snap.files {
+            let parts = std.text.split(file.name,"/")
+            let prefix = ""
+            for i in 0..(parts.len()-1) {
+                if i > 0 { prefix.push("/") }
+                prefix.push(parts[i])
+                if (try names.get(prefix)).is_ok() { return .None }
             }
         }
-        names.push(file.name.clone())
-        marks.push(flow.source_mark(file.name,data))
     }
     let trees: Vec<flow.SourceMark> = []
     let roots: Vec<str> = []
     for tree in snap.trees {
-        if tree.project == .Some(false) || !flow.repository_path(tree.root) || (!template && tree.paths.is_empty()) || tree.paths.len() > names.len() ||
+        if tree.project == .Some(false) || !flow.repository_path(tree.root) || (!template && tree.paths.is_empty()) || tree.paths.len() > marks.len() ||
             roots.contains(tree.root) { return .None }
         if template {
             for root in roots {
@@ -296,10 +304,8 @@ pub fn material_index(snap: Snapshot, template: bool) -> Option<MaterialIndex> {
         let last = ""
         for path in tree.paths {
             if !path.starts_with("${tree.root}/") || path.cmp(last) != .Greater { return .None }
-            let found = for i in 0..names.len() {
-                if names[i] == path { members.push(marks[i].clone()); break true }
-            } else { false }
-            if !found { return .None }
+            let i = names.get(path) ?? return .None
+            members.push(marks[i].clone())
             last = path.clone()
         }
         trees.push(flow.directory_mark(tree.root,members))
@@ -307,7 +313,7 @@ pub fn material_index(snap: Snapshot, template: bool) -> Option<MaterialIndex> {
     for stage in snap.plan.stages {
         for task in stage.tasks {
             if template && (task.shard.is_some() || task.scratch.is_some() || task.guest_service.is_some()) { return .None }
-            for path in ci.sources(task) { if !names.contains(path) || binary_path(snap.trees,path) { return .None } }
+            for path in ci.sources(task) { if (try names.get(path)).is_err() || binary_path(snap.trees,path) { return .None } }
             let count = task.files.len() + mounted_files(task)
             for root in task.trees {
                 if !roots.contains(root) { return .None }
@@ -325,6 +331,20 @@ pub fn material_index(snap: Snapshot, template: bool) -> Option<MaterialIndex> {
         if snap.files[i].base64.is_none() { files.push(marks[i].clone()) }
     }
     .Some(MaterialIndex { files,trees })
+}
+
+@tag("core")
+test "the capture index rejects duplicate and ancestor files in either order" {
+    let snap = Snapshot { scope:.Commit,plan:ci.Plan { stages:[] },files:[],worker:"host",image:"image",module:"module",base:"head" }
+    for path in ["src/a/b/c","src/a-1","src/ab"] { snap.files.push(Input { name:path.clone(),text:"x" }) }
+    assert material_index(snap,true).is_some()
+    snap.files.push(Input { name:"src/a",text:"x" })
+    assert material_index(snap,true).is_none()
+    snap.files[0].name = "src/a"
+    snap.files[3].name = "src/a/b/c"
+    assert material_index(snap,true).is_none()
+    snap.files[3].name = "src/a"
+    assert material_index(snap,false).is_none()
 }
 
 @tag("core")

@@ -26,7 +26,7 @@ priv fn retained_issue(source: str, graph: flow.Graph) -> Option<flow.SourceIssu
 /// signatures or authorization. Reopen every object and recheck activation.
 priv struct LeaseCapture {
     graph: str = "", source: str = "", preparation: Option<SourceCheck> = .None,
-    module: str = "", template: str = "", local_index: Option<snapshots.MaterialIndex> = .None,
+    module: str = "", template: str = "", parent_index: Option<snapshots.MaterialIndex> = .None,
 }
 
 priv fn same_capture(prior: LeaseCapture, source: str, graph: flow.Graph, preparation: Option<SourceCheck>) -> bool {
@@ -63,7 +63,7 @@ priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option
     if same_capture(prior,source,graph,preparation) {
         if !fresh_snapshot(source,origin) { return .Some(.Snapshot) }
         let _ = object(prior.module) ?? return .Some(.Module)
-        if graph.checkout.is_none() && prior.local_index.is_some() { return .None }
+        if graph.checkout.is_none() && prior.parent_index.is_some() { return .None }
         let .Some(c) = graph.checkout else { return .Some(.Activation) }
         let raw = object(c.activation) ?? return .Some(.Activation)
         let text = raw.into_str() ?? return .Some(.Activation)
@@ -82,9 +82,8 @@ priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option
         check.observed = p.observed.clone()
         if check != p { return .Some(.Snapshot) }
     }
-    if snapshots.denied_pass(snap.plan,snap).is_some() || !matches_materials(check,snap) {
-        return .Some(.Plan)
-    }
+    if snapshots.denied_pass(snap.plan,snap).is_some() { return .Some(.Plan) }
+    let index = checked_inventory(check,snap) ?? return .Some(.Plan)
     let mode: snapshots.Execution = if graph.supervised || !graph.parent.is_empty() { .Supervised } else { .Retained }
     let .Some(first) = snapshots.submission(snap,mode) else { return .Some(.Plan) }
     if !keeps_admission(first,graph) { return .Some(.Plan) }
@@ -97,13 +96,16 @@ priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option
             let reg = activation_record(c.registration,text) ?? return .Some(.Activation)
             if !matches_capture(reg,c,snap,check.admission) { return .Some(.Activation) }
             prior = LeaseCapture { graph:sha(std.json.encode(graph)),source:source.clone(),
-                preparation:preparation.clone(),module:snap.module.clone(),template:reg.snapshot.clone() }
+                preparation:preparation.clone(),module:snap.module.clone(),template:reg.snapshot.clone(),
+                parent_index:if reuses_parent(graph) && !graph.parent.is_empty() && graph.refresh.is_none() {
+                    .Some(index)
+                } else { .None } }
         } else if !capture_binding(check,snap) { return .Some(.Activation) }
     } else if graph.candidate.is_empty() && graph.imports.is_empty() && snap.libraries.is_empty() && preparation.is_some() {
         // Local captures have no registration or trial to refresh. Keep only
         // marks for checking the direct parent's individual grants.
         prior = LeaseCapture { graph:sha(std.json.encode(graph)),source:source.clone(),
-            preparation:preparation.clone(),module:snap.module.clone(),local_index:snapshots.material_index(snap,false) }
+            preparation:preparation.clone(),module:snap.module.clone(),parent_index:.Some(index) }
     }
     .None
 }

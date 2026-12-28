@@ -60,7 +60,7 @@ priv fn prepare_rerun(cmd:flow.Command, run:Run, source:str) -> Option<CheckedRe
     if (initial.checkout.is_some() && !registered_source(source,initial)) ||
         !local_admission(source,initial) || !rerun_inputs(checked.next) ||
         !check_origins(checked.imports) { return .None }
-    verify_attempts(checked.proofs)?
+    if !parent_proofs(run.source,.Some(initial.clone()),checked.proofs) { fail sql.Error.Decode }
     .Some(checked.clone())
 }
 
