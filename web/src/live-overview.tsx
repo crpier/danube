@@ -190,6 +190,56 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
     </span>
   )
 }
+function PerformanceSummary(p: { rows: PastRun[]; times: Map<string, Timing>; pending: Set<string> }) {
+  const completed = createMemo(() => p.rows.filter((row) => row.finished && row.tip.state !== "pending"))
+  const jobs = createMemo(() => completed().flatMap((row) => row.jobs))
+  const timed = createMemo(() =>
+    completed()
+      .flatMap((row) => {
+        const timing = p.times.get(tipKey(row.tip))
+        return timing ? [{ number: row.number, ms: timing.milliseconds }] : []
+      })
+      .sort((a, b) => a.ms - b.ms),
+  )
+  const loading = () => completed().some((row) => p.pending.has(tipKey(row.tip)))
+  const duration = (ms: number) => (ms > 0 && ms < 1000 ? "<1s" : elapsed(ms))
+  const median = () => {
+    const values = timed(),
+      mid = Math.floor(values.length / 2)
+    return duration((values[mid]!.ms + values[Math.floor((values.length - 1) / 2)]!.ms) / 2)
+  }
+  return (
+    <div class="run-performance" role="status" aria-atomic="true">
+      <Show when={completed().length} fallback="No completed runs in this selection on this page.">
+        <span>
+          This page · {timed().length} of {completed().length} completed runs timed
+          {loading() ? " (loading…)" : ""}
+        </span>
+        <Show when={timed().at(-1)} fallback={loading() ? null : <span>Timing unavailable</span>}>
+          {(slowest) => (
+            <>
+              <span>
+                Median wall time <strong>{median()}</strong>
+              </span>
+              <span>
+                Slowest timed run{" "}
+                <strong>
+                  #{slowest().number} · {duration(slowest().ms)}
+                </strong>
+              </span>
+            </>
+          )}
+        </Show>
+        <span>
+          Jobs reused across completed runs{" "}
+          <strong>
+            {jobs().filter((j) => j.status.state === "reused").length} of {jobs().length}
+          </strong>
+        </span>
+      </Show>
+    </div>
+  )
+}
 export function RunList(p: {
   tip: Tip
   data: LatestJobs
@@ -214,9 +264,15 @@ export function RunList(p: {
     for (const row of history().items) result[runSource(row)]++
     return result
   })
-  const [times, setTimes] = createSignal(new Map<string, Timing>())
+  const [performanceOpen, setPerformanceOpen] = createSignal(false)
+  const matches = (row: PastRun) => source() === "all" || source() === runSource(row)
+  const [snapshot, setSnapshot] = createSignal<{
+    page: LatestJobs
+    times: Map<string, Timing>
+    pending: Set<string>
+  }>()
+  const current = () => (snapshot()?.page === p.data ? snapshot() : undefined)
   const expanded = () => !!p.expanded
-  const [pendingIds, setPendingIds] = createSignal(new Set<string>())
   createEffect(
     () => p.data,
     (page) => {
@@ -244,8 +300,7 @@ export function RunList(p: {
       function publish() {
         if (signal.aborted || publishedCount === remaining.size) return
         publishedCount = remaining.size
-        setTimes(new Map(results))
-        setPendingIds(new Set(remaining))
+        setSnapshot({ page, times: new Map(results), pending: new Set(remaining) })
       }
       publish()
       if (!remaining.size) return
@@ -353,10 +408,24 @@ export function RunList(p: {
               </a>
             ))}
           </nav>
+          <button
+            class="button performance-toggle"
+            aria-expanded={performanceOpen() ? "true" : "false"}
+            onClick={() => setPerformanceOpen(!performanceOpen())}
+          >
+            Performance
+          </button>
           <button class="button" aria-pressed={expanded() ? "true" : "false"} onClick={() => p.toggle?.()}>
             {expanded() ? "Hide jobs" : "Show jobs"}
           </button>
         </div>
+        <Show when={performanceOpen()}>
+          <PerformanceSummary
+            rows={history().items.filter(matches)}
+            times={current()?.times ?? new Map()}
+            pending={current()?.pending ?? new Set()}
+          />
+        </Show>
       </Show>
       <div
         ref={(el) => {
@@ -378,7 +447,7 @@ export function RunList(p: {
           {(row) => (
             <a
               data-timing-key={p.preview ? undefined : tipKey(row().tip)}
-              hidden={source() !== "all" && source() !== runSource(row())}
+              hidden={!matches(row())}
               href={pastHref(p.tip, row(), p.before, source())}
             >
               <strong>#{row().number}</strong>
@@ -393,9 +462,9 @@ export function RunList(p: {
               <code>{row().tip.subject.commit.slice(0, 8)}</code>
               <Show when={!p.preview}>
                 <Strip
-                  pending={pendingIds().has(tipKey(row().tip))}
+                  pending={!!current()?.pending.has(tipKey(row().tip))}
                   row={row()}
-                  timing={times().get(tipKey(row().tip))}
+                  timing={current()?.times.get(tipKey(row().tip))}
                   expanded={expanded()}
                 />
               </Show>
