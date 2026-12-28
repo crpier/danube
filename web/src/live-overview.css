@@ -581,7 +581,7 @@
 /* Expanded runs use the full row for job groups, not just the timeline column. */
 .live-dashboard .past-runs.expanded-runs {
   display: grid;
-  gap: 16px;
+  gap: 10px;
   border: none;
   background: transparent;
 }
@@ -589,8 +589,8 @@
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 16px 20px 20px;
-  row-gap: 14px;
+  padding: 10px 16px 12px;
+  row-gap: 9px;
 }
 .blood .live-dashboard .expanded-runs a {
   background: var(--faint);
@@ -606,16 +606,16 @@
 .expanded-runs .stage-strip {
   grid-column: 1/-1;
   grid-row: 2;
-  gap: 16px 12px;
+  gap: 10px 8px;
   border-top: 1px solid var(--border);
-  padding-top: 14px;
+  padding-top: 9px;
 }
 .expanded-runs .stage-stop {
   flex: 1 1 264px;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   justify-items: stretch;
-  gap: 8px 12px;
+  gap: 5px 8px;
   padding: 0;
   font-size: 14px;
 }
@@ -644,14 +644,14 @@
   grid-column: 1/-1;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 264px), 1fr));
-  gap: 8px 12px;
+  gap: 5px 8px;
 }
 .history-job {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto;
   gap: 9px;
   align-items: center;
-  padding: 10px 12px;
+  padding: 6px 10px;
   border-radius: 7px;
   background: var(--faint);
   border: 1px solid var(--border);
@@ -691,14 +691,13 @@
 }
 @container (max-width:810px) {
   .live-dashboard .past-runs.expanded-runs a {
-    padding: 14px 12px;
+    padding: 10px;
     row-gap: 8px;
   }
   .expanded-runs .stage-strip {
     grid-row: 3;
-    gap: 14px 12px;
-    padding-top: 12px;
-    margin-top: 4px;
+    gap: 9px 8px;
+    padding-top: 8px;
   }
   .live-dashboard .past-runs.expanded-runs :is(time, .run-event) {
     grid-row: 2;
