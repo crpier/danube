@@ -49,7 +49,7 @@ function pause(ms: number, signal: AbortSignal) {
     signal.addEventListener("abort", done, { once: true })
   })
 }
-function subscribe(set: Set<() => void>, signal: AbortSignal, fn: () => void) {
+function subscribe<T extends () => void>(set: Set<T>, signal: AbortSignal, fn: T) {
   if (signal.aborted) return
   set.add(fn)
   signal.addEventListener("abort", () => set.delete(fn), { once: true })
@@ -63,14 +63,14 @@ type RequestOptions = { body?: unknown; commandKey?: string; accept?: string }
 // The scope tag is a public precondition, never a credential. The controller
 // must check it against the authenticated session before every read or write.
 export function httpSource(send: typeof fetch = fetch): Source {
-  const resets = new Set<() => void>(),
+  const resets = new Set<(reason?: "logout") => void>(),
     revocations = new Set<() => void>()
   let published = false
   let github = false
   let scope: string | undefined
-  const reset = () => {
+  const reset = (reason?: "logout") => {
     scope = undefined
-    for (const fn of [...resets]) fn()
+    for (const fn of [...resets]) fn(reason)
   }
   async function request(
     url: string,
@@ -305,7 +305,7 @@ export function httpSource(send: typeof fetch = fetch): Source {
       const r = await request("/session/sign-out", s, { body: { all: true } })
       discard(r)
       if (r.status !== 204) return invalid()
-      if (!s.aborted) reset()
+      if (!s.aborted) reset("logout")
     },
     async session(s) {
       published = false
@@ -350,7 +350,7 @@ export function httpSource(send: typeof fetch = fetch): Source {
       const r = await request("/session/sign-out", s, { body: {} })
       discard(r)
       if (r.status !== 204) return invalid()
-      if (!s.aborted) reset()
+      if (!s.aborted) reset("logout")
     },
     context: (id, s) => read(`${org(id)}/context`, s),
     read: (t, s) => read(path(t), s),

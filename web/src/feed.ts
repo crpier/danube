@@ -71,7 +71,7 @@ export interface Source {
   ): void
   now(): number
   clock(signal: AbortSignal, tick: () => void): void
-  onReset(signal: AbortSignal, reset: () => void): void
+  onReset(signal: AbortSignal, reset: (reason?: "logout") => void): void
 }
 
 function requireValid(condition: unknown): asserts condition {

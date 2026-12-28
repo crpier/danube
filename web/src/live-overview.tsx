@@ -66,7 +66,10 @@ export async function requestTiming(
   return result
 }
 type Timing = ReturnType<typeof runDurations.parse>
-type Reader = { source: Source; guest: boolean; signal: AbortSignal }
+// View state, scoped to this dashboard mount and exact authorized page object.
+// Never carry it across a page replacement, session reset or a new revision.
+export type TimingViews = WeakMap<LatestJobs, Map<string, { value: Timing; until: number }>>
+type Reader = { source: Source; guest: boolean; signal: AbortSignal; views: TimingViews }
 function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: boolean }) {
   const status = (id: string) => {
     const j = p.row.jobs.find((j) => j.status.job === id)!.status
@@ -189,10 +192,18 @@ export function RunList(p: {
       if (!reader || p.preview) return
       const request = new AbortController(),
         signal = AbortSignal.any([reader.signal, request.signal])
-      const pending = page.history!.items.slice(),
+      const saved = reader.views.get(page) ?? new Map<string, { value: Timing; until: number }>()
+      reader.views.set(page, saved)
+      const results = new Map<string, Timing>()
+      const pending = page.history!.items.filter((row) => {
+          const key = tipKey(row.tip),
+            prior = saved.get(key)
+          if (!prior || !row.finished || prior.until <= performance.now()) return true
+          results.set(key, prior.value)
+          return false
+        }),
         anchor = p.tip,
         before = p.before
-      const results = new Map<string, Timing>()
       const remaining = new Set(pending.map((r) => tipKey(r.tip)))
       // Publish a coherent timing column, not one repaint per network packet.
       // Links, outcomes and wall times are usable immediately. A straggler
@@ -205,7 +216,9 @@ export function RunList(p: {
         setPendingIds(new Set(remaining))
       }
       publish()
-      let partial = false
+      if (!remaining.size) return
+      // Coalesce nearby arrivals without blocking on the slowest visible row.
+      let batch: ReturnType<typeof setTimeout> | undefined
       // Do not wait on off-screen history. Keep observation asynchronous:
       // no forced layout on scroll, expansion or response completion.
       const visible = new Set<string>()
@@ -220,16 +233,18 @@ export function RunList(p: {
       function flush() {
         if (signal.aborted) return
         const ready = visible.size > 0 && [...visible].every((key) => !remaining.has(key))
-        if (!remaining.size || partial || ready) publish()
-        if (!remaining.size || partial) {
-          observer.disconnect()
-          clearTimeout(budget)
+        if (!remaining.size || ready) {
+          clearTimeout(batch)
+          batch = undefined
+          publish()
+        } else if (batch === undefined && publishedCount !== remaining.size) {
+          batch = setTimeout(() => {
+            batch = undefined
+            publish()
+          }, 280)
         }
+        if (!remaining.size) observer.disconnect()
       }
-      const budget = setTimeout(() => {
-        partial = true
-        flush()
-      }, 4000)
       // Leave headroom for navigation and polls under the ingress limits.
       // Allow three starts immediately, then two/s for guests or six/s signed in.
       const spacing = reader.guest ? 500 : 167
@@ -272,6 +287,7 @@ export function RunList(p: {
             )
               continue
             results.set(tipKey(row.tip), value)
+            if (row.finished) saved.set(tipKey(row.tip), { value, until: performance.now() + 15000 })
           } catch {
             /* Timing is optional; the status and link remain usable. */
           } finally {
@@ -289,7 +305,7 @@ export function RunList(p: {
       return () => {
         observer.disconnect()
         clearTimeout(start)
-        clearTimeout(budget)
+        clearTimeout(batch)
         request.abort()
       }
     },

@@ -150,6 +150,12 @@ async function exercise(browser, width) {
       })
     }
     if (!signed || req.headers()["danube-scope"] !== "scope") return fail()
+    if (path === "/api/v1/session/sign-out") {
+      assert.deepEqual(body, width === 390 ? { all: true } : {})
+      await respond("logout", 600, { status: 204, headers })
+      signed = false
+      return
+    }
     if (path === "/api/v1/views/check")
       return ok("poll", 550, {
         directory: { organization: { name: "example" }, registrations: [validator] },
@@ -162,7 +168,13 @@ async function exercise(browser, width) {
         860 + 70 * (items.findIndex((i) => i.tip.run === body.durations) % 4),
         timing(body.durations),
       )
-    if (body.read.kind === "jobs") return ok("jobs", 700, { run, jobs, graph, history: { items, before: 0 } })
+    if (body.read.kind === "jobs")
+      return ok("jobs", 700, {
+        run,
+        jobs,
+        graph,
+        history: body.before ? { items: [past(12, "older", 9)], before: 0 } : { items, before: 13 },
+      })
     if (body.read.kind === "tests")
       return ok("tests", 1800, {
         coverage: "complete",
@@ -266,7 +278,9 @@ async function exercise(browser, width) {
     await delay(200)
     summary.busy = await page.locator(".inspector").innerText()
     assert.match(summary.busy, /Loading test report/)
-    await page.locator(".inspector .dismiss").click()
+    await page.keyboard.press("Escape")
+    await page.locator(".inspector").waitFor({ state: "detached" })
+    await page.waitForFunction(() => document.activeElement?.matches(".node"))
     await page.locator(".graph .node").first().click()
     await page.locator(".stage-time").first().waitFor()
     summary.moved = (await geometry()).filter((pos, i) =>
@@ -284,7 +298,11 @@ async function exercise(browser, width) {
       2,
       "one history and one detail request despite three inspector changes",
     )
-    assert.deepEqual(summary.waves, [0, visible])
+    // A cold list must not wait on the slowest visible row, or repaint per packet.
+    // Closely spaced replies paint as a group. A warm return below must paint once.
+    assert.equal(summary.waves[0], 0)
+    assert.equal(summary.waves.at(-1), visible)
+    assert(summary.waves.length <= 4 && summary.waves[1] >= 2)
     assert.equal(summary.moved, 0)
     assert.deepEqual(peak, { guest: 2, time: 3 })
     for (const id of items.map((row) => row.tip.run)) {
@@ -295,15 +313,37 @@ async function exercise(browser, width) {
     await click("Attempt logs")
     await page.getByText("Logs unavailable").waitFor()
     broken = false
-    await click("Attempt logs")
+    await click("Retry")
+    await page.getByText("Loading logs…").waitFor()
+    assert.equal(await page.getByText("Logs unavailable").count(), 0)
     await page.getByText(/synthetic output/).waitFor()
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), "Attempt logs")
     aborts.push(...(await page.evaluate(() => window.cancelled)))
     summary.cancelled = aborts
     assert(aborts.includes("tests"))
     // Go back while a selected run is still loading, then choose another one.
     racing = true
     await page.locator(".inspector .dismiss").click()
+    await page.evaluate(() => {
+      window.paint.waves = []
+    })
+    const reads = calls.filter((s) => s.startsWith("time:")).length
     await page.locator(".history-back").click()
+    await page.waitForFunction(() => window.paint.waves.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.paint.waves), [visible])
+    assert.equal(await page.locator(".with-stages [data-pending]").count(), 0)
+    assert.equal(calls.filter((s) => s.startsWith("time:")).length, reads)
+    await click("Show jobs")
+    await click("Older runs")
+    await page.locator(".paging-placeholder").waitFor()
+    await page.getByText("#12", { exact: true }).waitFor()
+    await page.getByText("Hide jobs").waitFor()
+    await click("Newest runs")
+    await page.getByText("#20", { exact: true }).waitFor()
+    assert.equal(await page.locator(".expanded-runs a").count(), 8)
+    assert.equal(await page.locator(".with-stages [data-pending]").count(), 0)
+    await delay(250)
+    assert.equal(calls.filter((s) => s.startsWith("time:") && s !== "time:older").length, reads)
     await page.locator(".with-stages a").nth(1).click()
     await page.getByText("Loading timings…").waitFor()
     await page.goBack()
@@ -318,7 +358,17 @@ async function exercise(browser, width) {
     await click("Attempt logs")
     await page.locator('[aria-label="My account"]').waitFor({ state: "detached" })
     await page.getByText("Status only").waitFor()
+    await page.getByText("Sign in again", { exact: true }).waitFor()
     assert.equal(await page.getByText(/synthetic output/).count(), 0)
+    await click("Sign in again")
+    await click("Continue with GitHub")
+    await page.getByLabel("My account").click()
+    if (width === 390) page.once("dialog", (d) => d.accept())
+    await click(width === 390 ? "Sign out on all devices" : "Sign out")
+    await page.getByText("Signing out…").waitFor()
+    assert.equal(await page.locator("dialog[open] .button:disabled").count(), 2)
+    await page.getByText("Continue with GitHub").waitFor()
+    assert.equal(calls.filter((tag) => tag === "logout").length, 1)
     assert.deepEqual(errors, [])
     console.log(JSON.stringify({ summary, calls: calls.filter((s) => s !== "asset") }))
   } catch (e) {

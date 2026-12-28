@@ -28,6 +28,7 @@ import {
   runHref as href,
   SourceLinks,
   tipKey,
+  type TimingViews,
 } from "./live-overview"
 import { Evidence } from "./signed-evidence"
 
@@ -66,7 +67,7 @@ export function DashboardPending() {
 
 // Only the granted branch snapshot is polled. Hash navigation doesn't require
 // exposing any additional HTTP routes or a global activity subscription.
-export function LiveDashboard(p: Viewer & { view?: Activity; message?: string }) {
+export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; expired?: boolean }) {
   const [published, setPublished] = createSignal<ReturnType<typeof publishedChecks.parse>>()
   const [failed, setFailed] = createSignal(false)
   const available = () => (p.viewer ? p.view : published())
@@ -101,6 +102,23 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
   const [filter, setFilter] = createSignal("")
   const [open, setOpen] = createSignal(false)
   const [error, setError] = createSignal(false)
+  const [leaving, setLeaving] = createSignal(false)
+  async function logout(all: boolean) {
+    if (leaving() || p.signal.aborted) return
+    if (all && !confirm("Sign out of all Danube sessions started with GitHub?")) return
+    setLeaving(true)
+    setError(false)
+    try {
+      if (all) {
+        if (!p.source.revokeGithubSessions) throw Error("Unsupported")
+        await p.source.revokeGithubSessions(p.signal)
+      } else await p.source.signOut(p.signal)
+    } catch {
+      if (!p.signal.aborted) setError(true)
+    } finally {
+      if (!p.signal.aborted) setLeaving(false)
+    }
+  }
   let main!: HTMLElement, account!: HTMLDialogElement, updates!: HTMLDialogElement
   const org = () => p.viewer?.organizations[0]!.name ?? published()?.org ?? ""
   const link = () => linkedCheck(hash().replace(jobSuffix, ""))
@@ -125,6 +143,28 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
   )
   const latest = () => rows().find((r) => link() && r.tip && matchesLink(link()!, r.tip.subject))?.tip
   const [retry, reload] = createSignal(0)
+  const views: TimingViews = new WeakMap()
+  // Preserve presentation across Older/Newest, not the right to read a page.
+  // Always re-fetch the scoped page. Match the entire checked response on the
+  // same live branch object; forget both pages on denial, failure or change.
+  const recent = new WeakMap<Tip, Map<number, LatestJobs>>()
+  function checkedPage(tip: Tip, cursor: number, value: LatestJobs | null) {
+    if (!value?.history) {
+      recent.delete(tip)
+      const prior = details().get(tipKey(tip))
+      return prior && JSON.stringify(prior) === JSON.stringify(value) ? prior : value
+    }
+    const pages = recent.get(tip) ?? new Map<number, LatestJobs>()
+    const previous = pages.get(cursor)
+    if (previous && JSON.stringify(previous) !== JSON.stringify(value)) pages.clear()
+    const checked = pages.get(cursor) ?? value
+    pages.delete(cursor)
+    if (pages.size >= 2) pages.delete(pages.keys().next().value!)
+    pages.set(cursor, checked)
+    recent.set(tip, pages)
+    return checked
+  }
+  const [pagingTitles, setPagingTitles] = createSignal(new Map<string, string>())
   const [details, setDetails] = createSignal(new Map<string, LatestJobs | null>())
   const active = createMemo(() => rows().flatMap((r) => (r.tip ? [{ title: r.title, tip: r.tip }] : [])))
   const route = () =>
@@ -135,7 +175,12 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
   const pageCursor = createMemo(before)
   const pageFor = (tip: Tip) => (!p.viewer ? published()?.page : (details().get(tipKey(tip)) ?? undefined))
   const title = (tip: Tip) =>
-    pipelineTitle(pageFor(tip), details().has(tipKey(tip)) ? name(tip.subject.registration) : "Pipeline")
+    pipelineTitle(
+      pageFor(tip),
+      details().has(tipKey(tip))
+        ? name(tip.subject.registration)
+        : (pagingTitles().get(tipKey(tip)) ?? "Pipeline"),
+    )
   const pipeline = () => active().find((r) => r.tip.subject.registration === route()?.[1])?.tip
   const anchor = () =>
     pipeline() ??
@@ -182,17 +227,20 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
       const pending = items
         .slice()
         .sort((a, b) => Number(b.tip.run === current()?.run) - Number(a.tip.run === current()?.run))
+      setPagingTitles(
+        new Map(items.filter(({ tip }) => pageFor(tip)?.history).map(({ tip }) => [tipKey(tip), title(tip)])),
+      )
       setDetails(new Map<string, LatestJobs | null>())
       async function load() {
         while (!signal.aborted && pending.length) {
           const { tip } = pending.shift()!
           const value = await fetchJobs(p.source, tip, signal, cursor).catch(() => null)
-          if (!signal.aborted)
+          if (!signal.aborted) {
+            const checked = checkedPage(tip, cursor, value)
             setDetails((previous) =>
-              JSON.stringify(previous.get(tipKey(tip))) === JSON.stringify(value)
-                ? previous
-                : new Map(previous).set(tipKey(tip), value),
+              previous.get(tipKey(tip)) === checked ? previous : new Map(previous).set(tipKey(tip), checked),
             )
+          }
         }
       }
       let timer: ReturnType<typeof setTimeout>
@@ -249,12 +297,7 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
       if (main?.isConnected && route() && !route()?.[3]) saved = { route: from, top: main.scrollTop }
       setHash(to)
       if (!sameRun && main?.isConnected) {
-        main.scrollTop = 0
-        const restore = saved
-        if (restore?.route === to)
-          requestAnimationFrame(() => {
-            if (hash() === to && main?.isConnected) main.scrollTop = restore.top
-          })
+        if (saved?.route !== to) main.scrollTop = 0
       }
       if (!sameRun) close()
     }
@@ -272,6 +315,16 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
       window.removeEventListener("keydown", escape)
     }
   })
+  // Restore in the render pass, before a frame of the top of the list paints.
+  createEffect(
+    () => [hash(), pipeline() && pageFor(pipeline()!)?.history] as const,
+    ([route, rows]) => {
+      if (rows && saved?.route === route && main?.isConnected) {
+        main.scrollTop = saved.top
+        saved = undefined
+      }
+    },
+  )
   const dashboard = () => (
     <div class={`app live-dashboard ${open() ? "open" : ""}`}>
       <button class="skip" onClick={() => main.focus()}>
@@ -419,6 +472,11 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
             main = el
           }}
         >
+          <Show when={!p.viewer && p.expired}>
+            <div class="session-ended" role="status">
+              Your session ended. <a href="#signin">Sign in again</a> to see private results.
+            </div>
+          </Show>
           <Show when={!current()}>
             <PageInk path="/" />
           </Show>
@@ -478,9 +536,16 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
                         <Show
                           when={pageFor(tip())?.history}
                           fallback={
-                            <p role="status">
-                              {details().has(tipKey(tip())) ? "Run history unavailable" : "Loading runs…"}
-                            </p>
+                            <Show
+                              when={!details().has(tipKey(tip()))}
+                              fallback={<p role="status">Run history unavailable</p>}
+                            >
+                              <div class="history-title">
+                                <h2>All runs</h2>
+                                <span role="status">Loading runs…</span>
+                              </div>
+                              <div aria-hidden="true" class="paging-placeholder" />
+                            </Show>
                           }
                         >
                           <Show when={route()?.[3]}>
@@ -490,9 +555,13 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
                             tip={tip()}
                             data={pageFor(tip())!}
                             before={before()}
-                            expanded={expandedPage() === hash()}
-                            toggle={() => setExpandedPage((old) => (old === hash() ? undefined : hash()))}
-                            timing={{ source: p.source, signal: p.signal, guest: !p.viewer }}
+                            expanded={expandedPage() === tip().subject.activation}
+                            toggle={() =>
+                              setExpandedPage((old) =>
+                                old === tip().subject.activation ? undefined : tip().subject.activation,
+                              )
+                            }
+                            timing={{ source: p.source, signal: p.signal, guest: !p.viewer, views }}
                           />
                         </Show>
                       </>
@@ -510,6 +579,10 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
                       source={p.source}
                       tip={t()}
                       job={hash().match(jobSuffix)?.[1]}
+                      invalidateTiming={() => {
+                        const page = pageFor(selectedPipeline()!)
+                        if (page) views.get(page)?.delete(tipKey(t()))
+                      }}
                       data={!p.viewer || p.viewer.inspectLatest ? selectedPage() : null}
                       title={title(selectedPipeline()!)}
                       base={selection()}
@@ -574,18 +647,15 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
             </button>
           </div>
           <p>Signed in with GitHub · {org()}</p>
-          <button class="button" onClick={() => void p.source.signOut(p.signal).catch(() => setError(true))}>
+          <button class="button" disabled={leaving()} onClick={() => void logout(false)}>
             Sign out
           </button>{" "}
-          <button
-            class="button"
-            onClick={() => {
-              if (confirm("Sign out of all Danube sessions started with GitHub?"))
-                void p.source.revokeGithubSessions?.(p.signal).catch(() => setError(true))
-            }}
-          >
+          <button class="button" disabled={leaving()} onClick={() => void logout(true)}>
             Sign out on all devices
           </button>
+          <Show when={leaving()}>
+            <p role="status">Signing out…</p>
+          </Show>
           <Show when={error()}>
             <p role="alert">Sign-out failed. Try again.</p>
           </Show>
@@ -613,6 +683,7 @@ function LiveRun(
     pull?: number
     retry?: boolean
     job?: string
+    invalidateTiming: () => void
     closeJob: () => void
     data: LatestJobs | null | undefined
   },
@@ -670,7 +741,10 @@ function LiveRun(
           /* Keep the run usable without optional timing access. */
         })
         .finally(() => {
-          if (!signal.aborted) setWaiting(false)
+          if (!signal.aborted) {
+            if (!duration()) p.invalidateTiming()
+            setWaiting(false)
+          }
         })
       return () => {
         request.abort()

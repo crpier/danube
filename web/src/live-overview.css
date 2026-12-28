@@ -771,10 +771,68 @@
   .live-dashboard:not(.dashboard-pending) main > .browse {
     animation: dashboard-reveal 150ms ease-out;
   }
-  .live-dashboard :is(.button, .node, .past-runs a, .job-links a) {
-    transition:
-      background-color 120ms,
-      border-color 120ms,
-      box-shadow 120ms;
+}
+.session-ended {
+  padding: 12px var(--pad);
+  background: var(--tint);
+  font-size: 14px;
+}
+.session-ended a {
+  text-decoration: underline;
+}
+.evidence-view .button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--tint);
+}
+.evidence-view [aria-disabled="true"],
+.github-continue[aria-disabled="true"] {
+  cursor: progress;
+}
+.evidence-view pre {
+  max-height: min(45vh, 480px);
+  overflow: auto;
+}
+.paging-placeholder {
+  height: min(60vh, 480px);
+  background: repeating-linear-gradient(transparent 0 59px, var(--border) 59px 60px), var(--faint);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.history-title [role="status"] {
+  font-size: 13px;
+  color: var(--sub);
+}
+@media (pointer: coarse), (max-width: 650px) {
+  .blood .live-dashboard header .plain,
+  .live-dashboard header .crumb a:first-child,
+  .live-dashboard :is(.button, .plain, .job-links a, .home, .leaf),
+  .blood .live-dashboard header > .ink-motion {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .live-dashboard header {
+    gap: 2px;
+    padding: 6px;
+  }
+  .live-dashboard header .crumb a:first-child {
+    justify-content: center;
+  }
+  .live-dashboard .inspector .dismiss {
+    flex-shrink: 0;
+  }
+}
+@media (pointer: coarse), (max-width: 650px) {
+  .blood .live-dashboard .run-head .title .button,
+  .blood .live-dashboard .graph .ink-motion {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .blood .live-dashboard .graph {
+    padding-bottom: 54px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .live-dashboard :is(.strip-time, .job-elapsed):not([data-pending]) {
+    animation: dashboard-reveal 160ms ease-out;
   }
 }
