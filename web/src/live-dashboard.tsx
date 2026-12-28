@@ -377,7 +377,11 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
                           <h1>Overview</h1>
                         </div>
                         <Show when={link() || route()}>
-                          <p role="status">This check is not among your current branch results.</p>
+                          <p role="status">
+                            {p.viewer?.inspectLatest && active().some((r) => !details().has(tipKey(r.tip)))
+                              ? "Looking up check…"
+                              : "This check is not among your current branch results."}
+                          </p>
                         </Show>
                         <For each={active()} keyed={(r) => r.tip.subject.activation}>
                           {(row) => (
@@ -550,6 +554,7 @@ function LiveRun(
         : "Loading jobs…"
   const [duration, setDuration] = createSignal<ReturnType<typeof runDurations.parse>>()
   const [tick, setTick] = createSignal(0)
+  const [waiting, setWaiting] = createSignal(false)
   const live = () => p.tip.state === "pending"
   const total = () => {
     const source = p.timing
@@ -559,10 +564,11 @@ function LiveRun(
     if (ms >= 0) return ms
   }
   createEffect(
-    () => p.number,
+    createMemo(() => p.number),
     (number) => {
       setDuration(undefined)
       setTick(0)
+      setWaiting(!!number)
       if (!number) return
       const request = new AbortController()
       const signal = AbortSignal.any([p.signal, request.signal])
@@ -587,9 +593,13 @@ function LiveRun(
         setDuration(result)
         const start = performance.now()
         if (live()) timer = setInterval(() => setTick(performance.now() - start), 1000)
-      })().catch(() => {
-        /* Keep the run usable without optional timing access. */
-      })
+      })()
+        .catch(() => {
+          /* Keep the run usable without optional timing access. */
+        })
+        .finally(() => {
+          if (!signal.aborted) setWaiting(false)
+        })
       return () => {
         request.abort()
         clearInterval(timer)
@@ -663,6 +673,9 @@ function LiveRun(
               <Icon name="clock" />
               {live() ? "Elapsed" : "Duration"} <strong>{elapsed(total()!)}</strong>
             </span>
+          </Show>
+          <Show when={waiting()}>
+            <span role="status">Loading timings…</span>
           </Show>
           <Show when={p.retry}>
             <span>Rerun</span>

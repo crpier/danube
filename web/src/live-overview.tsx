@@ -67,7 +67,7 @@ export async function requestTiming(
 }
 type Timing = ReturnType<typeof runDurations.parse>
 type Reader = { source: Source; guest: boolean; signal: AbortSignal }
-function Strip(p: { row: PastRun; timing?: Timing; expanded: boolean }) {
+function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: boolean }) {
   const status = (id: string) => {
     const j = p.row.jobs.find((j) => j.status.job === id)!.status
     return j.outcome ?? j.state
@@ -125,7 +125,13 @@ function Strip(p: { row: PastRun; timing?: Timing; expanded: boolean }) {
                 }
               >
                 <span class="strip-time">
-                  {span() ? time(span()!.milliseconds) : result() === "blocked" ? "Blocked" : time()}
+                  {span()
+                    ? time(span()!.milliseconds)
+                    : result() === "blocked"
+                      ? "Blocked"
+                      : p.pending
+                        ? "…"
+                        : time()}
                 </span>
               </Show>
               <Show when={p.expanded}>
@@ -169,6 +175,7 @@ export function RunList(p: {
   const history = () => p.data.history!
   const [times, setTimes] = createSignal(new Map<string, Timing>())
   const [expanded, setExpanded] = createSignal(false)
+  const [pendingIds, setPendingIds] = createSignal(new Set<string>())
   createEffect(
     () => p.data,
     (page) => {
@@ -180,11 +187,34 @@ export function RunList(p: {
         anchor = p.tip,
         before = p.before
       setTimes(new Map())
+      setPendingIds(new Set(pending.map((r) => tipKey(r.tip))))
+      // Leave headroom for navigation and polls under the ingress limits.
+      // Allow three starts immediately, then two/s for guests or six/s signed in.
+      const spacing = reader.guest ? 500 : 167
+      let next = performance.now() - 2 * spacing
+      async function pace() {
+        const now = performance.now(),
+          at = Math.max(now - 2 * spacing, next)
+        next = at + spacing
+        if (at > now)
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(done, at - now)
+            function done() {
+              clearTimeout(timer)
+              signal.removeEventListener("abort", done)
+              resolve()
+            }
+            signal.addEventListener("abort", done, { once: true })
+          })
+      }
+      const { source, guest } = reader
       async function load() {
         while (!signal.aborted && pending.length) {
           const row = pending.shift()!
           try {
-            const value = await requestTiming(reader!.source, reader!.guest, anchor, before, row.tip, signal)
+            await pace()
+            if (signal.aborted) return
+            const value = await requestTiming(source, guest, anchor, before, row.tip, signal)
             if (signal.aborted) return
             if (
               value.stages.some(
@@ -199,11 +229,25 @@ export function RunList(p: {
             setTimes((old) => new Map(old).set(tipKey(row.tip), value))
           } catch {
             /* Timing is optional; the status and link remain usable. */
+          } finally {
+            if (!signal.aborted)
+              setPendingIds((old) => {
+                const left = new Set(old)
+                left.delete(tipKey(row.tip))
+                return left
+              })
           }
         }
       }
-      void load()
-      return () => request.abort()
+      // A quick Back → select should not queue a page of background reads
+      // ahead of the selected run on the single controller.
+      const start = setTimeout(() => {
+        for (let i = 0; i < (guest ? 2 : 3); i++) void load()
+      }, 150)
+      return () => {
+        clearTimeout(start)
+        request.abort()
+      }
     },
   )
   return (
@@ -247,7 +291,12 @@ export function RunList(p: {
               </span>
               <code>{row().tip.subject.commit.slice(0, 8)}</code>
               <Show when={!p.preview}>
-                <Strip row={row()} timing={times().get(tipKey(row().tip))} expanded={expanded()} />
+                <Strip
+                  pending={pendingIds().has(tipKey(row().tip))}
+                  row={row()}
+                  timing={times().get(tipKey(row().tip))}
+                  expanded={expanded()}
+                />
               </Show>
               <span class="history-duration">
                 {row().finished
