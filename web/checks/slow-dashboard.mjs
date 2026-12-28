@@ -334,6 +334,22 @@ async function exercise(browser, width) {
     assert.equal(await page.locator(".with-stages [data-pending]").count(), 0)
     assert.equal(calls.filter((s) => s.startsWith("time:")).length, reads)
     await click("Show jobs")
+    const tabs = page.locator(".run-sources")
+    const jobReads = calls.filter((s) => s === "jobs").length
+    for (const [label, count] of [
+      ["Pull requests", 7],
+      ["Main", 1],
+      ["All runs", 8],
+    ]) {
+      const tab = tabs.getByText(label)
+      await tab.focus()
+      await page.keyboard.press("Enter")
+      await tabs.locator('[aria-current="page"]').filter({ hasText: label }).waitFor()
+      assert.equal(await page.locator(".expanded-runs a:visible").count(), count)
+      assert.equal(await page.locator(".expanded-runs [data-pending]").count(), 0)
+      assert(await tab.evaluate((el) => document.activeElement === el))
+    }
+    assert.equal(calls.filter((s) => s === "jobs").length, jobReads)
     await click("Older runs")
     await page.locator(".paging-placeholder").waitFor()
     await page.getByText("#12", { exact: true }).waitFor()

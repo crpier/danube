@@ -43,6 +43,8 @@ assert(
   !runDurations.safeParse({ run, revision: 3, milliseconds: 984000, stages: [], jobs: [interval, interval] })
     .success,
 )
+const topic = past(17, "earlier")
+topic.branch = topic.graph.branch = "feature/test"
 const browser = await launchChromium(chromium)
 try {
   await Promise.all(
@@ -109,7 +111,7 @@ try {
               run,
               jobs,
               graph,
-              history: body.before ? { items: [past(17, "earlier", 1)], before: 0 } : history,
+              history: body.before ? { items: [topic], before: 0 } : history,
             })
           assert.equal(body.job, "test")
           return respond({
@@ -152,6 +154,37 @@ try {
         if (process.env.DANUBE_PREVIEW_DIR)
           await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `overview-${width}.png`) })
         await page.locator(".pipeline-bar").getByText("All runs").click()
+        await page.locator(".run-sources").waitFor()
+        await page.goBack()
+        await page.locator(".pipeline-bar").getByText("All runs").click()
+        const tabs = page.locator(".run-sources")
+        const select = async (label) => {
+          await tabs.getByText(label).click()
+          await tabs.locator('[aria-current="page"]').filter({ hasText: label }).waitFor()
+        }
+        const rows = page.locator(".with-stages a:visible")
+        await select("Main")
+        assert.deepEqual(await rows.locator("strong").allTextContents(), ["#21", "#20"])
+        await rows.last().click()
+        await page.locator(".graph .node").first().click()
+        await page.locator(".inspector .dismiss").click()
+        await page.locator(".history-back").click()
+        await tabs.locator('[aria-current="page"]').filter({ hasText: "Main" }).waitFor()
+        await select("Pull requests")
+        assert.deepEqual(await rows.locator("strong").allTextContents(), ["#19", "#18"])
+        await rows.first().click()
+        await page.locator(".history-back").waitFor()
+        await page.goBack()
+        await tabs.locator('[aria-current="page"]').filter({ hasText: "Pull requests" }).waitFor()
+        await select("Other branches")
+        await page.locator(".empty-runs").waitFor()
+        await page.getByText("Older runs").click()
+        await rows.getByText("feature/test").waitFor()
+        assert.equal(await rows.count(), 1)
+        assert.equal(new URL(page.url()).hash, "#runs/ci/before/18/source/branches")
+        await page.getByText("Newest runs").click()
+        await page.locator(".empty-runs").waitFor()
+        await select("All runs")
         await page.locator(".strip-time").last().getByText("15m 0s").waitFor()
         assert.equal(await page.locator(".stage-strip").count(), 4)
         await page.getByText("Show jobs").click()
@@ -161,7 +194,7 @@ try {
             .locator(".with-stages a")
             .evaluateAll((nodes) => nodes.every((el) => el.scrollWidth <= el.clientWidth)),
         )
-        await page.goBack()
+        await page.locator(".crumb a").first().click()
         await page.locator(".retry-link").click()
         await page.locator(".run-head").getByText("Run #21").waitFor()
         await page.locator(".stage-time").first().waitFor()

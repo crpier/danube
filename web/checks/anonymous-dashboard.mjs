@@ -138,6 +138,21 @@ try {
         await page.locator(".with-stages .stage-strip").first().waitFor()
         if (!live) {
           await page.locator(".strip-time").first().getByText("1m 18s").waitFor()
+          const tabs = page.getByRole("navigation", { name: "Run source" })
+          const visible = page.locator(".with-stages a:visible strong")
+          for (const [label, expected] of [
+            ["Main", ["#18"]],
+            ["Pull requests", ["#17"]],
+            ["Other branches", []],
+            ["All runs", ["#18", "#17"]],
+          ]) {
+            const tab = tabs.getByText(label, { exact: false })
+            await tab.click()
+            await tabs.locator('a[aria-current="page"]').filter({ hasText: label }).waitFor()
+            assert.deepEqual(await visible.allTextContents(), expected)
+            assert.equal(await page.locator(".empty-runs").count(), expected.length ? 0 : 1)
+            assert(await page.locator("main").evaluate((el) => el.scrollWidth <= el.clientWidth))
+          }
           await page.getByText("Show jobs").click()
           await page.locator(".strip-jobs").first().getByText("1m 16s").waitFor()
           const expanded = page.locator(".expanded-runs a").first()

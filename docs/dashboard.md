@@ -9,6 +9,10 @@ instead.
 
 1. On **Overview**, select **View run** to open the original check, or **All runs**
    to compare branch builds, pull requests and any reruns you can see.
+   Filter the current page with **Main**, **Pull requests** or **Other branches**.
+   Counts reflect this page only. A PR targeting `main` appears under **Pull
+   requests**; the build after merging appears under **Main**. Reruns stay
+   with the original source. Links and paging preserve the selected filter.
 2. Select **Show jobs** to expand the stages. Look for a failed job before a
    blocked stage. A blocked job didn't run; it isn't a second test failure.
 3. Open a run and select a job. **Status only** means this view doesn't include

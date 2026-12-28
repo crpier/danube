@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onSettled, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js"
 import { Badge, Dot, Icon, label } from "./ui"
 import {
   latestJobs,
@@ -33,11 +33,22 @@ export function pipelineTitle(page: LatestJobs | undefined, fallback: string) {
   const id = page?.graph?.context?.pipeline
   return id ? id[0]!.toUpperCase() + id.slice(1) : fallback
 }
-export function runsHref(tip: Tip, before = 0) {
-  return `#runs/${tip.subject.registration}${before ? `/before/${before}` : ""}`
+const sources = { all: "All runs", main: "Main", pulls: "Pull requests", branches: "Other branches" } as const
+export type RunSource = keyof typeof sources
+const sourceKeys = Object.keys(sources) as RunSource[]
+// A PR can target main. Use the recorded trigger, never a commit subject.
+function runSource(row: PastRun) {
+  return row.pull ? "pulls" : row.branch === "main" ? "main" : "branches"
 }
-export function pastHref(tip: Tip, row: PastRun, before = 0) {
-  return row.tip.run === tip.run ? runHref(tip) : `${runsHref(tip, before)}/run/${row.tip.run}`
+export function sourcePath(source: RunSource) {
+  return source === "all" ? "" : `/source/${source}`
+}
+export function runsHref(tip: Tip, before = 0, source: RunSource = "all") {
+  return `#runs/${tip.subject.registration}${before ? `/before/${before}` : ""}${sourcePath(source)}`
+}
+export function pastHref(tip: Tip, row: PastRun, before = 0, source: RunSource = "all") {
+  const path = row.tip.run === tip.run ? runHref(tip) : `${runsHref(tip, before)}/run/${row.tip.run}`
+  return path + sourcePath(source)
 }
 export async function requestTiming(
   source: Source,
@@ -174,6 +185,7 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
 export function RunList(p: {
   tip: Tip
   data: LatestJobs
+  source?: RunSource
   preview?: boolean
   before: number
   timing?: Reader
@@ -182,6 +194,18 @@ export function RunList(p: {
 }) {
   let list!: HTMLDivElement
   const history = () => p.data.history!
+  const source = () => p.source ?? "all"
+  const empty = {
+    all: "No runs yet.",
+    main: "No runs on main on this page.",
+    pulls: "No pull request runs on this page.",
+    branches: "No runs from other branches on this page.",
+  }
+  const counts = createMemo(() => {
+    const result = { all: history().items.length, main: 0, pulls: 0, branches: 0 }
+    for (const row of history().items) result[runSource(row)]++
+    return result
+  })
   const [times, setTimes] = createSignal(new Map<string, Timing>())
   const expanded = () => !!p.expanded
   const [pendingIds, setPendingIds] = createSignal(new Set<string>())
@@ -314,7 +338,13 @@ export function RunList(p: {
     <>
       <Show when={!p.preview}>
         <div class="history-title">
-          <h2>All runs</h2>
+          <nav class="run-sources" aria-label="Run source">
+            {sourceKeys.map((key) => (
+              <a href={runsHref(p.tip, p.before, key)} aria-current={source() === key ? "page" : undefined}>
+                {sources[key]} <span title="Runs on this page">{counts()[key]}</span>
+              </a>
+            ))}
+          </nav>
           <button class="button" aria-pressed={expanded() ? "true" : "false"} onClick={() => p.toggle?.()}>
             {expanded() ? "Hide jobs" : "Show jobs"}
           </button>
@@ -335,12 +365,13 @@ export function RunList(p: {
         <For
           each={p.preview ? history().items.slice(0, 4) : history().items}
           keyed={(r) => r.tip.run}
-          fallback={<p>No runs yet.</p>}
+          fallback={p.preview ? <p>No runs yet.</p> : undefined}
         >
           {(row) => (
             <a
               data-timing-key={p.preview ? undefined : tipKey(row().tip)}
-              href={pastHref(p.tip, row(), p.before)}
+              hidden={source() !== "all" && source() !== runSource(row())}
+              href={pastHref(p.tip, row(), p.before, source())}
             >
               <strong>#{row().number}</strong>
               <Badge state={row().tip.state} />
@@ -377,16 +408,21 @@ export function RunList(p: {
             </a>
           )}
         </For>
+        <Show when={!p.preview && !counts()[source()]}>
+          <p class="empty-runs" role="status">
+            {empty[source()]}
+          </p>
+        </Show>
       </div>
       <Show when={!p.preview && (p.before || history().before)}>
         <div class="paging">
           <Show when={p.before}>
-            <a class="button" href={runsHref(p.tip)}>
+            <a class="button" href={runsHref(p.tip, 0, source())}>
               Newest runs
             </a>
           </Show>
           <Show when={history().before}>
-            <a class="button" href={runsHref(p.tip, history().before)}>
+            <a class="button" href={runsHref(p.tip, history().before, source())}>
               Older runs
             </a>
           </Show>
