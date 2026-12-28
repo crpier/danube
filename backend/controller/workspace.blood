@@ -263,7 +263,7 @@ priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck,
             let history = page.history ?? return denied
             for row in history.items {
                 if row.tip.run == .Some(q.durations.clone()) {
-                    return duration_response(row.graph,row.started,row.tip.revision,q.durations,q.job_times)?
+                    return duration_response(state,row.tip.subject,row.graph,row.started,row.tip.revision,q.durations,q.job_times)?
                 }
             }
             return denied

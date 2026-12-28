@@ -20,6 +20,7 @@ priv struct CheckSessions {
     pending: Vec<PendingCheck> = [], active: Vec<SignedCheck> = [],
     watches: Vec<CheckWatch> = [],
     blocked_since: Option<u64> = .None,
+    timings: Vec<TimingMaterials> = [], replace_timing: u64 = 0,
     admissions: Vec<BranchIndex> = [], replace_index: u64 = 0,
     challenges: LoginBudget = LoginBudget {}, claims: LoginBudget = LoginBudget {},
 }

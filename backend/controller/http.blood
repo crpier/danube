@@ -696,7 +696,7 @@ pub layer Development(move host: str, move web: str, move access: flow.Connectio
         let limit = match meta.route_id { 1 => REPORT_LIMIT, 50 | 111 => GITHUB_BODY_LIMIT, _ => 32768u64 }
         if req.body_span.len.to_u64() > limit { return .Reply(http.Response.status(413)) }
         if meta.route_id == WEB_PUBLIC_STATUS {
-            let response = public_status(req,host,browser_origin)
+            let response = CheckReaders.browser(meta,req,host,browser_origin,access.port)
             return .Reply(response.with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff"))
         }
         if meta.route_id == 77 || meta.route_id == WEB_RETRY || meta.route_id == 107 {

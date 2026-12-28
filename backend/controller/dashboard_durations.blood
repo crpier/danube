@@ -62,9 +62,60 @@ priv fn stage_span(stage:DashboardStage, view:flow.RunTiming, now:i64) -> Option
     .Some(StageSpan { first:stage.nodes[0].id.clone(),milliseconds:(end-start)/1000000,active })
 }
 
-priv fn duration_response(graph:DashboardGraph, started:str, revision:i64, id:str, job_times:bool) -> http.Response needs { sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
+/// Only immutable comparisons are reusable. Run IDs choose a candidate,
+/// never a result: verdict_source rechecks the exact source, activation,
+/// template, module, workspaces and signature tuples after every fresh replay.
+priv struct TimingMaterials { id:str, materials:BranchMaterials }
+
+priv fn timing_materials(state:std.sync.Mutex<CheckSessions>, id:str) -> Option<BranchMaterials> {
+    std.sync.Mutex.with<CheckSessions,Option<BranchMaterials>>(state,|mut store:CheckSessions| -> Option<BranchMaterials> {
+        for entry in store.timings { if entry.id == id { return .Some(entry.materials.clone()) } }
+        // A signed reader may have verified the same run in this request.
+        for branch in store.admissions {
+            if branch.selected is .Some(row) && row.id == id { return branch.materials.clone() }
+        }
+        .None
+    })
+}
+
+priv fn remember_timing(state:std.sync.Mutex<CheckSessions>, id:str, materials:BranchMaterials) {
+    std.sync.Mutex.with<CheckSessions,()>(state,|mut store:CheckSessions| {
+        for i in 0..store.timings.len() {
+            if store.timings[i].id == id { store.timings[i].materials = materials.clone(); return }
+        }
+        let item = TimingMaterials { id:id.clone(),materials:materials.clone() }
+        if store.timings.len() < 16 { store.timings.push(item); return }
+        store.timings[store.replace_timing] = item
+        store.replace_timing = (store.replace_timing+1)%16
+    })
+}
+
+/// The generic CLI verifier supports unrelated sources. A dashboard run is
+/// narrower: every preparation must belong to this one registered checkout.
+/// Verify its inventory once per read, not once per job. No locks across I/O.
+priv fn dashboard_timing(state:std.sync.Mutex<CheckSessions>, subject:flow.ValidationSubject, id:str, revision:i64)
+    -> Option<flow.RunTiming> needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let (head,reg) = current_registration(subject.registration,subject.activation) ?? return .None
+    if head.paused { return .None }
+    let checked = sql.tx { mut tx:sql.Tx =>
+        let run = load(tx,id)? ?? fail sql.Error.Decode
+        if run.revision != revision { return Option.None }
+        let c = run.graph.checkout ?? fail sql.Error.Decode
+        if c.subject != subject.commit || !snapshots.matches_checkout(reg,c) || run.graph.trial.is_some() { fail sql.Error.Decode }
+        let replay = replay_projection(tx,run,false,.Timing)?
+        let view = replay.timing ?? fail sql.Error.Decode
+        Option.Some((run,view.clone(),replay.proofs))
+    }?
+    let .Some((run,view,proofs)) = move checked else { return .None }
+    let loaded = ValidationRead { branch_only:true,materials:timing_materials(state,id) }
+    if !verdict_source(run,subject.activation,reg,mut loaded,proofs) { fail sql.Error.Decode }
+    if loaded.materials is .Some(materials) { remember_timing(state,id,materials) }
+    .Some(view)
+}
+
+priv fn duration_response(state:std.sync.Mutex<CheckSessions>, subject:flow.ValidationSubject, graph:DashboardGraph, started:str, revision:i64, id:str, job_times:bool) -> http.Response needs { sql.Db, std.sys.Fs, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
     let unavailable = http.Response.status(409)
-    let .Timing(view) = run_timing(id)? else { return unavailable }
+    let .Some(view) = dashboard_timing(state,subject,id,revision)? else { return unavailable }
     if view.run != id || view.revision != revision.to_u64() || view.clock_regressed || view.recorded[0] != started { return unavailable }
     let now = std.sys.Clock.wall().ns
     let last = instant(view.recorded[view.revision-1])?
@@ -127,4 +178,21 @@ test "job duration adds active attempts but not initial queue, retry waits or re
     assert job_span(job,view,14000000000).is_none()
     job.steps = [flow.TimingStep {phase:.Blocked,from:1}]
     assert job_span(job,view,14000000000).is_none()
+}
+
+
+test "timing comparisons are bounded by run and replaced without retaining old proof tuples" {
+    let state:std.sync.Mutex<CheckSessions> = std.sync.Mutex.new(CheckSessions {})
+    defer { let _ = std.sync.Mutex.into_inner<CheckSessions>(move state) }
+    let check = SourceCheck { source:"src",checkout:.None,worker:"host",image:"image",observed:flow.Workspace {} }
+    let item = BranchMaterials { check,template:"template",module:"module" }
+    for i in 0..16 { remember_timing(state,std.text.show(i),item) }
+    assert timing_materials(state,"0") == .Some(item.clone())
+    assert timing_materials(state,"other").is_none()
+    item.module = "changed"
+    remember_timing(state,"1",item)
+    remember_timing(state,"other",item)
+    assert timing_materials(state,"0").is_none()
+    assert timing_materials(state,"1") == .Some(item.clone())
+    assert timing_materials(state,"other") == .Some(item.clone())
 }

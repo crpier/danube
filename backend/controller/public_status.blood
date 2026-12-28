@@ -83,7 +83,7 @@ priv fn published_checks(g:StatusGrant, entries:[snapshots.Registration]) -> Pub
     }?
 }
 
-priv fn public_status(req:http.Request, host:str, origin:str) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+priv fn public_status(state:std.sync.Mutex<CheckSessions>, req:http.Request, host:str, origin:str) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
     if !unique_headers(req,["danube-timing"]) || !workspace_headers(WEB_SESSION,req,host,origin) || req.header("cookie").is_some() || req.header("origin").is_some() ||
         req.header("danube-client").is_some() { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(res) { return res }
@@ -100,7 +100,7 @@ priv fn public_status(req:http.Request, host:str, origin:str) -> http.Response n
         if !g.durations { return hidden }
         let index = for i in 0..page.checks.len() { if page.checks[i].run == id { break i } } else { return hidden }
         let row = page.checks[index]
-        duration_response(row.graph,row.started,row.revision,row.run,true) ?? return http.Response.status(503)
+        duration_response(state,row.subject,row.graph,row.started,row.revision,row.run,true) ?? return http.Response.status(503)
     } else { http.Response.json(200,page) }
     let current = status_grant(origin) ?? return hidden
     if std.json.encode(current) != std.json.encode(g) { return hidden }
