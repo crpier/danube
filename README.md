@@ -2,7 +2,8 @@
 <h1 align="center">Danube</h1>
 <p align="center"><strong>Self-hosted CI/CD with pipelines written in Blood.</strong></p>
 <p align="center">
-  <a href="#try-the-workspace">Try the workspace</a> ·
+  <a href="https://danube.crispier.me/">Live dashboard</a> ·
+  <a href="#try-the-workspace">Local preview</a> ·
   <a href="docs/installation.md">Run a check</a> ·
   <a href="danube/README.md">Build Danube</a> ·
   <a href="ROADMAP.md">Roadmap</a>
@@ -13,6 +14,8 @@
   <img src="docs/assets/light.webp" width="100%" alt="Pipeline history with parallel builds, a failed web job awaiting retry and a successful deployment">
 </picture>
 
+*The screenshot shows the fictional workspace preview.*
+
 When a build fails, you can retry it with the original inputs or push a fix and
 start a new run. Danube keeps both histories, including the logs, test reports
 and artifacts for each attempt.
@@ -20,6 +23,18 @@ and artifacts for each attempt.
 **Development preview · Linux x86-64 · [MIT](LICENSE).** Run reviewed code on
 trusted workers. Danube isn't ready for untrusted pull requests or protected
 production deployments. See [security boundaries](SECURITY.md).
+
+## Watch Danube build itself
+
+[Open the live dashboard](https://danube.crispier.me/) and choose **All runs**
+→ **Show jobs**. No account is needed to compare published checks. The
+[dashboard guide](docs/dashboard.md) explains what the times mean and why
+some runs, reports and logs are private.
+
+Danube [polls GitHub](danube/README.md#automatic-same-repository-checks) for
+same-repository pull requests, reports the original result as a GitHub Check
+and independently builds the merged commit on `main`. A passing check does
+not deploy the build.
 
 ## Try the workspace
 
@@ -77,6 +92,8 @@ the candidate.
 
 | Goal | Guide |
 | --- | --- |
+| Read a run graph or investigate a failure | [Dashboard](docs/dashboard.md) |
+| Configure GitHub login or public results | [Dashboard access](backend/ingress/github-login.md) |
 | Prepare a development installation | [Installation](docs/installation.md) |
 | Understand what survives a restart | [Architecture](docs/architecture.md) |
 | Choose a local or SSH worker | [Workers](docs/workers.md) |

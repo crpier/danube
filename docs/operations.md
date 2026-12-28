@@ -1,5 +1,8 @@
 # Inspect a run
 
+For a browser walkthrough, see [Reading the dashboard](dashboard.md).
+**Status only** is not evidence that the worker produced no logs.
+
 Use the CLI configured for the installation that owns the run. Replace `RUN_ID`,
 `JOB` and `ATTEMPT_ID` with the identifiers from the check and its status.
 
@@ -27,5 +30,7 @@ create a new check. A retry isn't a way to pick up a moving branch.
 Check for active work. Follow the [offline backup procedure](../backend/README.md#offline-backup-and-restore)
 and [rehearse a restore](../backend/README.md#rehearse-a-restore-offline) in a
 separate directory. Preserve the matching evaluator and worker identities.
-Don't run two controllers against the same state or initialize a new database
-in place of one you're trying to recover.
+Never back up or restore `github-sessions` or `github-grants`. Follow the
+[GitHub session instructions](../backend/ingress/github-login.md#remember-this-browser)
+when restoring a login mapping. Don't run two controllers against the same
+state or initialize a new database in place of one you're trying to recover.

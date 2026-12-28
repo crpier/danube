@@ -11,7 +11,9 @@ See [SECURITY.md](SECURITY.md) for sensitive reports.
 - **Web:** use Node.js 24.12+ and npm. From `web/`, run `npm ci`,
   `npm run build`, then `node --test checks/*.test.mjs`. For UI changes,
   also run `node checks/browser.mjs` with Chromium installed. See the
-  [browser prerequisites](web/README.md#verification).
+  [browser prerequisites](web/README.md#verification). For hosted dashboard
+  changes, also run the [offline dashboard checks](web/README.md#slow-dashboard-exercise).
+  These exercise the packaged client rather than the scenario preview.
 - **Backend:** use Blood 0.0.23. From `backend/`, run `blood check`,
   `blood lint` and `blood test --engine native --dev` with the
   [backend prerequisites](backend/README.md). Run compiler commands one

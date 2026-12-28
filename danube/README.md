@@ -185,16 +185,20 @@ For **merged revisions**, independently run `danube poll self --track ACTIVATION
 --interval 60` in the same mirror, or use `danube-track@self.service` with
 its `git/self` mirror link and `track-self.env` activation. Optionally start
 `danube-github-check@self.service` for authorized branch reporting. Never
-promote a PR check as evidence for `main`. These checks use per-activation
-names, not a stable protected-branch context.
+promote a PR check as evidence for `main`. GitHub displays names such as
+`Danube CI - PR #42` and `Danube CI - main`. The correlation digest still
+binds the result to the activation. Older checks keep their original names.
+Reporting a check does not configure branch protection.
 
 For optional Details links, put just the dedicated viewer origin, e.g.
 `https://ci.example.test`, in the controller's private
 `$DANUBE_STATE/github-details-origin` file. Enabling this discloses the
 origin, registration name, activation and commit to GitHub. A link suggests
 a selection; it contains no credential and changes no grant. A viewer still
-needs separately authorized access to that registration. The signed workspace
-will not silently substitute a newer head for the linked result.
+needs access to that registration, either through explicit publication or
+through a reader grant. Discovering a PR does not publish it on the
+[dashboard](../docs/dashboard.md). The workspace will not silently substitute
+a newer head for the linked result.
 
 ### Stage, but do not deploy, a main candidate
 

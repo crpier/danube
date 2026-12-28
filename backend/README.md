@@ -13,12 +13,16 @@ values and checks that they match. A failed check blocks `verify` while
 its sibling continues. A job can have up to two attempts, including one
 verified pre-start replacement or one opt-in manual retry.
 
-**Use only for local development on a trusted machine.** Use reviewed code
-and non-sensitive inputs. Private state and per-server bearer credentials
-are the local trust boundary. There is no hosted sign-in, automated SSH key provisioning,
-qualified VM isolation, job secret delivery or protected operation. Commands and inputs are visible to the worker
-operator; captured output is retained in controller state. The local SolidJS
-viewer and the optional signed HTTPS inspection page are read-only.
+**Use only for trusted development.** Run reviewed code with non-sensitive
+inputs. Workers can see commands and inputs; the controller retains captured
+output. There is no automated SSH key provisioning, qualified VM isolation,
+job secret delivery or protected operation.
+
+Keep the controller, private state and per-server bearer credentials private.
+Expose only the allowlisted HTTPS workspace routes, never the development API.
+The local viewer and the optional [GitHub dashboard](ingress/github-login.md)
+are read-only. Publishing selected results to guests is a separate opt-in.
+A signed-key session needs explicit authorization for any retry.
 
 ## Build and test
 
@@ -12497,6 +12501,10 @@ completion checks the active attempt for the specified job. A sibling's
 completion cannot invalidate that attempt.
 
 ## Offline backup and restore
+
+If [remembered GitHub sessions](ingress/github-login.md#remember-this-browser)
+are enabled, never copy, back up or restore `github-sessions` or
+`github-grants`. Use a fresh binding epoch when restoring the mapping.
 
 Finish all runs, reconcile pending cleanup, and stop supervisors, clients,
 Git timers and the HTTP controller. Use the same binary version for both

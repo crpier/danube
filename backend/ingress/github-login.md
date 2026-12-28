@@ -1,6 +1,8 @@
 # Optional GitHub login (single mapped operator)
 
-The site remains signed-key only without `github-login.json`. This ingress uses
+For the user-facing workflow see [Reading the dashboard](../../docs/dashboard.md).
+Without `github-login.json`, signing in requires a signing key. Anonymous
+publication is [independent of sign-in](#optional-anonymous-dashboard-access). This ingress uses
 GitHub App **user authorization**, not installation tokens. Review the app’s
 permissions before enabling it. Set its callback to exactly
 `https://HOST/auth/github/callback`. Do not enable extra scopes or webhooks.
@@ -112,8 +114,8 @@ additional PR registrations individually. Remove the file to stop new reads.
 not reissued verdicts. The original followed check remains the only source of
 latest-job reports and logs. No new mutation rights or public endpoint.
 
-With `"durations":true` in that same owner history grant, a run detail page
-may request elapsed times for one run on the authorized history page. The
+With `"durations":true` in that same owner history grant, the history list
+and run detail page may request elapsed times for one run on the authorized history page. The
 controller replays its timing journal and verifies attempt proofs. It returns
 only run and stage elapsed milliseconds, not attempt records or native metrics.
 Run time starts at admission. A stage spans its first assignment to the end of
@@ -137,7 +139,10 @@ this same grant, `Danube-Timing: RUN_ID` requests verified stage and job
 elapsed times for one of the currently published checks only. Omit the flag
 to keep timing details private. The existing
 POST on that same resource still requires authentication and scope. Responses
-are no-store.
+are no-store. The open dashboard can retain completed timings in memory
+for up to 15 seconds for return navigation. This is not a new server read.
+Paging still requires a successful scoped page read; a changed page cannot
+reuse the previous timing display.
 
 Default off. An operator must decide to publish a **public** repository's
 results separately from all private access grants. Put `public-status.json`

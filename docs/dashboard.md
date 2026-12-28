@@ -1,0 +1,63 @@
+# Reading the dashboard
+
+Open [Danube's live dashboard](https://danube.crispier.me/) to see published
+checks for this repository. For a fictional workspace with simulated failures
+and administrative controls, use the [local preview](../README.md#try-the-workspace)
+instead.
+
+## Find a run
+
+1. On **Overview**, select **View run** to open the original check, or **All runs**
+   to compare branch builds, pull requests and any reruns you can see.
+2. Select **Show jobs** to expand the stages. Look for a failed job before a
+   blocked stage. A blocked job didn't run; it isn't a second test failure.
+3. Open a run and select a job. **Status only** means this view doesn't include
+   diagnostics. Where authorized, **Test report** and **Attempt logs** load on
+   demand. Switching between them cancels the previous read. **Retry** after a
+   read error repeats the request, not the build.
+4. Press Escape to close the job inspector. Return to **All runs** or use
+   browser Back to retrace your steps. The list remembers expansion and
+   scroll position within the open dashboard.
+
+A **rerun** has its own run number. A successful rerun can help diagnose a
+transient failure, but it doesn't replace the original GitHub Check. The PR
+and the commit merged into `main` also get independent checks, even when the
+source trees are identical. See [Retry or start over?](operations.md#retry-or-start-over)
+for the operator workflow.
+
+## Why the times don't add up
+
+| Time | What it measures |
+| --- | --- |
+| Run | Wall time from admission, including queueing, to completion or now for an active run. |
+| Stage | From first assignment to the end of the last assigned or bound interval. Overlap counts once; gaps inside that span count too. |
+| Job | Time assigned or bound to a worker across attempts. Excludes initial queueing and waits between retries. |
+
+For example, if two jobs start together and take 30 and 45 seconds, their
+stage takes 45 seconds, not 75. Stages can also overlap. Blocked jobs and
+work reused from another run have no execution time on this run. Missing
+or withheld timing data is not a zero-second result. The graph and links
+remain usable while verified durations arrive.
+
+## Who can see what?
+
+Guest and signed-in readers use the same dashboard and links. A link selects
+a result; it doesn't grant access. **All runs** means all runs available to
+that reader, not the controller's entire database.
+
+- **Guests** see only explicitly published, confirmed GitHub results. This
+  excludes local runs, later reruns, logs, reports and artifacts. A new PR
+  can have a GitHub Check without appearing in the public dashboard.
+- **GitHub sign-in** is optional and read-only. Where configured, choose
+  **Sign in → Continue with GitHub**. Only a mapped account with an approved
+  reader grant gets private access. Owner history is a separate grant and
+  doesn't unlock historical reports or logs. Diagnostics require permission
+  for the job on the followed original check.
+- **Account and sessions** lets you sign out here or on all GitHub devices.
+  If your session ends, sign in again to recover authorized views. A signing
+  key is a separate login method, not a way to inherit GitHub permissions.
+
+For operators: [configure GitHub login, remembered browsers, owner history
+and anonymous publication](../backend/ingress/github-login.md). Public access
+is off by default. **Remove publication before making a repository private**;
+Danube doesn't monitor GitHub visibility changes.

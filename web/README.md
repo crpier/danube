@@ -1,5 +1,10 @@
 # <img src="public/danube.svg" width="40" alt="" align="absmiddle"> Danube web client
 
+For the hosted UI, start with [Reading the dashboard](../docs/dashboard.md).
+`npm run dev` opens the fictional scenario, not the dashboard served by a
+controller. To exercise the packaged dashboard without a server or account,
+run the [slow dashboard exercise](#slow-dashboard-exercise).
+
 The [scenario entry](scenario/main.tsx) loads the populated workspace or
 the independent setup and recovery examples. The [workspace driver](scenario/driver.ts)
 supplies a clock, viewer and recorded responses. The application in [src/](src/) owns routing, view
@@ -39,14 +44,36 @@ changing the saved preference.
 
 ## Slow dashboard exercise
 
-From `web/`, run `npm run build` then `node checks/slow-dashboard.mjs`.
-Playwright serves the packaged app in disposable desktop and phone contexts
-at `danube.invalid`. All requests are intercepted, including the simulated
-GitHub round trip; no accounts, server or credentials are needed. The test
-slows assets, session establishment, branch polls, history, timings and
-evidence independently. It measures the history waterfall, switches jobs
-and runs before completion, and checks cancellation, error recovery and
-session expiry. Printed wall times are observations, not pass thresholds.
+From `web/`, with Node.js 24.12+, npm and [Chromium](#verification):
+
+```sh
+npm ci
+npm run build
+node checks/anonymous-dashboard.mjs
+node checks/live-dashboard.mjs
+node checks/slow-dashboard.mjs
+```
+
+The commands above use synthetic responses and the built `dist/controller/`
+assets. The two npm steps may need network access to prepare the build. The
+browser checks don't require a GitHub account or a running Danube server.
+Do not add `--live` to the anonymous check for offline testing. These are
+separate checks, not part of `npm test`.
+
+The [slow exercise](checks/slow-dashboard.mjs) intercepts requests at
+`danube.invalid` in disposable phone and desktop browser contexts. It delays
+assets, session establishment, branch polls, history, timings, evidence and
+the simulated GitHub round trip independently. It checks loading states,
+stationary graph controls, scroll restoration, pagination, cancellation,
+failed reads, keyboard focus, session expiry and sign-out. Printed wall times
+are observations, not pass thresholds.
+
+On a cold history page, visible rows take priority and nearby responses
+appear together. A slow row doesn't hold up the whole list. On return,
+completed timings can be reused for 15 seconds within the same dashboard
+and unchanged page. This is in-memory display state, not persistent storage.
+Paging still fetches and validates the authorized page. Opening a run asks
+for its timings separately.
 
 ## Run locally
 
@@ -116,15 +143,17 @@ with a Python worker and nginx to test the packaged files.
 
 `npm run build` type-checks and builds both entries. `npm run bundle:controller`
 builds just `dist/controller/` and verifies its inventory. This is the only
-directory intended for the future authenticated host. The [manifest generator](checks/package.mjs)
-records the shell, icon, JS, CSS and two fonts, their digests, cache policy,
+directory intended for the hosted dashboard. The [manifest generator](checks/package.mjs)
+records the shell, icon, JS, CSS and three fonts, their digests, cache policy,
 allowed navigation paths and required headers. Keep the manifest private
 to the host. Serve the package on the same origin as `/api/v1` using the
 generated manifest. `npm run preview`
 continues to show the scenario.
 
-The [controller entry](src/controller.tsx) expects an existing signed-in
-session with the candidate web-1 protocol.
+The [controller entry](src/controller.tsx) checks the session using the
+web-1 protocol. Depending on the installation, a guest sees the published
+results or a sign-in screen. GitHub login and anonymous publication require
+[separate operator configuration](../backend/ingress/github-login.md).
 Its [HTTP adapter](src/http.ts) supports authorized views, selected log output,
 named execution and delivery commands and read-only receipt lookup. Run the
 [qualification checks](#verification) for a disposable HTTP/2 host with
@@ -137,7 +166,7 @@ Setup and recovery remain separate scenario examples.
 
 With a configured HTTPS check origin, the [Blood controller](../backend/controller/workspace.blood)
 can initiate and resume a signed browser session at `GET /api/v1/session`.
-The [controller entry](src/signed-workspace.tsx) shows only the signed view:
+The [signed workspace](src/signed-workspace.tsx) uses the selected view:
 
 1. `directory` lists permitted registrations via `POST /api/v1/views/directory`.
    Listing does not imply access to runs. Empty history fields are withheld,
@@ -241,6 +270,9 @@ placeholders with the actual installation ID, activation and Git commit:
    Never upload private keys or the controller connection file.
 
 ## Overview and history
+
+The walkthroughs below use the **fictional scenario** with `?controls=1`.
+For real checks, see the [dashboard guide](../docs/dashboard.md).
 
 1. Compare **#184** (an active run with a failed attempt) with **#181**
    (a failed run with an open incident). #182 passed on the same branch
