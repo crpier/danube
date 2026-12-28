@@ -158,6 +158,9 @@ DANUBE_TEST_PULL_SYNC=1 node checks/github-private.mjs
    child activation's expected path. It refuses to overwrite a file left by
    an interruption. Stop the service and inspect stale keys before recovery.
 
+For opt-in queued, running and terminal PR checks under a stable name, see
+the [GitHub merge gate](merge-gate.md). The default publisher stays terminal-only.
+
 `danube pulls self ACTIVATION --same-repository` is the registration-only
 step. It verifies the App installation, scopes and revokes a read token,
 then derives validators from the retained branch snapshot. No PR can change

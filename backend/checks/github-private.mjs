@@ -457,7 +457,7 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
   const gate = process.env.DANUBE_TEST_PULL_GATE === "1"
   if (gate || process.env.DANUBE_TEST_PULL_SYNC === "1") {
     execFileSync(controller, ["bootstrap"], { cwd: state, env })
-    writeFileSync(join(input, "cycle"), readFileSync(join(import.meta.dirname, "../ci/pull-cycle")))
+    writeFileSync(join(input, "cycle"), readFileSync(join(import.meta.dirname, gate ? "../../danube/gate-cycle" : "../ci/pull-cycle")))
     writeFileSync(join(state, `github-check-${activation}.pem`), readFileSync(key), { mode: 0o600 })
     const identity = { id: 465, full_name: "example/project" }
     function update(sha, base = original) {
@@ -507,6 +507,9 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
       assert.deepEqual(check(), queued)
       assert.deepEqual(writes(), ["POST"])
       execFileSync(bin, ["supervise", "--once"], { env, cwd: repo, timeout: 60000 })
+      const { pinHistory: pinGate } = await import("./history-pin.mjs")
+      const gateAudit = (...args) => execFileSync(controller, args, { cwd: state, env, encoding: "utf8", stdio: "pipe" })
+      const pendingPin = pinGate(home, "pending-gate", gateAudit)
       const terminal = call(verdict)
       assert.equal(terminal.state, "succeeded")
       assert.equal(terminal.run, pending.run)
@@ -528,6 +531,7 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
       assert.deepEqual(check(), completed)
       assert.deepEqual(writes(), ["POST", `PATCH ${queued.id}`])
 
+      const completedPin = pinGate(home, "completed-gate", gateAudit, pendingPin.args)
       // The create reaches GitHub but the response is lost. Neither a stale
       // empty listing nor the eventual matching result permits a second POST.
       writeFileSync(join(source, "version"), "approved\n\n")
@@ -537,12 +541,30 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
       const created = check()
       assert.equal(created.head_sha, next)
       assert.notEqual(created.external_id, queued.external_id)
+      execFileSync(bin, ["supervise", "--once"], { env, cwd: repo })
+      const lostPin = pinGate(home, "lost-gate", gateAudit, completedPin.args)
       pollGate("empty", 1)
       pollGate()
       assert.deepEqual(listings().slice(-2), ["cycle-gate-empty read", "cycle-gate-ok read"])
       assert.deepEqual(check(), created)
       assert.deepEqual(writes(), ["POST", `PATCH ${queued.id}`, "POST"])
-      execFileSync(controller, ["audit"], { cwd: state, env })
+      pollGate("lost", 1)
+      assert.equal(check().conclusion, "success")
+      const patchPin = pinGate(home, "patch-gate", gateAudit, lostPin.args)
+      pollGate("empty", 1)
+      // A closed/paused PR can still reconcile an old write. The viewer
+      // origin and worker progress may already have changed independently.
+      call(["pause", ...child])
+      writeFileSync(join(state, "github-details-origin"), "https://next.example.test\n", { mode: 0o600 })
+      const recoveryKey = join(state, `github-check-${target.activation}.pem`)
+      writeFileSync(recoveryKey, readFileSync(key), { mode: 0o600 })
+      const recover = ["github-check", ...child, next, "--gate-reconcile"]
+      assert.equal(call(recover, 0, "cycle-gate-read").receipt.provider_id, created.id)
+      assert.equal(listings().at(-1), "cycle-gate-read read")
+      call(recover, 2, "cycle-gate-read")
+      rmSync(recoveryKey)
+      assert.deepEqual(writes(), ["POST", `PATCH ${queued.id}`, "POST", `PATCH ${created.id}`])
+      pinGate(home, "confirmed-gate", gateAudit, patchPin.args)
       console.log("PR gate admission, stable check, conflict rejection and lost create reconciliation passed")
       return
     }

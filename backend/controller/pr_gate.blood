@@ -1,0 +1,186 @@
+namespace controller
+
+/// Pending reports can lag the run. Only terminal reports must be for its
+/// last revision. The run's first terminal revision is always its last.
+priv fn audited_report(tx: sql.Tx, run: Run, r: flow.CheckReceipt) -> bool needs { sql.Db } fails { sql.Error } {
+    if r.updates.is_empty() { return report_matches(tx,run,r.verdict)? }
+    let c = run.graph.checkout ?? return false
+    if c.pull_request.is_none() || r.verdict.revision > run.revision { return false }
+    let v = r.verdict.clone()
+    if v.revision < run.revision {
+        if v.state != .Pending { return false }
+        v.revision = run.revision
+        v.state = match flow.conclusion(run.graph) {
+            .None => .Pending, .Some(.Succeeded) => .Succeeded,
+            .Some(.Failed) => .Failed, .Some(.Cancelled) => .Cancelled,
+        }
+    }
+    report_matches(tx,run,v)?
+}
+
+priv struct GateState { previous: Option<flow.CheckReceipt>, generation: str, done: u64 = 0, total: u64 = 0 }
+
+priv fn gate_state(tx: sql.Tx, v: flow.ValidationVerdict) -> Option<GateState> needs { sql.Db } fails { sql.Error } {
+    let id = v.run ?? return .None
+    let run = load(tx,id)? ?? return .None
+    let c = run.graph.checkout ?? return .None
+    if c.pull_request.is_none() || !report_matches(tx,run,v)? { return .None }
+    let recovery = read_recovery(tx)?
+    if archived_run(recovery,run.number)?.is_some() { return .None }
+    let generation = match recovery { .None => "", .Some(r) => r.generation.clone() }
+    let result = GateState { generation,previous:.None }
+    if tx.query_opt<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks WHERE run=$id")? is .Some(row) {
+        let prior = checked_report(row)?
+        if prior.updates.is_empty() || prior.generation != result.generation || !audited_report(tx,run,prior)? { return .None }
+        result.previous = .Some(prior.clone())
+        // A lost response can outlive the job. Reconstruct the display at
+        // that exact revision rather than adopting today's counts.
+        if prior.phase == .Unknown && prior.verdict.revision < v.revision {
+            let view = replay_projection(tx,run,false,.Timing)?.timing ?? fail sql.Error.Decode
+            for job in view.jobs {
+                let phase: Option<flow.TimingPhase> = .None
+                for step in job.steps {
+                    if step.from <= prior.verdict.revision.to_u64() { phase = .Some(step.phase) }
+                }
+                if phase is .Some(item) {
+                    result.total += 1
+                    match item {
+                        .Finished | .Reused | .Exhausted | .Cancelled | .Blocked => { result.done += 1 },
+                        _ => {},
+                    }
+                }
+            }
+            return .Some(result)
+        }
+    }
+    for stage in run.graph.stages {
+        for job in stage.jobs {
+            result.total += 1
+            match job.phase {
+                .Finished { .. } | .Reused { .. } | .Exhausted | .Cancelled | .Blocked => { result.done += 1 },
+                _ => {},
+            }
+        }
+    }
+    .Some(result)
+}
+
+/// One CAS immediately before the provider write. Never open a second
+/// update while an earlier create or patch is unconfirmed.
+priv layer GateWrite(move reg:snapshots.Registration, move next:flow.CheckReceipt,
+    move prior:Option<flow.CheckReceipt>): githubapp.ProgressGate needs { sql.Db, std.sys.Fs, AttemptVerifier } {
+    fn begin(reference:githubapp.RemoteRefs) -> bool {
+        let repo = reg.github ?? return false
+        let v = next.verdict
+        if !githubapp.app_matches(repo,reg.branch,"",v.subject.commit,reference) { return false }
+        let .Verdict(now) = original_verdict(v.subject) ?? return false else { return false }
+        if now != v { return false }
+        begin_gate(next,prior) ?? false
+    }
+}
+
+priv fn begin_gate(next:flow.CheckReceipt, prior:Option<flow.CheckReceipt>) -> bool needs { sql.Db } fails { sql.Error } {
+    if !flow.valid_check_receipt(next) || next.phase != .Unknown || next.updates.is_empty() { return false }
+    let scope = next.gate ?? return false
+    let id = next.verdict.run ?? return false
+    let revision = next.verdict.revision
+    let external = next.external_id
+    let record = std.json.encode(next)
+    let checksum = sha(record)
+    sql.tx_write { mut tx: sql.Tx =>
+        let state = gate_state(tx,next.verdict)? ?? return false
+        if state.previous != prior || state.generation != next.generation { return false }
+        if prior is .Some(p) {
+            let trail = p.updates.clone()
+            trail.push(revision)
+            if p.gate != next.gate || p.phase != .Confirmed || p.verdict.state != .Pending || p.external_id != external ||
+                p.provider_id != next.provider_id || next.updates != trail { return false }
+            let _ = tx.exec(sql"UPDATE github_checks SET revision=$revision,record=$record,checksum=$checksum WHERE run=$id")?
+        } else {
+            if next.updates.len() != 1 || tx.scalar<i64>(sql"SELECT count(*) FROM github_checks")? >= 4096 { return false }
+            // Fence even a late POST for another PR sharing the same SHA.
+            let rows = tx.query_as<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks ORDER BY rowid LIMIT 4096")?
+            for row in rows {
+                let other = checked_report(row)?
+                if other.gate is .Some(g) && g.repository == scope.repository && g.app == scope.app &&
+                    other.verdict.subject.commit == next.verdict.subject.commit { return false }
+            }
+            let _ = tx.exec(sql"INSERT INTO github_checks VALUES($id,$revision,$external,$record,$checksum)")?
+        }
+        true
+    }?
+}
+
+priv fn confirm_gate(intent:flow.CheckReceipt, provider:i64) -> flow.Reply needs { sql.Db } fails { sql.Error } {
+    if intent.phase != .Unknown || provider < 1 || (intent.provider_id != 0 && intent.provider_id != provider) { return .Conflict }
+    let saved = intent.clone()
+    saved.phase = .Confirmed
+    saved.provider_id = provider
+    if !flow.valid_check_receipt(saved) { return .Conflict }
+    let id = saved.verdict.run ?? return .Conflict
+    let record = std.json.encode(saved)
+    let checksum = sha(record)
+    let ok = sql.tx_write { mut tx: sql.Tx =>
+        let row = tx.query_opt<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks WHERE run=$id")? ?? return false
+        let run = load(tx,id)? ?? return false
+        if checked_report(row)? != intent || !audited_report(tx,run,intent)? || archived_run(read_recovery(tx)?,run.number)?.is_some() { return false }
+        let _ = tx.exec(sql"UPDATE github_checks SET record=$record,checksum=$checksum WHERE run=$id")?
+        true
+    }?
+    if !ok { return .Conflict }
+    .GitHubCheck(flow.CheckResult { receipt:saved })
+}
+
+/// The PR can move or close after a write. Rebuild historical evidence,
+/// but grant only an exact observation, never new create or PATCH authority.
+priv fn reconcile_gate(q:flow.ValidationSubject) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let head = registration_head(q.registration) ?? return .Conflict
+    let (reg,_,_) = historical_validator(q.registration,q.activation,head) ?? return .Conflict
+    if snapshots.pull_request(reg).is_none() || !q.merge_group.is_empty() { return .Conflict }
+    let event = flow.validation_event(q)
+    let key = flow.check_key(event)
+    let memo = BranchReplay {}
+    let checked:Option<ValidationEvidence> = sql.tx { mut tx:sql.Tx =>
+        let id = tx.scalar_opt<str>(sql"SELECT run FROM transitions WHERE revision=1 AND request_key=$key")? ?? return .None
+        let run = load(tx,id)? ?? return .None
+        Option.Some(validation_history(tx,move run,reg,event,.History,mut memo)?)
+    }?
+    let .Some(evidence) = checked else { return .Conflict }
+    let loaded = ValidationRead {}
+    let run = evidence.run
+    if !verdict_source(run,q.activation,reg,mut loaded,evidence.proofs) { return .Conflict }
+    let state:flow.ValidationState = match flow.conclusion(run.graph) {
+        .None => .Pending, .Some(.Succeeded) => .Succeeded,
+        .Some(.Failed) => .Failed, .Some(.Cancelled) => .Cancelled,
+    }
+    let v = flow.ValidationVerdict { subject:q.clone(),definition:reg.definition.clone(),state,
+        revision:run.revision,run:.Some(run.id.clone()),source:run.source.clone() }
+    gate_report(reg,v,true)?
+}
+
+priv fn gate_report(reg:snapshots.Registration, v:flow.ValidationVerdict, read_only:bool) -> flow.Reply
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    let .Some(state) = sql.tx { mut tx:sql.Tx => gate_state(tx,v)? }? else { return .Conflict }
+    if read_only && !(state.previous is .Some(old) && old.phase == .Unknown) { return .Conflict }
+    let intent = flow.CheckReceipt { verdict:v.clone(),generation:state.generation.clone(),phase:.Unknown,
+        external_id:flow.gate_correlation(v,state.generation) }
+    let reconcile = false
+    if state.previous is .Some(p) {
+        if p.phase == .Unknown { reconcile = true; intent = p.clone() }
+        else if p.verdict == v { return .GitHubCheck(flow.CheckResult { receipt:p.clone() }) }
+        else {
+            intent.gate = p.gate.clone()
+            intent.provider_id = p.provider_id
+            intent.updates = p.updates.clone()
+        }
+    }
+    if !reconcile { intent.updates.push(v.revision) }
+    let path = std.sys.Fs.resolve(".") ?? return .Conflict
+    if intent.gate.is_none() { intent.gate = .Some(githubapp.gate_scope(path,reg) ?? return .Conflict) }
+    let scope = intent.gate ?? return .Conflict
+    let provider = provide { GateWrite(reg.clone(),intent.clone(),state.previous.clone()) } {
+        githubapp.progress(path,reg,intent.verdict,intent.external_id,intent.provider_id,state.done,state.total,reconcile,scope) ?? return .Conflict
+    }
+    confirm_gate(intent,provider)?
+}

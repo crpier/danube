@@ -45,7 +45,7 @@ priv fn published_checks(g:StatusGrant, entries:[snapshots.Registration]) -> Pub
         let rows = tx.query_as<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks ORDER BY rowid DESC LIMIT 32")?
         for row in rows {
             let receipt = checked_report(row)?
-            if receipt.phase != .Confirmed || receipt.generation != generation { continue }
+            if receipt.phase != .Confirmed || receipt.verdict.state == .Pending || receipt.generation != generation { continue }
             let v = receipt.verdict
             let q = v.subject
             let index = for i in 0..g.validators.len() {

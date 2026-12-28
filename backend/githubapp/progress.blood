@@ -85,10 +85,16 @@ priv fn exchange_progress(repo: snapshots.GitHubRepository, branch: str, expecte
     confirmed_progress(std.json.decode<ProgressRun>(raw) ?? return .None,expected,repo.name,c.app,provider)
 }
 
+pub fn gate_scope(state:str, reg:snapshots.Registration) -> flow.GateScope needs { std.sys.Fs } fails { Error } {
+    let repo = reg.github ?? fail problem("Missing GitHub activation")
+    let connection = repo.connection ?? fail problem("Missing GitHub App")
+    flow.GateScope { repository:repo.id,app:connection.app,origin:viewer_origin(state)? }
+}
+
 /// Reconciliation uses only checks:read, including when a lost POST left
 /// the provider ID unknown. No empty or ambiguous result permits a retry.
 pub fn progress(state: str, reg: snapshots.Registration, verdict: flow.ValidationVerdict, external: str,
-    provider: i64, done: u64, total: u64, reconcile: bool) -> i64
+    provider: i64, done: u64, total: u64, reconcile: bool, gate: flow.GateScope) -> i64
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, ProgressGate } fails { Error } {
     let .Some(repo) = reg.github else { fail problem("Missing GitHub activation") }
     let id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(reg))))
@@ -97,7 +103,11 @@ pub fn progress(state: str, reg: snapshots.Registration, verdict: flow.Validatio
         snapshots.github_source(repo,reg.branch,"").is_none() || !flow.valid_verdict(q,verdict) || !flow.check_subject(q) ||
         verdict.state == .Missing || id != q.activation || reg.name != q.registration || reg.definition != verdict.definition ||
         !flow.digest(external) || provider < 0 || done > total { fail problem("Unexpected GitHub progress identity") }
-    let expected = progress_body(verdict,external,done,total,viewer_origin(state)?)
+    let app = repo.connection ?? fail problem("Missing GitHub App")
+    if gate.repository != repo.id || gate.app != app.app || (!reconcile && gate != gate_scope(state,reg)?) {
+        fail problem("Changed GitHub gate scope")
+    }
+    let expected = progress_body(verdict,external,done,total,gate.origin)
     let scope: Scope = if reconcile { .Inspect } else { .CreatePull }
     let raw = issue(repo,"$state/github-check-$id.pem",scope)?
     defer std.text.zeroize(mut raw)

@@ -48,7 +48,7 @@ if (import.meta.filename === "/provider.mjs") {
   if (gate && path === "app/installations/456/access_tokens") {
     // Discovery, isolated fetch and check reconciliation use separate grants.
     checks = JSON.parse(args[args.indexOf("--json") + 1]).permissions.checks
-    assert.ok(!checks || (turn > 0 && ["read", "write"].includes(checks)))
+    assert.ok(!checks || (turn > 0 && ["read", "write"].includes(checks)) || (mode === "cycle-gate-read" && checks === "read"))
     writeFileSync("/out/grant", checks ?? "")
   } else if (gate && token === mockToken) {
     checks = readFileSync("/out/grant", "utf8")
