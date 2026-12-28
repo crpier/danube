@@ -36,6 +36,34 @@ const name = (id: string) => id.replace(/^pr-(\d+)-[a-f0-9]{64}$/, "Pull request
 
 const jobSuffix = /\/job\/([a-z0-9][a-z0-9-]{0,95})$/
 
+// The same neutral frame spans session, directory and first job-list reads.
+// Never carry contents from the last viewer through an authorization change.
+export function DashboardPending() {
+  return (
+    <div class="app live-dashboard dashboard-pending" role="status">
+      <span class="sr">Loading dashboard…</span>
+      <aside aria-hidden="true">
+        <div class="brand">
+          <DanubeMark width={32} />
+          Danube
+        </div>
+      </aside>
+      <div class="body" aria-hidden="true">
+        <header>
+          <span class="crumb">
+            <DanubeMark width={25} />
+          </span>
+        </header>
+        <div class="page pending-page">
+          <div />
+          <div />
+          <div />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // Only the granted branch snapshot is polled. Hash navigation doesn't require
 // exposing any additional HTTP routes or a global activity subscription.
 export function LiveDashboard(p: Viewer & { view?: Activity; message?: string }) {
@@ -183,15 +211,52 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
       }
     },
   )
+  // Only gate first paint. A new branch, a retry or paging must never
+  // unmount navigation, focus or an open account dialog.
+  const [presented, setPresented] = createSignal(false)
+  const pending = () => {
+    if (presented()) return false
+    if (!available()) return !failed() && (!p.viewer || p.message === "Loading…")
+    if (!p.viewer?.inspectLatest) return false
+    const target = latest() ?? pipeline()
+    if (target) return !details().has(tipKey(target))
+    const items = active()
+    return items.length > 0 && items.every((r) => !details().has(tipKey(r.tip)))
+  }
+  createEffect(pending, (waiting) => {
+    if (!waiting) setPresented(true)
+  })
+  // Don't strand a usable directory behind an unusually slow job list.
+  createEffect(
+    () => !presented() && !!available(),
+    (waiting) => {
+      if (!waiting) return
+      const timer = setTimeout(() => setPresented(true), 1500)
+      return () => clearTimeout(timer)
+    },
+  )
+  const [expandedPage, setExpandedPage] = createSignal<string>()
+  let saved: { route: string; top: number } | undefined
   function close() {
     setOpen(false)
-    requestAnimationFrame(() => main.focus({ preventScroll: true }))
+    requestAnimationFrame(() => main?.focus({ preventScroll: true }))
   }
   onSettled(() => {
     const changed = () => {
-      setHash(location.hash)
-      main.scrollTop = 0
-      close()
+      const from = hash(),
+        to = location.hash
+      const sameRun = from.replace(jobSuffix, "") === to.replace(jobSuffix, "")
+      if (main?.isConnected && route() && !route()?.[3]) saved = { route: from, top: main.scrollTop }
+      setHash(to)
+      if (!sameRun && main?.isConnected) {
+        main.scrollTop = 0
+        const restore = saved
+        if (restore?.route === to)
+          requestAnimationFrame(() => {
+            if (hash() === to && main?.isConnected) main.scrollTop = restore.top
+          })
+      }
+      if (!sameRun) close()
     }
     const escape = (e: KeyboardEvent) => {
       if (open() && e.key === "Escape") close()
@@ -207,7 +272,7 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
       window.removeEventListener("keydown", escape)
     }
   })
-  return (
+  const dashboard = () => (
     <div class={`app live-dashboard ${open() ? "open" : ""}`}>
       <button class="skip" onClick={() => main.focus()}>
         Skip to main content
@@ -425,6 +490,8 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
                             tip={tip()}
                             data={pageFor(tip())!}
                             before={before()}
+                            expanded={expandedPage() === hash()}
+                            toggle={() => setExpandedPage((old) => (old === hash() ? undefined : hash()))}
                             timing={{ source: p.source, signal: p.signal, guest: !p.viewer }}
                           />
                         </Show>
@@ -525,6 +592,11 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
         </dialog>
       </Show>
     </div>
+  )
+  return (
+    <Show when={!pending()} fallback={<DashboardPending />}>
+      {dashboard()}
+    </Show>
   )
 }
 
@@ -675,7 +747,9 @@ function LiveRun(
             </span>
           </Show>
           <Show when={waiting()}>
-            <span role="status">Loading timings…</span>
+            <span role="status" class="sr">
+              Loading timings…
+            </span>
           </Show>
           <Show when={p.retry}>
             <span>Rerun</span>
@@ -720,6 +794,7 @@ function LiveRun(
         >
           {(g) => (
             <DependencyGraph
+              timingPending={waiting()}
               graph={g()}
               nodes={jobs()}
               state={(j) => j.state}

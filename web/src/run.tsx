@@ -460,6 +460,7 @@ export function DependencyGraph<T extends { id: string; label: string }>(p: {
   state: (node: T) => string
   running: (node: T) => boolean | undefined
   connection: (node: T) => string
+  timingPending?: boolean
   jobDuration?: (id: string) => string | undefined
   stageDuration?: (first: string) => string | undefined
   nodeLabel: (node: T) => string | undefined
@@ -509,7 +510,14 @@ export function DependencyGraph<T extends { id: string; label: string }>(p: {
           <div class="stage">
             <h2>
               {column().label}
-              <Show when={p.stageDuration?.(column().nodes[0]!.id)}>
+              <Show
+                when={p.stageDuration?.(column().nodes[0]!.id)}
+                fallback={
+                  <Show when={p.timingPending}>
+                    <span aria-hidden="true" class="stage-slot" />
+                  </Show>
+                }
+              >
                 {(text) => (
                   <span
                     class="stage-time"
@@ -538,7 +546,18 @@ export function DependencyGraph<T extends { id: string; label: string }>(p: {
                       <code>{node().label}</code>
                       <span>
                         {p.nodeLabel(node())}
-                        <Show when={p.jobDuration?.(node().id)}>
+                        <Show
+                          when={p.jobDuration?.(node().id)}
+                          fallback={
+                            <Show
+                              when={
+                                p.timingPending && !["blocked", "reused", "waiting"].includes(p.state(node()))
+                              }
+                            >
+                              <span aria-hidden="true" class="job-slot" />
+                            </Show>
+                          }
+                        >
                           {(text) => (
                             <span
                               class="job-time"

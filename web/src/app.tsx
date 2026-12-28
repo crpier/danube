@@ -1,4 +1,4 @@
-import { LiveDashboard } from "./live-dashboard"
+import { DashboardPending, LiveDashboard } from "./live-dashboard"
 import { PageInk, InkMotion } from "./blood-ink"
 import { InkMasks } from "./blood-marks"
 import { ThemeButton } from "./theme"
@@ -584,6 +584,8 @@ export function App(p: AppProps) {
   const [access, set] = createSignal<Session | string>("Loading")
   const dashboardRoute = () => !["#signin", "#github-return", "#github-denied"].includes(location.hash)
   const [landing, setLanding] = createSignal(dashboardRoute())
+  const opening = () =>
+    !p.tools && access() === "Loading" && (dashboardRoute() || location.hash === "#github-return")
   const board = () => access() === "Sign in required" && landing() && p.source.publicEnabled?.()
   let lifetime = new AbortController()
   const root = new AbortController()
@@ -623,7 +625,14 @@ export function App(p: AppProps) {
       keyed
       when={viewer()}
       fallback={
-        <Show when={!board()} fallback={<LiveDashboard source={p.source} signal={lifetime.signal} />}>
+        <Show
+          when={!board() && !opening()}
+          fallback={
+            <Show when={!opening()} fallback={<DashboardPending />}>
+              <LiveDashboard source={p.source} signal={lifetime.signal} />
+            </Show>
+          }
+        >
           <main
             class={
               access() === "Sign in required" && p.source.githubLogin?.() ? "page provider-page" : "page"

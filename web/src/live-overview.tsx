@@ -124,7 +124,7 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
                   (span() && time(span()!.milliseconds) !== jobTime(first()))
                 }
               >
-                <span class="strip-time">
+                <span class="strip-time" data-pending={p.pending && result() !== "blocked" ? "" : undefined}>
                   {span()
                     ? time(span()!.milliseconds)
                     : result() === "blocked"
@@ -149,7 +149,10 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
                             <span class="sr">{label(outcome())} </span>
                             {id()}
                           </span>
-                          <span class="job-elapsed">
+                          <span
+                            class="job-elapsed"
+                            data-pending={p.pending && outcome() !== "blocked" ? "" : undefined}
+                          >
                             {outcome() === "blocked" ? "Blocked" : jobTime(id())}
                           </span>
                         </span>
@@ -171,10 +174,13 @@ export function RunList(p: {
   preview?: boolean
   before: number
   timing?: Reader
+  expanded?: boolean
+  toggle?: () => void
 }) {
+  let list!: HTMLDivElement
   const history = () => p.data.history!
   const [times, setTimes] = createSignal(new Map<string, Timing>())
-  const [expanded, setExpanded] = createSignal(false)
+  const expanded = () => !!p.expanded
   const [pendingIds, setPendingIds] = createSignal(new Set<string>())
   createEffect(
     () => p.data,
@@ -186,8 +192,44 @@ export function RunList(p: {
       const pending = page.history!.items.slice(),
         anchor = p.tip,
         before = p.before
-      setTimes(new Map())
-      setPendingIds(new Set(pending.map((r) => tipKey(r.tip))))
+      const results = new Map<string, Timing>()
+      const remaining = new Set(pending.map((r) => tipKey(r.tip)))
+      // Publish a coherent timing column, not one repaint per network packet.
+      // Links, outcomes and wall times are usable immediately. A straggler
+      // cannot hold back completed rows beyond this first presentation budget.
+      let publishedCount = -1
+      function publish() {
+        if (signal.aborted || publishedCount === remaining.size) return
+        publishedCount = remaining.size
+        setTimes(new Map(results))
+        setPendingIds(new Set(remaining))
+      }
+      publish()
+      let partial = false
+      // Do not wait on off-screen history. Keep observation asynchronous:
+      // no forced layout on scroll, expansion or response completion.
+      const visible = new Set<string>()
+      const observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          const key = (entry.target as HTMLElement).dataset.timingKey!
+          if (entry.isIntersecting) visible.add(key)
+          else visible.delete(key)
+        }
+        flush()
+      })
+      function flush() {
+        if (signal.aborted) return
+        const ready = visible.size > 0 && [...visible].every((key) => !remaining.has(key))
+        if (!remaining.size || partial || ready) publish()
+        if (!remaining.size || partial) {
+          observer.disconnect()
+          clearTimeout(budget)
+        }
+      }
+      const budget = setTimeout(() => {
+        partial = true
+        flush()
+      }, 4000)
       // Leave headroom for navigation and polls under the ingress limits.
       // Allow three starts immediately, then two/s for guests or six/s signed in.
       const spacing = reader.guest ? 500 : 167
@@ -210,7 +252,10 @@ export function RunList(p: {
       const { source, guest } = reader
       async function load() {
         while (!signal.aborted && pending.length) {
-          const row = pending.shift()!
+          // A restored scroll position or a quick scroll to older runs takes
+          // priority over unseen rows, without increasing parallelism.
+          const index = pending.findIndex((row) => visible.has(tipKey(row.tip)))
+          const row = pending.splice(Math.max(0, index), 1)[0]!
           try {
             await pace()
             if (signal.aborted) return
@@ -226,26 +271,25 @@ export function RunList(p: {
               )
             )
               continue
-            setTimes((old) => new Map(old).set(tipKey(row.tip), value))
+            results.set(tipKey(row.tip), value)
           } catch {
             /* Timing is optional; the status and link remain usable. */
           } finally {
-            if (!signal.aborted)
-              setPendingIds((old) => {
-                const left = new Set(old)
-                left.delete(tipKey(row.tip))
-                return left
-              })
+            remaining.delete(tipKey(row.tip))
+            flush()
           }
         }
       }
       // A quick Back → select should not queue a page of background reads
       // ahead of the selected run on the single controller.
       const start = setTimeout(() => {
+        for (const row of list.children) observer.observe(row)
         for (let i = 0; i < (guest ? 2 : 3); i++) void load()
       }, 150)
       return () => {
+        observer.disconnect()
         clearTimeout(start)
+        clearTimeout(budget)
         request.abort()
       }
     },
@@ -255,16 +299,15 @@ export function RunList(p: {
       <Show when={!p.preview}>
         <div class="history-title">
           <h2>All runs</h2>
-          <button
-            class="button"
-            aria-pressed={expanded() ? "true" : "false"}
-            onClick={() => setExpanded(!expanded())}
-          >
+          <button class="button" aria-pressed={expanded() ? "true" : "false"} onClick={() => p.toggle?.()}>
             {expanded() ? "Hide jobs" : "Show jobs"}
           </button>
         </div>
       </Show>
       <div
+        ref={(el) => {
+          list = el
+        }}
         class={
           p.preview
             ? "past-runs"
@@ -279,7 +322,10 @@ export function RunList(p: {
           fallback={<p>No runs yet.</p>}
         >
           {(row) => (
-            <a href={pastHref(p.tip, row(), p.before)}>
+            <a
+              data-timing-key={p.preview ? undefined : tipKey(row().tip)}
+              href={pastHref(p.tip, row(), p.before)}
+            >
               <strong>#{row().number}</strong>
               <Badge state={row().tip.state} />
               <span class="run-event">

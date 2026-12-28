@@ -54,7 +54,7 @@ async function exercise(browser, width) {
   const context = await browser.newContext({
     viewport: { width, height: 900 },
     serviceWorkers: "block",
-    reducedMotion: "reduce",
+    reducedMotion: width === 390 ? "reduce" : "no-preference",
   })
   const page = await context.newPage()
   page.setDefaultTimeout(15000)
@@ -72,6 +72,30 @@ async function exercise(browser, width) {
   await page.addInitScript(() => {
     const send = window.fetch
     window.cancelled = []
+    // Record distinct painted loading states, not intermediate DOM mutations.
+    window.paint = { phases: [], waves: [], all: 0 }
+    function sample() {
+      const paint = window.paint
+      const phase = document.querySelector(".job-links a")
+        ? "ready"
+        : document.querySelector(".pipeline-entry")
+          ? "partial"
+          : document.querySelector(".live-dashboard")
+            ? "dashboard"
+            : document.querySelector("h1")?.innerText
+      if (phase && paint.phases.at(-1) !== phase) paint.phases.push(phase)
+      const nodes = [...document.querySelectorAll(".with-stages a")]
+      if (nodes.length) {
+        const timed = nodes.filter((n) =>
+          /\ds/.test(n.querySelector(".job-elapsed, .strip-time")?.textContent ?? ""),
+        )
+        paint.all = timed.length
+        const count = timed.filter((el) => el.getBoundingClientRect().top < innerHeight).length
+        if (paint.waves.at(-1) !== count) paint.waves.push(count)
+      }
+      requestAnimationFrame(sample)
+    }
+    requestAnimationFrame(sample)
     window.fetch = (url, init) => {
       const body = init?.body && JSON.parse(init.body)
       const abort = () => window.cancelled.push(body?.durations || body?.read?.kind || String(url))
@@ -120,7 +144,7 @@ async function exercise(browser, width) {
     const body = req.postDataJSON() ?? {}
     if (path === "/api/v1/views/check" && req.method() === "GET") {
       const id = req.headers()["danube-timing"]
-      return respond(id ? "guest:" + id : "guest", id ? 1100 : 600, {
+      return respond(id ? "guest:" + id : "guest", id ? (id === "past-6" ? 2600 : 1100) : 600, {
         json: id ? timing(id) : guest,
         headers: { "Danube-Web": "web-1" },
       })
@@ -132,7 +156,12 @@ async function exercise(browser, width) {
         branches: [{ validator, latest }],
       })
     if (path !== "/api/v1/views/evidence") return fail()
-    if (body.durations) return ok("time:" + body.durations, 1100, timing(body.durations))
+    if (body.durations)
+      return ok(
+        "time:" + body.durations,
+        860 + 70 * (items.findIndex((i) => i.tip.run === body.durations) % 4),
+        timing(body.durations),
+      )
     if (body.read.kind === "jobs") return ok("jobs", 700, { run, jobs, graph, history: { items, before: 0 } })
     if (body.read.kind === "tests")
       return ok("tests", 1800, {
@@ -180,21 +209,57 @@ async function exercise(browser, width) {
       await page.getByLabel("Open navigation").click()
       await page.getByLabel("Close navigation").click()
     }
+    await page.locator(".strip-jobs").first().getByText("18s").waitFor()
+    // Even when the last response is much later, usable rows are not withheld indefinitely.
+    assert(await page.locator(".strip-jobs").last().locator("[data-pending]").count())
     await page.locator(".strip-jobs").last().getByText("13m 30s").waitFor()
     summary.guestHistory = Date.now() - begin
+    for (const id of items.map((row) => row.tip.run))
+      assert.equal(calls.filter((s) => s === `guest:${id}`).length, 1)
+    const last = page.locator(".with-stages a").last()
+    await last.scrollIntoViewIfNeeded()
+    const offset = await page.locator("main").evaluate((el) => el.scrollTop)
+    assert(offset > 0)
+    racing = true
+    await last.click()
+    await page.locator(".graph .node").first().waitFor()
+    await page.goBack()
+    await page.getByText("Hide jobs").waitFor()
+    await page.waitForFunction((y) => Math.abs(document.querySelector("main").scrollTop - y) < 2, offset)
     await click("Sign in")
+    racing = false
     await click("Continue with GitHub")
     await page.getByText(/GitHub sign-in didn’t finish/).waitFor()
     await click("Continue with GitHub")
     await page.locator('[aria-label="My account"]').waitFor()
     await page.locator(".job-links a").first().waitFor()
+    await page.waitForFunction(() => window.paint.phases.includes("ready"))
+    summary.initial = await page.evaluate(() => window.paint.phases)
+    assert.deepEqual(summary.initial, ["dashboard", "ready"])
     await click("All runs")
     await page.locator(".with-stages a").first().waitFor()
     const at = Date.now()
     await page.locator(".strip-time").last().getByText("15m 0s").waitFor()
     summary.signedHistory = Date.now() - at
+    await page.waitForFunction(() => window.paint.all === 8)
+    summary.waves = await page.evaluate(() => window.paint.waves)
+    const visible = await page
+      .locator(".with-stages a")
+      .evaluateAll((nodes) => nodes.filter((el) => el.getBoundingClientRect().top < innerHeight).length)
+    assert(visible > 0)
     assert.equal(calls.filter((s) => s === "logs" || s === "tests").length, 0)
     await page.locator(".with-stages a").first().click()
+    const geometry = () =>
+      page.evaluate(() =>
+        [
+          ...document.querySelectorAll(".node,.run-head .source-links,.run-head .meta span[title],.stage h2"),
+        ].map((el) => {
+          const r = el.getBoundingClientRect()
+          return [r.left, r.top + document.querySelector("main").scrollTop, r.height]
+        }),
+      )
+    await page.locator(".graph .node").last().waitFor()
+    const beforeTiming = await geometry()
     await page.locator(".graph .node").last().click()
     await click("Test report")
     await page.getByText("Test report", { exact: true }).waitFor()
@@ -204,6 +269,9 @@ async function exercise(browser, width) {
     await page.locator(".inspector .dismiss").click()
     await page.locator(".graph .node").first().click()
     await page.locator(".stage-time").first().waitFor()
+    summary.moved = (await geometry()).filter((pos, i) =>
+      pos.some((v, j) => Math.abs(v - beforeTiming[i]?.[j]) > 1),
+    ).length
     await delay(1050)
     assert(
       !(await page
@@ -216,9 +284,10 @@ async function exercise(browser, width) {
       2,
       "one history and one detail request despite three inspector changes",
     )
+    assert.deepEqual(summary.waves, [0, visible])
+    assert.equal(summary.moved, 0)
     assert.deepEqual(peak, { guest: 2, time: 3 })
     for (const id of items.map((row) => row.tip.run)) {
-      assert.equal(calls.filter((s) => s === `guest:${id}`).length, 1)
       assert.equal(calls.filter((s) => s === `time:${id}`).length, id === run ? 2 : 1)
     }
     summary.peak = peak
