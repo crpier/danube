@@ -1,3 +1,5 @@
+import { buildReceipt } from "./validation-values.ts"
+import { readDeployments } from "./deployments.ts"
 import { key, problem, session, type Target } from "./contracts.ts"
 import type { Source, Receive, ReportTransport } from "./feed.ts"
 import type { LogQuery } from "./logs.ts"
@@ -283,6 +285,7 @@ export function httpSource(send: typeof fetch = fetch): Source {
       /* Live commands end with the workspace lifetime. */
     },
     publicEnabled: () => published,
+    deployments: (signal) => readDeployments(signal, send),
     async publicStatus(s, timing) {
       const r = await send("/api/v1/views/check", {
         credentials: "omit",
@@ -333,6 +336,17 @@ export function httpSource(send: typeof fetch = fetch): Source {
       return payload(r)
     },
     signedEvidence: (body, s) => read("/views/evidence", s, body),
+    async signedBuild(body, s) {
+      const r = await request("/check/build", s, { body })
+      if (r.status !== 200) {
+        discard(r)
+        if (r.status === 403 || r.status === 409) return r.status
+        return invalid()
+      }
+      const receipt = buildReceipt.parse(await payload(r))
+      if (receipt.parent !== body.run) return invalid()
+      return receipt.run
+    },
     retryPacket(login, invitation) {
       if (!scope) return invalid()
       return { login, scope, invitation }

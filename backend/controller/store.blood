@@ -284,18 +284,26 @@ priv fn load_projection(tx: sql.Tx, id: str) -> Option<Run> needs { sql.Db } fai
     let .Some(r) = row else { return .None }
     let graph = std.json.decode<flow.Graph>(r.graph) ?? fail sql.Error.Decode
     if !flow.valid(graph, r.revision) || !verified_imports(tx, graph, r.number)? { fail sql.Error.Decode }
+    if graph.borrowed.is_some() {
+        let raw = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run=$id AND revision=1")?
+        let .Submit { graph:first,source, .. } = stored_request(raw)? else { fail sql.Error.Decode }
+        if source != r.source { fail sql.Error.Decode }
+        let value = Run { id:r.id.clone(),number:r.number,source:r.source.clone(),started:r.started.clone(),revision:r.revision,graph:graph.clone() }
+        let _ = linked_start(tx,value,raw,first)?
+    }
     if !graph.parent.is_empty() {
         let parent = graph.parent
         let original = tx.query_one<Stored>(sql"SELECT id, number, source, started, revision, graph, active FROM runs WHERE id = $parent")?
-        if original.number >= r.number || original.active != 0 || original.source != r.source { fail sql.Error.Decode }
+        if original.number >= r.number || original.active != 0 { fail sql.Error.Decode }
         let previous = std.json.decode<flow.Graph>(original.graph) ?? fail sql.Error.Decode
         let admission = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run = $id AND revision = 1")?
-        let .Rerun { parent: from, revision, source, selected, supervised, .. } =
+        let .Rerun { parent: from, revision, source, selected, supervised, refresh, .. } =
             std.json.decode<flow.Command>(admission) ?? fail sql.Error.Decode else { fail sql.Error.Decode }
+        if graph.refresh != refresh || !same_lineage(original.source,source,refresh) { fail sql.Error.Decode }
         if from != parent || revision != original.revision || source != r.source || !flow.valid(previous, revision) {
             fail sql.Error.Decode
         }
-        let .Some(initial) = flow.rerun(parent, previous, selected, supervised) else { fail sql.Error.Decode }
+        let .Some(initial) = flow.rerun(parent, previous, selected, supervised,refresh) else { fail sql.Error.Decode }
         if graph.supervised != supervised || !keeps_admission(initial,graph) { fail sql.Error.Decode }
         for s in 0..initial.stages.len() {
             for j in 0..initial.stages[s].jobs.len() {
@@ -550,7 +558,10 @@ priv fn admit(tx: sql.Tx, graph: flow.Graph, cmd: flow.Command, fresh: str, sour
     let run = Run {
         id: fresh.clone(), number, source: source.clone(), started: now.clone(), revision: 1, graph: graph.clone(),
     }
-    let result = save(tx, run, flow.request_key(cmd), std.json.encode(cmd), .None, now)?
+    let journal = if graph.borrowed is .Some(link) {
+        std.json.encode(BorrowRecord { reuse:link.clone(),request:cmd.clone() })
+    } else { std.json.encode(cmd) }
+    let result = save(tx, run, flow.request_key(cmd), journal, .None, now)?
     record_share(tx,result,permit)?
     if flow.replaces_queued(graph) { supersede_pending(tx,run)? }
     result
@@ -567,14 +578,14 @@ priv fn prior_decision(tx: sql.Tx, key: str, command: str) -> Option<Decision> n
         else { return .None }
     if original != command {
         // Older receipts can omit newly defaulted fields.
-        let decoded = std.json.decode<flow.Command>(original) ?? fail sql.Error.Decode
+        let decoded = stored_request(original)?
         if std.json.encode(decoded) != command { return .Some(.Conflict) }
     }
     let receipt = tx.query_one<Receipt>(sql"SELECT run, revision, attempt FROM transitions WHERE request_key = $key")?
     .Some(.Replayed(receipt))
 }
 
-priv enum CheckedDecision { None, Pass(CheckedPass), Rerun(CheckedRerun), Imports(CheckedImports), Shard(CheckedShard) }
+priv enum CheckedDecision { None, Branch(BranchChoice), Pass(CheckedPass), Rerun(CheckedRerun), Imports(CheckedImports), Shard(CheckedShard) }
 
 priv fn commit_checked(cmd: flow.Command, fresh: str, now: str, binding: Option<snapshots.Registration>,
     permit: Option<SharePermit>, verified: Option<HostProof>, evaluated: CheckedDecision)
@@ -585,7 +596,7 @@ priv fn commit_checked(cmd: flow.Command, fresh: str, now: str, binding: Option<
 }
 
 priv fn write_decision(cmd: flow.Command, fresh: str, binding: Option<snapshots.Registration>,
-    permit: Option<SharePermit>, verified: Option<HostProof>, evaluated: CheckedDecision)
+    permit: Option<SharePermit>, verified: Option<HostProof>, evaluated: CheckedDecision, build: Option<BuildFence> = .None)
     -> Decision needs { sql.Db, DecisionTime, ControllerTimings } fails { sql.Error } {
     if !flow.valid_command(cmd) { return .Conflict }
     // A delegated decision requires a live lease and an atomic access event.
@@ -597,6 +608,7 @@ priv fn write_decision(cmd: flow.Command, fresh: str, binding: Option<snapshots.
     let start = ControllerTimings.tick()
     let written = sql.tx_write { mut tx: sql.Tx =>
         if prior_decision(tx,key,command)? is .Some(prior) { return prior.clone() }
+        if key.starts_with("panel-") != build.is_some() { return Decision.Conflict }
         if key.starts_with("guest-") || key.starts_with("supersede-") || flow.reserved_stop_key(key) { return Decision.Conflict }
         if key.starts_with("qa-retry-") && !(cmd is .Decide { qa:.Some(_), .. }) { return Decision.Conflict }
         if flow.reserved_shard_key(key) && !(cmd is .Submit { graph, .. } && graph.shard.is_some()) {
@@ -630,8 +642,10 @@ priv fn write_decision(cmd: flow.Command, fresh: str, binding: Option<snapshots.
                     _ => flow.example(),
                 }
                 let now = DecisionTime.timestamp()
+                if build is .Some(fence) && !build_current(tx,fence,cmd,now)? { return Decision.Conflict }
                 if !shard_allowed(graph,"",source,evaluated,now) { return Decision.Conflict }
-                admit(tx, graph, cmd, fresh, source, now, permit)?
+                let choice: Option<BranchChoice> = if evaluated is .Branch(value) { .Some(value.clone()) } else { .None }
+                admit_branch(tx,graph,cmd,fresh,source,now,permit,choice)?
             },
             _ => {
                 let id = target_run(cmd)
@@ -675,7 +689,7 @@ priv fn write_decision(cmd: flow.Command, fresh: str, binding: Option<snapshots.
                     let scoped = for target in fleet.allowed {
                         if target.pin == current.graph.worker && flow.scoped(target) { break true }
                     } else { false }
-                    if scoped || (current.graph.checkout.is_some() && !current.graph.imports.is_empty()) {
+                    if scoped || current.graph.borrowed.is_some() || (current.graph.checkout.is_some() && !current.graph.imports.is_empty()) {
                         let .Some(reg) = binding else { return Decision.Conflict }
                         if !available_inputs(tx,current.graph)? { return Decision.Conflict }
                         let .Submit { graph, key: original, .. } = reconstruct(tx,current)? else { return Decision.Conflict }
@@ -703,7 +717,7 @@ priv fn write_decision(cmd: flow.Command, fresh: str, binding: Option<snapshots.
                 let worker = false
                 if cmd is .Complete { .. } || cmd is .Report { .. } || cmd is .Reject { .. } {
                     let first = tx.scalar<str>(sql"SELECT command FROM transitions WHERE run = $id AND revision = 1")?
-                    let admission = std.json.decode<flow.Command>(first) ?? fail sql.Error.Decode
+                    let admission = stored_request(first)?
                     worker = admission is .Submit { .. } || admission is .Rerun { .. }
                 }
                 let now = DecisionTime.timestamp()

@@ -19,10 +19,10 @@ priv fn first_pass(run: Run) -> Option<flow.Graph> {
 
 priv fn rerun_evidence(tx: sql.Tx, cmd: flow.Command, run: Run) -> Option<CheckedRerun>
     needs { sql.Db } fails { sql.Error } {
-    let .Rerun { parent, revision, source, selected, supervised, .. } = cmd else { return .None }
-    if run.id != parent || run.revision != revision || run.source != source || !flow.needs_snapshot(run.graph) ||
+    let .Rerun { parent, revision, source, selected, supervised, refresh, .. } = cmd else { return .None }
+    if run.id != parent || run.revision != revision || !same_lineage(run.source,source,refresh) || !flow.needs_snapshot(run.graph) ||
         (run.graph.checkout.is_some() && !run.graph.imports.is_empty()) { return .None }
-    let .Some(next) = flow.rerun(parent,run.graph,selected,supervised) else { return .None }
+    let .Some(next) = flow.rerun(parent,run.graph,selected,supervised,refresh) else { return .None }
     let history = replay_run(tx,run,false)?
     let .Some(imports) = import_evidence(tx,next)? else { return .None }
     .Some(CheckedRerun { command:std.json.encode(cmd),parent:run.graph.clone(),next,proofs:history.proofs,imports })
@@ -47,12 +47,35 @@ priv fn rerun_request(cmd: flow.Command, fresh: str)
     let prior = sql.tx { mut tx: sql.Tx => prior_decision(tx,key,std.json.encode(cmd))? }?
     if prior is .Some(decision) { return decision.clone() }
     let .Some(run) = read_run(parent)? else { return .Missing }
+    let .Some(checked) = prepare_rerun(cmd,run,source)? else { return replay_or_refuse(cmd)? }
+    timed_commit(cmd,fresh,.None,.Rerun(checked.clone()))?
+}
+
+priv fn prepare_rerun(cmd:flow.Command, run:Run, source:str) -> Option<CheckedRerun>
+    needs { sql.Db, std.sys.Fs, PassVerifier, AttemptVerifier } fails { sql.Error } {
     let proof = sql.tx { mut tx: sql.Tx => rerun_evidence(tx,cmd,run)? }?
-    let .Some(checked) = proof else { return .Conflict }
-    let .Some(initial) = first_pass(run) else { return .Conflict }
+    let .Some(checked) = proof else { return .None }
+    let .Some(initial) = first_pass(run) else { return .None }
+    if checked.next.refresh is .Some(r) && !refresh_materials(r,initial) { return .None }
     if (initial.checkout.is_some() && !registered_source(source,initial)) ||
         !local_admission(source,initial) || !rerun_inputs(checked.next) ||
-        !check_origins(checked.imports) { return replay_or_refuse(cmd)? }
+        !check_origins(checked.imports) { return .None }
     verify_attempts(checked.proofs)?
-    timed_commit(cmd,fresh,.None,.Rerun(checked.clone()))?
+    .Some(checked.clone())
+}
+
+priv fn same_lineage(origin: str, target: str, refresh: Option<flow.Refresh>) -> bool {
+    let .Some(r) = refresh else { return origin == target }
+    flow.valid_refresh(r) && r.origin == origin && r.target == target
+}
+
+/// Recompute the decision from content addressed objects, outside SQL locks.
+/// Never treat the client's change list or the comparison CLI as authority.
+priv fn refresh_materials(r: flow.Refresh, graph: flow.Graph) -> bool needs { std.sys.Fs, AttemptVerifier } {
+    if !flow.valid_refresh(r) || (try folder("objects")).is_err() { return false }
+    let a = verify_template(r.origin) ?? return false
+    let b = verify_template(r.target) ?? return false
+    let initial = snapshots.submission(a,.Supervised) ?? return false
+    keeps_admission(initial,graph) && snapshots.matches_submission(a,initial) && snapshots.matches_submission(b,initial) &&
+        snapshots.refresh_changes(a,b) == .Some(r.changed.clone())
 }

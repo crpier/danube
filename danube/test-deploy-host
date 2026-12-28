@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Disposable local fixture, no root, real services, or network.
+set -euo pipefail
+umask 077
+base=$(mktemp -d /tmp/danube-host-XXXXXXXX)
+trap 'rm -rf -- "$base"' EXIT
+export base
+mkdir "$base/bin" "$base/opt" "$base/opt/danube"
+# Rewrite only this private test copy; the installed adapter has no path overrides.
+printf '%064d\n' 0 | tr 0 1 >"$base/worker.pin"
+for service in danube-track@self-v2 danube-pulls@self-v2 danube-github-check@self-v2; do
+  mkdir -p "$base/drop/$service.service.d"
+  printf '[Unit]\nConditionPathExists=!%s/hold\n' "$base" >"$base/drop/$service.service.d/deploy-hold.conf"
+done
+sed -e "s|/var/lib/danube-deploy-hold|$base/hold|; s|/etc/systemd/user|$base/drop|; s|/etc/danube/deploy-worker.pin|$base/worker.pin|; s|/root/danube-bootstrap|$base|g; s|/opt/danube|$base/opt/danube|g; s|/home/|$base/home/|g" \
+  -e "s|/opt $base/opt|$base/opt $base/opt|; s|.local$base/opt|.local/opt|" \
+  -e "s|EUID == 0|EUID == $EUID|; s|-uid 0|-uid $EUID|; s|PATH=/usr/bin|PATH=$base/bin:/usr/bin|" \
+  "$(dirname "$0")/deploy-host" >"$base/host"
+cd "$base"
+chmod +x host
+old=$base/opt/danube/f3b6f71b
+web=$base/opt/danube/8cd69f14
+new=$base/opt/danube/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export web
+for path in "$old" "$web" "$new"; do
+  mkdir -p "$path/workspace/assets"
+  printf '<head></head>%s' "$path" >"$path/workspace/index.html"
+  echo svg >"$path/workspace/danube.svg"
+  for file in bundle-12345678.js app-12345678.css font-12345678.woff2; do
+    echo "$file" >"$path/workspace/assets/$file"
+  done
+  echo evaluator >"$path/danube-evaluate"
+  cat >"$path/danube-controller" <<'EOF'
+#!/usr/bin/bash
+[[ $1 == audit && $PWD == "$DANUBE_STATE" && $actor == danube ]] || exit 1
+echo audit >>"$base/log"
+cat "$base/audit"
+EOF
+  cat >"$path/danube" <<'EOF'
+#!/usr/bin/bash
+set -eu
+[[ $actor == danube && $0 == "$DANUBE_BACKEND/danube" && $DANUBE_EVALUATOR == "$DANUBE_BACKEND/danube-evaluate" ]]
+case $1 in
+  doctor) if [[ ${2-} == --worker && -f disconnected ]]; then exit 1; fi; cat report ;;
+  workers) printf '{"held":%s}\n' "$(cat held)" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$path"/danube*
+done
+home=$base/home/danube
+u=$home/.config/systemd/user
+w=$base/home/danube-worker/.config/systemd/user
+s=$home/.local/state/danube
+mkdir -p "$u/danube-controller.service.d" "$w" "$home/.local/opt" "$s"/github-{sessions,grants}
+echo secret | tee "$s/github-sessions/store" "$s/github-grants/store" >/dev/null
+echo before >"$s/danube.db"
+ln -s "$old" "$home/.local/opt/danube"
+for unit in "$u"/danube-{controller,supervisor}.service "$u/danube-controller.service.d/workspace.conf" "$w/danube-worker.service"; do
+  printf 'Environment=DANUBE_BACKEND=%s DANUBE_EVALUATOR=%s/danube-evaluate\nExecStart=%s/danube serve %s/web\n' "$old" "$old" "$old" "$old" >"$unit"
+done
+echo "Environment=DANUBE_BACKEND=$web" >"$u/danube-workspace.service"
+cat >as <<'EOF'
+#!/usr/bin/bash
+set -eu
+user=$1; shift
+if [[ $1 == systemctl ]]; then
+  if [[ $3 == show && $5 == DropInPaths ]]; then echo "$base/drop/${!#}.service.d/deploy-hold.conf"; exit 0; fi
+  echo "$user $*" >>log
+  case $3 in
+    stop) [[ $4 != danube-controller && $4 != danube-workspace ]] || echo inactive >controller
+          if [[ $4 == danube-track@self-v2 && -f race ]]; then echo '[1]' >held; fi ;;
+    start) if [[ $4 == danube-controller ]]; then echo active >controller; fi ;;
+    show)
+      case ${!#} in
+        danube-controller) cat controller ;;
+        danube-pulls@self-v2) printf 'ActiveState=activating\nSubState=auto-restart\nResult=%s\n' "$(cat result)" ;;
+        *) echo ActiveState=active ;;
+      esac ;;
+    is-active) [[ ! -f down || $(cat down) != "$5" ]] ;;
+  esac
+  exit $?
+fi
+if [[ $* == *danube-worker.service* ]]; then
+  [[ $user == danube-worker ]]
+  if [[ $1 == sed && -f fail ]]; then exit 1; fi
+else [[ $user == danube ]]; fi
+exec "$@"
+EOF
+cat >ops <<'EOF'
+#!/usr/bin/bash
+set -eu
+export actor=danube DANUBE_STATE=$base/home/danube/.local/state/danube DANUBE_BACKEND=/stale
+exec "$@"
+EOF
+cat >bin/curl <<'EOF'
+#!/usr/bin/bash
+set -eu
+for arg; do
+  case $arg in
+    ./health-*/body) body=$arg ;;
+    https://danube.crispier.me/*) name=${arg#https://danube.crispier.me/} ;;
+  esac
+done
+case $name in
+  '') sed "s|</head>|$(cat meta)</head>|" "$web/workspace/index.html" >"$body" ;;
+  api/v1/views/check) [[ $* == *'Accept: application/json'* ]]; cat public >"$body" ;;
+  *) cp "$web/workspace/$name" "$body" ;;
+esac
+if [[ -f corrupt && $name == "$(cat corrupt)" ]]; then echo broken >>"$body"; fi
+echo 200
+EOF
+chmod +x ops as bin/curl
+cat >report <<'EOF'
+{"controller":{"format":"danube-dev-20","active":0,"runs":17},"transport":"loopback","worker":{"pin":"1111111111111111111111111111111111111111111111111111111111111111","capacity":{"free":1},"available":true}}
+EOF
+echo '[]' >held
+echo active >controller
+echo '{"repository":"crpier/danube","pipeline":"danube","checks":[]}' >public
+: >meta
+expect() {
+  local status=0
+  ./host "${@:2}" || status=$?
+  [[ $status == "$1" ]] || { echo "expected $1, got $status: ${*:2}" >&2; exit 1; }
+}
+check() { [[ $(./host snapshot) == "{\"workspace\":\"$1\",\"full\":\"$2\"}" ]]; }
+check "$web" "$old"
+expect 0 idle
+echo exit-code >result
+expect 1 health "$web" "$old"
+echo success >result
+sed -i s/true/false/ report
+expect 75 idle
+expect 1 health "$web" "$old"
+cp report disabled
+jq '.controller.active=1 | .worker.authorized=true | .worker.capacity={state:"ready",free:0}' disabled >report
+expect 0 health "$web" "$old"
+mv disabled report
+sed -i s/false/true/ report
+expect 0 health "$web" "$old"
+echo '<meta name="danube-deployments" content="1">' >meta
+expect 0 health "$web" "$old"
+for file in '' danube.svg assets/font-12345678.woff2 api/v1/views/check; do
+  echo "$file" >corrupt
+  expect 1 health "$web" "$old" 2>/dev/null
+done
+rm corrupt
+echo danube-worker >down
+expect 1 health "$web" "$old"
+rm down
+expect 1 switch workspace "$new/.."
+ln -s "$old" "$new/alias"
+expect 1 switch workspace "$new"
+rm "$new/alias"
+expect 0 switch workspace "$new"
+check "$new" "$old"
+[[ $(grep -E 'restart| stop | start ' log) == 'danube systemctl --user restart danube-workspace' ]]
+expect 0 restore "$web" "$old"
+expect 0 resume
+check "$web" "$old"
+: >log
+echo '[1]' >held
+expect 75 switch full "$new"
+[[ ! -s log ]]
+echo '[]' >held
+touch race
+expect 75 switch full "$new"
+[[ $(wc -l <log) == 2 && $(tail -1 log) == *'start danube-track@self-v2'* ]]
+rm race
+echo '[]' >held
+echo changed >"$new/danube-evaluate"
+expect 1 switch full "$new"
+cp "$old/danube-evaluate" "$new/danube-evaluate"
+echo '{"active":0,"runs":17,"format":"different"}' >audit
+expect 1 switch full "$new"
+check "$web" "$old"
+[[ $(cat controller) == inactive ]]
+expect 0 restore "$web" "$old"
+expect 0 resume
+[[ $(cat controller) == active ]]
+jq .controller report >audit
+touch fail
+expect 1 switch full "$new"
+expect 1 snapshot
+rm fail
+expect 0 restore "$web" "$old"
+expect 0 resume
+check "$web" "$old"
+expect 0 switch full "$new"
+check "$new" "$new"
+[[ -f hold ]]
+mv report unavailable
+expect 0 restore "$web" "$old"
+check "$web" "$old"
+expect 0 resume
+mv unavailable report
+expect 0 switch full "$new"
+expect 0 resume
+for archive in deploy-backups/*/state.tar; do
+  entries=$(tar -tf "$archive")
+  [[ $entries == *danube.db* && $entries != *github-* && $(stat -c %a "$archive") == 600 ]]
+done
+echo after >"$s/danube.db"
+touch disconnected
+expect 1 health "$new" "$new"
+echo '[1]' >held
+expect 75 restore "$web" "$old"
+check "$new" "$new"
+echo '[]' >held
+expect 0 restore "$web" "$old"
+expect 0 resume
+check "$web" "$old"
+[[ $(cat "$s/danube.db") == after ]]
+echo 'deploy-host fixture passed'

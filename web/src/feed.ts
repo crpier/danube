@@ -1,3 +1,4 @@
+import type { readDeployments } from "./deployments.ts"
 import {
   activityView,
   runView,
@@ -22,12 +23,22 @@ export type ReportTransport = (mode: Transport) => void
 export type Receive = (packet: unknown) => string | void
 export interface Source {
   readonly managementAvailable: boolean
+  deployments?(signal: AbortSignal): ReturnType<typeof readDeployments>
   publicStatus?(signal: AbortSignal, timing?: string): Promise<unknown>
   publicEnabled?(): boolean
   githubLogin?(): boolean
   revokeGithubSessions?(signal: AbortSignal): Promise<void>
   signedLogin?(step: "challenge" | "sign-in", body: unknown, signal: AbortSignal): Promise<unknown>
   signedEvidence?(body: unknown, signal: AbortSignal): Promise<unknown>
+  signedBuild?(
+    body: {
+      subject: { activation: string; registration: string; commit: string }
+      run: string
+      key: string
+      job: string
+    },
+    signal: AbortSignal,
+  ): Promise<403 | 409 | string>
   retryPacket?(login: unknown, invitation: unknown): unknown
   signedRetry?(body: unknown, signal: AbortSignal): Promise<{ receipt: unknown; digest: string | null }>
   signedCheck?(signal: AbortSignal): Promise<unknown>

@@ -300,7 +300,7 @@ async function workflow(width) {
   await see("Run #184")
   await see("Validation passed")
   await p.close()
-  console.log(
+  passed.push(
     `${width}px: navigation, keyboard, replay, independent stall, scoped views, recovery, delivery and server passed`,
   )
   async function scanHistory() {
@@ -689,7 +689,7 @@ async function inspection(width) {
   await sees("1–1 of 1")
   await sees("acceptance[2]")
   await p.close()
-  console.log(
+  passed.push(
     `${width}px: discovery, paging, attempt links, tests, service output, pause, gap and revocation passed`,
   )
 }
@@ -810,7 +810,7 @@ async function execution(width) {
   await see("Run status")
   assert.doesNotMatch(await p.locator("main").innerText(), /receipt|retry|cancel|history|cmd7/i)
   await p.close()
-  console.log(`${width}px: retry, receipt lookup, cancellation, queue, expiry and linked reruns passed`)
+  passed.push(`${width}px: retry, receipt lookup, cancellation, queue, expiry and linked reruns passed`)
 }
 async function delivery(width) {
   const p = await open(width)
@@ -1018,7 +1018,7 @@ async function delivery(width) {
   )
   await scan("status only release")
   await p.close()
-  console.log(
+  passed.push(
     `${width}px: voting, withdrawal, evidence, uncertainty, channel and Billing observations passed`,
   )
 }
@@ -1182,7 +1182,7 @@ async function resources(width) {
     /routes-30|Catalog|worker-3|sha256|Preview import|sample\/catalog/i,
   )
   await p.close()
-  console.log(
+  passed.push(
     `${width}px: enrollment, trial, activation, repair, schedules, maintenance and receipt access passed`,
   )
 }
@@ -1394,7 +1394,7 @@ async function administration(width) {
   await see(/Reopening requires a separate host decision/)
   assert.equal(await p.locator("aside").count(), 0)
   await p.close()
-  console.log(
+  passed.push(
     `${width}px: sessions, access, binding exposure, notification failure, setup and recovery passed`,
   )
 }
@@ -1463,20 +1463,30 @@ async function layouts() {
   }
   await p.close()
 }
+// The pipeline retains stdout as a content-addressed product. Keep parallel
+// execution and report each batch in stable order, even on partial failure.
+const passed = []
+async function batch(tasks) {
+  try {
+    await Promise.all(tasks)
+  } finally {
+    for (const line of passed.splice(0).sort()) console.log(line)
+  }
+}
 try {
   const subset = process.argv.find((arg) =>
     ["--execution-only", "--delivery-only", "--resources-only", "--admin-only"].includes(arg),
   )
   if (!subset)
-    await Promise.all([workflow(1440), workflow(390), layouts(), inspection(1440), inspection(390)])
-  if (!subset || subset === "--execution-only") await Promise.all([execution(1440), execution(390)])
-  if (!subset || subset === "--delivery-only") await Promise.all([delivery(1440), delivery(390)])
-  if (!subset || subset === "--resources-only") await Promise.all([resources(1440), resources(390)])
-  if (!subset || subset === "--admin-only") await Promise.all([administration(1440), administration(390)])
+    await batch([workflow(1440), workflow(390), layouts(), inspection(1440), inspection(390)])
+  if (!subset || subset === "--execution-only") await batch([execution(1440), execution(390)])
+  if (!subset || subset === "--delivery-only") await batch([delivery(1440), delivery(390)])
+  if (!subset || subset === "--resources-only") await batch([resources(1440), resources(390)])
+  if (!subset || subset === "--admin-only") await batch([administration(1440), administration(390)])
   assert.deepEqual(errors, [])
   console.log(`${sizes} layout checks, ${scans.length} axe scans; incomplete rules:`, [
     ...new Set(scans.flatMap((x) => x.manual)),
-  ])
+  ].sort())
 } finally {
   await browser.close()
   await server.close()

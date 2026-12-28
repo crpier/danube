@@ -27,6 +27,8 @@ const client = join(home, "outgoing")
 const worker = join(home, "worker")
 const runtime = process.env.DANUBE_NATIVE_DIR
 const plain = { PATH: "/usr/bin", HOME: home, TMPDIR: home }
+const github = process.argv[2] === "--branch-reuse-github"
+const branchReuse = github || process.argv[2] === "--branch-reuse"
 const wheel = process.argv[2] === "--wheel"
 const staticBuild = process.argv[2] === "--static-app"
 const nativeBuild = process.argv[2] === "--self-build" || staticBuild
@@ -144,7 +146,7 @@ async function exercise() {
   for (const path of [bin, home, runtime]) assert.match(path, /^\/[a-zA-Z0-9_./-]+$/)
   for (const path of [dir, client, worker, state]) mkdirSync(path, { mode: 0o700 })
   cpSync(join(import.meta.dirname, wheel ? "wheel" : "repository"), cwd, { recursive: true })
-  cpSync(resolve(import.meta.dirname, "../slow.wasm"), join(home, "slow.wasm"))
+  if (!branchReuse) cpSync(resolve(import.meta.dirname, "../slow.wasm"), join(home, "slow.wasm"))
   if (!wheel) writeFileSync(join(cwd, "api"), "1.2.3\n")
   const host = join(home, "host"),
     launchKey = join(state, "launch-key"),
@@ -316,6 +318,17 @@ PermitRootLogin no
     health.local_limits.artifact_bytes,
     nativeTest ? 0 : bulk ? 33554432 : largeLink ? 8388608 : artifacts ? 1048576 : 32768,
   )
+  if (branchReuse) {
+    const { branchReuseCheck } = await import("./linked-branch-reuse.mjs")
+    branchReuseCheck({
+      controller, verifier, cwd, state, github, env: driver, cli, admin, generation, pin, image: init.image, remember: (id) => (run = id),
+    })
+    assert.equal(json("workers", "budget", pin).free, 1)
+    execFileSync(controller, ["audit"], { cwd: state, env: verifier })
+    const scope = github ? "GitHub main and same-repository PR" : "Git branch"
+    console.log(`Passed: automatic ${scope} reuse over a worker-initiated SSH link, verdicts and audit`)
+    return
+  }
   if (process.argv[2] === "--project-size") {
     const { projectSize } = await import("./project-size.mjs")
     projectSize(home, driver, (id) => (run = id), (activation) => {

@@ -21,6 +21,7 @@ On the server:
 Inspect a run:
   runs [--active]           List recent run IDs, pipelines and outcomes
   status RUN                Show jobs and attempts
+  compare-inputs OLD NEW    Compare retained inputs and products (read only)
   diagnose RUN [JOB]        Explain failures and available actions
   logs ATTEMPT              Read output from one attempt
   tests RUN JOB             Read test reports
@@ -69,6 +70,11 @@ priv const CHECK_HELP: str = r#"Usage: danube check [TASK ...] [OPTIONS] | danub
   --expect SOURCE       Refuse a snapshot that differs from the preview
   --retain              Keep the snapshot for resume and retry
   --enqueue             Retain and queue for a supervisor instead of running here
+
+Add --compare-inputs RUN to check --plan to compare a retained successful
+original with this preview. A match does not skip checks or grant reuse.
+For a changed local capture, check --reuse-from RUN --expect SOURCE --retain
+requests a linked incremental check. No registered, remote or PR execution.
 
 Choose named tasks, all tasks (default), or one affected scope:
   --changed             Worktree changes since HEAD, including untracked files

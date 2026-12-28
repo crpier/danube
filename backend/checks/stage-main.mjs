@@ -66,6 +66,7 @@ try {
   ].map((id) => ({
     id,
     outcome: "succeeded",
+    attempt: `attempt-${id}`,
     tests: { coverage: "complete", cases: [{ name: id, result: "passed" }] },
     ...(["package", "verify"].includes(id) && { artifact }),
   }))
@@ -112,6 +113,8 @@ esac
   stage(false, (x) => (x.coverage.archived = true))
   stage(false, (x) => (x.coverage.verdict.subject.commit = "a".repeat(40)))
   stage(false, (x) => (x.status.run = "retry"))
+  stage(false, (x) => (x.status.jobs[8].reused_attempt = "old-verify"))
+  stage(false, (x) => (x.status.jobs[8].attempt = null))
   stage(false, (x) => (x.status.jobs[0].tests.coverage = "incomplete"))
   stage(false, (x) => (x.status.jobs[7].artifact = { digest: sha("other"), bytes: 5 }))
   stage(false, (x) => (x.after.files[0].digest = sha("unreviewed")))
@@ -121,6 +124,7 @@ esac
   assert.deepEqual(readdirSync(inbox), [".lock"])
   const staged = stage(true)
   assert.equal(stage(true), staged)
+  assert.equal(stage(true, (x) => Object.assign(x.status.jobs[7], { attempt: null, reused_attempt: "old-package" })), staged)
   assert.deepEqual(JSON.parse(readFileSync(join(staged, "receipt.json"))), { verdict, artifact })
   writeFileSync(join(staged, "danube-linux-x64.tar.gz"), "tampered")
   stage(false)

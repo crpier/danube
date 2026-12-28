@@ -1,0 +1,225 @@
+namespace local
+
+/// Historical comparison only: never a receipt, authority, or a cache key
+/// accepted from a client. Keep these records out of the command protocol.
+@derive(std.Json)
+priv struct InputComparison { before: str, after: str, jobs: Vec<InputDifference> }
+@derive(std.Json)
+priv struct InputDifference { job: str, reason: str, before: str, after: str }
+
+@derive(std.Json)
+priv struct InputKey {
+    domain: str = "danube/job-inputs/v1", module: str, definition: str,
+    image: str, worker: str, evaluator: Option<snapshots.Evaluator>,
+    libraries: Vec<snapshots.Library>, parameters: str, scope: snapshots.Scope,
+    checkout: Option<flow.Checkout>, prepared: str,
+}
+
+priv fn input_key(snap: snapshots.Snapshot, job: flow.Job, inputs: Vec<flow.PreparedInput>) -> str {
+    let checkout = snap.checkout.clone()
+    if checkout is .Some(origin) {
+        let branch = origin.clone()
+        branch.subject = ""
+        checkout = .Some(branch)
+    }
+    let key = InputKey { module:snap.module.clone(),definition:snap.definition.clone(),image:snap.image.clone(),
+        worker:snap.worker.clone(),evaluator:snap.evaluator.clone(),libraries:snap.libraries.clone(),
+        parameters:snap.plan.parameters.clone(),scope:snap.scope,checkout,
+        prepared:flow.prepared_scope(job.id,job.recipe,job.testing,.None,inputs) }
+    hash(std.json.encode(key))
+}
+
+priv fn comparison_snapshot(work: flow.Work) -> snapshots.Snapshot needs { Channel, std.sys.Fs } fails { Problem } {
+    let g = work.graph
+    if work.archived.is_some() || work.withdrawn || work.imports_blocked || !work.expired.is_empty() ||
+        !g.parent.is_empty() || flow.conclusion(g) != .Some(.Succeeded) || !flow.needs_snapshot(g) ||
+        !g.passes.is_empty() || g.shard.is_some() || g.trial.is_some() || g.guest.is_some() ||
+        !g.imports.is_empty() || !g.candidate.is_empty() { fail problem("Expected a retained successful static original") }
+    if g.checkout is .Some(c) && (c.pull_request.is_some() || c.tag.is_some() || !c.merge_group.is_empty() ||
+        !c.intended.is_empty() || !c.queue_base.is_empty()) { fail problem("Expected an ordinary branch") }
+    let snap = retained(work)?
+    let .Some(plan) = ci.graph(snap.plan) else { fail problem("Invalid retained plan") }
+    if !snap.images.is_empty() || snap.worker != g.worker || snap.image != g.image ||
+        plan.stages.len() != g.stages.len() || !flow.prefix(plan,g) || plan.messages != g.messages {
+        fail problem("Evidence differs from retained plan")
+    }
+    for stage in g.stages {
+        for job in stage.jobs {
+            if !(job.phase is .Finished { outcome:.Succeeded, .. }) || job.report.is_none() {
+                fail problem("Expected direct successful attempts")
+            }
+            if !job.artifact.is_empty() { let _ = product(work,job.id,job.artifact)? }
+        }
+    }
+    snap
+}
+
+priv fn job_inputs(index: snapshots.MaterialIndex, task: ci.Task, g: flow.Graph, job: flow.Job)
+    -> Vec<flow.PreparedInput> fails { Problem } {
+    let workspace = snapshots.task_workspace(index,task) ?? fail problem("Missing source grant")
+    let inputs: Vec<flow.PreparedInput> = [.Workspace { observed:workspace }]
+    for id in task.dependencies {
+        let origin = flow.producer(g,id,g.stages.len()) ?? fail problem("Missing producer")
+        let report = origin.report ?? fail problem("Missing output")
+        inputs.push(.Output { job:id.clone(),digest:hash(report.stdout) })
+    }
+    for mount in task.mounts {
+        let origin = flow.producer(g,mount.producer,g.stages.len()) ?? fail problem("Missing product")
+        let report = origin.report ?? fail problem("Missing report")
+        let file = report.artifact ?? fail problem("Missing artifact")
+        inputs.push(.Product { job:mount.producer.clone(),slot:mount.name.clone(),artifact:file.clone() })
+    }
+    if !flow.matches_preparation(g,job,inputs) { fail problem("Invalid dependency observations") }
+    inputs
+}
+
+priv fn compare_jobs(old: flow.Graph, a: snapshots.Snapshot, next: flow.Graph, b: snapshots.Snapshot, preview: bool)
+    -> Vec<InputDifference> fails { Problem } {
+    let left = snapshots.material_index(a,false) ?? fail problem("Invalid earlier materials")
+    let right = snapshots.material_index(b,false) ?? fail problem("Invalid later materials")
+    let rows: Vec<InputDifference> = []
+    for stage in next.stages {
+        for job in stage.jobs {
+            let task = find_task(b.plan,job.id)?
+            let row = InputDifference { job:job.id.clone(),reason:"new",before:"",after:"" }
+            if task.reuse.is_none() || task.service.is_some() || task.scratch.is_some() {
+                row.reason = "always_execute"
+            } else if flow.producer(old,job.id,old.stages.len()) is .Some(prior) {
+                let earlier = job_inputs(left,find_task(a.plan,job.id)?,old,prior)?
+                row.before = input_key(a,prior,earlier)
+                if prior.recipe != job.recipe { row.reason = "recipe" }
+                else if preview && !matching_producers(rows,job) { row.reason = "await_producer" }
+                else {
+                    // A preview can only use observations from matching producers.
+                    // Never write borrowed reports into the proposed graph.
+                    let inputs = if preview { job_inputs(right,task,old,job)? }
+                        else { job_inputs(right,task,next,job)? }
+                    row.after = input_key(b,job,inputs)
+                    row.reason = if earlier[0] != inputs[0] { "workspace" }
+                        else if earlier != inputs { "dependency" }
+                        else if row.before != row.after { "context" }
+                        else if !preview && !same_outputs(prior,job) { "output_changed" }
+                        else { "match" }
+                }
+            }
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+priv fn compare_inputs(args: [str]) -> u8 needs { Channel, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.len() != 3 || args[1] == args[2] { fail problem("Usage: danube compare-inputs BEFORE AFTER") }
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let old = read_evidence(args[1])?
+    let a = comparison_snapshot(old)?
+    let next = read_evidence(args[2])?
+    let b = comparison_snapshot(next)?
+    let result = InputComparison { before:old.id.clone(),after:next.id.clone(),jobs:compare_jobs(old.graph,a,next.graph,b,false)? }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? fail problem("Cannot print input comparison")
+    0
+}
+
+priv fn matching_producers(rows: [InputDifference], job: flow.Job) -> bool {
+    for id in job.dependencies {
+        let matched = for row in rows { if row.job == id { break row.reason == "match" } } else { false }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn same_outputs(prior: flow.Job, job: flow.Job) -> bool {
+    let .Some(first) = prior.report else { return false }
+    let .Some(last) = job.report else { return false }
+    first.artifact == last.artifact && first.tests == last.tests &&
+        (job.stdout.is_some() || first.stdout == last.stdout)
+}
+
+priv fn preview_inputs(id: str, source: str, snap: snapshots.Snapshot) -> InputComparison
+    needs { Channel, std.sys.Fs } fails { Problem } {
+    if snap.plan.stages.is_empty() || snap.plan.waiting.is_some() || !snap.plan.reads.is_empty() ||
+        !snap.images.is_empty() || snap.shard.is_some() || snap.guest.is_some() || snap.trial.is_some() ||
+        !snap.imports.is_empty() || !snap.candidate.is_empty() { fail problem("Expected a static preview") }
+    let plan = snapshots.submission(snap,.Supervised) ?? fail problem("Invalid comparison plan")
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let old = read_evidence(id)?
+    let earlier = comparison_snapshot(old)?
+    InputComparison { before:id.clone(),after:source.clone(),jobs:compare_jobs(old.graph,earlier,plan,snap,true)? }
+}
+
+@tag("core")
+test "input comparisons are confined to plan mode" {
+    assert task_options(["check","--compare-inputs","prior","--plan"])?.compare == "prior"
+    assert (try task_options(["check","--compare-inputs","prior"])).is_err()
+    assert (try task_options(["check","--compare-inputs","prior","--plan","--enqueue"])).is_err()
+    assert (try task_options(["check","--compare-inputs","prior","--plan","--compare-inputs","older"])).is_err()
+    assert (try task_options(["run","all","--compare-inputs","prior","--plan"])).is_err()
+}
+
+@tag("core")
+test "comparison fingerprints follow exact sources and producer products without fabricating a run" {
+    let build = ci.Task { id:"build",label:"Build",script:"make",artifact:"app",reuse:ci.reusable(),trees:["src"] }
+    let test_job = ci.Task { id:"test",label:"Test",script:"test",mounts:[ci.materialize(ci.artifact(build),"app")],reuse:ci.reusable() }
+    let plan = ci.Plan { stages:[ci.Stage { label:"first",tasks:[build] },ci.Stage { label:"second",tasks:[test_job] }] }
+    let a = snapshots.Snapshot { module:std.text.repeat("a",64),image:std.text.repeat("b",64),scope:.Local,base:"",plan,
+        files:[snapshots.Input { name:"src/a",text:"x" },snapshots.Input { name:"other",text:"y" }],
+        trees:[snapshots.Tree { root:"src",paths:["src/a"] }] }
+    let g = ci.graph(a.plan) ?? fail problem("Invalid test graph")
+    let original = g.clone()
+    let file = flow.Artifact { digest:std.text.repeat("c",64),bytes:10 }
+    let report = flow.Report { image:a.image.clone(),code:0,stdout:"",stderr:"" }
+    g.stages[1].jobs[0].report = .Some(report.clone())
+    report.artifact = .Some(file.clone())
+    g.stages[0].jobs[0].report = .Some(report.clone())
+    g.stages[0].jobs[0].phase = .Finished { attempt:"one",outcome:.Succeeded }
+    let b = a.clone()
+    b.files[1].text = "unrelated"
+    let unchanged = compare_jobs(g,a,original,b,true)?
+    assert unchanged[0].reason == "match" && unchanged[1].reason == "match"
+    assert original.stages[0].jobs[0].report.is_none()
+    b.files[0].text = "changed"
+    let changed = compare_jobs(g,a,original,b,true)?
+    assert changed[0].reason == "workspace" && changed[1].reason == "await_producer"
+    b = a.clone()
+    b.module = std.text.repeat("d",64)
+    assert compare_jobs(g,a,original,b,true)?[0].reason == "context"
+    b = a.clone()
+    b.image = std.text.repeat("d",64)
+    assert compare_jobs(g,a,original,b,true)?[0].reason == "context"
+    b = a.clone()
+    b.worker = std.text.repeat("d",64)
+    assert compare_jobs(g,a,original,b,true)?[0].reason == "context"
+    b = a.clone()
+    b.evaluator = .Some(snapshots.Evaluator { executable:a.module.clone(),wasmtime:a.image.clone() })
+    assert compare_jobs(g,a,original,b,true)?[0].reason == "context"
+    b = a.clone()
+    b.plan.stages[0].tasks[0].script = "make all"
+    let revised = ci.graph(b.plan) ?? fail problem("Invalid test graph")
+    assert compare_jobs(g,a,revised,b,true)?[0].reason == "recipe"
+    let other = g.clone()
+    file.digest = std.text.repeat("e",64)
+    report.artifact = .Some(file)
+    other.stages[0].jobs[0].report = .Some(report)
+    let divergent = compare_jobs(g,a,other,a,false)?
+    assert divergent[0].reason == "output_changed" && divergent[1].reason == "dependency"
+}
+
+/// Opt-in local execution only. Nothing here authorizes a result: the
+/// controller rechecks both captures, parent history, custody and products.
+priv fn incremental_check(key: str, parent: str, source: str, snap: snapshots.Snapshot, supervised: bool)
+    -> flow.Ack needs { Channel, std.sys.Fs } fails { Problem } {
+    let maintenance = hold_state(Channel.storage()?)?
+    defer std.sys.Fs.close_quiet(move maintenance)
+    let previous = read_evidence(parent)?
+    if previous.source == source { fail problem("Unchanged source: use a selective rerun instead") }
+    let old = comparison_snapshot(previous)?
+    let changed = snapshots.refresh_changes(old,snap) ?? fail problem("Incompatible captures: run a fresh check")
+    let refresh = flow.Refresh { origin:previous.source.clone(),target:source.clone(),changed }
+    if flow.rerun(parent,previous.graph,"",supervised,.Some(refresh.clone())).is_none() {
+        fail problem("Incremental checks need both reusable and fresh jobs; run a fresh check")
+    }
+    send(.Rerun { key:key.clone(),parent:parent.clone(),revision:previous.revision,source:source.clone(),
+        selected:"",supervised,refresh:.Some(refresh) })?
+}

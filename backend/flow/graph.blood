@@ -114,6 +114,8 @@ pub struct Graph {
     /// runs already require a snapshot, including on earlier databases.
     pub retained: bool = false,
     @std.Json(omit_empty) pub parent: str = "",
+    @std.Json(omit_empty) pub borrowed: Option<BranchLink> = .None,
+    @std.Json(omit_empty) pub refresh: Option<Refresh> = .None,
     @std.Json(omit_empty) pub checkout: Option<Checkout> = .None,
     @std.Json(omit_empty) pub trial: Option<Trial> = .None,
     @std.Json(omit_empty) pub imports: Vec<Import> = [],
@@ -227,6 +229,11 @@ pub fn valid(graph: Graph, revision: i64) -> bool {
     if !graph.worker.is_empty() && !digest(graph.worker) { return false }
     if !graph.image.is_empty() && !digest(graph.image) { return false }
     if !graph.parent.is_empty() && !token(graph.parent) { return false }
+    if graph.borrowed is .Some(link) && !valid_branch_link(graph,link) { return false }
+    if graph.refresh is .Some(r) && (graph.parent.is_empty() || !valid_refresh(r) ||
+        graph.checkout.is_some() || !graph.worker.is_empty() || graph.guest.is_some() ||
+        !graph.passes.is_empty() || !graph.imports.is_empty() || graph.trial.is_some() ||
+        graph.shard.is_some() || !graph.candidate.is_empty()) { return false }
     if graph.checkout is .Some(c) {
         if !valid_checkout(c) || (c.tag.is_some() && (graph.branch_queue.is_some() || !graph.imports.is_empty())) { return false }
     }
@@ -324,7 +331,7 @@ pub fn valid(graph: Graph, revision: i64) -> bool {
             ids.push(job.id.clone())
             match job.phase {
                 .Reused { attempt } => {
-                    if !token(attempt) || graph.parent.is_empty() || !graph.passes.is_empty() ||
+                    if !token(attempt) || (graph.parent.is_empty() && graph.borrowed.is_none()) || !graph.passes.is_empty() ||
                         job.reuse.is_none() || !job.started.is_empty() || !job.finished.is_empty() ||
                         !reusable_inputs(graph, s, job) { return false }
                     let .Some(result) = job.report else { return false }
@@ -374,7 +381,7 @@ pub fn needs_snapshot(graph: Graph) -> bool {
 }
 
 pub fn admissible(graph: Graph) -> bool {
-    if !graph.parent.is_empty() || !valid(graph, 1) { return false }
+    if graph.borrowed.is_some() || !graph.parent.is_empty() || !valid(graph, 1) { return false }
     for stage in graph.stages {
         for job in stage.jobs {
             if !job.started.is_empty() || !job.finished.is_empty() || job.report.is_some() { return false }

@@ -1,0 +1,19 @@
+[Unit]
+Description=Reconcile the verified Danube main release or recover an interrupted rollout
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/danube-deploy/deploy.py
+WorkingDirectory=/root/danube-bootstrap
+UMask=0077
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+# Never let a wedged candidate block the next independent recovery pass.
+TimeoutStartSec=15min
+KillMode=control-group

@@ -145,7 +145,9 @@ priv fn verdict_source(run: Run, activation: str, reg: snapshots.Registration, m
         loaded.modules.push(module.clone())
     }
     let index = inventory ?? return false
-    if !verify_capture_proofs(proofs,check,index,mut verified) { return false }
+    if run.graph.borrowed is .Some(link) {
+        if branch_inventory(link,run.graph,false).is_none() || (try verify_attempts(proofs)).is_err() { return false }
+    } else if !verify_capture_proofs(proofs,check,index,mut verified) { return false }
     if loaded.branch_only {
         loaded.materials = .Some(BranchMaterials { check,template:reg.snapshot.clone(),module,inventory:.Some(index),verified })
     }
@@ -175,6 +177,12 @@ priv fn audit_source(run: Run, cmd: flow.Command) -> bool needs { std.sys.Fs, At
     if run.graph.guest.is_some() {
         let .Submit { source, graph, .. } = cmd else { return false }
         return guest_snapshot(source,"") == .Some(graph.clone())
+    }
+    if run.graph.borrowed is .Some(link) && branch_inventory(link,run.graph,false).is_none() { return false }
+    if run.graph.refresh is .Some(r) {
+        // Evidence reads can also observe a live child. Compare its fixed
+        // recipe prefix, not a rerun that would require terminal status.
+        return r.target == run.source && refresh_materials(r,run.graph)
     }
     if run.graph.checkout.is_none() { return true }
     // Linked reruns use the parent's original snapshot. Its initial

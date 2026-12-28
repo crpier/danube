@@ -264,7 +264,7 @@ priv fn entities(id: str, graph: flow.Graph, source: str) -> Vec<Entity> {
                 .AwaitingRetry => "awaiting_retry",
                 .Exhausted => { result = .Some("failed"); "finished" },
                 .Reused { attempt } => {
-                    reused = .Some(Origin { run_id: graph.parent.clone(), job_id: job.id.clone(), attempt_id: attempt.clone() })
+                    reused = .Some(Origin { run_id: flow.product_origin(graph), job_id: job.id.clone(), attempt_id: attempt.clone() })
                     result = .Some("succeeded")
                     "finished"
                 },

@@ -33,15 +33,21 @@ priv fn read_projection(run: str, evidence: bool) -> flow.Work needs { Channel }
 priv fn read_evidence(run: str) -> flow.Work needs { Channel } fails { Problem } {
     let work = read_projection(run,true)?
     let id = work.graph.parent.clone()
+    let child = work.source.clone()
+    let refresh = work.graph.refresh.clone()
     let seen: std.Set<str> = std.Set.new()
     let _ = seen.insert_str_view(run)
     while !id.is_empty() {
         if seen.len() >= 4096 || !seen.insert_str_view(id) { fail problem("Invalid or excessive rerun history") }
         let prior = read_projection(id,true)?
-        if prior.source != work.source || flow.conclusion(prior.graph).is_none() {
+        let linked = if refresh is .Some(r) { r.target == child && r.origin == prior.source && prior.graph.parent.is_empty() }
+            else { prior.source == child }
+        if !linked || flow.conclusion(prior.graph).is_none() {
             fail problem("Inconsistent rerun evidence")
         }
         id = prior.graph.parent.clone()
+        child = prior.source.clone()
+        refresh = prior.graph.refresh.clone()
     }
     work
 }
@@ -77,6 +83,7 @@ priv struct Status {
     supervised: bool = false,
     retained: bool = false,
     @std.Json(omit_empty) parent: str = "",
+    @std.Json(omit_empty) borrowed_from: str = "",
     @std.Json(omit_empty) checkout: Option<flow.Checkout> = .None,
     @std.Json(omit_empty) trial: Option<flow.Trial> = .None,
     @std.Json(omit_empty) imports: Vec<flow.Import> = [],
@@ -219,7 +226,7 @@ pub fn status(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Proble
                 .Exhausted => { outcome = .Some(.Failed); "finished" },
                 .Reused { attempt: id } => { outcome = .Some(.Succeeded); reused = id.clone(); "finished" },
                 .Queued => if work.source_issue.is_some() { "source_blocked" }
-                else if work.imports_blocked && (work.graph.checkout.is_none() || !work.graph.parent.is_empty()) {
+                else if work.imports_blocked && (work.graph.checkout.is_none() || !flow.product_origin(work.graph).is_empty()) {
                     "imports_blocked"
                 } else if work.graph.guest.is_some() {
                     match flow.queue_state(work) {
@@ -239,7 +246,7 @@ pub fn status(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Proble
                     if stopping || flow.draining(stage) { "stopping" }
                     else if work.source_issue.is_some() && job.container.is_empty() { "source_blocked" }
                     else if work.imports_blocked && job.container.is_empty() &&
-                        (work.graph.checkout.is_none() || !work.graph.parent.is_empty()) { "imports_blocked" }
+                        (work.graph.checkout.is_none() || !flow.product_origin(work.graph).is_empty()) { "imports_blocked" }
                     else if !job.recipe.is_empty() && job.container.is_empty() { "preparing" }
                     else { "running" }
                 },
@@ -276,7 +283,8 @@ pub fn status(args: [str]) -> u8 needs { Channel, std.sys.Stdio } fails { Proble
         queue_deadline:work.queue_deadline.clone(), queue_expired:work.graph.queue_expired.clone(),
         superseded_by:work.graph.superseded_by.clone(),
         image: work.graph.image.clone(),
-        supervised: work.graph.supervised, parent: work.graph.parent.clone(), checkout: work.graph.checkout.clone(),
+        supervised: work.graph.supervised, parent: work.graph.parent.clone(),
+        borrowed_from: if work.graph.borrowed is .Some(link) { link.run.clone() } else { "" }, checkout: work.graph.checkout.clone(),
         trial: work.graph.trial.clone(),
         retained: flow.needs_snapshot(work.graph),
         imports: work.graph.imports.clone(), candidate: work.graph.candidate.clone(), shard: work.graph.shard.clone(),

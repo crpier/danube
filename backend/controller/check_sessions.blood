@@ -303,7 +303,7 @@ priv fn claim_check(state: std.sync.Mutex<CheckSessions>, intent: flow.CheckInte
 }
 
 priv fn check_request(state: std.sync.Mutex<CheckSessions>, route: u32, req: http.Request, port: i64, browser: BrowserCheck)
-    -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
+    -> http.Response needs { PassVerifier, ControllerTimings, sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
     if browser.workspace != WEB_SESSION && req.header("content-type") != .Some("application/json") { return http.Response.status(415) }
     if !login_capacity(state,route,std.sys.Clock.now()) {
         return http.Response.status(429).with_header("Retry-After","1")
@@ -316,9 +316,9 @@ priv fn check_request(state: std.sync.Mutex<CheckSessions>, route: u32, req: htt
     // roster interval, even if the wall clock rolls back during a read.
     let opened = std.sys.Clock.wall().ns
     let started = std.sys.Clock.now()
-    // Only the read-only workspace routes can select a persistent reader.
+    // Build requests require a separate, live operator grant after device authentication.
     // Never pass a local owner directory into the signed-login path.
-    if browser.workspace >= WEB_SESSION && browser.workspace <= WEB_EVIDENCE && flow.digest(browser.session) {
+    if ((browser.workspace >= WEB_SESSION && browser.workspace <= WEB_EVIDENCE) || browser.workspace == WEB_BUILD) && flow.digest(browser.session) {
         if github_binding(browser.origin) is .Some(b) && !b.remember.is_empty() {
             let owner:Option<GithubBinding> = if b.local_owner { .Some(b.clone()) } else { .None }
             let view = check_directory(state,opened,owner) ?? return http.Response.status(503)
@@ -328,6 +328,7 @@ priv fn check_request(state: std.sync.Mutex<CheckSessions>, route: u32, req: htt
             }
         }
     }
+    if browser.workspace == WEB_BUILD { return http.Response.status(401) }
     let directory = check_directory(state,opened) ?? Directory.Closed
     let .Active { revision,roster,deadline } = directory else {
         forget_check(state,"")

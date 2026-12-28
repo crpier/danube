@@ -2,12 +2,13 @@
 # Operator-side handoff only. Never unpack, execute or promote the candidate.
 set -euo pipefail
 umask 077
-if [[ $# != 2 || ! $1 =~ ^[0-9a-f]{64}$ || $2 != /* ]]; then
-  echo 'Usage: stage-main SELF_ACTIVATION /private/existing-inbox' >&2
+if [[ $# -lt 2 || $# -gt 3 || ! ${3-self} =~ ^(self|self-v2)$ || ! $1 =~ ^[0-9a-f]{64}$ || $2 != /* ]]; then
+  echo 'Usage: stage-main SELF_ACTIVATION /private/existing-inbox [self|self-v2]' >&2
   exit 2
 fi
 bin=${DANUBE_BACKEND:?}/danube
 active=$1
+registration=${3-self}
 inbox=$2
 [[ $bin == /* && -d $inbox && ! -L $inbox && -O $inbox && $(stat -c %a "$inbox") == 700 ]]
 exec 9>"$inbox/.lock"
@@ -15,14 +16,14 @@ flock -n 9 || exit 3
 
 # The activation pin comes from the operator, not from a webhook, a build,
 # the latest run list, an artifact label or an unreviewed activation preview.
-policy=$("$bin" registration self --diff "$active" | jq -ce --arg active "$active" '
+policy=$("$bin" registration "$registration" --diff "$active" | jq -ce --arg active "$active" '
   .after | select(.activation == $active and .pipeline == "danube" and .branch == "main"
     and .github.id == 1513179002 and .github.name == "crpier/danube" and .github.connection.app > 0
     and .github.pull_request == null and .github.queue_base == null and .cron == "")')
 observe() {
-  "$bin" pushes self "$active" --tip | jq -ce --argjson policy "$policy" '
+  "$bin" pushes "$registration" "$active" --tip | jq -ce --arg registration "$registration" --argjson policy "$policy" '
     .coverage | select(.archived == false) | .verdict |
-    select(.state == "succeeded" and .definition == $policy.definition and .subject.registration == "self"
+    select(.state == "succeeded" and .definition == $policy.definition and .subject.registration == $registration
       and .subject.activation == $policy.activation and (.subject.commit | test("^[a-f0-9]{40}$")))'
 }
 verdict=$(observe) || { echo "No confirmed successful current main verdict" >&2; exit 3; }
@@ -32,6 +33,7 @@ artifact=$("$bin" status "$run" | jq -ce --argjson v "$verdict" --argjson p "$po
   select(.run == $v.run and .source == $v.source and .conclusion == "succeeded" and .retained and .image == $p.image)
   | .jobs | select((map(.id) | sort) == ["browser","danube","danube-controller","danube-evaluate","danube-report","frontend","native","package","verify"])
   | select(all(.[]; .outcome == "succeeded" and .tests.coverage == "complete" and .tests.cases == [{name:.id,result:"passed"}]))
+  | select(any(.[]; .id == "verify" and .reused_attempt == null and (.attempt | type == "string" and length > 0)))
   | map(select(.id == "package" or .id == "verify").artifact)
   | select(.[0] == .[1]) | .[0] | select(.bytes > 0 and (.digest | test("^[a-f0-9]{64}$")))')
 digest=$(jq -er .digest <<<"$artifact")
@@ -49,7 +51,7 @@ check_blob() {
   [[ ${actual%% *} == "$2" ]] || { echo "Review changed input: $1" >&2; exit 2; }
 }
 check_blob web/package-lock.json c224283b914e7e23556e91df0d55c029c38fc8cf59579bb65b4eddca78519c07
-check_blob danube/pipelines/danube.blood f611be705d2e8f3169b284d2ff1ff00b105df6355c3c8aece00e3541d2b67258
+check_blob danube/pipelines/danube.blood 3c9ba12ade088f0eb7b29389b1de2cb88893cb1969cc52de1dd956d2ad712cc8
 fixed=$(jq -er '[.files[] | select(.fixed)] | select(length > 0) | .[] | [.path,.digest] | @tsv' <<<"$policy")
 while IFS=$'\t' read -r path pin; do check_blob "$path" "$pin"; done <<<"$fixed"
 
@@ -70,7 +72,9 @@ else
   verify "$stage"
   printf '%s\n' "$receipt" >"$stage/receipt.json"
   [[ $(observe) == "$verdict" ]] || { echo 'Main changed while staging' >&2; exit 3; }
+  sync -f "$stage"
   mv -T -- "$stage" "$dest"
+  sync -f "$inbox"
   trap - EXIT
 fi
 printf '%s\n' "$dest"

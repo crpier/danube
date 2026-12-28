@@ -123,7 +123,7 @@ priv fn disposition(tx: sql.Tx, id: str, graph: flow.Graph, job: flow.Job)
     let .Some(file) = report.artifact else { fail sql.Error.Decode }
     match job.phase {
         .Finished { outcome: .Succeeded, attempt } => custody(tx, id, job.id, attempt, file)?,
-        .Reused { attempt } => custody(tx, graph.parent, job.id, attempt, file)?,
+        .Reused { attempt } => custody(tx, flow.product_origin(graph), job.id, attempt, file)?,
         _ => fail sql.Error.Decode,
     }
 }

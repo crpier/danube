@@ -43,6 +43,8 @@ assert(
   !runDurations.safeParse({ run, revision: 3, milliseconds: 984000, stages: [], jobs: [interval, interval] })
     .success,
 )
+const review = history.items.find((row) => row.tip.run === "review")
+Object.assign(review.jobs[0].status, { state: "reused", attempt: null })
 const topic = past(17, "earlier")
 topic.branch = topic.graph.branch = "feature/test"
 const browser = await launchChromium(chromium)
@@ -100,11 +102,13 @@ try {
               run: body.durations,
               revision: 3,
               milliseconds: 984000,
-              jobs: [interval, { job: "test", milliseconds: 873000, active: false }],
+              jobs: [interval, { job: "test", milliseconds: 873000, active: false }].filter(
+                (j) => body.durations !== "review" || j.job !== "build",
+              ),
               stages: [
                 { first: "build", milliseconds: 63000, active: false },
                 { first: "test", milliseconds: 900000, active: false },
-              ],
+              ].filter((s) => body.durations !== "review" || s.first !== "build"),
             })
           if (body.read.kind === "jobs")
             return respond({
@@ -172,8 +176,16 @@ try {
         await tabs.locator('[aria-current="page"]').filter({ hasText: "Main" }).waitFor()
         await select("Pull requests")
         assert.deepEqual(await rows.locator("strong").allTextContents(), ["#19", "#18"])
+        await rows.first().getByText("Reused", { exact: true }).last().waitFor()
         await rows.first().click()
         await page.locator(".history-back").waitFor()
+        await page.locator(".node .job-time").first().waitFor()
+        assert.deepEqual(await page.locator(".node .job-time").allTextContents(), ["14m 33s"])
+        await page.locator(".graph .node").filter({ hasText: "Reused" }).click()
+        await page.locator(".inspector").getByText(/did not run here/).waitFor()
+        assert.equal(await page.locator(".inspector button:not(.dismiss)").count(), 0)
+        await page.goBack()
+        await page.locator(".inspector").waitFor({ state: "hidden" })
         await page.goBack()
         await tabs.locator('[aria-current="page"]').filter({ hasText: "Pull requests" }).waitFor()
         await select("Other branches")

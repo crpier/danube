@@ -12,7 +12,7 @@ priv const WEB_SIGN_IN: u32 = 119
 priv const WEB_RETRY: u32 = 120
 
 priv fn workspace_route(route: u32) -> bool {
-    route >= WEB_SESSION && route <= WEB_SIGN_IN
+    (route >= WEB_SESSION && route <= WEB_SIGN_IN) || route == WEB_BUILD
 }
 
 @derive(std.Json)
@@ -41,7 +41,7 @@ priv fn workspace_headers(route:u32, req:http.Request, host:str, origin:str) -> 
 }
 
 priv fn workspace_request(state: std.sync.Mutex<CheckSessions>, route:u32, req:http.Request, host:str, origin:str, port:i64)
-    -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
+    -> http.Response needs { PassVerifier, ControllerTimings, sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
     if !workspace_headers(route,req,host,origin) { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(res) { return res }
     if route != WEB_SESSION {
@@ -187,6 +187,7 @@ priv struct DashboardGraph {
 }
 @derive(std.Json)
 priv struct LatestJobs {
+    @std.Json(omit_empty) build:Option<BuildOffer> = .None,
     run:str, jobs:Vec<LatestJob> = [],
     @std.Json(omit_empty) graph:Option<DashboardGraph> = .None,
     @std.Json(omit_empty) history:Option<PipelineHistory> = .None,
@@ -250,6 +251,9 @@ priv fn latest_evidence(state:std.sync.Mutex<CheckSessions>, reader:SignedCheck,
         }
         if dashboard {
             page.graph = dashboard_graph(run.graph,page.jobs)
+            if q.overview && page.graph.is_some() && q.durations.is_empty() && owner > 0 {
+                page.build = build_offer(reader,roster,owner,validator,run)?
+            }
             if q.overview && page.graph is .Some(visible) {
                 let graph = visible.clone()
                 graph.context = dashboard_context(run,roster,reader.login)

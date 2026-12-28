@@ -488,6 +488,7 @@ priv fn cli(args: Vec<str>) -> u8
         args[0] == "request-check" || args[0] == "deliver-check" ||
         args[0] == "deliver" || args[0] == "deliver-import" || args[0] == "delivery" || args[0] == "verdict" || args[0] == "tick" || args[0] == "schedule" ||
         args[0] == "registration" || args[0] == "pause" || args[0] == "unpause" || args[0] == "github-check") { return registration(args)? }
+    if !args.is_empty() && args[0] == "compare-inputs" { return compare_inputs(args)? }
     if !args.is_empty() && args[0] == "rerun" { return rerun(args)? }
     if !args.is_empty() && args[0] == "logs" {
         if args.len() >= 3 && args[2] == "--follow" { return follow_logs(args)? }
@@ -677,6 +678,9 @@ priv fn cli(args: Vec<str>) -> u8
             for item in stage.tasks { if item.scratch is .Some(image) { images.push(image.clone()) } }
         }
         let report = Explanation {
+            comparison:if options.compare.is_empty() { .None } else {
+                .Some(preview_inputs(options.compare,source,snap)?)
+            },
             preview_id:if options.record_preview {
                 record_preview(args,proposal,.Planned,source,.Some(snapshots.preview_evidence(snap)))?
             } else { "" },
@@ -722,7 +726,11 @@ priv fn cli(args: Vec<str>) -> u8
         let key = if !options.key.is_empty() { options.key.clone() }
             else if !options.from_check.is_empty() { "wheel-$source" }
             else { uuid.text() }
-        let receipt = send(.Submit { key, source: source.clone(), graph: initial })?
+        let receipt = if options.reuse_from.is_empty() {
+            send(.Submit { key, source:source.clone(), graph:initial })?
+        } else {
+            incremental_check(key,options.reuse_from,source,snap,options.enqueue)?
+        }
         if options.enqueue {
             std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? fail problem("Cannot print queue receipt")
             return 0

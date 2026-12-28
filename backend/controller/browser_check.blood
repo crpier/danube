@@ -32,7 +32,7 @@ priv fn browser_headers(req: http.Request, host: str, origin: str) -> bool {
 }
 
 priv fn browser_request(state: std.sync.Mutex<CheckSessions>, meta: http.RequestMeta, req: http.Request, host: str, origin: str, port: i64)
-    -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
+    -> http.Response needs { PassVerifier, ControllerTimings, sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, AttemptVerifier, http.SseHub } {
     if workspace_route(meta.route_id) { return workspace_request(state,meta.route_id,req,host,origin,port) }
     if !browser_headers(req,host,origin) { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(res) { return res }

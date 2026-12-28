@@ -88,7 +88,8 @@ priv struct Recorded {
 }
 
 priv fn decode_record(row: Recorded) -> flow.Command fails { sql.Error } {
-    let cmd = std.json.decode<flow.Command>(row.command) ?? fail sql.Error.Decode
+    if row.revision != 1 && row.command.starts_with(r#"{"reuse":"#) { fail sql.Error.Decode }
+    let cmd = stored_request(row.command)?
     if !flow.valid_command(cmd) || flow.request_key(cmd) != row.request_key { fail sql.Error.Decode }
     cmd
 }
@@ -196,19 +197,21 @@ priv fn replay_records(tx: sql.Tx, run: Run, rows: [Recorded], policy: flow.Flee
                 }
                 if !c.queue_base.is_empty() && !group_receipt(tx,run)? { fail sql.Error.Decode }
             }
-            graph.clone()
+            linked_start(tx,run,rows[0].command,graph)?
         },
-        .Rerun { parent, revision, source, selected, supervised, .. } => {
+        .Rerun { parent, revision, source, selected, supervised, refresh, .. } => {
             let .Some(prior) = load(tx, parent)? else { fail sql.Error.Decode }
-            if source != run.source || prior.source != source || prior.revision != revision ||
+            if source != run.source || !same_lineage(prior.source,source,refresh) || prior.revision != revision ||
                 prior.number >= run.number || flow.conclusion(prior.graph).is_none() { fail sql.Error.Decode }
-            flow.rerun(parent, prior.graph, selected, supervised) ?? fail sql.Error.Decode
+            flow.rerun(parent, prior.graph, selected, supervised,refresh) ?? fail sql.Error.Decode
         },
         _ => fail sql.Error.Decode,
     }
     let worker = !(admission is .Start { .. })
     if !flow.trial_period(policy,initial) { fail sql.Error.Decode }
-    let proofs: Vec<HostProof> = []
+    let proofs: Vec<HostProof> = if initial.borrowed is .Some(link) {
+        branch_proofs(tx,link,run.number,rows[0].sequence,policy)?
+    } else { [] }
     let reservations = 0i64
     let original = flow.placement_at(policy,initial,rows[0].sequence)
     if policy.generation.is_empty() && !flow.permits_graph(policy,initial) { fail sql.Error.Decode }

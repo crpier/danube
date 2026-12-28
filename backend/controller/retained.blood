@@ -54,6 +54,7 @@ priv fn fresh_snapshot(id: str, checked: Option<RenewalBytes>) -> bool needs { s
 priv fn retained_preparation(source: str, graph: flow.Graph, preparation: Option<SourceCheck>, mut prior: LeaseCapture,
     origin: Option<RenewalBytes> = .None, template: Option<RenewalBytes> = .None) -> Option<flow.SourceIssue>
     needs { std.sys.Fs, AttemptVerifier } {
+    if graph.refresh is .Some(r) && r.target != source { return .Some(.Snapshot) }
     if !flow.needs_snapshot(graph) || graph.guest.is_some() {
         if preparation.is_some() { return .Some(.Snapshot) }
         return .None

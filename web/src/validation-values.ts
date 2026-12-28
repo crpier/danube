@@ -73,6 +73,11 @@ export const status = z
     }
   })
 
+// A borrowed success satisfies dependencies, but isn't a pass executed here.
+export function jobResult(job: Pick<z.output<typeof status>, "state" | "outcome">) {
+  return job.state === "reused" ? job.state : (job.outcome ?? job.state)
+}
+
 export const signedCheck = z
   .strictObject({
     verdict: z.union([verdict, missing]),
@@ -250,7 +255,17 @@ const historyPage = z
       new Set(items.map((r) => r.tip.run)).size === items.length &&
       (!before || items.at(-1)?.number === before),
   )
-export const latestJobs = runJobs.safeExtend({ history: historyPage.optional() })
+const buildGrant = z.strictObject({ key: digest, jobs: z.array(token).max(16) })
+export const latestJobs = runJobs
+  .safeExtend({ history: historyPage.optional(), build: buildGrant.optional() })
+  .refine(
+    ({ build, jobs }) =>
+      !build ||
+      (new Set(build.jobs).size === build.jobs.length &&
+        build.jobs.every((id) => jobs.some((j) => j.status.job === id))),
+  )
+const runId = z.uuid().lowercase()
+export const buildReceipt = z.strictObject({ run: runId, parent: runId }).refine((r) => r.run !== r.parent)
 export type PastRun = z.output<typeof pastRun>
 export type LatestJobs = z.output<typeof latestJobs>
 
@@ -297,7 +312,7 @@ const publishedCheck = z
           job: token,
           state: z.enum(["finished", "cancelled", "blocked", "reused"]),
           outcome: status.shape.outcome,
-        }),
+        }).refine((j) => j.state !== "reused" || j.outcome === "succeeded"),
       )
       .min(1)
       .max(16),

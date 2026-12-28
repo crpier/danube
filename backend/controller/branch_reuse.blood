@@ -1,0 +1,197 @@
+namespace controller
+
+/// Controller-only journal envelope. A client can submit only the ordinary
+/// unmodified graph. A repeated provider delivery compares the same request,
+/// even after a grant changes or the source worker is withdrawn.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BorrowRecord { reuse: flow.BranchLink, request: flow.Command }
+
+priv fn stored_request(raw: str) -> flow.Command fails { sql.Error } {
+    if raw.starts_with(r#"{"reuse":"#) {
+        let entry = std.json.decode<BorrowRecord>(raw) ?? fail sql.Error.Decode
+        if !(entry.request is .Submit { .. }) || std.json.encode(entry) != raw { fail sql.Error.Decode }
+        return entry.request.clone()
+    }
+    std.json.decode<flow.Command>(raw) ?? fail sql.Error.Decode
+}
+
+priv fn branch_grant(graph: flow.Graph) -> Option<flow.BranchGrant> needs { std.sys.Fs } {
+    let c = graph.checkout ?? return .None
+    if !flow.digest(c.activation) { return .None }
+    if graph.worker.is_empty() || graph.branch_queue.is_some() { return .None }
+    let bytes = statefiles.private_bytes("branch-reuse.json",8192) ?? return .None
+    let raw = bytes.into_str() ?? return .None
+    let grant = matching_grant(raw,graph) ?? return .None
+    let head = registration_head(c.registration) ?? return .None
+    if flow.reading_period(head,c.activation) != .Some(0u64) { return .None }
+    .Some(grant)
+}
+
+/// No implicit parent-to-pull inheritance. Duplicate activation policies are
+/// ambiguous even if one of them would not authorize this worker.
+priv fn matching_grant(raw: str, graph: flow.Graph) -> Option<flow.BranchGrant> {
+    let grants: Vec<flow.BranchGrant> = if (try std.json.decode<flow.BranchGrant>(raw)) is .Ok(single) {
+        [single.clone()]
+    } else { std.json.decode<Vec<flow.BranchGrant>>(raw) ?? return .None }
+    if grants.len() > 16 { return .None }
+    let seen: Vec<str> = []
+    let selected: Option<flow.BranchGrant> = .None
+    for grant in grants {
+        if seen.contains(grant.activation) || !flow.token(grant.registration) || !flow.digest(grant.activation) ||
+            !flow.digest(grant.worker) || !flow.digest(grant.generation) || grant.revision == 0 || grant.revision > 128 ||
+            grant.after < 0 { return .None }
+        seen.push(grant.activation.clone())
+        if flow.eligible_branch(graph,grant) { selected = .Some(grant.clone()) }
+    }
+    selected
+}
+
+/// The producer was admitted and completed under this exact approval
+/// revision. An intervening withdrawal/regrant or restore cannot match.
+priv fn same_approval(fleet: flow.Fleet, grant: flow.BranchGrant, start: i64, end: i64) -> bool {
+    if fleet.generation != grant.generation || grant.revision == 0 || grant.revision > fleet.history.len() ||
+        start <= fleet.history[grant.revision-1].after_transition || end < start { return false }
+    if grant.revision < fleet.history.len() && fleet.history[grant.revision].after_transition < end { return false }
+    let target = flow.approval_at(fleet,grant.worker,start) ?? return false
+    !target.signature.is_empty() && !target.launch_key.is_empty()
+}
+
+priv fn direct_branch(tx: sql.Tx, link: flow.BranchLink, before: i64) -> Run needs { sql.Db } fails { sql.Error } {
+    // Reject links before loading any further projection. No recursive
+    // lookups, including for a corrupted cycle in a persisted graph.
+    let id = link.run
+    let row = tx.query_one<Stored>(sql"SELECT id,number,source,started,revision,graph,active FROM runs WHERE id=$id")?
+    let graph = std.json.decode<flow.Graph>(row.graph) ?? fail sql.Error.Decode
+    if row.active != 0 || row.number >= before || row.number <= link.grant.after || row.revision != link.revision ||
+        row.source != link.refresh.origin || graph.borrowed.is_some() || !flow.eligible_branch(graph,link.grant) ||
+        !flow.valid(graph,row.revision) || flow.conclusion(graph) != .Some(.Succeeded) { fail sql.Error.Decode }
+    Run { id:row.id,number:row.number,source:row.source,revision:row.revision,graph,started:row.started }
+}
+
+priv fn linked_start(tx: sql.Tx, current: Run, raw: str, first: flow.Graph) -> flow.Graph needs { sql.Db } fails { sql.Error } {
+    let .Some(link) = current.graph.borrowed else {
+        if raw.starts_with(r#"{"reuse":"#) { fail sql.Error.Decode }
+        return first.clone()
+    }
+    let entry = std.json.decode<BorrowRecord>(raw) ?? fail sql.Error.Decode
+    if entry.reuse != link || link.refresh.target != current.source { fail sql.Error.Decode }
+    let origin = direct_branch(tx,link,current.number)?
+    let expected = flow.borrow_branch(first,origin.graph,link) ?? fail sql.Error.Decode
+    if !keeps_admission(expected,current.graph) { fail sql.Error.Decode }
+    for s in 0..expected.stages.len() {
+        for j in 0..expected.stages[s].jobs.len() {
+            let a = expected.stages[s].jobs[j]
+            let b = current.graph.stages[s].jobs[j]
+            if (a.phase is .Reused { .. } || b.phase is .Reused { .. }) && a != b { fail sql.Error.Decode }
+        }
+    }
+    expected
+}
+
+/// Replay the original independently. Never infer execution evidence from a
+/// copied report. The complete direct journal precedes the new admission.
+priv fn branch_proofs(tx: sql.Tx, link: flow.BranchLink, before: i64, sequence: i64, fleet: flow.Fleet)
+    -> Vec<HostProof> needs { sql.Db } fails { sql.Error } {
+    let old = direct_branch(tx,link,before)?
+    let rows = journal_rows(tx,old)?
+    if rows[rows.len()-1].sequence >= sequence || !same_approval(fleet,link.grant,rows[0].sequence,sequence) ||
+        policy_for_run(tx,old.number)?.generation != fleet.generation { fail sql.Error.Decode }
+    let replay = replay_records(tx,old,rows,fleet,report_boundary(tx)?,false,.History)?
+    let .Submit { graph, .. } = replay.admission else { fail sql.Error.Decode }
+    if !keeps_admission(graph,old.graph) { fail sql.Error.Decode }
+    replay.proofs
+}
+
+/// Check both complete captures with their own original Git subjects. This
+/// is also the historical path: no current mutable grant is needed for audit.
+priv fn branch_inventory(link: flow.BranchLink, graph: flow.Graph, from_origin: bool)
+    -> Option<snapshots.MaterialIndex> needs { std.sys.Fs, AttemptVerifier } {
+    let a = verify_template(link.refresh.origin) ?? return .None
+    let b = verify_template(link.refresh.target) ?? return .None
+    let left = snapshots.submission(a,.Supervised) ?? return .None
+    let right = snapshots.submission(b,.Supervised) ?? return .None
+    if !flow.eligible_branch(left,link.grant) || !flow.eligible_branch(right,link.grant) ||
+        !(if from_origin { left == graph } else { keeps_admission(right,graph) }) { return .None }
+    let c = left.checkout ?? return .None
+    let d = right.checkout ?? return .None
+    let data = object(c.activation) ?? return .None
+    let reg = activation_record(c.registration,data.into_str() ?? return .None) ?? return .None
+    if !matches_capture(reg,c,a,flow.validator_digest(left)) || !matches_capture(reg,d,b,flow.validator_digest(right)) ||
+        snapshots.branch_changes(a,b) != .Some(link.refresh.changed.clone()) { return .None }
+    snapshots.material_index(a,false)
+}
+
+@derive(Eq)
+priv struct BranchChoice { graph: flow.Graph, inputs: CheckedImports }
+
+priv fn choose_branch(first: flow.Graph, source: str) -> Option<BranchChoice>
+    needs { sql.Db, std.sys.Fs, AttemptVerifier } fails { sql.Error } {
+    let grant = branch_grant(first) ?? return .None
+    let after = grant.after
+    let pattern = "%\"activation\":\"${grant.activation}\"%"
+    let keys = sql.tx { mut tx: sql.Tx =>
+        tx.query_as<RunKey>(sql"SELECT id FROM (SELECT id,number,active,graph FROM runs WHERE number>$after ORDER BY number DESC LIMIT 64) WHERE active=0 AND graph LIKE $pattern ORDER BY number DESC LIMIT 16")?
+    }?
+    let b = captured_inputs(source) ?? return .None
+    for key in keys {
+        let .Some(old) = read_run(key.id)? else { continue }
+        if old.graph.borrowed.is_some() || !flow.eligible_branch(old.graph,grant) || old.source == source ||
+            flow.conclusion(old.graph) != .Some(.Succeeded) { continue }
+        let a = captured_inputs(old.source) ?? continue
+        let changed = snapshots.branch_changes(a,b) ?? continue
+        let link = flow.BranchLink { run:old.id.clone(),revision:old.revision,grant:grant.clone(),
+            refresh:flow.Refresh { origin:old.source.clone(),target:source.clone(),changed } }
+        let graph = flow.borrow_branch(first,old.graph,link) ?? continue
+        let .Some(inputs) = retained_inputs(graph)? else { continue }
+        if check_origins(inputs) { return .Some(BranchChoice { graph,inputs }) }
+    }
+    .None
+}
+
+/// Recompute the decision inside the admission writer. Prior evidence,
+/// signed placement, custody and the child graph must all remain identical.
+priv fn admit_branch(tx: sql.Tx, first: flow.Graph, cmd: flow.Command, fresh: str, source: str,
+    now: str, permit: Option<SharePermit>, choice: Option<BranchChoice>) -> Decision needs { sql.Db } fails { sql.Error } {
+    let .Some(checked) = choice else { return admit(tx,first,cmd,fresh,source,now,permit)? }
+    let link = checked.graph.borrowed ?? return .Conflict
+    let old = direct_branch(tx,link,std.i64.MAX)?
+    if source != link.refresh.target || flow.borrow_branch(first,old.graph,link) != .Some(checked.graph.clone()) ||
+        !imports_confirmed(tx,checked.graph,.Imports(checked.inputs.clone()))? { return .Conflict }
+    admit(tx,checked.graph,cmd,fresh,source,now,permit)?
+}
+
+priv fn origin_check(link: flow.BranchLink, first: flow.Graph) -> SourceCheck {
+    SourceCheck { source:link.refresh.origin.clone(),checkout:first.checkout.clone(),worker:first.worker.clone(),
+        image:first.image.clone(),observed:flow.Workspace {} }
+}
+
+priv fn live_branch_inputs(link: flow.BranchLink, first: flow.Graph, proofs: [HostProof]) -> bool
+    needs { std.sys.Fs, AttemptVerifier } {
+    if branch_grant(first) != .Some(link.grant.clone()) { return false }
+    let index = branch_inventory(link,first,true) ?? return false
+    let verified: Vec<HostProof> = []
+    verify_capture_proofs(proofs,origin_check(link,first),index,mut verified)
+}
+
+test "a branch policy binds one worker and activation, with no ambiguous or malformed siblings" {
+    let pin = std.text.repeat("a",64)
+    let other = std.text.repeat("b",64)
+    let grant = flow.BranchGrant {registration:"main",activation:pin.clone(),worker:pin.clone(),
+        generation:other.clone(),revision:1,after:0}
+    let graph = flow.example()
+    graph.supervised = true
+    graph.worker = pin.clone()
+    graph.checkout = .Some(flow.Checkout {registration:"main",activation:pin.clone(),branch:"main",
+        definition:std.text.repeat("a",40),subject:std.text.repeat("b",40)})
+    let raw = std.json.encode(grant)
+    assert matching_grant(raw,graph) == .Some(grant.clone())
+    assert matching_grant("[$raw,$raw]",graph).is_none()
+    assert matching_grant("[$raw,{}]",graph).is_none()
+    grant.activation = other.clone()
+    let sibling = std.json.encode(grant)
+    assert matching_grant(sibling,graph).is_none()
+    assert matching_grant("[$sibling,$raw]",graph).is_some()
+    graph.worker = other.clone()
+    assert matching_grant(raw,graph).is_none()
+}

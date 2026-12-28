@@ -31,7 +31,7 @@ permissions before enabling it. Set its callback to exactly
 The provider discards its user token after `/user`. The controller consumes
 one assertion within a minute. Without persistence, the controller retains
 up to 16 sessions in memory for at most 12 hours or until restart, subject
-to the earlier roster deadline. GitHub sessions are read-only and separate
+to the earlier roster deadline. GitHub sessions are read-only by default and separate
 from signed SSH history and signed-session listings.
 
 ## Remember this browser
@@ -164,3 +164,38 @@ controls. Existing aggregate-only configurations must opt in explicitly.
 Remove the file **before** making a repository private; the controller does
 not query GitHub for visibility changes. Removing the file stops new reads,
 not copies of previously published information.
+
+
+### Owner-only manual builds
+
+Neither GitHub sign-in, `local_owner`, nor dashboard history allows a build by
+itself. To opt in on a personal installation, review the account and validator
+and install a **separate** `dashboard-builds.json` in private controller state
+(mode 0600, max 4096 bytes). This grants full reruns plus the listed selective
+job starts. Example with placeholders, not an activation command:
+
+```json
+{"user":123,"installation":"INSTALLATION","generation":"initial","roster":"ROSTER","validator":{"registration":"ci","activation":"ACTIVATION"},"worker":"WORKER_PIN","jobs":["frontend","browser","verify"]}
+```
+
+Use the installation recovery generation (`initial` before a restore), exact
+worker pin (empty for local execution) and an empty jobs array for full builds
+only. The owner must follow the exact branch and have listed access to every
+job recipe. Configure owner history separately for links to new runs. Before
+adding write access, revoke outstanding devices and rotate the remember epoch
+if any prior session should not receive the new access. Remove the build grant
+to disable new starts. This does not cancel already accepted work.
+
+Expose only the exact workspace POST `/api/v1/check/build` through the HTTPS
+proxy. The browser sends the displayed subject, original UUID, offer key and
+job (empty for a full build). A new request must still match the latest
+**admitted** branch check. It does not fetch another SHA or start arbitrary
+commands. The controller checks placement and retained evidence through the
+ordinary supervised rerun path. A placement restricted to original validation
+cannot run a rerun; don't relax its grant to make the button appear. While a
+build is active the offer disappears. Repeating an accepted request returns
+its original receipt rather than starting another run. Reruns never publish a
+replacement GitHub verdict or authorize deployment.
+
+Test with `node checks/check-login.mjs --manual-builds` in the same disposable
+fixture environment as `--github-sessions`.

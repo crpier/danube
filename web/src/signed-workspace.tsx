@@ -8,6 +8,7 @@ import {
   activity,
   linkedCheck,
   matchesLink,
+  jobResult,
   latestJobs,
   type LatestJobs,
   validateActivity,
@@ -150,7 +151,7 @@ export function SignedWorkspace(p: {
               {(job) => (
                 <section>
                   <p class="signed-job">
-                    {job().job} · {label(job().outcome ?? job().state)}
+                    {job().job} · {label(jobResult(job()))}
                   </p>
                   <For
                     each={[job().previous, job().state === "finished" ? job().attempt : null].filter(
@@ -333,7 +334,7 @@ function LatestJobList(p: { source: Source; signal: AbortSignal; org: string; ti
               return (
                 <section>
                   <h3 class="signed-job">
-                    {job().job} · {label(job().outcome ?? job().state)}
+                    {job().job} · {label(jobResult(job()))}
                   </h3>
                   <For
                     each={[job().previous, job().state === "finished" ? job().attempt : null].filter(

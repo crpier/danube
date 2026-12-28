@@ -1,6 +1,9 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js"
+import type { JSX } from "@solidjs/web"
+import type { readDeployments } from "./deployments"
 import { Badge, Dot, Icon, label } from "./ui"
 import {
+  jobResult,
   latestJobs,
   runDurations,
   type DashboardTip as Tip,
@@ -84,7 +87,7 @@ type Reader = { source: Source; guest: boolean; signal: AbortSignal; views: Timi
 function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: boolean }) {
   const status = (id: string) => {
     const j = p.row.jobs.find((j) => j.status.job === id)!.status
-    return j.outcome ?? j.state
+    return jobResult(j)
   }
   const state = (ids: string[]) => {
     const states = ids.map(status)
@@ -100,8 +103,9 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
       "blocked",
     ])
       if (states.some((s) => s === name)) return name
-    return "succeeded"
+    return states.every((s) => s === "reused") ? "reused" : "succeeded"
   }
+  const notRun = (state: string) => state === "reused" || state === "blocked"
   const time = (ms?: number) => (ms === undefined ? "—" : ms < 1000 ? `${ms}ms` : elapsed(ms))
   return (
     <span class="stage-strip">
@@ -111,6 +115,10 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
           const result = () => state(s().nodes.map((n) => n.id))
           const span = () => p.timing?.stages.find((t) => t.first === first())
           const jobTime = (id: string) => time(p.timing?.jobs?.find((j) => j.job === id)?.milliseconds)
+          const describe = (id: string) => {
+            const state = status(id)
+            return `${id} · ${label(state)}` + (notRun(state) ? "" : ` · ${jobTime(id)}`)
+          }
           return (
             <span
               class="stage-stop"
@@ -120,7 +128,7 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
                 p.expanded
                   ? undefined
                   : s()
-                      .nodes.map((n) => `${n.id} · ${label(status(n.id))} · ${jobTime(n.id)}`)
+                      .nodes.map((n) => describe(n.id))
                       .join("\n")
               }
             >
@@ -138,11 +146,11 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
                   (span() && time(span()!.milliseconds) !== jobTime(first()))
                 }
               >
-                <span class="strip-time" data-pending={p.pending && result() !== "blocked" ? "" : undefined}>
-                  {span()
-                    ? time(span()!.milliseconds)
-                    : result() === "blocked"
-                      ? "Blocked"
+                <span class="strip-time" data-pending={p.pending && !notRun(result()) ? "" : undefined}>
+                  {notRun(result())
+                    ? label(result())
+                    : span()
+                      ? time(span()!.milliseconds)
                       : p.pending
                         ? "…"
                         : time()}
@@ -165,9 +173,9 @@ function Strip(p: { row: PastRun; timing?: Timing; pending: boolean; expanded: b
                           </span>
                           <span
                             class="job-elapsed"
-                            data-pending={p.pending && outcome() !== "blocked" ? "" : undefined}
+                            data-pending={p.pending && !notRun(outcome()) ? "" : undefined}
                           >
-                            {outcome() === "blocked" ? "Blocked" : jobTime(id())}
+                            {notRun(outcome()) ? label(outcome()) : jobTime(id())}
                           </span>
                         </span>
                       )
@@ -506,10 +514,89 @@ function RunTime(p: { context: NonNullable<Graph["context"]>; pending: boolean }
     </div>
   )
 }
+function Deployments(p: { source: Source; signal: AbortSignal }) {
+  const [data, setData] = createSignal<Awaited<ReturnType<typeof readDeployments>>>()
+  let dialog!: HTMLDialogElement
+  onSettled(() => {
+    const read = p.source.deployments
+    if (!read) return
+    if (!document.head.querySelector('meta[name="danube-deployments"][content="1"]')) return
+    const request = new AbortController()
+    const signal = AbortSignal.any([p.signal, request.signal])
+    let timer: ReturnType<typeof setTimeout>
+    const refresh = async () => {
+      const value = await read(signal).catch(() => undefined)
+      if (signal.aborted) return
+      // Don't change a snapshot while someone is reading it.
+      if (!dialog?.open) setData(value)
+      timer = setTimeout(refresh, 60000)
+    }
+    void refresh()
+    return () => {
+      clearTimeout(timer)
+      request.abort()
+    }
+  })
+  return (
+    <Show when={data()}>
+      {(snapshot) => (
+        <>
+          <button
+            class="deployment-link"
+            aria-haspopup="dialog"
+            title="Deployment history"
+            onClick={() => dialog.showModal()}
+          >
+            Live <code>{snapshot().current.slice(0, 8)}</code>
+          </button>
+          <dialog
+            class="deployments"
+            aria-label="Deployment history"
+            ref={(el) => {
+              dialog = el
+            }}
+          >
+            <div class="title">
+              <h2>Deployment history</h2>
+              <button class="plain dismiss" aria-label="Close" onClick={() => dialog.close()}>
+                <Icon name="close" />
+              </button>
+            </div>
+            <p>
+              Current <code>{snapshot().current}</code>
+            </p>
+            <ol>
+              <For each={snapshot().events} fallback={<li>No deployments recorded.</li>}>
+                {(row) => (
+                  <li>
+                    <strong>{row.state === "deployed" ? "Deployed" : "Rolled back"}</strong>{" "}
+                    <code title={row.commit}>{row.commit.slice(0, 8)}</code>
+                    <Show when={row.state === "rolled_back"}>
+                      {" "}
+                      to <code title={row.current}>{row.current.slice(0, 8)}</code>
+                    </Show>
+                    <div>
+                      {row.kind === "workspace" ? "Workspace" : "Full"} ·{" "}
+                      <time datetime={row.at}>{row.at.slice(0, 19).replace("T", " ")} UTC</time>
+                    </div>
+                  </li>
+                )}
+              </For>
+            </ol>
+          </dialog>
+        </>
+      )}
+    </Show>
+  )
+}
+
 export function OverviewCard(p: {
+  source: Source
+  signal: AbortSignal
   tip: Tip
   title: string
   page?: LatestJobs
+  actions?: JSX.Element
   unavailable: boolean
   inspect: boolean
   retry: () => void
@@ -536,7 +623,7 @@ export function OverviewCard(p: {
   const counts = () => {
     const totals = new Map<string, number>()
     for (const job of jobs()) {
-      const state = job.outcome ?? job.state
+      const state = jobResult(job)
       totals.set(state, (totals.get(state) ?? 0) + 1)
     }
     return [...totals]
@@ -550,6 +637,9 @@ export function OverviewCard(p: {
           <a href={p.page?.history ? runsHref(p.tip) : link()}>{p.title}</a>
         </h2>
         <span>{context()?.repository}</span>
+        <Show when={context()?.repository === "crpier/danube" && context()?.pipeline === "danube"}>
+          <Deployments source={p.source} signal={p.signal} />
+        </Show>
         <Show when={p.page?.history}>
           <a class="button" href={runsHref(p.tip)}>
             All runs <Icon name="right" />
@@ -619,7 +709,7 @@ export function OverviewCard(p: {
           <nav class="job-links" aria-label={`${p.title} jobs`}>
             <For each={jobs()} keyed={(j) => j.job}>
               {(j) => {
-                const state = () => j().outcome ?? j().state
+                const state = () => jobResult(j())
                 return (
                   <a
                     href={`${link()}/job/${j().job}`}
@@ -631,12 +721,14 @@ export function OverviewCard(p: {
                       <Dot state={state()} />
                     </Show>
                     {j().job}
+                    {state() === "reused" ? " · Reused" : ""}
                   </a>
                 )
               }}
             </For>
           </nav>
         </Show>
+        {p.actions}
       </div>
       <Show when={p.page?.history}>
         <h3>Recent runs</h3>

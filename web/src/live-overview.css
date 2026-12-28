@@ -909,3 +909,71 @@
     gap: 4px;
   }
 }
+.live-dashboard .deployment-link {
+  color: var(--accent);
+  font-size: 13px;
+  min-height: 28px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.live-dashboard .deployments {
+  width: min(460px, 92vw);
+  overflow-wrap: anywhere;
+}
+.live-dashboard .deployments ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.live-dashboard .deployments li {
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+.live-dashboard .deployments li div {
+  margin-top: 4px;
+  color: var(--sub);
+  font-size: 13px;
+}
+
+.live-dashboard .build-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.live-dashboard .build-job {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.live-dashboard .build-job select {
+  min-width: 0;
+  max-width: 18ch;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: 13px var(--mono);
+  color: var(--ink);
+  background: var(--bg);
+}
+.live-dashboard .build-actions > span {
+  color: var(--sub);
+  min-width: 0;
+}
+.live-dashboard .build-actions code {
+  display: block;
+  overflow-wrap: anywhere;
+  font: 12px var(--mono);
+}
+.live-dashboard .build-actions strong {
+  flex-basis: 100%;
+}
+.live-dashboard .build-actions a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

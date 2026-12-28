@@ -6,6 +6,7 @@ import { Badge, DanubeMark, Dot, Icon, label } from "./ui"
 import { DependencyGraph, layout } from "./run"
 import { edgeState } from "./edge-state"
 import {
+  jobResult,
   runDurations,
   linkedCheck,
   matchesLink,
@@ -32,6 +33,8 @@ import {
   type RunSource,
   sourcePath,
 } from "./live-overview"
+import { BuildActions, createBuilds } from "./live-build"
+import type { JSX } from "@solidjs/web"
 import { Evidence } from "./signed-evidence"
 
 type Viewer = { source: Source; signal: AbortSignal; viewer?: Session }
@@ -149,6 +152,12 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
   )
   const latest = () => rows().find((r) => link() && r.tip && matchesLink(link()!, r.tip.subject))?.tip
   const [retry, reload] = createSignal(0)
+  const builds = createBuilds(p.source, p.signal, () => reload((n) => n + 1))
+  const actions = (tip: Tip) => (
+    <Show when={p.viewer?.inspectLatest && p.source.signedBuild && tip.state !== "pending"}>
+      <BuildActions tip={tip} grant={pageFor(tip)?.build} history={!!pageFor(tip)?.history} builds={builds} />
+    </Show>
+  )
   const views: TimingViews = new WeakMap()
   // Preserve presentation across Older/Newest, not the right to read a page.
   // Always re-fetch the scoped page. Match the entire checked response on the
@@ -185,7 +194,18 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
         ? name(tip.subject.registration)
         : (pagingTitles().get(tipKey(tip)) ?? "Pipeline"),
     )
-  const pipeline = () => active().find((r) => r.tip.subject.registration === route()?.[1])?.tip
+  const pipeline = () => {
+    const registration = route()?.[1]
+    const exact = active().find((r) => r.tip.subject.registration === registration)
+    if (exact || registration !== "self") return exact?.tip
+    // Preserve the published history bookmark after the validator migration.
+    // Never alias #check links: they require the exact activation and commit.
+    return active().find(({ tip }) => {
+      if (tip.subject.registration !== "self-v2") return false
+      const context = pageFor(tip)?.graph?.context
+      return context?.repository === "crpier/danube" && context.pipeline === "danube"
+    })?.tip
+  }
   const anchor = () =>
     pipeline() ??
     active().find((r) =>
@@ -517,9 +537,12 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
                         <For each={active()} keyed={(r) => r.tip.subject.activation}>
                           {(row) => (
                             <OverviewCard
+                              source={p.source}
+                              signal={p.signal}
                               title={title(row().tip)}
                               tip={row().tip}
                               page={pageFor(row().tip)}
+                              actions={actions(row().tip)}
                               retry={() => reload((n) => n + 1)}
                               inspect={!p.viewer || !!p.viewer.inspectLatest}
                               unavailable={details().get(tipKey(row().tip)) === null}
@@ -587,6 +610,7 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
                       signal={p.signal}
                       source={p.source}
                       tip={t()}
+                      actions={<Show when={latest()}>{(tip) => actions(tip())}</Show>}
                       job={hash().match(jobSuffix)?.[1]}
                       invalidateTiming={() => {
                         const page = pageFor(selectedPipeline()!)
@@ -683,6 +707,7 @@ function LiveRun(
   p: Viewer & {
     tip: Tip
     title: string
+    actions?: JSX.Element
     base: string
     runs?: string
     number?: number
@@ -777,11 +802,12 @@ function LiveRun(
             ...item,
             id: item.status.job,
             label: item.status.job,
-            state: item.status.outcome ?? item.status.state,
+            state: jobResult(item.status),
           },
         ]),
       ),
   )
+  const reused = () => page()?.jobs.filter((j) => j.status.state === "reused").length ?? 0
   const picked = () => jobs().get(selected() ?? "")
   const graph = createMemo(() => page()?.graph && layout(page()!.graph!.stages))
   function pick(id: string) {
@@ -846,11 +872,12 @@ function LiveRun(
             {(data) => (
               <span>
                 {data().jobs.filter((j) => j.status.outcome === "succeeded").length} of {data().jobs.length}{" "}
-                jobs passed
+                jobs passed{reused() ? ` (${reused()} reused)` : ""}
               </span>
             )}
           </Show>
         </div>
+        {p.actions}
       </section>
       <Show
         when={page()}
@@ -922,11 +949,13 @@ function LiveRun(
                   keyed={(id) => id}
                   fallback={
                     <p>
-                      {job.state === "blocked"
-                        ? "Blocked by an earlier job."
-                        : !p.viewer
-                          ? "Status only"
-                          : "No completed attempts."}
+                      {job.state === "reused"
+                        ? "Reused a successful result from an earlier run. This job did not run here."
+                        : job.state === "blocked"
+                          ? "Blocked by an earlier job."
+                          : !p.viewer
+                            ? "Status only"
+                            : "No completed attempts."}
                     </p>
                   }
                 >
