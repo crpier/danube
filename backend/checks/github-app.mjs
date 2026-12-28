@@ -6,6 +6,7 @@ import { generateKeyPairSync, verify } from "node:crypto"
 import {
   appendFileSync,
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -25,7 +26,8 @@ if (import.meta.filename === "/provider.mjs") {
   const mode = readFileSync("/input/mode", "utf8")
   const cycle = mode.startsWith("cycle-")
   const turn = cycle && readFileSync("/out/requests", "utf8").split("installation/token\n").length - 1
-  const checks =
+  const gate = mode.startsWith("cycle-gate-")
+  let checks =
     (mode === "cycle-report" && turn === 1) || mode.startsWith("publish-")
       ? "write"
       : mode.startsWith("inspect-")
@@ -43,6 +45,14 @@ if (import.meta.filename === "/provider.mjs") {
   assert.ok(url.startsWith(prefix))
   const path = url.slice(prefix.length)
   appendFileSync("/out/requests", path + "\n")
+  if (gate && path === "app/installations/456/access_tokens") {
+    // Discovery, isolated fetch and check reconciliation use separate grants.
+    checks = JSON.parse(args[args.indexOf("--json") + 1]).permissions.checks
+    assert.ok(!checks || (turn > 0 && ["read", "write"].includes(checks)))
+    writeFileSync("/out/grant", checks ?? "")
+  } else if (gate && token === mockToken) {
+    checks = readFileSync("/out/grant", "utf8")
+  }
   const interruptObservation = () => {
     const { bin, state, activation, registration = "review" } = JSON.parse(readFileSync("/input/pause"))
     for (const action of ["pause", "unpause"]) {
@@ -101,7 +111,7 @@ if (import.meta.filename === "/provider.mjs") {
       // provider both before and after the isolated Git transfer.
       const revocations = readFileSync("/out/requests", "utf8").split("installation/token\n").length - 1
       const pull =
-        (cycle && (turn !== 1 || mode === "cycle-report")) ||
+        (cycle && checks !== "read" && (turn !== 1 || checks === "write")) ||
         mode.startsWith("publish-pull-") ||
         mode.startsWith("refresh-pull-") ||
         (mode.startsWith("track-pull-") && revocations !== 1) ||
@@ -133,6 +143,45 @@ if (import.meta.filename === "/provider.mjs") {
         { total_count: mode === "multiple" ? 2 : 1, repositories: [visible] },
         mode === "unavailable" ? 503 : 200,
       )
+    } else if (gate && path.startsWith("repos/example/project/commits/")) {
+      assert.ok(checks)
+      const { head } = JSON.parse(readFileSync("/input/pr"))
+      assert.equal(
+        path,
+        `repos/example/project/commits/${head.sha}/check-runs?app_id=123&check_name=Danube%20CI&filter=all&per_page=2`,
+      )
+      const item = existsSync("/out/gate") && JSON.parse(readFileSync("/out/gate"))
+      const check_runs = []
+      if (item.head_sha === head.sha && mode !== "cycle-gate-empty") {
+        if (mode === "cycle-gate-other") item.external_id = "0".repeat(64)
+        check_runs.push(item)
+        if (mode === "cycle-gate-duplicate")
+          check_runs.push({ ...item, id: 999, url: `${prefix}repos/example/project/check-runs/999` })
+      }
+      appendFileSync("/out/listings", `${mode} ${checks}\n`)
+      emit({ total_count: check_runs.length, check_runs })
+    } else if (gate && path.startsWith("repos/example/project/check-runs")) {
+      const endpoint = "repos/example/project/check-runs"
+      const create = path === endpoint
+      appendFileSync("/out/writes", create ? "POST\n" : `PATCH ${path.split("/").at(-1)}\n`)
+      assert.equal(checks, "write")
+      const method = args.includes("--request") ? args[args.indexOf("--request") + 1] : "POST"
+      assert.equal(method, create ? "POST" : "PATCH")
+      const body = JSON.parse(args[args.indexOf("--json") + 1])
+      const previous = existsSync("/out/gate") && JSON.parse(readFileSync("/out/gate"))
+      const id = create ? (previous ? previous.id + 1 : 792) : previous.id
+      const item = create
+        ? { conclusion: null, id, app: { id: 123 }, url: `${prefix}${endpoint}/${id}` }
+        : previous
+      for (const field of ["id", "app", "url"]) assert.ok(!(field in body))
+      if (body.status !== "completed") assert.ok(!("conclusion" in body))
+      if (!create) {
+        assert.equal(path, `${endpoint}/${id}`)
+        assert.ok(!("head_sha" in body))
+      }
+      Object.assign(item, body)
+      writeFileSync("/out/gate", JSON.stringify(item))
+      emit(item, mode === "cycle-gate-lost" ? 502 : create ? 201 : 200)
     } else if (path.startsWith("repos/example/project/commits/")) {
       assert.ok(checks)
       const { name, head_sha } = JSON.parse(readFileSync("/input/expected"))
