@@ -124,6 +124,9 @@ test "refresh requires an original success, fresh work and a dependency-closed r
 pub struct BranchGrant {
     pub registration: str, pub activation: str, pub worker: str,
     pub generation: str, pub revision: u64, pub after: i64,
+    @std.Json(omit_empty) pub outputs: Option<bool> = .None,
+    /// Controller-derived provenance only, never accepted in policy files.
+    @std.Json(omit_empty) pub pull_parent: Option<BranchValidator> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -245,4 +248,80 @@ test "branch reuse is original, direct, dependency closed and scoped to one exac
     grant.activation = a.clone()
     grant.worker = a.clone()
     assert !eligible_branch(old,grant)
+}
+
+/// Only cross-capture reuse can wait for fresh products. A selective retry
+/// must still execute the requested job and its entire downstream closure.
+pub fn output_scope(graph: Graph) -> Option<Refresh> {
+    if graph.borrowed is .Some(link) && link.grant.outputs == .Some(true) { return .Some(link.refresh.clone()) }
+    graph.refresh.clone()
+}
+
+/// Never compare anonymous stdout or a subset of a consumer's inputs. The
+/// fixed recipe binds ordered mounts, member names and the whole workspace.
+priv fn product_match(graph: Graph, old: Graph, job: Job, stage: u64) -> bool {
+    let r = output_scope(graph) ?? return false
+    if r.changed.contains(job.id) || job.reuse.is_none() || job.dependencies.is_empty() ||
+        job.stdout != .Some(.Log) || job.artifact.is_empty() || !job.service.is_empty() || job.scratch.is_some() { return false }
+    for id in job.dependencies {
+        let a = producer(old,id,stage) ?? return false
+        let b = producer(graph,id,stage) ?? return false
+        if !(a.phase is .Finished {outcome:.Succeeded, ..}) || !successful(b) || a.stdout != .Some(.Log) ||
+            b.stdout != .Some(.Log) || a.artifact.is_empty() || a.artifact != b.artifact || a.recipe != b.recipe { return false }
+        let left = a.report ?? return false
+        let right = b.report ?? return false
+        if left.artifact.is_none() || left.artifact != right.artifact || left.tests != right.tests { return false }
+    }
+    true
+}
+
+priv fn reuse_product(graph: Graph, old: Graph, job: Job, stage: u64) -> Option<Job> {
+    if !product_match(graph,old,job,stage) { return .None }
+    let donor = producer(old,job.id,old.stages.len()) ?? return .None
+    let .Finished { attempt,outcome:.Succeeded } = donor.phase else { return .None }
+    let result = donor.report ?? return .None
+    if donor.reuse.is_none() || donor.recipe != job.recipe || result.artifact.is_none() || result.image != graph.image ||
+        !passed(result) || !matches_policy(job,result) { return .None }
+    let next = job.clone()
+    next.phase = .Reused { attempt:attempt.clone() }
+    next.report = .Some(result.clone())
+    .Some(next)
+}
+
+/// Projection checks must bind even a late hit to the original direct
+/// execution. Journal replay separately proves the precise release revision.
+pub fn same_reuse(initial: Graph, current: Graph, old: Graph) -> bool {
+    for s in 0..initial.stages.len() {
+        for j in 0..initial.stages[s].jobs.len() {
+            let a = initial.stages[s].jobs[j]
+            let b = current.stages[s].jobs[j]
+            if a.phase is .Reused { .. } {
+                if a != b { return false }
+            } else if b.phase is .Reused { .. } {
+                if a.phase != .Waiting || reuse_product(current,old,a,s) != .Some(b.clone()) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Called only after attaching a successful report. Work in stage order so
+/// a hit can release another consumer at the very same journal revision.
+pub fn output_hits(before: Graph, mut next: Graph, old: Graph) -> Vec<str> {
+    let hits: Vec<str> = []
+    if next.cancelled || output_scope(next).is_none() || old.borrowed.is_some() || !old.parent.is_empty() ||
+        conclusion(old) != .Some(.Succeeded) || old.image != next.image || old.worker != next.worker ||
+        old.stages.len() != next.stages.len() || !prefix(old,next) { return hits }
+    for s in 0..next.stages.len() {
+        for j in 0..next.stages[s].jobs.len() {
+            if before.stages[s].jobs[j].phase != .Waiting { continue }
+            let job = next.stages[s].jobs[j]
+            if !(job.phase == .Waiting || job.phase == .Queued) || readiness(next,s,job.dependencies) != .Some(.Queued) { continue }
+            if reuse_product(next,old,job,s) is .Some(hit) {
+                hits.push(job.id.clone())
+                next.stages[s].jobs[j] = hit.clone()
+            } else { next.stages[s].jobs[j].phase = .Queued }
+        }
+    }
+    hits
 }

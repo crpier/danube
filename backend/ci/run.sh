@@ -32,6 +32,7 @@ case "$job" in
             blood lint
             blood test --engine native --dev | tee "$DANUBE_ARTIFACT"
         else
+            node ci/project.mjs "$2"
             blood build --dev -o /tmp/binary "$2.main"
             gzip -1c < /tmp/binary > "$DANUBE_ARTIFACT"
         fi ;;

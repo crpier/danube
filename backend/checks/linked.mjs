@@ -351,13 +351,14 @@ PermitRootLogin no
     assert.equal(receipt.history, history.args[1])
     assert.notEqual(receipt.generation, generation)
     assert.equal(existsSync(join(restored, "branch-reuse.json")), false)
+    assert.equal(existsSync(join(restored, "pull-reuse.json")), false)
     assert.equal(existsSync(join(restored, "launch-key")), false)
     const next = pinHistory(home, "reuse-next", recover, history.args)
     assert.equal(next.data.runs, history.data.runs)
     assert.equal(next.data.fleet.seq, history.data.fleet.seq + 1)
     const recovered = { ...driver, DANUBE_STATE: restored }
     assert.deepEqual(JSON.parse(cli(["workers", "show"], 0, recovered)).allowed, [])
-    assert.equal(borrowed.length, github ? 4 : 2)
+    assert.equal(borrowed.length, github ? 6 : 2)
     for (const original of borrowed) {
       const row = JSON.parse(cli(["status", original.run], 0, recovered))
       assert.equal(row.borrowed_from, original.borrowed_from)

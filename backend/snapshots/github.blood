@@ -15,6 +15,27 @@ pub struct GitHubRepository {
     @std.Json(omit_empty) pub connection: Option<GitHubApp> = .None,
 }
 
+/// The head is a subject, not a validator input. Discovery and historical
+/// reuse must agree on every byte of the child, not just its name.
+pub fn pull_name(active: str, pin: flow.PullRequest) -> str {
+    let suffix = hash("danube-pull-v1:$active:${pin.number}:${pin.base}")
+    "pr-${pin.number}-$suffix"
+}
+
+pub fn derived_pull(parent: Registration, pin: flow.PullRequest) -> Option<Registration> {
+    let repo = parent.github.clone() ?? return .None
+    if !flow.valid_pull(pin) || repo.connection.is_none() || repo.pull_request.is_some() || !repo.queue_base.is_empty() ||
+        parent.connection.is_some() || parent.tag.is_some() || parent.renewal.is_some() || !parent.cron.is_empty() { return .None }
+    let child = parent.clone()
+    child.name = pull_name(hash(std.json.encode(parent)),pin)
+    if child.name == parent.name { return .None }
+    child.previous = ""
+    child.prior_period = ""
+    repo.pull_request = .Some(pin.clone())
+    child.github = .Some(repo)
+    .Some(child)
+}
+
 pub fn pull_request(reg: Registration) -> Option<flow.PullRequest> {
     match reg.github { .Some(repo) => repo.pull_request.clone(), .None => .None }
 }

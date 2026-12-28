@@ -1,4 +1,5 @@
 // Inspect a retained run. Never approve a preview, download or execute artifacts.
+import { isDeepStrictEqual } from "node:util"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { join } from "node:path"
@@ -20,7 +21,7 @@ assert.equal(timings.clock_regressed ?? false, false)
 const parentId = process.argv[3]
 const selected = process.argv[4]
 const hosted = process.argv[5] === "--hosted"
-const incremental = ["--frontend-change", "--backend-change", "--outside-inputs"].includes(selected)
+const incremental = ["--frontend-change", "--backend-change", "--controller-change", "--outside-inputs"].includes(selected)
 if (hosted) assert.ok(incremental && !status.parent && status.borrowed_from && status.checkout && status.worker)
 else assert.equal(status.borrowed_from, undefined)
 if (incremental) assert.ok(parentId)
@@ -51,13 +52,19 @@ const reuse = new Map()
 if (parent) {
   assert.ok(incremental || ids.includes(selected))
   assert.deepEqual(parent.jobs.map((j) => j.id).sort(), ids)
-  // Derive the entire expected split from direct executions, not from
-  // the child or from a planner response. Visit in topological order.
+  // Derive hits from the change fixture and exact producer outputs,
+  // never from the consumer status or a planner response.
   for (const id of [...prerequisites, "browser", "package"]) {
     const old = parent.jobs.find((j) => j.id === id)
     const rebuild = selected === "--frontend-change" ? id === "frontend" :
+      selected === "--controller-change" ? id === "native" || id === "danube-controller" :
       selected === "--backend-change" ? prerequisites.includes(id) && id !== "frontend" : id === selected
-    if (!rebuild && old.outcome === "succeeded" && old.attempt && old.dependencies.every((j) => reuse.has(j)))
+    if (!rebuild && old.outcome === "succeeded" && old.attempt && old.dependencies.every((dep) => {
+      if (reuse.has(dep)) return true
+      const prior = parent.jobs.find(j => j.id === dep)
+      const current = status.jobs.find(j => j.id === dep)
+      return incremental && isDeepStrictEqual(prior.artifact, current.artifact) && isDeepStrictEqual(prior.tests, current.tests)
+    }))
       reuse.set(id, old)
   }
   assert.ok(reuse.size > 0)
@@ -80,7 +87,8 @@ for (const [id, job] of jobs) {
     assert.equal(job.logs, false)
     assert.deepEqual(job.artifact, old.artifact)
     assert.deepEqual(job.tests, old.tests)
-    assert.deepEqual(steps.map((s) => s.phase), ["reused"])
+    const late = job.dependencies.some(dep => !reuse.has(dep) || timings.jobs.find(j => j.job === dep).steps.length > 1)
+    assert.deepEqual(steps.map((s) => s.phase), late ? ["waiting", "reused"] : ["reused"])
   } else {
     assert.ok(job.attempt && !job.reused_attempt)
     if (parent) assert.notEqual(job.attempt, parent.jobs.find((j) => j.id === id).attempt)

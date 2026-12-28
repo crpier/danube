@@ -32,19 +32,17 @@ priv fn first_queue(job: JobTiming) -> Option<u64> {
     .None
 }
 
-priv fn execution_span(jobs: [JobTiming], row: JobTiming, task: Job) -> Option<PathSpan> {
-    let through = path_finish(row) ?? return .None
-    let from = first_queue(row) ?? return .None
+/// Reuse carries the prerequisite's finish revision through to consumers
+/// without contributing an execution span of its own.
+priv fn path_ready(jobs: [JobTiming], row: JobTiming, task: Job) -> Option<u64> {
     let ready = row.steps[0].from
     for id in task.dependencies {
         let j = path_job(jobs,id) ?? return .None
         let dep = jobs[j]
-        if dep.steps.len() == 1 && dep.steps[0].phase == .Reused { continue }
-        let at = path_finish(dep) ?? return .None
+        let at = reused_at(dep) ?? path_finish(dep) ?? return .None
         if at > ready { ready = at }
     }
-    if from != ready || from >= through { return .None }
-    .Some(PathSpan { kind:.Job,job:row.job.clone(),from,through })
+    .Some(ready)
 }
 
 /// Each decision can finish one job or admit one pass. Follow the last
@@ -75,14 +73,15 @@ pub fn critical_path(view: RunTiming, graph: Graph, expansions: [u64]) -> Option
             if index >= view.jobs.len() { return .None }
             let row = view.jobs[index]
             if row.job != task.id || row.steps.is_empty() || row.steps[0].from != origin { return .None }
+            let ready = path_ready(view.jobs[0..index],row,task) ?? return .None
             index += 1
             if task.phase is .Reused { .. } {
-                if row.steps.len() != 1 || row.steps[0].phase != .Reused { return .None }
+                if reused_at(row) != .Some(ready) { return .None }
                 continue
             }
-            let span = execution_span(view.jobs.view_of(),row,task) ?? return .None
-            if span.through > view.revision { return .None }
-            spans.push(span)
+            let through = path_finish(row) ?? return .None
+            if first_queue(row) != .Some(ready) || ready >= through || through > view.revision { return .None }
+            spans.push(PathSpan { kind:.Job,job:row.job.clone(),from:ready,through })
         }
     }
     if index != view.jobs.len() { return .None }
@@ -111,7 +110,7 @@ pub fn critical_path(view: RunTiming, graph: Graph, expansions: [u64]) -> Option
 priv fn valid_path(view: RunTiming, spans: [PathSpan], stamps: [i64]) -> bool {
     if !view.terminal || view.clock_regressed || spans.is_empty() || spans.len() > 32 { return false }
     for row in view.jobs {
-        if path_finish(row).is_none() && !(row.steps.len() == 1 && row.steps[0].phase == .Reused) { return false }
+        if path_finish(row).is_none() && reused_at(row).is_none() { return false }
     }
     let cursor = 1u64
     for i in 0..spans.len() {
@@ -193,4 +192,60 @@ test "consecutive passes can consume earlier answers without charging the same i
     changed[2].job = "api"
     t.critical_path = .Some(changed)
     assert !valid_timing("run",t)
+}
+
+test "late reuse carries one real finish through a chain without borrowing slots or path time" {
+    let graph = example()
+    graph.stages[0].jobs[0].phase = .Reused { attempt:"old-api" }
+    graph.stages[0].jobs[1].phase = .Finished { attempt:"build",outcome:.Succeeded }
+    graph.stages[1].jobs[0].phase = .Reused { attempt:"old-verify" }
+    graph.stages.push(Stage { label:"Package",jobs:[Job { id:"pack",label:"Pack",
+        dependencies:["verify"],phase:.Reused { attempt:"old-pack" } }] })
+    let t = RunTiming { run:"run",revision:4,terminal:true,
+        recorded:["2026-12-01T00:00:00Z","2026-12-01T00:00:01Z","2026-12-01T00:00:02Z","2026-12-01T00:00:03Z"],
+        jobs:[JobTiming { job:"api",steps:[TimingStep { phase:.Reused,from:1 }] },
+            JobTiming { job:"web",steps:[TimingStep { phase:.Queued,from:1 },
+                TimingStep { phase:.Assigned,from:2,attempt:"build" },TimingStep { phase:.Bound,from:3,attempt:"build" },
+                TimingStep { phase:.Finished,from:4 }] },
+            JobTiming { job:"verify",steps:[TimingStep { phase:.Waiting,from:1 },TimingStep { phase:.Reused,from:4 }] },
+            JobTiming { job:"pack",steps:[TimingStep { phase:.Waiting,from:1 },TimingStep { phase:.Reused,from:4 }] }] }
+    assert measure_run(mut t)
+    let .Some(path) = critical_path(t,graph,[]) else { assert false; return }
+    assert path.len() == 1 && path[0].job == "web" && path[0].elapsed_ms == 3000
+    t.critical_path = .Some(path.clone())
+    assert valid_timing("run",t)
+    let .Some(total) = t.totals else { assert false; return }
+    assert total.waiting_ms == 6000 && total.attempt_ms == 2000 && total.peak_attempts == 1
+    assert t.jobs[3].steps[0].elapsed_ms == .Some(3000) && t.jobs[3].steps[1].elapsed_ms.is_none()
+    let worker = Placement { pin:std.text.repeat("a",64),image:std.text.repeat("b",64),slots:1 }
+    let now = slot_stamp(t.recorded[3]) ?? 0
+    let .Some(slot) = slot_history(t,"build",.Cleanup,worker,now) else { assert false; return }
+    assert slot.cleanup == t.recorded[3] && slot.job == "web"
+    assert slot_history(t,"old-pack",.Cleanup,worker,now).is_none()
+
+    graph.stages.push(Stage { label:"Publish",jobs:[Job { id:"publish",label:"Publish",
+        dependencies:["pack"],phase:.Finished { attempt:"send",outcome:.Succeeded } }] })
+    t.critical_path = .None
+    t.revision = 6
+    t.recorded.push("2026-12-01T00:00:04Z")
+    t.recorded.push("2026-12-01T00:00:05Z")
+    t.jobs.push(JobTiming { job:"publish",steps:[TimingStep { phase:.Waiting,from:1 },TimingStep { phase:.Queued,from:4 },
+        TimingStep { phase:.Assigned,from:5,attempt:"send" },TimingStep { phase:.Finished,from:6 }] })
+    assert measure_run(mut t)
+    let .Some(full) = critical_path(t,graph,[]) else { assert false; return }
+    assert full.len() == 2 && full[0] == path[0] && full[1].job == "publish" && full[1].from == 4
+    t.critical_path = .Some(full.clone())
+    assert valid_timing("run",t)
+    let forged = full.clone()
+    forged[0].job = "pack"
+    t.critical_path = .Some(forged)
+    assert !valid_timing("run",t)
+    t.critical_path = .None
+    t.jobs[3].steps[1].from = 3
+    assert !measure_run(mut t) && critical_path(t,graph,[]).is_none()
+    t.jobs[3].steps[1].from = 4
+    t.jobs[3].steps[0].phase = .Queued
+    assert !measure_run(mut t) && critical_path(t,graph,[]).is_none()
+    t.jobs[3].steps = [TimingStep { phase:.Reused,from:1 }]
+    assert critical_path(t,graph,[]).is_none()
 }

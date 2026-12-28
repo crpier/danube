@@ -1,0 +1,69 @@
+namespace controller
+
+/// Presentation only. Project a closed vocabulary from the current graph;
+/// never expose an origin selector, changed set, attempt, report or grant.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum DashboardCache {
+    Reused, ReusedOutput, ReusedParent, Disabled, InputsChanged,
+    Dependency, Retry, NoMatch, Pending, Skipped,
+}
+
+priv fn dashboard_cache(graph:flow.Graph, job:flow.Job, finished:Vec<str>) -> DashboardCache {
+    match job.phase {
+        .Waiting => return .Pending,
+        .Blocked | .Cancelled => return .Skipped,
+        .Reused { .. } => {
+            if !graph.parent.is_empty() { return .ReusedParent }
+            for id in job.dependencies { if finished.contains(id) { return .ReusedOutput } }
+            return .Reused
+        },
+        _ => (),
+    }
+    if job.reuse.is_none() { return .Disabled }
+    if !graph.parent.is_empty() { return .Retry }
+    // No selected origin doesn't establish that a lookup was attempted,
+    // much less why a candidate was rejected. Don't consult live policy.
+    let .Some(link) = graph.borrowed else { return .NoMatch }
+    if link.refresh.changed.contains(job.id) { return .InputsChanged }
+    // A configured job with unchanged direct inputs would have been
+    // reused at admission if every prerequisite had also been reused.
+    .Dependency
+}
+
+test "dashboard cache projects fixed reasons without disclosing attempts, evidence or origin" {
+    let graph = flow.Graph {
+        checkout:.Some(flow.Checkout { registration:"ci",activation:"private",branch:"main",definition:"private",subject:"private" }),
+        borrowed:.Some(flow.BranchLink { run:"private-origin",revision:8,
+            grant:flow.BranchGrant { registration:"ci",activation:"private",worker:"private",generation:"private",revision:1,after:0 },
+            refresh:flow.Refresh { origin:"private-origin",target:"private-target",changed:["build"] } }),
+        stages:[
+            flow.Stage { label:"Build",jobs:[
+                flow.Job { id:"build",label:"private",dependencies:[],reuse:.Some(.Verified),phase:.Finished { attempt:"private-new",outcome:.Succeeded } },
+                flow.Job { id:"lint",label:"private",dependencies:[],reuse:.Some(.Verified),phase:.Reused { attempt:"private-old" } }] },
+            flow.Stage { label:"Test",jobs:[flow.Job { id:"test",label:"private",dependencies:["build","lint"],reuse:.Some(.Verified),
+                phase:.Reused { attempt:"private-test" },report:.Some(flow.Report { image:"private",code:0,stdout:"private",stderr:"private" }) }] }] }
+    let visible:Vec<LatestJob> = []
+    for id in ["build","lint","test"] {
+        let .Some(status) = flow.observe_job("private-run",id,graph) else { assert false; return }
+        visible.push(LatestJob {status,access:.Status})
+    }
+    let .Some(view) = dashboard_graph(graph,visible) else { assert false; return }
+    assert std.json.encode(view) == r#"{"branch":"main","stages":[{"label":"Build","nodes":[{"id":"build","needs":[],"cache":"inputs_changed"},{"id":"lint","needs":[],"cache":"reused"}]},{"label":"Test","nodes":[{"id":"test","needs":["build","lint"],"cache":"reused_output"}]}]}"#
+    assert dashboard_graph(graph,visible.slice(0,2)).is_none()
+    let test_job = flow.Job { id:"test",label:"Test",dependencies:["build"],reuse:.Some(.Verified),phase:.Queued }
+    assert dashboard_cache(graph,test_job,["build"]) == .Dependency
+    graph.borrowed = .None
+    assert dashboard_cache(graph,test_job,["build"]) == .NoMatch
+    graph.parent = "private-parent"
+    assert dashboard_cache(graph,test_job,["build"]) == .Retry
+    assert dashboard_cache(graph,graph.stages[0].jobs[1],[]) == .ReusedParent
+    test_job.reuse = .None
+    assert dashboard_cache(graph,test_job,[]) == .Disabled
+    test_job.phase = .Waiting
+    assert dashboard_cache(graph,test_job,[]) == .Pending
+    test_job.phase = .Cancelled
+    assert dashboard_cache(graph,test_job,[]) == .Skipped
+    test_job.phase = .Blocked
+    assert dashboard_cache(graph,test_job,[]) == .Skipped
+}

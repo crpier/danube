@@ -11,6 +11,7 @@ import {
   linkedCheck,
   matchesLink,
   type Activity,
+  type CacheDecision,
   publishedChecks,
   type DashboardTip as Tip,
   type DashboardPage as LatestJobs,
@@ -703,6 +704,19 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string; e
   )
 }
 
+const cacheReason: Record<CacheDecision, string> = {
+  reused: "Cache hit · Job inputs matched an earlier success.",
+  reused_output: "Cache hit · An upstream job ran again but its output matched.",
+  reused_parent: "Reused a successful result from the parent run.",
+  disabled: "Caching isn’t configured for this job.",
+  inputs_changed: "Cache miss · Job inputs changed.",
+  dependency: "Cache miss · An upstream job wasn’t reused.",
+  retry: "This rerun calls for a fresh result.",
+  no_match: "No earlier run was selected for reuse.",
+  pending: "Waiting for upstream jobs before checking the cache.",
+  skipped: "Cache check skipped.",
+}
+
 function LiveRun(
   p: Viewer & {
     tip: Tip
@@ -809,6 +823,11 @@ function LiveRun(
   )
   const reused = () => page()?.jobs.filter((j) => j.status.state === "reused").length ?? 0
   const picked = () => jobs().get(selected() ?? "")
+  const reason = () => {
+    const cache = page()?.graph?.stages.flatMap((s) => s.nodes).find((n) => n.id === selected())?.cache
+    if (cache) return cacheReason[cache]
+    if (picked()?.state === "reused") return "Reused a successful result from an earlier run."
+  }
   const graph = createMemo(() => page()?.graph && layout(page()!.graph!.stages))
   function pick(id: string) {
     location.hash = `${p.base}/job/${id}`
@@ -941,6 +960,9 @@ function LiveRun(
                 </button>
               </div>
               <div class="page live-output">
+                <Show when={reason()}>
+                  {(text) => <p>{text()}{job.state === "reused" ? " This job did not run here." : ""}</p>}
+                </Show>
                 <For
                   each={[
                     job.status.previous,
@@ -948,15 +970,15 @@ function LiveRun(
                   ].filter((id): id is string => !!id)}
                   keyed={(id) => id}
                   fallback={
-                    <p>
-                      {job.state === "reused"
-                        ? "Reused a successful result from an earlier run. This job did not run here."
-                        : job.state === "blocked"
+                    <Show when={job.state !== "reused"}>
+                      <p>
+                        {job.state === "blocked"
                           ? "Blocked by an earlier job."
                           : !p.viewer
                             ? "Status only"
                             : "No completed attempts."}
-                    </p>
+                      </p>
+                    </Show>
                   }
                 >
                   {(id, i) => (

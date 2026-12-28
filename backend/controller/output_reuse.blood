@@ -1,0 +1,101 @@
+namespace controller
+
+/// Private journal envelope, not a worker command. The only persisted hint
+/// is which jobs hit. Never accept reports or a donor identity from it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OutputRecord { outputs: Vec<str>, request: flow.Command }
+
+priv fn output_record(raw:str) -> OutputRecord fails { sql.Error } {
+    let entry = std.json.decode<OutputRecord>(raw) ?? fail sql.Error.Decode
+    if !(entry.request is .Report { .. }) || entry.outputs.is_empty() || std.json.encode(entry) != raw { fail sql.Error.Decode }
+    entry
+}
+
+/// Fetch a terminal direct producer only, never recursively load the graph
+/// of a rerun or follow a chain supplied by a damaged projection.
+priv fn output_donor(tx:sql.Tx, current:Run) -> flow.Graph needs { sql.Db } fails { sql.Error } {
+    let id = flow.product_origin(current.graph)
+    let scope = flow.output_scope(current.graph) ?? fail sql.Error.Decode
+    let row = tx.query_one<Stored>(sql"SELECT id,number,source,started,revision,graph,active FROM runs WHERE id=$id")?
+    let old = std.json.decode<flow.Graph>(row.graph) ?? fail sql.Error.Decode
+    if row.active != 0 || row.number >= current.number || row.source != scope.origin || current.source != scope.target ||
+        !old.parent.is_empty() || old.borrowed.is_some() || !flow.valid(old,row.revision) { fail sql.Error.Decode }
+    old
+}
+
+@derive(Eq)
+priv struct OutputProof {
+    revision:i64, source:str, previous:str, hits:Vec<str>, proofs:Vec<HostProof>, inputs:CheckedImports,
+    products:Vec<ReusedProduct>,
+}
+
+/// A newly unblocked consumer is the only candidate. Verify the same exact
+/// dependency artifacts in both captures, including the parent's custody.
+/// The freshly reported product is verified by attempt_request and only
+/// enters the catalog in replace, atomically with the late hits.
+priv fn output_proof(tx:sql.Tx, current:Run, mut next:flow.Graph, reported:str) -> Option<OutputProof>
+    needs { sql.Db } fails { sql.Error } {
+    let old = output_donor(tx,current)?
+    let hits = flow.output_hits(current.graph,mut next,old)
+    if hits.is_empty() || !flow.valid(next,current.revision+1) || !available_inputs(tx,next)? { return .None }
+    let inputs = dispatch_inputs(tx,next)? ?? return .None
+    let history = replay_run(tx,current,false)?
+    if next.borrowed.is_some() && !placement_allowed(tx,current_fleet(tx)?,current)? { return .None }
+    let products: Vec<ReusedProduct> = []
+    let seen: Vec<str> = []
+    for stage in next.stages {
+        for job in stage.jobs {
+            if !hits.contains(job.id) { continue }
+            for id in job.dependencies {
+                if seen.contains(id) { continue }
+                seen.push(id.clone())
+                let a = flow.producer(old,id,old.stages.len()) ?? fail sql.Error.Decode
+                let b = flow.producer(next,id,next.stages.len()) ?? fail sql.Error.Decode
+                let prior = disposition(tx,flow.product_origin(next),old,a)?
+                if prior.expired || (id != reported && disposition(tx,current.id,next,b)?.expired) { return .None }
+                products.push(ReusedProduct {file:prior.artifact.clone(),members:a.artifact_files.clone()})
+            }
+        }
+    }
+    .Some(OutputProof { revision:current.revision,source:current.source.clone(),previous:sha(std.json.encode(current.graph)),
+        hits,proofs:history.proofs,inputs,products })
+}
+
+priv fn check_outputs(current:Run, cmd:flow.Command, job:str, fresh:str) -> Option<OutputProof>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } fails { sql.Error } {
+    if flow.output_scope(current.graph).is_none() || current.graph.cancelled { return .None }
+    let possible = for stage in current.graph.stages {
+        let found = for task in stage.jobs {
+            if task.phase == .Waiting && task.reuse.is_some() && task.dependencies.contains(job) { break true }
+        } else { false }
+        if found { break true }
+    } else { false }
+    if !possible { return .None }
+    let next = transition(current,cmd,true,fresh,utc(std.sys.Clock.wall().ns)) ?? return .None
+    let checked = sql.tx { mut tx: sql.Tx =>
+        // A sibling may have completed while the report was being verified.
+        // Do not mistake a newer journal for corruption in the old snapshot.
+        let .Some(live) = load(tx,current.id)? else { return Option.None }
+        if live.revision != current.revision || live.graph != current.graph || live.source != current.source { return Option.None }
+        output_proof(tx,live,mut next,job)?
+    }?
+    let .Some(proof) = checked else { return .None }
+    if retained_issue(current.source,current.graph).is_some() || !check_origins(proof.inputs) { return .None }
+    verify_attempts(proof.proofs)?
+    for item in proof.products { if !valid_product(item.file,item.members) { return .None } }
+    checked
+}
+
+/// A withdrawal stops new reuse, not collection of an outstanding report.
+priv fn record_outputs(current:Run, cmd:flow.Command, fresh:str, verified:Option<HostProof>, proof:OutputProof)
+    -> Decision needs { sql.Db, std.sys.Fs, std.sys.Clock, ControllerTimings } fails { sql.Error } {
+    if current.graph.borrowed is .Some(link) {
+        let reader = registration_reader(link.grant.registration) ?? return timed_commit(cmd,fresh,verified,.None)?
+        defer std.sys.Fs.close_quiet(move reader)
+        let guard = reuse_reader(current.graph) ?? return timed_commit(cmd,fresh,verified,.None)?
+        defer std.sys.Fs.close_quiet(move guard)
+        return timed_commit(cmd,fresh,verified,.Outputs(proof.clone()))?
+    }
+    timed_commit(cmd,fresh,verified,.Outputs(proof.clone()))?
+}

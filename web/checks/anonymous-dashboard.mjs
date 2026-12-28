@@ -28,7 +28,7 @@ const result = {
           })),
         ],
       },
-      { label: "Browser", nodes: [{ id: "browser", needs: ["test"] }] },
+      { label: "Browser", nodes: [{ id: "browser", needs: ["test"], cache: "reused_output" }] },
       { label: "Package", nodes: [{ id: "package", needs: ["compiler", "browser"] }] },
       { label: "Integration", nodes: [{ id: "verify", needs: ["package"] }] },
     ],
@@ -241,7 +241,11 @@ try {
         await page.locator(".inspector").waitFor()
         assert.equal(await page.locator(".inspector button:not(.dismiss)").count(), 0)
         if (!live) {
-          assert.match(await page.locator(".inspector").innerText(), /did not run here/)
+          assert.match(await page.locator(".inspector").innerText(), /output matched.*did not run here/)
+          if (process.env.DANUBE_PREVIEW_DIR)
+            await page.locator(".inspector").screenshot({
+              path: resolve(process.env.DANUBE_PREVIEW_DIR, `hit-${width}.png`),
+            })
           assert.equal(await node.filter({ hasText: "Reused" }).locator(".job-time").count(), 0)
         }
         await page.locator(".inspector .dismiss").click()

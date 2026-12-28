@@ -123,6 +123,16 @@ priv fn timed_phase(phase: TimingPhase) -> bool {
     }
 }
 
+/// A borrowed result either arrives at admission or closes the initial
+/// wait in the same report that finishes an executed prerequisite.
+priv fn reused_at(job: JobTiming) -> Option<u64> {
+    if job.steps.is_empty() || job.steps[0].from != 1 { return .None }
+    if job.steps.len() == 1 && job.steps[0].phase == .Reused { return .Some(1) }
+    if job.steps.len() == 2 && job.steps[0].phase == .Waiting &&
+        job.steps[1].phase == .Reused && job.steps[1].from > 1 { return .Some(job.steps[1].from) }
+    .None
+}
+
 /// One-based revision boundaries keep simultaneous jobs independent.
 /// A terminal marker has no duration. An open span is measured only
 /// through the most recent committed transition, never a client clock.
@@ -151,6 +161,15 @@ pub fn measure_run(mut view: RunTiming) -> bool {
             if !attempt && !step.attempt.is_empty() { return false }
             if step.from == 0 || step.from > view.revision { return false }
             let last = k+1 == job.steps.len()
+            if step.phase == .Reused {
+                let at = reused_at(job) ?? return false
+                if at > 1 {
+                    let reported = for j in 0..i {
+                        if path_finish(view.jobs[j]) == .Some(at) { break true }
+                    } else { false }
+                    if !reported { return false }
+                }
+            }
             if step.native is .Some(usage) {
                 if view.guest.is_some() || step.phase != .Bound || last || !valid_native_usage(usage,true) { return false }
                 let next = job.steps[k+1]

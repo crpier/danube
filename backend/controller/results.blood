@@ -147,6 +147,10 @@ priv fn attempt_request(cmd: flow.Command, fresh: str)
         if cmd is .Bind { .. } && !signatures.launch_ready(proof.launch_key) { return .Conflict }
         verified = .Some(proof.clone())
     }
+    if cmd is .Report { job,result,.. } && flow.passed(result) && result.artifact.is_some() &&
+        check_outputs(current,cmd,job,fresh)? is .Some(proof) {
+        return record_outputs(current,cmd,fresh,verified,proof)?
+    }
     // The writer repeats the reconstruction after the verifier has exited.
     if cmd is .Bind { .. } && retained_issue(current.source,current.graph).is_some() { return .Conflict }
     let decision = if cmd is .Bind { .. } && flow.branch_validator(current.graph).is_some() {

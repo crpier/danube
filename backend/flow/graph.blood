@@ -333,7 +333,7 @@ pub fn valid(graph: Graph, revision: i64) -> bool {
                 .Reused { attempt } => {
                     if !token(attempt) || (graph.parent.is_empty() && graph.borrowed.is_none()) || !graph.passes.is_empty() ||
                         job.reuse.is_none() || !job.started.is_empty() || !job.finished.is_empty() ||
-                        !reusable_inputs(graph, s, job) { return false }
+                        (!reusable_inputs(graph, s, job) && (ready != .Queued || output_scope(graph).is_none())) { return false }
                     let .Some(result) = job.report else { return false }
                     if !valid_report(result) || !matches_policy(job, result) || !passed(result) ||
                         result.artifact.is_some() != !job.artifact.is_empty() { return false }

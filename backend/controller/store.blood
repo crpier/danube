@@ -305,15 +305,7 @@ priv fn load_projection(tx: sql.Tx, id: str) -> Option<Run> needs { sql.Db } fai
         }
         let .Some(initial) = flow.rerun(parent, previous, selected, supervised,refresh) else { fail sql.Error.Decode }
         if graph.supervised != supervised || !keeps_admission(initial,graph) { fail sql.Error.Decode }
-        for s in 0..initial.stages.len() {
-            for j in 0..initial.stages[s].jobs.len() {
-                let expected = initial.stages[s].jobs[j]
-                let actual = graph.stages[s].jobs[j]
-                if (expected.phase is .Reused { .. } || actual.phase is .Reused { .. }) && actual != expected {
-                    fail sql.Error.Decode
-                }
-            }
-        }
+        if !flow.same_reuse(initial,graph,previous) { fail sql.Error.Decode }
     }
     if (r.active == 1) != flow.conclusion(graph).is_none() { fail sql.Error.Decode }
     .Some(Run { id: r.id, number: r.number, source: r.source, started: r.started, revision: r.revision, graph })
@@ -585,7 +577,7 @@ priv fn prior_decision(tx: sql.Tx, key: str, command: str) -> Option<Decision> n
     .Some(.Replayed(receipt))
 }
 
-priv enum CheckedDecision { None, Branch(BranchChoice), Pass(CheckedPass), Rerun(CheckedRerun), Imports(CheckedImports), Shard(CheckedShard) }
+priv enum CheckedDecision { None, Outputs(OutputProof), Branch(BranchChoice), Pass(CheckedPass), Rerun(CheckedRerun), Imports(CheckedImports), Shard(CheckedShard) }
 
 priv fn commit_checked(cmd: flow.Command, fresh: str, now: str, binding: Option<snapshots.Registration>,
     permit: Option<SharePermit>, verified: Option<HostProof>, evaluated: CheckedDecision)
@@ -731,7 +723,16 @@ priv fn write_decision(cmd: flow.Command, fresh: str, binding: Option<snapshots.
                     if expected != checked { return Decision.Conflict }
                 }
                 if cmd is .Cancel { .. } && current.graph.guest.is_some() { cancel_preparation(tx,id,now)? }
-                let result = replace(tx, current, next, key, command, transition_attempt(cmd, fresh), now)?
+                let journal = command.clone()
+                if evaluated is .Outputs(proof) {
+                    let .Report { job, .. } = cmd else { return Decision.Conflict }
+                    let candidate = next.clone()
+                    if current.revision == proof.revision && output_proof(tx,current,mut candidate,job)? == .Some(proof.clone()) {
+                        next = candidate
+                        journal = std.json.encode(OutputRecord {outputs:proof.hits.clone(),request:cmd.clone()})
+                    }
+                }
+                let result = replace(tx, current, next, key, journal, transition_attempt(cmd, fresh), now)?
                 record_share(tx,result,permit)?
                 if !generation.is_empty() { reserve(tx,current,generation,fresh)? }
                 result

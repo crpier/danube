@@ -16,7 +16,17 @@ priv fn backend(id: str, package: str) -> ci.Task {
         "backend/evaluator","backend/checks/slow","backend/checks/observer","backend/checks/qaowner",
         "backend/vmprobe","backend/guestdb","backend/report","backend/signatures","backend/githubapp",
         "backend/gittransport","backend/statefiles"]
-    if !package.is_empty() { t.script.push(" $package") }
+    if package.is_empty() { return t }
+    // Grant only the local package closure. The pinned projection helper
+    // checks the mounted manifests; it cannot ask for another source tree.
+    t.trees = ["backend/ci","backend/flow","backend/$package"]
+    if package != "report" { t.trees.push("backend/sdk") }
+    if package == "controller" || package == "local" {
+        for path in ["snapshots","planning","signatures","githubapp","gittransport","statefiles"] {
+            t.trees.push("backend/$path")
+        }
+    }
+    t.script.push(" $package")
     t
 }
 
@@ -43,7 +53,7 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
         ci.materialize(ci.artifact(report),"danube-report.gz")]
     let verify = task("verify","Verify archive, startup and recovery","danube-linux-x64")
     verify.mounts = [ci.materialize(ci.artifact(bundle),"candidate.tar.gz")]
-    // Only a selective rerun of this exact capture can use a direct parent's
+    // Only approved, matching inputs can reuse a direct execution's
     // successes. Never reuse the final installation and recovery exercise.
     suite.reuse = ci.reusable()
     web.reuse = ci.reusable()

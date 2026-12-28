@@ -7,7 +7,14 @@ import { graph, history, jobs, latest, past, run, session, validator } from "./d
 
 const items = history.items.slice(0, 3)
 Object.assign(items[2].jobs[0].status, { state: "reused", attempt: null })
+function decisions(row, ...values) {
+  row.graph = structuredClone(row.graph)
+  row.graph.stages.forEach((stage, i) => (stage.nodes[0].cache = values[i]))
+}
+decisions(items[1], "no_match", "disabled")
+decisions(items[2], "reused", "inputs_changed")
 const active = past(22, "active")
+decisions(active, "inputs_changed", "dependency")
 active.finished = ""
 active.tip.state = "pending"
 const published = {
@@ -26,6 +33,9 @@ const published = {
     jobs: jobs.map(({ status: { job, state, outcome } }) => ({ job, state, outcome })),
   })),
 }
+// Only signed history includes reruns. Parent reuse is not a cache hit.
+Object.assign(items[0].jobs[0].status, { state: "reused", attempt: null })
+decisions(items[0], "reused_parent", "retry")
 const browser = await launchChromium(chromium)
 try {
   await Promise.all(
@@ -101,12 +111,16 @@ try {
       await summary.getByText("This page · 2 of 3 completed runs timed", { exact: true }).waitFor()
       assert.match(await summary.innerText(), /Median wall time\s+15s/)
       assert.match(await summary.innerText(), /#21 · 20s/)
-      assert.match(await summary.innerText(), /1 of 6/)
+      assert.match(await summary.innerText(), guest ? /1 of 6/ : /2 of 6/)
+      assert.match(await summary.innerText(), /Cache hit rate\s+33\.3% · 1 of 3 eligible jobs/)
+      if (process.env.DANUBE_PREVIEW_DIR)
+        await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `performance-${guest}.png`) })
       assert(await page.locator("main").evaluate((el) => el.scrollWidth <= el.clientWidth))
       await page.locator(".run-sources").getByText("Pull requests").click()
       await summary.getByText("Timing unavailable").waitFor()
       assert.match(await summary.innerText(), /0 of 1 completed runs timed/)
       assert.match(await summary.innerText(), /1 of 2/)
+      assert.match(await summary.innerText(), /Cache hit rate\s+50% · 1 of 2 eligible jobs/)
       assert.doesNotMatch(await summary.innerText(), /Median|#21/)
       await page.locator(".run-sources").getByText("Other branches").click()
       await summary.getByText(/No completed runs/).waitFor()

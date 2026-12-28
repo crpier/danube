@@ -299,6 +299,11 @@ priv fn replay_records(tx: sql.Tx, run: Run, rows: [Recorded], policy: flow.Flee
         if row.revision != current.revision + 1 || target_run(cmd) != id ||
             transition_attempt(cmd, fresh) != row.attempt { fail sql.Error.Decode }
         let .Some(next) = transition(current, cmd, worker && !(guest && cmd is .Complete { .. }), fresh, row.recorded) else { fail sql.Error.Decode }
+        if row.command.starts_with(r#"{"outputs":"#) {
+            let entry = output_record(row.command)?
+            let old = output_donor(tx,current)?
+            if flow.output_hits(current.graph,mut next,old) != entry.outputs { fail sql.Error.Decode }
+        }
         if !flow.valid(next, row.revision) { fail sql.Error.Decode }
         current.graph = next
         current.revision = row.revision
