@@ -439,3 +439,34 @@ priv fn exercise_contention(count: std.sync.Mutex<u64>, busy: u64, start: i64, g
         assert renewal_snapshot(grant)?.is_none()
     }
 }
+
+test "renewal reader takes fresh WAL snapshots past an occupied writer without gaining write authority" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/danube-renewal-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/reader.db"
+        provide { sql.sqlite.Open(path,busy_ms:80,readers:2) } {
+            require_database_settings()?
+            sql.exec_script("CREATE TABLE observations (revision INTEGER); INSERT INTO observations VALUES(1)")?
+            let held = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(held),.Exec,"UPDATE observations SET revision=2",[],0)?
+            assert (try sql.Db.begin(.Deferred)) is .Err(.Busy)
+            assert read_renewal_revision(path)? == 1
+            sql.Db.commit(held)?
+            assert read_renewal_revision(path)? == 2
+        }
+    }
+}
+
+priv fn read_renewal_revision(path:str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, BackupError } {
+    provide { sql.sqlite.Open(path,busy_ms:250,readers:0) } {
+        require_database_settings()?
+        provide { sql.ReadOnly, RenewalReads } {
+            assert (try sql.Db.begin(.Immediate)) is .Err(.Usage)
+            assert (try sql.exec_script("DELETE FROM observations")) is .Err(.Usage)
+            assert (try sql.exec("DELETE FROM observations",[])) is .Err(.Usage)
+            sql.tx { mut tx:sql.Tx => tx.scalar<i64>(sql"SELECT revision FROM observations")? }?
+        }
+    }
+}
