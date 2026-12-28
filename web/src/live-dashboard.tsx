@@ -19,6 +19,7 @@ import type { Source } from "./feed"
 import {
   elapsed,
   fetchJobs,
+  requestTiming,
   OverviewCard,
   pipelineTitle,
   runsHref,
@@ -404,7 +405,7 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
                         <div class="scope">
                           <h1 class="pipeline-name">{title(tip())}</h1>
                         </div>
-                        <h2>All runs</h2>
+
                         <Show
                           when={pageFor(tip())?.history}
                           fallback={
@@ -416,7 +417,12 @@ export function LiveDashboard(p: Viewer & { view?: Activity; message?: string })
                           <Show when={route()?.[3]}>
                             <p role="status">This run is not on the current page.</p>
                           </Show>
-                          <RunList tip={tip()} data={pageFor(tip())!} before={before()} />
+                          <RunList
+                            tip={tip()}
+                            data={pageFor(tip())!}
+                            before={before()}
+                            timing={{ source: p.source, signal: p.signal, guest: !p.viewer }}
+                          />
                         </Show>
                       </>
                     )}
@@ -557,27 +563,14 @@ function LiveRun(
     (number) => {
       setDuration(undefined)
       setTick(0)
-      if (!number || !p.viewer) return
+      if (!number) return
       const request = new AbortController()
       const signal = AbortSignal.any([p.signal, request.signal])
-      const { subject, run } = p.anchor
+      const anchor = p.anchor
       const tip = p.tip
       let timer: ReturnType<typeof setInterval>
       void (async () => {
-        const result = runDurations.parse(
-          await p.source.signedEvidence?.(
-            {
-              subject,
-              job: "",
-              read: { kind: "jobs", run },
-              overview: true,
-              before: p.before,
-              durations: tip.run,
-              job_times: true,
-            },
-            signal,
-          ),
-        )
+        const result = await requestTiming(p.source, !p.viewer, anchor, p.before, tip, signal)
         if (
           signal.aborted ||
           result.run !== tip.run ||

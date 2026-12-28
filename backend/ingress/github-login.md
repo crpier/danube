@@ -132,7 +132,10 @@ Overview, All runs and check links use the same routes and components with
 or without a session. `/#signin` goes directly to login. Use the exact nginx
 configuration in `workspace.nginx.conf`. The browser requests the anonymous
 projection with `GET /api/v1/views/check` without credentials once a minute.
-It accepts no selectors, body, credentials or session scope. The existing
+It accepts no body, credentials or session scope. With `durations: true` in
+this same grant, `Danube-Timing: RUN_ID` requests verified stage and job
+elapsed times for one of the currently published checks only. Omit the flag
+to keep timing details private. The existing
 POST on that same resource still requires authentication and scope. Responses
 are no-store.
 

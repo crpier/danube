@@ -283,14 +283,14 @@ export function httpSource(send: typeof fetch = fetch): Source {
       /* Live commands end with the workspace lifetime. */
     },
     publicEnabled: () => published,
-    async publicStatus(s) {
+    async publicStatus(s, timing) {
       const r = await send("/api/v1/views/check", {
         credentials: "omit",
         mode: "same-origin",
         cache: "no-store",
         redirect: "error",
         referrerPolicy: "no-referrer",
-        headers: { Accept: json, "Danube-Web": "web-1" },
+        headers: { Accept: json, "Danube-Web": "web-1", ...(timing ? { "Danube-Timing": timing } : {}) },
         signal: AbortSignal.any([s, AbortSignal.timeout(10000)]),
       })
       if (r.status !== 200 || r.headers.get("Danube-Web") !== "web-1" || r.headers.has("Danube-Scope")) {

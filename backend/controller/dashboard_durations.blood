@@ -62,22 +62,25 @@ priv fn stage_span(stage:DashboardStage, view:flow.RunTiming, now:i64) -> Option
     .Some(StageSpan { first:stage.nodes[0].id.clone(),milliseconds:(end-start)/1000000,active })
 }
 
-priv fn duration_response(row:PastRun, id:str, job_times:bool) -> http.Response needs { sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
+priv fn duration_response(graph:DashboardGraph, started:str, revision:i64, id:str, job_times:bool) -> http.Response needs { sql.Db, AttemptVerifier, std.sys.Clock } fails { sql.Error } {
     let unavailable = http.Response.status(409)
     let .Timing(view) = run_timing(id)? else { return unavailable }
-    if view.run != id || view.revision != row.tip.revision.to_u64() || view.clock_regressed || view.recorded[0] != row.started { return unavailable }
+    if view.run != id || view.revision != revision.to_u64() || view.clock_regressed || view.recorded[0] != started { return unavailable }
     let now = std.sys.Clock.wall().ns
     let last = instant(view.recorded[view.revision-1])?
     if !view.terminal && now < last { return unavailable }
     let end = if view.terminal { last } else { now }
-    let result = DashboardDurations { run:id.clone(),revision:row.tip.revision,milliseconds:(end-instant(row.started)?)/1000000 }
-    for stage in row.graph.stages {
+    let result = DashboardDurations { run:id.clone(),revision:revision,milliseconds:(end-instant(started)?)/1000000 }
+    for stage in graph.stages {
         if stage_span(stage,view,now) is .Some(span) { result.stages.push(span.clone()) }
     }
     if job_times {
         let spans:Vec<JobSpan> = []
         for job in view.jobs {
-            let visible = for item in row.jobs { if item.status.job == job.job { break true } } else { false }
+            let visible = false
+            for stage in graph.stages {
+                for node in stage.nodes { if node.id == job.job { visible = true } }
+            }
             if !visible { return unavailable }
             if job_span(job,view,now) is .Some(span) { spans.push(span.clone()) }
         }

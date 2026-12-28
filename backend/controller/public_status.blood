@@ -1,11 +1,11 @@
 namespace controller
 
 /// Explicit publication, independent of all reader, history and login grants.
-/// The anonymous endpoint has no client selector and never creates a session.
+/// A timing selector can only narrow an already published result set.
 priv const WEB_PUBLIC_STATUS:u32 = 121
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct StatusGrant { publish_graph:bool = false, origin:str, repository:PublishedRepository, pipeline:str, validators:Vec<flow.BranchValidator> }
+priv struct StatusGrant { durations:bool = false, publish_graph:bool = false, origin:str, repository:PublishedRepository, pipeline:str, validators:Vec<flow.BranchValidator> }
 @derive(std.Json)
 priv struct PublishedJob { job:str, state:flow.ObservedState, outcome:Option<flow.Outcome> }
 @derive(std.Json)
@@ -83,8 +83,8 @@ priv fn published_checks(g:StatusGrant, entries:[snapshots.Registration]) -> Pub
     }?
 }
 
-priv fn public_status(req:http.Request, host:str, origin:str) -> http.Response needs { sql.Db, std.sys.Fs, AttemptVerifier } {
-    if !workspace_headers(WEB_SESSION,req,host,origin) || req.header("cookie").is_some() || req.header("origin").is_some() ||
+priv fn public_status(req:http.Request, host:str, origin:str) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, AttemptVerifier } {
+    if !unique_headers(req,["danube-timing"]) || !workspace_headers(WEB_SESSION,req,host,origin) || req.header("cookie").is_some() || req.header("origin").is_some() ||
         req.header("danube-client").is_some() { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(res) { return res }
     let hidden = http.Response.status(404)
@@ -96,11 +96,19 @@ priv fn public_status(req:http.Request, host:str, origin:str) -> http.Response n
         entries.push(reg.clone())
     }
     let page = published_checks(g,entries) ?? return http.Response.status(503)
+    let response = if req.header("danube-timing") is .Some(id) {
+        if !g.durations { return hidden }
+        let index = for i in 0..page.checks.len() { if page.checks[i].run == id { break i } } else { return hidden }
+        let row = page.checks[index]
+        duration_response(row.graph,row.started,row.revision,row.run,true) ?? return http.Response.status(503)
+    } else { http.Response.json(200,page) }
+    let current = status_grant(origin) ?? return hidden
+    if std.json.encode(current) != std.json.encode(g) { return hidden }
     for v in g.validators {
         let head = registration_head(v.registration) ?? return hidden
         if head.paused || head.activation != v.activation { return hidden }
     }
-    http.Response.json(200,page).with_header("Danube-Web","web-1")
+    response.with_header("Danube-Web","web-1")
 }
 
 test "public board pins pipeline, repository id and canonical name independently of login" {

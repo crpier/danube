@@ -206,6 +206,17 @@ try {
         )
         if (process.env.DANUBE_PREVIEW_DIR)
           await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `overview-${width}.png`) })
+        await page.locator(".pipeline-bar").getByText("All runs").click()
+        await page.locator(".strip-time").last().getByText("15m 0s").waitFor()
+        assert.equal(await page.locator(".stage-strip").count(), 4)
+        await page.getByText("Show jobs").click()
+        await page.locator(".strip-jobs").first().getByText("48s").waitFor()
+        assert(
+          await page
+            .locator(".with-stages a")
+            .evaluateAll((nodes) => nodes.every((el) => el.scrollWidth <= el.clientWidth)),
+        )
+        await page.goBack()
         await page.locator(".retry-link").click()
         await page.locator(".run-head").getByText("Run #21").waitFor()
         await page.locator(".stage-time").first().waitFor()

@@ -13,8 +13,27 @@ const result = {
   state: "failed",
   started: "2026-12-27T13:42:00.000000001Z",
   finished: "2026-12-27T13:58:19Z",
-  graph: { branch: "main", stages: [{ label: "Checks", nodes: [{ id: "test", needs: [] }] }] },
-  jobs: [{ job: "test", state: "finished", outcome: "failed" }],
+  graph: {
+    branch: "main",
+    stages: [
+      {
+        label: "Build and test",
+        nodes: [
+          { id: "test", needs: [] },
+          { id: "compiler", needs: [] },
+        ],
+      },
+      { label: "Browser", nodes: [{ id: "browser", needs: ["test"] }] },
+      { label: "Package", nodes: [{ id: "package", needs: ["compiler", "browser"] }] },
+      { label: "Integration", nodes: [{ id: "verify", needs: ["package"] }] },
+    ],
+  },
+  jobs: [
+    { job: "test", state: "finished", outcome: "succeeded" },
+    { job: "compiler", state: "finished", outcome: "failed" },
+    { job: "browser", state: "finished", outcome: "succeeded" },
+    ...["package", "verify"].map((job) => ({ job, state: "blocked", outcome: null })),
+  ],
 }
 const board = {
   repository: "example/project",
@@ -43,11 +62,26 @@ try {
       await page.route(`${origin}/**`, async (route) => {
         const request = route.request(),
           url = new URL(request.url())
-        if (url.pathname.startsWith("/api/")) routes.push(url.pathname)
+        const timing = request.headers()["danube-timing"]
+        if (url.pathname.startsWith("/api/") && !timing) routes.push(url.pathname)
         if (url.pathname === "/api/v1/views/check") {
           const headers = await request.allHeaders()
           assert(!headers.cookie && !headers["danube-scope"] && !headers.authorization)
           assert.equal(request.method(), "GET")
+          if (!live && timing)
+            return route.fulfill({
+              headers: { "Danube-Web": "web-1" },
+              json: {
+                run: timing,
+                revision: 8,
+                milliseconds: 979000,
+                stages: [
+                  { first: "test", milliseconds: 78000, active: false },
+                  { first: "browser", milliseconds: 59000, active: false },
+                ],
+                jobs: [{ job: "test", milliseconds: 76000, active: false }],
+              },
+            })
           if (!live)
             return route.fulfill({
               headers: { "Danube-Web": "web-1" },
@@ -87,7 +121,26 @@ try {
             path: resolve(process.env.DANUBE_PREVIEW_DIR, `overview-guest-${width}.png`),
           })
         await cards.getByText("All runs").click()
-        await page.locator(".past-runs a").first().waitFor()
+        await page.locator(".with-stages .stage-strip").first().waitFor()
+        if (!live) {
+          await page.locator(".strip-time").first().getByText("1m 18s").waitFor()
+          await page.getByText("Show jobs").click()
+          await page.locator(".strip-jobs").first().getByText("1m 16s").waitFor()
+          await page.getByText("Hide jobs").click()
+        }
+        assert(
+          await page
+            .locator(".with-stages a")
+            .evaluateAll((nodes) => nodes.every((el) => el.scrollWidth <= el.clientWidth)),
+        )
+        if (!live) {
+          assert.deepEqual(
+            await page.locator(".with-stages a").first().locator(".strip-time").allTextContents(),
+            ["1m 18s", "59s", "Blocked", "Blocked"],
+          )
+          if (process.env.DANUBE_PREVIEW_DIR)
+            await page.screenshot({ path: resolve(process.env.DANUBE_PREVIEW_DIR, `strip-${width}.png`) })
+        }
         assert.equal(new URL(page.url()).hash, "#runs/self")
         const count = await page.locator(".past-runs a").count()
         assert(count >= 2)
@@ -114,7 +167,7 @@ try {
         if (!live) {
           invalid = true
           await page.goto(origin + "/")
-          await page.getByRole("status").filter({hasText:"Checks unavailable"}).waitFor()
+          await page.getByRole("status").filter({ hasText: "Checks unavailable" }).waitFor()
           assert.equal(await cards.count(), 0)
         }
         assert.deepEqual(errors, [])

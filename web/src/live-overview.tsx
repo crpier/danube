@@ -1,7 +1,8 @@
-import { createSignal, For, onSettled, Show } from "solid-js"
+import { createEffect, createSignal, For, onSettled, Show } from "solid-js"
 import { Badge, Dot, Icon, label } from "./ui"
 import {
   latestJobs,
+  runDurations,
   type DashboardTip as Tip,
   type DashboardPage as LatestJobs,
   type DashboardRow as PastRun,
@@ -38,11 +39,166 @@ export function runsHref(tip: Tip, before = 0) {
 export function pastHref(tip: Tip, row: PastRun, before = 0) {
   return row.tip.run === tip.run ? runHref(tip) : `${runsHref(tip, before)}/run/${row.tip.run}`
 }
-export function RunList(p: { tip: Tip; data: LatestJobs; preview?: boolean; before: number }) {
+export async function requestTiming(
+  source: Source,
+  guest: boolean,
+  anchor: Tip,
+  before: number,
+  tip: Tip,
+  signal: AbortSignal,
+) {
+  const value = guest
+    ? await source.publicStatus?.(signal, tip.run)
+    : await source.signedEvidence?.(
+        {
+          subject: anchor.subject,
+          job: "",
+          read: { kind: "jobs", run: anchor.run },
+          overview: true,
+          before,
+          durations: tip.run,
+          job_times: true,
+        },
+        signal,
+      )
+  const result = runDurations.parse(value)
+  if (result.run !== tip.run || result.revision !== tip.revision) throw Error("Timing moved")
+  return result
+}
+type Timing = ReturnType<typeof runDurations.parse>
+type Reader = { source: Source; guest: boolean; signal: AbortSignal }
+function Strip(p: { row: PastRun; timing?: Timing; expanded: boolean }) {
+  const status = (id: string) => {
+    const j = p.row.jobs.find((j) => j.status.job === id)!.status
+    return j.outcome ?? j.state
+  }
+  const state = (ids: string[]) => {
+    const states = ids.map(status)
+    for (const name of [
+      "failed",
+      "cancelled",
+      "running",
+      "preparing",
+      "queued",
+      "waiting",
+      "awaiting_retry",
+      "stopping",
+      "blocked",
+    ])
+      if (states.some((s) => s === name)) return name
+    return "succeeded"
+  }
+  const time = (ms?: number) => (ms === undefined ? "—" : ms < 1000 ? `${ms}ms` : elapsed(ms))
+  return (
+    <span class="stage-strip">
+      <For each={p.row.graph.stages} keyed={(s) => s.nodes[0]!.id}>
+        {(s) => {
+          const first = () => s().nodes[0]!.id
+          const result = () => state(s().nodes.map((n) => n.id))
+          const span = () => p.timing?.stages.find((t) => t.first === first())
+          const jobTime = (id: string) => time(p.timing?.jobs?.find((j) => j.job === id)?.milliseconds)
+          return (
+            <span
+              class="stage-stop"
+              data-status={result()}
+              title={s()
+                .nodes.map((n) => `${n.id} · ${label(status(n.id))} · ${jobTime(n.id)}`)
+                .join("\n")}
+            >
+              <span class="stage-label">
+                <Show when={result() !== "blocked"} fallback={<span class="blocked-mark" />}>
+                  <Dot state={result()} />
+                </Show>
+                <span class="sr">{label(result())} </span>
+                {s().label}
+              </span>
+              <span class="strip-time">
+                {span() ? time(span()!.milliseconds) : result() === "blocked" ? "Blocked" : time()}
+              </span>
+            </span>
+          )
+        }}
+      </For>
+      <Show when={p.expanded}>
+        <span class="strip-jobs">
+          <For each={p.row.graph.stages.flatMap((s) => s.nodes)} keyed={(n) => n.id}>
+            {(n) => (
+              <span>
+                <Show when={status(n().id) !== "blocked"} fallback={<span class="blocked-mark" />}>
+                  <Dot state={status(n().id)} />
+                </Show>
+                <span class="sr">{label(status(n().id))} </span>
+                {n().id} <span>{time(p.timing?.jobs?.find((j) => j.job === n().id)?.milliseconds)}</span>
+              </span>
+            )}
+          </For>
+        </span>
+      </Show>
+    </span>
+  )
+}
+export function RunList(p: {
+  tip: Tip
+  data: LatestJobs
+  preview?: boolean
+  before: number
+  timing?: Reader
+}) {
   const history = () => p.data.history!
+  const [times, setTimes] = createSignal(new Map<string, Timing>())
+  const [expanded, setExpanded] = createSignal(false)
+  createEffect(
+    () => p.data,
+    (page) => {
+      const reader = p.timing
+      if (!reader || p.preview) return
+      const request = new AbortController(),
+        signal = AbortSignal.any([reader.signal, request.signal])
+      const pending = page.history!.items.slice(),
+        anchor = p.tip,
+        before = p.before
+      setTimes(new Map())
+      async function load() {
+        while (!signal.aborted && pending.length) {
+          const row = pending.shift()!
+          try {
+            const value = await requestTiming(reader!.source, reader!.guest, anchor, before, row.tip, signal)
+            if (signal.aborted) return
+            if (
+              value.stages.some(
+                (t) =>
+                  !row.graph.stages.some((s) => s.nodes[0]?.id === t.first) || (t.active && !!row.finished),
+              ) ||
+              value.jobs?.some(
+                (t) => !row.jobs.some((j) => j.status.job === t.job) || (t.active && !!row.finished),
+              )
+            )
+              continue
+            setTimes((old) => new Map(old).set(tipKey(row.tip), value))
+          } catch {
+            /* Timing is optional; the status and link remain usable. */
+          }
+        }
+      }
+      void load()
+      return () => request.abort()
+    },
+  )
   return (
     <>
-      <div class="past-runs">
+      <Show when={!p.preview}>
+        <div class="history-title">
+          <h2>All runs</h2>
+          <button
+            class="button"
+            aria-pressed={expanded() ? "true" : "false"}
+            onClick={() => setExpanded(!expanded())}
+          >
+            {expanded() ? "Hide jobs" : "Show jobs"}
+          </button>
+        </div>
+      </Show>
+      <div class={p.preview ? "past-runs" : "past-runs with-stages"}>
         <For
           each={p.preview ? history().items.slice(0, 4) : history().items}
           keyed={(r) => r.tip.run}
@@ -60,6 +216,9 @@ export function RunList(p: { tip: Tip; data: LatestJobs; preview?: boolean; befo
                 {row().pull ? `PR #${row().pull}` : row().branch}
               </span>
               <code>{row().tip.subject.commit.slice(0, 8)}</code>
+              <Show when={!p.preview}>
+                <Strip row={row()} timing={times().get(tipKey(row().tip))} expanded={expanded()} />
+              </Show>
               <span class="history-duration">
                 {row().finished
                   ? elapsed(Date.parse(row().finished) - Date.parse(row().started))
