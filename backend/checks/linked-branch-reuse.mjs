@@ -41,6 +41,7 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
   const definition = commit("one")
   const defs = join(env.HOME, "defs")
   if (github) git("clone", "--quiet", "--no-hardlinks", cwd, defs)
+  const borrowed = []
   const main = exercise("checks", definition, 0)
   if (github) {
     // Same definition, repository, worker and unchanged core. A separately
@@ -49,6 +50,8 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     git("switch", "-qc", "feature")
     exercise("review", commit("one"), revision, { number: 42, base: main.base })
   }
+
+  return borrowed
 
   function exercise(registration, first, prior, pull) {
     const args = ["activate", registration, definition, "main", "--input", "core", "--input", "ui"]
@@ -156,6 +159,8 @@ pub fn run(mut plan: ci.Plan) needs { ci.Results } fails { ci.ReadError } {
     const later = poll(commit("later"))
     assert.equal(later.borrowed_from, parent.run)
     assert.equal(later.jobs[0].reused_attempt, parent.jobs[0].attempt)
+
+    borrowed.push(child, later)
 
     // Removing the opt-in must not change an existing receipt or authorize new reuse.
     rmSync(policy)

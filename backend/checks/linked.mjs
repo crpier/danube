@@ -320,13 +320,48 @@ PermitRootLogin no
   )
   if (branchReuse) {
     const { branchReuseCheck } = await import("./linked-branch-reuse.mjs")
-    branchReuseCheck({
+    const borrowed = branchReuseCheck({
       controller, verifier, cwd, state, github, env: driver, cli, admin, generation, pin, image: init.image, remember: (id) => (run = id),
     })
     assert.equal(json("workers", "budget", pin).free, 1)
     execFileSync(controller, ["audit"], { cwd: state, env: verifier })
+    // A compatible reader must restore linked originals without granting
+    // new execution authority or losing the donor's direct evidence.
+    const offline = (cwd) => (...args) =>
+      execFileSync(controller, args, { cwd, env: verifier, encoding: "utf8" }).trim()
+    const history = pinHistory(home, "reuse-history", offline(state))
+    const archive = join(home, "reuse-archive")
+    const digest = offline(state)("backup", archive)
+    const restored = join(home, "reuse-restored")
+    mkdirSync(restored, { mode: 0o700 })
+    const recover = offline(restored)
+    const receipt = JSON.parse(recover("restore", archive, digest, "--history", ...history.args))
+    assert.equal(receipt.history, history.args[1])
+    assert.notEqual(receipt.generation, generation)
+    assert.equal(existsSync(join(restored, "branch-reuse.json")), false)
+    assert.equal(existsSync(join(restored, "launch-key")), false)
+    const next = pinHistory(home, "reuse-next", recover, history.args)
+    assert.equal(next.data.runs, history.data.runs)
+    assert.equal(next.data.fleet.seq, history.data.fleet.seq + 1)
+    const recovered = { ...driver, DANUBE_STATE: restored }
+    assert.deepEqual(JSON.parse(cli(["workers", "show"], 0, recovered)).allowed, [])
+    assert.equal(borrowed.length, github ? 4 : 2)
+    for (const original of borrowed) {
+      const row = JSON.parse(cli(["status", original.run], 0, recovered))
+      assert.equal(row.borrowed_from, original.borrowed_from)
+      assert.equal(row.conclusion, "succeeded")
+      assert.deepEqual(row.jobs, original.jobs)
+      assert.deepEqual(row.checkout, original.checkout)
+    }
+    const product = join(restored, "objects/artifacts", borrowed[0].jobs[0].artifact.digest)
+    const bytes = readFileSync(product)
+    try {
+      writeFileSync(product, "corrupt")
+      assert.equal(spawnSync(controller, ["audit"], { cwd: restored, env: verifier }).status, 1)
+    } finally { writeFileSync(product, bytes) }
+    assert.equal(JSON.parse(recover("audit")).active, 0)
     const scope = github ? "GitHub main and same-repository PR" : "Git branch"
-    console.log(`Passed: automatic ${scope} reuse over a worker-initiated SSH link, verdicts and audit`)
+    console.log(`Passed: automatic ${scope} reuse over a worker-initiated SSH link, verdicts, backup, restore and audit`)
     return
   }
   if (process.argv[2] === "--project-size") {
