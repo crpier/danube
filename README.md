@@ -11,10 +11,10 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dark.webp">
-  <img src="docs/assets/light.webp" width="100%" alt="Pipeline history with parallel builds, a failed web job awaiting retry and a successful deployment">
+  <img src="docs/assets/light.webp" width="100%" alt="Danube’s public run history showing main and pull request checks, stage outcomes and durations">
 </picture>
 
-*The screenshot shows the fictional workspace preview.*
+*Danube’s own CI runs. [Explore the live history](https://danube.crispier.me/#runs/self).*
 
 When a build fails, you can retry it with the original inputs or push a fix and
 start a new run. Danube keeps both histories, including the logs, test reports
@@ -47,7 +47,7 @@ npm run dev
 ```
 
 Open the URL Vite prints. Visit `/orgs/o1/runs/r184` to investigate the failed
-web build shown above. The preview uses fictional data and never starts a job.
+web build in the example project. The preview uses fictional data and never starts a job.
 For a real check, [build a Python wheel and retry a failed test](docs/installation.md).
 
 ## Write a pipeline
