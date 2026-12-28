@@ -66,7 +66,7 @@ priv fn unknown_turn(q: flow.ReportScan) -> flow.ReportTurn needs { sql.Db } fai
             let receipt = checked_report(row)?
             turn.through = row.sequence
             let subject = receipt.verdict.subject
-            if receipt.phase != .Unknown || receipt.generation != generation || !subject.merge_group.is_empty() ||
+            if !receipt.updates.is_empty() || receipt.phase != .Unknown || receipt.generation != generation || !subject.merge_group.is_empty() ||
                 subject.registration != q.registration || subject.activation != q.activation { continue }
             let id = row.run
             if tx.scalar<i64>(sql"SELECT number FROM runs WHERE id=$id")? <= floor { continue }
@@ -102,7 +102,7 @@ priv fn report_matches(tx: sql.Tx, run: Run, v: flow.ValidationVerdict) -> bool 
         run.revision != v.revision || v.run != .Some(run.id.clone()) || !run.graph.imports.is_empty() { return false }
     let matches = match flow.conclusion(run.graph) {
         .Some(.Succeeded) => v.state == .Succeeded, .Some(.Failed) => v.state == .Failed,
-        .Some(.Cancelled) => v.state == .Cancelled, .None => false,
+        .Some(.Cancelled) => v.state == .Cancelled, .None => v.state == .Pending,
     }
     let key = flow.check_key(event)
     matches && tx.scalar_opt<str>(sql"SELECT run FROM transitions WHERE revision=1 AND request_key=$key")? == v.run
@@ -123,7 +123,8 @@ priv fn audit_checks(tx: sql.Tx, history: Activations) -> CheckBacklog needs { s
         let q = r.verdict.subject
         let info = history.records.get(q.activation) ?? fail sql.Error.Decode
         let .Some(run) = load(tx,row.run)? else { fail sql.Error.Decode }
-        if info.app <= 0 || info.name != q.registration || !report_matches(tx,run,r.verdict)? { fail sql.Error.Decode }
+        if r.gate is .Some(g) && (!info.pull || info.repository_id != g.repository || info.app != g.app) { fail sql.Error.Decode }
+        if info.app <= 0 || info.name != q.registration || !audited_report(tx,run,r)? { fail sql.Error.Decode }
         if r.phase == .Pending { backlog.pending += 1 }
         if r.phase == .Unknown {
             backlog.unknown += 1
@@ -145,6 +146,10 @@ priv fn report_state(tx: sql.Tx, v: flow.ValidationVerdict) -> Option<flow.Check
     let generation = match restored { .None => "", .Some(r) => r.generation.clone() }
     if tx.query_opt<CheckRow>(sql"SELECT rowid AS sequence,run,revision,external_id,record,checksum FROM github_checks WHERE run=$id")? is .Some(row) {
         let receipt = checked_report(row)?
+        if !receipt.updates.is_empty() && receipt.verdict != v {
+            if !audited_report(tx,run,receipt)? || receipt.generation != generation { fail sql.Error.Decode }
+            return .None
+        }
         if receipt.verdict != v || receipt.generation != generation { fail sql.Error.Decode }
         return .Some(receipt)
     }
@@ -198,16 +203,22 @@ priv fn github_check(q: flow.CheckRequest) -> flow.Reply
     if !flow.check_subject(subject) { return .Conflict }
     let guard = registration_reader(subject.registration) ?? return .Conflict
     defer std.sys.Fs.close_quiet(move guard)
+    if q.action == .GateReconcile { return reconcile_gate(subject)? }
     let (head,reg) = current_registration(subject.registration,subject.activation) ?? return .Conflict
     let .Some(repo) = reg.github else { return .Conflict }
     if head.paused || reg.tag.is_some() || repo.connection.is_none() ||
         snapshots.github_source(repo,reg.branch,subject.merge_group).is_none() { return .Conflict }
     let .Verdict(v) = original_verdict(subject)? else { return .Conflict }
+    if q.action == .Gate {
+        if repo.pull_request.is_none() || !subject.merge_group.is_empty() || v.state == .Missing { return .Conflict }
+        return gate_report(reg,v,false)?
+    }
     if flow.check_conclusion(v.state).is_none() { return .Missing }
     let current = sql.tx { mut tx: sql.Tx => report_state(tx,v)? }?
     let .Some(r) = current else { return .Conflict }
     let receipt = r.clone()
     if q.action == .Status || receipt.phase == .Confirmed { return .GitHubCheck(flow.CheckResult { receipt }) }
+    if !receipt.updates.is_empty() { return .Conflict }
     if q.action == .Reconcile && receipt.phase != .Unknown { return .Conflict }
     if receipt.phase == .Unsent {
         if !move_report(receipt,.Pending,0)? { return .Conflict }

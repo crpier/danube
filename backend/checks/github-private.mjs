@@ -332,6 +332,7 @@ function call(args, code = 0, mode = "", watch = false) {
   for (const secret of [token, encoded, "PRIVATE KEY", "eyJhbGci"])
     assert.ok(!(child.stdout + child.stderr).includes(secret))
   assert.equal(child.status, code, `${args[0]} (${mode}): ${child.stderr} ${child.stdout}`)
+  if (args[2] === "--gate" && watch === "cycle") return
   if (code === 2) {
     assert.equal(child.stdout, "")
     return child.stderr
@@ -453,9 +454,10 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
     )
     return external_id
   }
-  if (process.env.DANUBE_TEST_PULL_SYNC === "1") {
+  const gate = process.env.DANUBE_TEST_PULL_GATE === "1"
+  if (gate || process.env.DANUBE_TEST_PULL_SYNC === "1") {
     execFileSync(controller, ["bootstrap"], { cwd: state, env })
-    writeFileSync(join(input, "cycle"), readFileSync(join(import.meta.dirname, "../ci/pull-cycle")))
+    writeFileSync(join(input, "cycle"), readFileSync(join(import.meta.dirname, gate ? "../../danube/gate-cycle" : "../ci/pull-cycle")))
     writeFileSync(join(state, `github-check-${activation}.pem`), readFileSync(key), { mode: 0o600 })
     const identity = { id: 465, full_name: "example/project" }
     function update(sha, base = original) {
@@ -477,6 +479,112 @@ exec -a "$0" /usr/bin/yes "\${args[@]}"
     assert.match(call(discover, 2, "cycle-duplicate"), /token revoked/)
     assert.match(call(discover, 2, "cycle-broad"), /token revoked/)
     assert.deepEqual(readdirSync(join(state, "registrations")), ["private"])
+    if (gate) {
+      const [target] = call(discover, 0, "cycle-check")
+      const child = [target.registration, target.activation]
+      const check = () => JSON.parse(readFileSync(join(out, "gate")))
+      const listings = () => readFileSync(join(out, "listings"), "utf8").trim().split("\n")
+      const writes = () => readFileSync(join(out, "writes"), "utf8").trim().split("\n")
+      const pollGate = (mode = "ok", code = 0) => {
+        call(["private", activation, "--gate"], code, `cycle-gate-${mode}`, "cycle")
+        for (const kind of ["app", "check"])
+          assert.ok(!existsSync(join(state, `github-${kind}-${target.activation}.pem`)))
+      }
+      pollGate()
+      const verdict = ["verdict", ...child, head]
+      const pending = call(verdict, 3)
+      assert.equal(pending.state, "pending")
+      const queued = check()
+      assert.equal(queued.name, "Danube CI")
+      assert.equal(queued.head_sha, head)
+      assert.match(queued.external_id, /^[a-f0-9]{64}$/)
+      assert.equal(queued.details_url, `https://ci.example.test/#check/${child.join("/")}/${head}`)
+      assert.match(queued.status, /^(queued|in_progress)$/)
+      assert.equal(queued.conclusion, null)
+      assert.equal(queued.output.title, "Danube CI")
+      assert.match(queued.output.summary, /0\/1 jobs completed/)
+      pollGate()
+      assert.deepEqual(check(), queued)
+      assert.deepEqual(writes(), ["POST"])
+      execFileSync(bin, ["supervise", "--once"], { env, cwd: repo, timeout: 60000 })
+      const { pinHistory: pinGate } = await import("./history-pin.mjs")
+      const gateAudit = (...args) => execFileSync(controller, args, { cwd: state, env, encoding: "utf8", stdio: "pipe" })
+      const pendingPin = pinGate(home, "pending-gate", gateAudit)
+      const terminal = call(verdict)
+      assert.equal(terminal.state, "succeeded")
+      assert.equal(terminal.run, pending.run)
+      for (const mode of ["other", "duplicate"]) {
+        pollGate(mode, 1)
+        assert.equal(listings().at(-1), `cycle-gate-${mode} write`)
+        assert.deepEqual(writes(), ["POST"])
+      }
+      pollGate()
+      const completed = check()
+      assert.match(completed.output.summary, /1\/1 jobs completed/)
+      assert.deepEqual(completed, {
+        ...queued,
+        status: "completed",
+        conclusion: "success",
+        output: { ...queued.output, summary: completed.output.summary },
+      })
+      pollGate()
+      assert.deepEqual(check(), completed)
+      assert.deepEqual(writes(), ["POST", `PATCH ${queued.id}`])
+
+      const completedPin = pinGate(home, "completed-gate", gateAudit, pendingPin.args)
+      // The create reaches GitHub but the response is lost. Neither a stale
+      // empty listing nor the eventual matching result permits a second POST.
+      writeFileSync(join(source, "version"), "approved\n\n")
+      const next = commit(source)
+      update(next)
+      pollGate("lost", 1)
+      const created = check()
+      assert.equal(created.head_sha, next)
+      assert.notEqual(created.external_id, queued.external_id)
+      execFileSync(bin, ["supervise", "--once"], { env, cwd: repo })
+      const lostPin = pinGate(home, "lost-gate", gateAudit, completedPin.args)
+      pollGate("empty", 1)
+      pollGate()
+      assert.deepEqual(listings().slice(-2), ["cycle-gate-empty read", "cycle-gate-ok read"])
+      assert.deepEqual(check(), created)
+      assert.deepEqual(writes(), ["POST", `PATCH ${queued.id}`, "POST"])
+      pollGate("lost", 1)
+      assert.equal(check().conclusion, "success")
+      const patchPin = pinGate(home, "patch-gate", gateAudit, lostPin.args)
+      pollGate("empty", 1)
+      // A closed/paused PR can still reconcile an old write. The viewer
+      // origin and worker progress may already have changed independently.
+      call(["pause", ...child])
+      writeFileSync(join(state, "github-details-origin"), "https://next.example.test\n", { mode: 0o600 })
+      const recoveryKey = join(state, `github-check-${target.activation}.pem`)
+      writeFileSync(recoveryKey, readFileSync(key), { mode: 0o600 })
+      const recover = ["github-check", ...child, next, "--gate-reconcile"]
+      assert.equal(call(recover, 0, "cycle-gate-read").receipt.provider_id, created.id)
+      assert.equal(listings().at(-1), "cycle-gate-read read")
+      call(recover, 2, "cycle-gate-read")
+      rmSync(recoveryKey)
+      assert.deepEqual(writes(), ["POST", `PATCH ${queued.id}`, "POST", `PATCH ${created.id}`])
+      const confirmed = pinGate(home, "confirmed-gate", gateAudit, patchPin.args)
+      call(["unpause", ...child])
+      writeFileSync(join(source, "version"), "rejected\n")
+      const rejected = commit(source)
+      update(rejected)
+      pollGate()
+      const red = check()
+      assert.equal(red.head_sha, rejected)
+      assert.equal(red.status, "queued")
+      assert.notEqual(red.id, created.id)
+      execFileSync(bin, ["supervise", "--once"], { env, cwd: repo })
+      assert.equal(call(["verdict", ...child, rejected], 1).state, "failed")
+      pollGate()
+      assert.equal(check().id, red.id)
+      assert.equal(check().status, "completed")
+      assert.equal(check().conclusion, "failure")
+      assert.deepEqual(writes().slice(-2), ["POST", `PATCH ${red.id}`])
+      pinGate(home, "failed-gate", gateAudit, confirmed.args)
+      console.log("PR gate success and failure, identity conflicts, lost writes, paused recovery and pinned audit passed")
+      return
+    }
     const cycle = (mode = "cycle-check", flag = "--check") =>
       call(["private", activation, flag], 0, mode, "cycle")
     const passed = cycle()

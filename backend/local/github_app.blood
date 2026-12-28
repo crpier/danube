@@ -2,19 +2,19 @@ namespace local
 
 priv fn github_check(args: [str], current: flow.RegistrationHead) -> u8
     needs { Channel, std.sys.Stdio } fails { Problem } {
-    let usage = "Usage: danube github-check NAME ACTIVATION COMMIT [--merge-group GROUP] [--publish | --reconcile] | github-check NAME ACTIVATION --watch"
+    let usage = "Usage: danube github-check NAME ACTIVATION COMMIT [--merge-group GROUP] [--publish | --reconcile | --gate | --gate-reconcile] | github-check NAME ACTIVATION --watch"
     let grouped = args.len() >= 6 && args[4] == "--merge-group" && flow.token(args[5])
     let end = if grouped { 6u64 } else { 4u64 }
     if args.len() != end && args.len() != end+1 { fail problem(usage) }
     let action: flow.CheckAction = if args.len() == end { .Status } else {
-        match args[end] { "--publish" => .Publish, "--reconcile" => .Reconcile, _ => fail problem(usage) }
+        match args[end] { "--gate" if !grouped => .Gate, "--gate-reconcile" if !grouped => .GateReconcile, "--publish" => .Publish, "--reconcile" => .Reconcile, _ => fail problem(usage) }
     }
     let subject = flow.ValidationSubject { registration:args[1].clone(),activation:args[2].clone(),commit:args[3].clone(),
         merge_group:if grouped { args[5].clone() } else { "" } }
     if !flow.check_subject(subject) { fail problem(usage) }
-    if current.activation != subject.activation || current.paused { fail problem("Expected the current active registration") }
+    if action != .GateReconcile && (current.activation != subject.activation || current.paused) { fail problem("Expected the current active registration") }
     let result = report_check(subject,action)? ?? fail problem("Expected a completed original validation")
-    if result.receipt.phase == .Confirmed { 0 } else { 3 }
+    if result.receipt.phase == .Confirmed && result.problem.is_empty() { 0 } else { 3 }
 }
 
 priv fn report_check(subject: flow.ValidationSubject, action: flow.CheckAction) -> Option<flow.CheckResult>

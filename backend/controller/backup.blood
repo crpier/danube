@@ -25,7 +25,7 @@ priv struct ReviewPointer { revision: str, closed: bool }
 /// the retained history. Only walks from installed heads populate this map.
 priv struct ActivationInfo {
     name: str, cron: str, worker: str, image: str,
-    github: bool = false, pull: bool = false, queue: bool = false, app: i64 = 0,
+    repository_id: i64 = 0, github: bool = false, pull: bool = false, queue: bool = false, app: i64 = 0,
     tag: Option<flow.GitTag> = .None,
     delivery_format: Option<snapshots.GitFormat> = .None,
     connected_branch: str = "", connected_project: str = "",
@@ -132,6 +132,7 @@ priv fn verify_registration(name: str, mut history: Activations)
         history.records.insert_str_view(id,ActivationInfo {
             name:name.clone(),cron:record.cron.clone(),worker:snap.worker.clone(),image:snap.image.clone(),
             github:record.github.is_some(),pull:snapshots.pull_request(record).is_some(),
+            repository_id:if record.github is .Some(remote) { remote.id } else { 0 },
             app:if record.github is .Some(remote) && remote.connection is .Some(c) { c.app } else { 0 },
             queue:!snapshots.queue_base(record).is_empty(),tag:record.tag.clone(),
             delivery_format:snapshots.delivery_format(record),

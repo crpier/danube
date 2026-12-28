@@ -1,0 +1,163 @@
+namespace githubapp
+
+/// The journal owner must revalidate the observation and durably fence
+/// the exact revision before permitting either kind of write.
+pub service ProgressGate {
+    fn begin(reference: RemoteRefs) -> bool;
+}
+
+@derive(Eq, std.Json)
+priv struct ProgressOutput { title: str, summary: str }
+
+@derive(std.Json)
+priv struct ProgressBody {
+    name: str, external_id: str, status: str, output: ProgressOutput,
+    @std.Json(omit_empty) head_sha: str = "",
+    @std.Json(omit_empty) conclusion: Option<str> = .None,
+    @std.Json(omit_empty) details_url: str = "",
+}
+
+@derive(std.Json)
+priv struct ProgressRun {
+    id: i64, app: CheckApp, url: str, name: str, head_sha: str, external_id: str,
+    status: str, conclusion: Option<str>, output: ProgressOutput, details_url: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ProgressPage { total_count: i64, check_runs: Vec<ProgressRun> }
+
+priv fn progress_body(v: flow.ValidationVerdict, external: str, done: u64, total: u64, origin: str) -> ProgressBody {
+    let q = v.subject
+    let status = if v.state != .Pending { "completed" } else if v.revision == 1 { "queued" } else { "in_progress" }
+    ProgressBody { name:"Danube CI",head_sha:q.commit.clone(),external_id:external.clone(),status,
+        conclusion:flow.check_conclusion(v.state),
+        details_url:if origin.is_empty() { "" } else { "$origin/#check/${q.registration}/${q.activation}/${q.commit}" },
+        output:ProgressOutput { title:"Danube CI",summary:"$done/$total jobs completed (revision ${v.revision})" } }
+}
+
+priv fn progress_identity(run: ProgressRun, expected: ProgressBody, name: str, app: i64, provider: i64) -> bool {
+    run.id > 0 && (provider == 0 || provider == run.id) && run.app.id == app &&
+        run.url == "https://api.github.com/repos/$name/check-runs/${run.id}" && run.name == expected.name &&
+        run.head_sha == expected.head_sha && run.external_id == expected.external_id
+}
+
+priv fn confirmed_progress(run: ProgressRun, expected: ProgressBody, name: str, app: i64, provider: i64) -> Option<i64> {
+    if !progress_identity(run,expected,name,app,provider) || run.status != expected.status ||
+        run.conclusion != expected.conclusion || run.output != expected.output ||
+        (!expected.details_url.is_empty() && run.details_url != .Some(expected.details_url.clone())) { return .None }
+    .Some(run.id)
+}
+
+/// The mutable check may already reflect a later revision. Only a strictly
+/// older pending projection can be updated; completed runs are immutable.
+priv fn earlier_progress(run: ProgressRun, revision: i64) -> bool {
+    if run.conclusion.is_some() || run.output.title != "Danube CI" { return false }
+    let parts = run.output.summary.split(" jobs completed (revision ")
+    if parts.len() != 2 { return false }
+    let marker = std.text.strip_suffix(parts[1],")") ?? return false
+    let prior = std.num.parse_i64(marker) ?? return false
+    prior > 0 && prior < revision && marker == "$prior" &&
+        ((prior == 1 && run.status == "queued") || (prior > 1 && run.status == "in_progress"))
+}
+
+priv fn exchange_progress(repo: snapshots.GitHubRepository, branch: str, expected: ProgressBody,
+    revision: i64, provider: i64, reconcile: bool, token: str) -> Option<i64> needs { std.sys.Process, ProgressGate } {
+    let .Some(c) = repo.connection else { return .None }
+    let data = app_request(.Checks { name:repo.name.clone(),commit:expected.head_sha.clone(),
+        app:c.app,context:context_query(expected.name) },token) ?? return .None
+    let page = std.json.decode<ProgressPage>(data) ?? return .None
+    if reconcile || provider > 0 {
+        if page.total_count != 1 || page.check_runs.len() != 1 { return .None }
+        let run = page.check_runs[0]
+        if reconcile { return confirmed_progress(run,expected,repo.name,c.app,provider) }
+        if !progress_identity(run,expected,repo.name,c.app,provider) || !earlier_progress(run,revision) { return .None }
+    } else if page.total_count != 0 || !page.check_runs.is_empty() { return .None }
+    let request: AppRequest = if provider == 0 {
+        .Create { name:repo.name.clone(),body:std.json.encode(expected) }
+    } else {
+        let patch = expected.clone()
+        patch.head_sha = ""
+        .Update { name:repo.name.clone(),provider,body:std.json.encode(patch) }
+    }
+    let reference = observe(repo,branch,"",token) ?? return .None
+    if !app_matches(repo,branch,"",expected.head_sha,reference) || !ProgressGate.begin(reference) { return .None }
+    let raw = app_request(request,token) ?? return .None
+    confirmed_progress(std.json.decode<ProgressRun>(raw) ?? return .None,expected,repo.name,c.app,provider)
+}
+
+pub fn gate_scope(state:str, reg:snapshots.Registration) -> flow.GateScope needs { std.sys.Fs } fails { Error } {
+    let repo = reg.github ?? fail problem("Missing GitHub activation")
+    let connection = repo.connection ?? fail problem("Missing GitHub App")
+    flow.GateScope { repository:repo.id,app:connection.app,origin:viewer_origin(state)? }
+}
+
+/// Reconciliation uses only checks:read, including when a lost POST left
+/// the provider ID unknown. No empty or ambiguous result permits a retry.
+pub fn progress(state: str, reg: snapshots.Registration, verdict: flow.ValidationVerdict, external: str,
+    provider: i64, done: u64, total: u64, reconcile: bool, gate: flow.GateScope) -> i64
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, ProgressGate } fails { Error } {
+    let .Some(repo) = reg.github else { fail problem("Missing GitHub activation") }
+    let id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(reg))))
+    let q = verdict.subject
+    if repo.connection.is_none() || repo.pull_request.is_none() || reg.tag.is_some() || !q.merge_group.is_empty() ||
+        snapshots.github_source(repo,reg.branch,"").is_none() || !flow.valid_verdict(q,verdict) || !flow.check_subject(q) ||
+        verdict.state == .Missing || id != q.activation || reg.name != q.registration || reg.definition != verdict.definition ||
+        !flow.digest(external) || provider < 0 || done > total { fail problem("Unexpected GitHub progress identity") }
+    let app = repo.connection ?? fail problem("Missing GitHub App")
+    if gate.repository != repo.id || gate.app != app.app || (!reconcile && gate != gate_scope(state,reg)?) {
+        fail problem("Changed GitHub gate scope")
+    }
+    let expected = progress_body(verdict,external,done,total,gate.origin)
+    let scope: Scope = if reconcile { .Inspect } else { .CreatePull }
+    let raw = issue(repo,"$state/github-check-$id.pem",scope)?
+    defer std.text.zeroize(mut raw)
+    let access = std.json.decode<AppAccess>(raw) ?? fail problem("Unconfirmed GitHub token; it may remain active until expiry")
+    defer std.text.zeroize(mut access.token)
+    let verified = app_scope(repo,raw,access.token,std.sys.Clock.wall().ns/1_000_000_000,scope)
+    let result: Option<i64> = if verified.is_none() { .None } else {
+        exchange_progress(repo,reg.branch,expected,verdict.revision,provider,reconcile,access.token)
+    }
+    revoke(access.token)?
+    if verified.is_none() { fail problem("Cannot verify repository and check permissions; token revoked") }
+    result ?? fail problem("GitHub progress could not be confirmed; token revoked")
+}
+
+test "progress bodies omit immutable PATCH fields and pending conclusions" {
+    let q = flow.ValidationSubject { registration:"verify",activation:std.text.repeat("a",64),commit:std.text.repeat("b",40) }
+    let v = flow.ValidationVerdict { subject:q.clone(),definition:q.commit.clone(),state:.Pending,
+        revision:1,run:.Some("private-run"),source:std.text.repeat("c",64) }
+    let external = std.text.repeat("e",64)
+    let body = progress_body(v,external,0,2,"https://checks.example")
+    let payload = std.json.encode(body)
+    assert body.status == "queued" && payload.contains("head_sha") && !payload.contains("conclusion")
+    assert !payload.contains("private-run") && !payload.contains(v.source)
+    assert body.details_url == "https://checks.example/#check/verify/${q.activation}/${q.commit}"
+    v.revision = 2
+    let patch = progress_body(v,external,1,2,"")
+    patch.head_sha = ""
+    assert patch.status == "in_progress" && !std.json.encode(patch).contains("head_sha")
+    v.state = .Failed
+    let final = progress_body(v,external,2,2,"")
+    assert final.status == "completed" && final.conclusion == .Some("failure")
+}
+
+test "progress reconciliation binds the revision even when job counts and status are unchanged" {
+    let body = ProgressBody { name:"Danube CI",head_sha:"sha",external_id:"stable",status:"in_progress",
+        output:ProgressOutput { title:"Danube CI",summary:"1/2 jobs completed (revision 3)" } }
+    let run = ProgressRun { id:7,app:CheckApp { id:9 },url:"https://api.github.com/repos/a/b/check-runs/7",
+        name:body.name.clone(),head_sha:"sha",external_id:"stable",status:"in_progress",conclusion:.None,output:body.output.clone() }
+    assert confirmed_progress(run,body,"a/b",9,0) == .Some(7)
+    assert confirmed_progress(run,body,"a/b",9,7) == .Some(7)
+    assert confirmed_progress(run,body,"a/b",9,8).is_none()
+    assert confirmed_progress(run,body,"a/b",8,7).is_none()
+    assert !earlier_progress(run,3) && !earlier_progress(run,2)
+    run.output.summary = "1/2 jobs completed (revision 2)"
+    assert confirmed_progress(run,body,"a/b",9,7).is_none() && earlier_progress(run,3)
+    run.external_id = "other"
+    assert !progress_identity(run,body,"a/b",9,7)
+    run.status = "completed"
+    assert !earlier_progress(run,3)
+    run.status = "in_progress"
+    run.conclusion = .Some("success")
+    assert !earlier_progress(run,3)
+}

@@ -4,7 +4,7 @@ namespace flow
 /// supply a verdict, a destination, a check name or a provider ID.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all:"snake_case")
-pub enum CheckAction { Status, Publish, Reconcile }
+pub enum CheckAction { Status, Publish, Reconcile, Gate, GateReconcile }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -59,9 +59,17 @@ pub enum CheckPhase { Unsent, Pending, Unknown, Confirmed }
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct GateScope { pub repository:i64, pub app:i64, pub origin:str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct CheckReceipt {
+    @std.Json(omit_empty) pub gate: Option<GateScope> = .None,
     pub verdict: ValidationVerdict, pub generation: str, pub external_id: str,
     pub phase: CheckPhase, pub provider_id: i64 = 0,
+    /// A nonempty trail distinguishes an opt-in PR check from a terminal
+    /// legacy report. Every preceding update was confirmed on the same ID.
+    @std.Json(omit_empty) pub updates: Vec<i64> = [],
 }
 
 @derive(std.Json)
@@ -86,10 +94,33 @@ pub fn check_correlation(v: ValidationVerdict, generation: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
 }
 
+/// The App check belongs to an original run, not to an individual update.
+pub fn gate_correlation(v: ValidationVerdict, generation: str) -> str {
+    let identity = v.clone()
+    identity.state = .Pending
+    identity.revision = 1
+    let data = "danube-pr-gate-v1 $generation\n${std.json.encode(identity)}"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
 pub fn valid_check_receipt(r: CheckReceipt) -> bool {
     let v = r.verdict
-    valid_verdict(v.subject,v) && check_subject(v.subject) && check_conclusion(v.state).is_some() &&
-        (r.generation.is_empty() || digest(r.generation)) && r.external_id == check_correlation(v,r.generation) &&
+    if !valid_verdict(v.subject,v) || !check_subject(v.subject) ||
+        (!r.generation.is_empty() && !digest(r.generation)) { return false }
+    if r.gate.is_some() != !r.updates.is_empty() { return false }
+    if r.gate is .Some(scope) {
+        if scope.app <= 0 || scope.repository <= 0 || (!scope.origin.is_empty() && !check_origin(scope.origin)) { return false }
+        if r.updates.len() > 64 || !v.subject.merge_group.is_empty() || v.state == .Missing ||
+            r.external_id != gate_correlation(v,r.generation) || (r.phase != .Unknown && r.phase != .Confirmed) { return false }
+        let last = 0i64
+        for revision in r.updates {
+            if revision <= last { return false }
+            last = revision
+        }
+        return last == v.revision && if r.phase == .Unknown && r.updates.len() == 1 { r.provider_id == 0 } else { r.provider_id > 0 }
+    }
+    check_conclusion(v.state).is_some() &&
+        r.external_id == check_correlation(v,r.generation) &&
         r.provider_id >= 0 && (r.phase == .Confirmed) == (r.provider_id > 0)
 }
 

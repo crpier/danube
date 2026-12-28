@@ -4,9 +4,16 @@ namespace controller
 /// order, independently of admission order and the current mirror tip.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct ReportHistory { checksum: str = "", phases: Vec<flow.CheckPhase> = [] }
+priv struct ReportHistory { checksum: str = "", phases: Vec<flow.CheckPhase> = [],
+    @std.Json(omit_empty) depths: Vec<u64> = [] }
 
 priv fn valid_report_history(history: ReportHistory, runs: u64) -> bool {
+    if !history.depths.is_empty() {
+        if history.depths.len() != history.phases.len() { return false }
+        for i in 0..history.depths.len() {
+            if history.depths[i] > 64 || (history.depths[i] > 0 && history.phases[i] == .Pending) { return false }
+        }
+    }
     if history.phases.is_empty() { return history.checksum.is_empty() }
     if history.phases.len() > runs || !flow.digest(history.checksum) { return false }
     for phase in history.phases { if phase == .Unsent { return false } }
@@ -22,6 +29,21 @@ priv fn follows_report(previous: flow.CheckPhase, current: flow.CheckPhase) -> b
     }
 }
 
+/// Every superseded gate update was pending and subsequently confirmed.
+/// Only the first create can have an unknown provider ID. Reconstruct the
+/// exact pinned bytes, including the prefix of observed run revisions.
+priv fn report_at_depth(mut r:flow.CheckReceipt, depth:u64, phase:flow.CheckPhase) -> bool {
+    if depth > r.updates.len() || (depth == 0) != r.updates.is_empty() { return false }
+    if depth < r.updates.len() {
+        r.updates = r.updates.slice(0,depth)
+        r.verdict.revision = r.updates[depth-1]
+        r.verdict.state = .Pending
+    } else if !follows_report(phase,r.phase) { return false }
+    r.phase = phase
+    if phase != .Confirmed && depth <= 1 { r.provider_id = 0 }
+    flow.valid_check_receipt(r)
+}
+
 /// Reconstruct only fields that the supported transitions can change.
 /// A previously confirmed check must retain the exact provider ID.
 priv fn report_prefix(tx: sql.Tx, prior: Option<ReportHistory>) -> Option<ReportHistory>
@@ -35,13 +57,16 @@ priv fn report_prefix(tx: sql.Tx, prior: Option<ReportHistory>) -> Option<Report
     for i in 0..rows.len() {
         let row = rows[i]
         let receipt = checked_report(row)?
+        if !history.depths.is_empty() || !receipt.updates.is_empty() {
+            if history.depths.is_empty() { for _ in 0..i { history.depths.push(0) } }
+            history.depths.push(receipt.updates.len())
+        }
         history.phases.push(receipt.phase)
         history.checksum = sha("danube-report-history-v1:${history.checksum}:${row.sequence}:${row.checksum}")
         if i < before.phases.len() {
             let phase = before.phases[i]
-            if !follows_report(phase,receipt.phase) { return .None }
-            receipt.phase = phase
-            if phase != .Confirmed { receipt.provider_id = 0 }
+            let depth = if before.depths.is_empty() { 0u64 } else { before.depths.get(i) ?? return .None }
+            if !report_at_depth(mut receipt,depth,phase) { return .None }
             let checksum = sha(std.json.encode(receipt))
             prefix = sha("danube-report-history-v1:$prefix:${row.sequence}:$checksum")
         }
@@ -56,4 +81,22 @@ test "a pinned GitHub check cannot regain create authority or lose confirmation"
     assert !follows_report(.Unknown,.Pending) && !follows_report(.Confirmed,.Unknown)
     assert !follows_report(.Confirmed,.Pending) && !follows_report(.Pending,.Unsent)
     assert !valid_report_history(ReportHistory { phases:[.Unsent],checksum:sha("report") },1)
+}
+
+test "gate pins bind a provider across patches and allow only the first create to lack an ID" {
+    let q = flow.ValidationSubject { registration:"verify",activation:std.text.repeat("c",64),commit:std.text.repeat("b",40) }
+    let v = flow.ValidationVerdict { subject:q,definition:std.text.repeat("d",40),run:.Some("run"),
+        source:std.text.repeat("e",64),state:.Succeeded,revision:7 }
+    let latest = flow.CheckReceipt { verdict:v.clone(),generation:"",phase:.Confirmed,provider_id:42,
+        gate:.Some(flow.GateScope { app:1,repository:2,origin:"" }),updates:[1,3,7],external_id:flow.gate_correlation(v,"") }
+    let patch = latest.clone()
+    assert report_at_depth(mut patch,2,.Unknown) && patch.provider_id == 42 && patch.verdict.revision == 3
+    assert patch.verdict.state == .Pending && patch.updates == [1,3]
+    let other = latest.clone()
+    other.provider_id = 43
+    assert report_at_depth(mut other,2,.Unknown) && sha(std.json.encode(other)) != sha(std.json.encode(patch))
+    assert report_at_depth(mut patch,1,.Unknown) && patch.provider_id == 0
+    assert !report_at_depth(mut patch,1,.Confirmed)
+    latest.updates = [1,7,7]
+    assert !flow.valid_check_receipt(latest)
 }

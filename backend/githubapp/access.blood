@@ -110,6 +110,7 @@ priv enum AppRequest {
     Deliveries(str),
     Installation(str), Issue { installation: i64, repository: i64, scope: Scope }, Repositories,
     Checks { name: str, commit: str, app: i64, context: str }, Create { name: str, body: str },
+    Update { name: str, provider: i64, body: str },
     Reference { repository: i64, branch: str }, Tag { repository: i64, name: str },
     Pull { repository: i64, number: i64 }, OpenPulls { repository: i64, page: u64 }, Revoke,
 }
@@ -146,6 +147,13 @@ priv fn app_command(request: AppRequest, limit: u64, inspection: bool) -> Option
             cmd.args.push("--json")
             cmd.args.push(body.clone())
             "repos/$name/check-runs"
+        },
+        .Update { name,provider,body } => {
+            cmd.args.push("--request")
+            cmd.args.push("PATCH")
+            cmd.args.push("--json")
+            cmd.args.push(body.clone())
+            "repos/$name/check-runs/$provider"
         },
         .Reference { repository,branch } => "repositories/$repository/git/ref/heads/$branch",
         .Tag { repository,name } => "repositories/$repository/git/ref/tags/$name",
